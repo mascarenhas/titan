@@ -1,0 +1,63 @@
+-- Cross-module union consumer for unions_spec.lua@1576 and @1644.
+
+local provider = import "compiler_tests.execution.unions_provider"
+
+function run(): integer
+  const make: function (integer): provider.Message = provider.Message.count
+  case make(42)
+  when count(n) then return n
+  else return -1
+  end
+end
+
+function same(): boolean
+  return provider.Message.count == provider.Message.count
+end
+
+function named_parts(): integer
+  const message = provider.Message.pair{ second = 2, first = provider.seed }
+  case message
+  when pair{ right = second, left = first } then return left + right
+  else return -1
+  end
+end
+
+function first_class_parts(): integer
+  const make: function (integer, integer): provider.Message = provider.Message.pair
+  case make(provider.seed, 2)
+  when pair(left, right) then return left + right
+  else return -1
+  end
+end
+
+function direct(): integer
+  case provider.Message.count(provider.increment(provider.seed))
+  when count(n) then return n
+  else return -1
+  end
+end
+
+function record_static(): integer
+  const make: function (integer, integer): provider.Pair = provider.Pair.new
+  const pair = make(provider.seed, 2)
+  return pair.first + pair.second
+end
+
+function static_value(): integer
+  const make: function (integer): provider.Message = provider.Message.bump
+  return make(41):measure()
+end
+
+function bound_value(): integer
+  const message = provider.Message.count(42)
+  const read: function (): integer = message:measure
+  return read()
+end
+
+function hidden_else(): integer
+  case provider.hidden_message()
+  when count(n) then return n
+  when quit() then return 0
+  else return 99
+  end
+end

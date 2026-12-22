@@ -1,13 +1,21 @@
 # Experimental Windows build
 
-`Makefile.win` builds the experimental native x64 Windows SDK, including
-controlled Lua, native dependency DLLs, the compiler and embedded runtime.
-For the installation and usage workflow, see
-[Installing and using Titan on Windows](../language/windows-build.md).
-Run it in the MSYS2 **CLANG64** environment with its
-UCRT Clang, LLVM resource tools, Bash, native GNU Make 4.3 or newer
-(`mingw32-make`), CMake, Ninja, Perl, Git, tar,
-curl, unzip, and ordinary Unix file utilities. The [Titan Lua fork](https://github.com/mascarenhas/lua-5.5.1)
+For Titan 0.7.0 (ABI 3), Windows x64 builds target the MSYS2 **CLANG64**
+environment with **LLVM 23.1**, **Clang 23.1**, **LLD** (`lld-link` /
+`clang -fuse-ld=lld`), **Node 26+** (with JSPI), CMake, Ninja, `pkg-config`,
+OpenSSL 3+, and native GNU Make 4.3+ (`mingw32-make`), with zero Python
+dependencies; browser builds additionally require `wasi-sdk` 34 and Binaryen
+133 (`wasm-opt`). Installed Windows 0.7.0 trees stage `bin/titanc.exe` →
+`bin/titanc-driver.exe`, `libexec/titan/0.7/{llvm-worker,query}.exe`,
+`lib/titan/0.7/{target.tpk,sdk-files,titan.dll,titan-compiler.dll}`, and
+(when `titan-browser-0.7.0-1` is installed) `lib/titan-browser/0.7/`.
+
+`Makefile.win` builds the native x64 Windows SDK, including controlled Lua,
+native dependency DLLs, and embedded runtime. For the installation and usage
+workflow, see [Installing and using Titan on Windows](../language/windows-build.md).
+Run it in the MSYS2 **CLANG64** environment with its UCRT Clang/LLVM 23.1,
+LLD, Node 26+, Bash, native GNU Make 4.3 or newer (`mingw32-make`), CMake,
+Ninja, Perl, Git, tar, curl, unzip, and ordinary Unix file utilities. The [Titan Lua fork](https://github.com/mascarenhas/lua-5.5.1)
 is a Git submodule at `lua-5.5.1/`, pinned by the Titan checkout's submodule
 commit. Initialize it after cloning or updating the checkout. The Unix build
 compiles directly in that submodule. Windows copies the source and installation Makefiles, `.c`, `.h`, `lua.hpp`,
@@ -43,16 +51,9 @@ mingw32-make -f Makefile.win lua PREFIX=/c/Titan/sdk
 mingw32-make -f Makefile.win lua-check PREFIX=/c/Titan/sdk-validation
 ```
 
-Then, from ordinary Windows PowerShell, run the separate native-launch gate
-where local script execution policy permits it:
-
-```powershell
-powershell.exe -NoProfile -File spec/support/check_windows_lua.ps1 -BuildRoot C:\path\to\checkout\out\windows-validation
-```
-
-`-File` is subject to PowerShell execution policy. The gate does not change that
-policy or request a bypass; a scripts-disabled environment requires an
-authorized ordinary-command invocation of the explicit checks instead.
+`spec/support/check_windows_lua.sh` (invoked by `mingw32-make -f Makefile.win lua-check`)
+verifies the installed Windows Lua 5.5.1 executable, import library, and PE
+exports/imports under CLANG64.
 
 Windows build scripts use `TITAN_BUILD_PROFILE=production` by default;
 component checks and the shared test scripts default to `validation`. The
@@ -84,25 +85,24 @@ On all three platforms, LuaRocks installs `luv` for the compiler's worker and
 subprocess transport; its ordinary LuaRocks build uses CMake and a bundled
 libuv independently of Titan's stdlib libuv.
 
-Plain `luarocks test` builds and runs the complete native stdlib suite first,
-then every retained runtime/packaging, stdlib-dependent compiler, and
-compiler/language spec file once, per file, in private NTFS checkout copies.
-Windows defaults to four concurrent Busted workers under native Job Objects;
-see [test ownership and keep-going](#test-ownership-and-keep-going) and [Busted
-partitions](test-runner.md#busted-partitions).
+`mingw32-make -f Makefile.win test` / `rock-test` runs the ABI 3 compiler test
+suite (`compiler-test`) and native stdlib aggregate (`titan-stdlib-test`) on
+local NTFS with zero Busted dependencies; see
+[test ownership and keep-going](#test-ownership-and-keep-going) and
+[compiler and stdlib test partitions](test-runner.md#compiler-and-stdlib-test-partitions).
 
 ## Native build parallelism
 
-The compiler honors `titanc --jobs N` and `TITAN_JOBS=N`. Module-frontend
-workers (`titan-compiler.build_worker`) and native compiler commands launch
-through the stock LuaRocks `luv` dependency under a single coordinator-owned
-slot ledger (`titan-compiler/build.lua`, `titan-compiler/process.lua`); see
-[driver process transports](driver.md#experimental-windows-process-transports).
+The compiler honors `titanc --jobs N` and `TITAN_JOBS=N`. Cooperative compilation
+tasks inside `bin/titanc-driver.exe` (`src/titan-compiler/build/build.titan`,
+`src/titan-compiler/bridge.native.titan`) drive `llvm-worker.exe` and
+`query.exe` over binary pipes; see
+[driver process transports](driver.md#windows-process-transports).
 Module-frontend workers run the `lua.exe` beside the running executable: the
 running `lua.exe` itself, or the SDK interpreter beside the native
 `titanc.exe`, which uses the same `lua55.dll`. `titanc.exe` cannot serve as
 the worker interpreter because it always runs its script ([worker
-launch](build-coordinator.md#worker-launch-and-descriptor-layout)).
+transport](build-coordinator.md#cooperative-compilation-and-worker-transport)).
 Before its first child launch, each coordinator and worker assigns itself to
 a non-breakaway `KILL_ON_JOB_CLOSE` Job Object through
 `titan._native_process_tree_guard()`. Every descendant inherits that strict
@@ -111,16 +111,17 @@ job, so workers, native compilers, and anything a compiler wrapper starts
 terminate when the coordinator's process ends, including abruptly. This
 bounds their lifetime but does not order their exit before the release of the
 coordinator's output lock after a forced termination
-([orphan lifetime](build-coordinator.md#planned-worker-resolution-and-orphan-lifetime)).
+([worker transport](build-coordinator.md#cooperative-compilation-and-worker-transport)).
 The containment requires Windows 8 or later; if it cannot be established,
 no child is launched.
 
 `TITAN_JOBS` (default four, exported by `Makefile.win`) is the only native
 build-parallelism setting on Windows; raise it to the CPU count on a larger
 machine. It bounds the native dependency CMake build
-(`scripts/build_windows_native.sh`), incremental compilation of the standard
-provider (`scripts/build_windows_stdlib.sh`), and the shared native test and
-coverage builds (`spec/support/windows_stdlib_tests.sh`). `MAKEFLAGS=-jN` has no
+(`scripts/build_windows_native.sh`), ABI 3 SDK and standard-provider builds
+(`scripts/abi3_base.mjs` and `scripts/bootstrap_sdk.mjs` via `Makefile.win`),
+and the shared native test and coverage builds
+(`spec/support/windows_stdlib_tests.sh`). `MAKEFLAGS=-jN` has no
 effect: `Makefile.win` is `.NOTPARALLEL`, and LuaRocks starts its nested Make
 without the jobserver. The outer graph delegates native parallelism to `titanc`
 and these scripts, while marking its compiler and test wrapper recipes
@@ -128,8 +129,8 @@ and these scripts, while marking its compiler and test wrapper recipes
 `titan-native-coverage-build`, `rock-test`) with `+` and
 `RECURSIVE_WRAPPER_GUARD` so `make -n`, `-q`, and `-t` do not launch compilers
 or tests. The Lua, libbacktrace, and bundled OpenSSL builds stay at `-j1`.
-Busted compiler workers set their own bounds; see [Busted
-partitions](test-runner.md#busted-partitions).
+Compiler and stdlib test partitions are documented in
+[compiler and stdlib test partitions](test-runner.md#compiler-and-stdlib-test-partitions).
 
 Splitting a large generated module into several translation units is opt-in on
 Windows: `driver.default_c_parts` returns 1 there, so the standard provider
@@ -183,11 +184,9 @@ explicitly by defining, before the first Lua header:
   "-DLUAI_DDEC(dec)=__declspec(dllimport) extern dec" -DLUAI_DDEF=
 ```
 
-The driver adds these to `driver.generated_compile_prefix()` on Windows, which
-covers generated module C, entrypoints and launchers, C validation probes, and
-header checking; `scripts/build_windows_runtime.sh` compiles the runtime with
-them; and the Windows fixture and probe scripts under `spec/support` pass the
-same list. The private LPegLabel objects are the deliberate exception, because
+`scripts/abi3_base.mjs` compiles the Windows ABI 3 runtime and target-pack
+objects with these definitions, and the Windows validation scripts under
+`spec/support` pass the same list. The private LPegLabel objects are the deliberate exception, because
 their headers reuse `LUAI_FUNC` for private cross-unit symbols. The runtime
 loader and launcher gates link with `-Wl,--disable-auto-import`, and the
 Windows native test aggregate passes the same flag through `--ldflag`, so a
@@ -285,10 +284,10 @@ are interpreted, not the separate process policy for search outside `PATH`.
 provider path to an absolute UTF-16 path and opens it with the zero-flag
 `LoadLibraryExW` call described above; it never changes the process DLL
 directories or `PATH`. Executables, the controlled Lua DLL, and native
-dependency DLLs share `bin`; Titan DLLs resolve from `lib/titan/0.6`, which
-the run-time default `!;!/../lib/titan/0.6` reaches from `bin`. Wide
+dependency DLLs share `bin`; Titan DLLs resolve from `lib/titan/0.7`, which
+the run-time default `!;!/../lib/titan/0.7` reaches from `bin`. Wide
 environment access (`titan_win_push_environment`) preserves Unicode
-`TITAN_PATH_0_6`, `TITAN_PATH`, `TITAN_ROOT`, and `TITANC` values and the
+`TITAN_PATH_0_7`, `TITAN_PATH`, `TITAN_ROOT`, and `TITANC` values and the
 distinction between an absent and an empty value. The executable directory is
 `GetModuleFileNameW` converted to UTF-8, keeping a drive-root separator. This
 covers explicit dynamic module loads only, not initial EXE imports; Windows'
@@ -341,130 +340,63 @@ the image, checks the native query, then returns the Lua opener.
 Provider loads invalidate the cached backtrace module snapshot (trace merging
 is summarized under [Experimental boundaries](#experimental-boundaries)); builds
 that disable libbacktrace fall back to native addresses.
-`spec/support/check_windows_runtime_loader.sh` is a native CLANG64/UCRT gate
-using the real controlled Lua headers and import library. It builds separate
-provider DLLs and checks ABI-before-initialization, canonical identity, callback
-lifetime, Unicode paths, dependency resolution from the executable directory
-and `PATH`, and imports without additional toolchain runtime DLLs. Passing it
-does not establish full compiler or standard-library support.
+The native Windows ABI 3 compiler and runtime tests (`compiler-test` and
+`titan-stdlib-test` under `Makefile.win`) verify ABI-before-initialization,
+canonical identity, callback lifetime, Unicode paths, dependency resolution
+from the executable directory and `PATH`, and PE imports without additional
+toolchain runtime DLLs.
 
-## Windows application launchers
+## Windows application executables
 
-The Windows program link produces a Titan application DLL plus a small console
-EXE. The DLL receives all app-owned source modules (including source-only
-dependencies materialized for prebuilt library DLLs) and native payload; the
-EXE links only its entrypoint, manifest resource, embedded Titan runtime, and
-the controlled Lua import library. Neither output links a Titan module import
-library. The SDK runtime archive is `libtitan.a`; Windows links the matching
-`lib/liblua55.a` plus the separate SDK `lib/libbacktrace.a` for PE/COFF source
-attribution, omits Unix `dl` and `m`, and selects static unwind linkage with
-`-static-libgcc` so no additional toolchain runtime DLL is needed.
+In Titan 0.7.0 (ABI 3), Windows standalone and `--test` builds link a **single
+console `.exe`**—there is no companion per-app provider DLL. All app-owned
+source objects (including dependencies compiled from installed source for
+prebuilt library DLLs), `--c-source` and `-X` payloads, the synthetic
+`titan.launcher` object (`src/titan-compiler/llvm/launcher.titan`, carrying the
+sorted `titan_linked_entries` catalog and `titan_module_preload` entries), and
+the target pack's runtime archives (`lib/titan/0.7/lib/titan-runtime.a`,
+`lib/titan/0.7/lib/libbacktrace.a`, and the controlled Lua import library) link
+directly into that `.exe` with `-Wl,--gc-sections` (`build/link.titan`
+`Transaction:program` and `build/host.native.titan`). External compiled library
+DLLs (such as `titan.dll` and installed third-party library `.dll` providers)
+load lazily at runtime along `TITAN_PATH_0_7` / `!;!/../lib/titan/0.7`.
 
-Without `--exe`, `driver.windows_program_paths` derives
-`bin/<logical-module>.exe` and `lib/titan/0.6/<logical/module>.dll` under the
-selected `--output` root (or the current directory when `--output` is omitted).
-With `--exe PATH`, `PATH` is an exact executable destination relative to the
-invocation working directory (with `.exe` appended case-insensitively when
-absent), while the companion provider DLL stays at
-`<output>/lib/titan/0.6/<logical/module>.dll`. `driver.windows_program_paths`
-computes `relative_provider` as the path from `<exe-dir>/../lib/titan/0.6` to
-that provider DLL and rejects destinations on a different volume (`--exe
-'<exe>' is on another volume than its provider '<provider>'`). For tests, the
-first requested logical root (`requested_modules[1]`) owns the provider path and
-default launcher name, while the embedded entry identity is the generated test
-runner (`titan.test.runner`). `driver.windows_launcher_name` validates the
-launcher basename—the logical module name by default, or the `--exe`
-basename—rejecting directory separators, alternate streams, control
-characters, reserved DOS device names (including `COM¹`/`²`/`³` and
-`LPT¹`/`²`/`³`), invalid UTF-8, trailing dots/spaces, and components exceeding
-255 UTF-16 code units, with `--exe`-prefixed diagnostics. The CLI rejects
-`--exe` for `--compile-only` and library-only invocations, and locks both the
-output root and `dirname(--exe)`.
-Program output preflight includes the provider, `.def`, manifest, resource
-source, and compiled resource.
+- **Default and `--exe` paths (`build/plan.titan`, `build/link.titan`,
+  `build/link_cert.native.titan`):** Without `--exe`, `Job:product()` derives
+  `<output>/bin/<owner>[__main].exe` (for `--test`, `owner` is the first
+  requested root `self.roots[1]`; for `--coverage`, `coverage_target`). With
+  `--exe PATH`, `PATH` is resolved relative to the invocation working directory
+  and `.exe` is appended case-insensitively when absent. Both the output root
+  and `dirname(--exe)` are locked; `--static` is rejected on COFF targets with
+  `StaticTarget` (`Windows does not support static providers`).
+- **Library DLL exports (`build/link.titan:Transaction:coff_exports_def`,
+  `build/host.native.titan`):** Library builds (`Transaction:library`) emit a
+  single `<output>/<common-prefix>.dll` with `-Wl,--exclude-all-symbols,--no-insert-timestamp`
+  and a generated `provider.def` listing only each carried module's protocol
+  symbols (`<stem>_{_abi,_abi_value,_types,_layouts,_runtime,_init,_symbols}`),
+  `luaopen_<stem>`, and public `raw` foreign entries. The support module
+  `lib/lua/5.5/titan.dll` is linked separately exporting only `luaopen_titan`.
+- **Staging and certification (`build/stage.titan`,
+  `build/link_cert.native.titan`):** Both single-EXE program builds and
+  single-DLL library builds stage into exclusive `.titan-stage-*` directories
+  (preserving `.exe`/`.dll` suffixes on staged outputs so MinGW Clang never
+  appends an extra `.exe` under `-shared`), audit library DLLs via
+  `objects.check_provider` when `--provider-support` is passed, and record
+  exact expected outputs (`expected_outputs` lists only the `.exe` for Windows
+  programs and only the `.dll` for Windows libraries) in
+  `<output>/.titan-links/` (`TLC\1`).
 
-PE links disable automatic exports. `driver.windows_provider_exports` writes a
-producer-owned `.def` from every logical module physically carried into the
-DLL: `_abi_value`, `_abi`, `_types`, `_layouts`, `_compatibility`, `_init`, and
-`luaopen_*`, plus public raw foreign entries recovered from module interfaces
-and—for modules whose `object_metadata.source_requirements` or
-`object_metadata.dynamic_providers` is non-nil (collected per module by
-`windows_link_interfaces`)—`<mangled>_source_requirements` and
-`<mangled>_dynamic_providers`, respectively. The list depends only on logical
-module names, their interfaces, and those optional object-record metadata
-fields, which only part 0 of a split module carries. Part objects and
-module-private symbols never enter the `.def`, and `-Wl,--exclude-all-symbols`
-keeps them unexported.
-Hidden raw-address binding slots are never exported; canonical descriptor
-callbacks resolve later native function and slot addresses, and collision
-inventories are not export inventories. The support module `titan.dll` is
-linked separately with `-Wl,--exclude-all-symbols`, and its explicitly
-`__declspec(dllexport)` `luaopen_titan` is its only export. Missing module inventories fail
-before an existing output is removed. Private `.def` files are removed after
-link success or failure. Private archive-validation DLLs receive the same
-complete inventory, and fresh-process validation checks the plain-C ABI before
-invoking Lua metadata. Windows CLI invocations reject `--static` and selected
-Titan archive providers, so all logical Titan modules use DLL providers. The
-internal standalone link helper keeps defensive archive metadata checks, but
-that is not a supported Windows static-provider mode.
-
-The entrypoint (`driver.entrypoint_contents`, passed `context = options.context`
-from `compile_windows_program`) embeds the logical identity and
-`relative_provider`, never an EXE basename. Its Windows-only `package.preload`
-callback resolves that provider relative to `<exe-dir>/../lib/titan/0.6`,
-checks the native ABI, and invokes its exact Lua opener inside the protected
-entrypoint. When `context.application_source_requirements` is non-nil,
-`perf.linked_module_catalog(modules, options.provider)` emits a sorted
-`TitanLinkedModule` array with `NULL` resolver pointers and per-row `provider`
-paths—the companion application provider DLL for in-image source modules (never
-the launcher EXE basename) and the selected external relative DLL path
-(standalone or canonical prefix bundle) for external required DLLs—installed
-into `LUA_REGISTRYINDEX[TITAN_LINKED_MODULES_KEY]` in `pmain` before
-`require("$MODNAME")` ([The linked provider
-set](codegen-overview.md#the-linked-provider-set)). `titan_path_find_linked_module`
-opens `entry->provider` via `loadlib`, so a loaded library DLL resolves the
-selected module's already-exported `_abi_value`, `_compatibility`, and `_init`
-entries and then switches to the initialized canonical in-memory
-resolver—without passing hidden resolver pointers across the PE boundary,
-adding general exports to the application DLL, or altering process-wide DLL
-search order. Argument
-reconstruction, bootstrap hook selection, error handling, Lua-state closure,
-and exit status are shared with Unix; see [Linking a standalone
-program](driver.md#linking-a-standalone-program-drivercompile_program).
-`llvm-rc` (or the parsed `RC` command) embeds an `asInvoker`, UTF-8,
-long-path-aware manifest; no machine setting or global DLL search path changes.
-The manifest, resource source, and compiled resource are named after the
-generated entrypoint C file (`<entrypoint>.c.manifest`, `.c.rc`, and `.c.res`,
-among the paths returned by `driver.windows_program_auxiliary_paths`; coverage
-builds also emit `<entrypoint>__coverage_dump.c` and `.o` for the provider DLL)
-and live beside it under `<output>/.titan-links/<key>/synthetic/` on certified
-CLI builds (or at the mapped entrypoint stem for direct `driver.compile_program`
-callers).
-
-`compile_windows_program` stages the provider DLL and launcher EXE in sibling
-`<final-basename>.stage.tmp.<unique>` directories beside their destinations,
-then commits both images as one recoverable set through
-`windows_publication.publish_program` ([Windows DLL
-publication](#windows-dll-publication)). The staged provider is validated in a
-fresh child Lua process, the same controlled runner the library branch uses,
-which runs the unchanged `validate_library_image` checks (ABI acceptance,
-type and layout decoding, and resolution of each logical module's init and
-`luaopen_*` entries without calling them). The coordinator never maps the
-staged DLL itself, so no process-lifetime loader handle can pin the stage.
-
-`spec/support/generate_windows_launcher_fixture.lua` emits the actual driver C,
-`.def`, manifest, and resource text for the native
-`spec/support/check_windows_launcher.sh` gate. It verifies exact PE protocol
-exports, allowed imports, a separate Titan dependency, Unicode arguments and
-resource paths, default/overridden/renamed launchers, bootstrap opt-out, and
-fresh incompatible-provider rejection. This generated-C gate does not
-establish a complete native `titanc` or standard-library build.
+Windows executable and library behavior (PE exports, allowed imports, separate
+Titan library DLL dependencies, Unicode arguments, default and `--exe` outputs,
+bootstrap opt-out, and incompatible-provider rejection) is verified directly on
+Windows by the ABI 3 compiler and stdlib suites (`compiler-test` and
+`titan-stdlib-test`).
 
 ## Verification boundaries
 
-`bash spec/support/check_windows_build_profile.sh` checks profile selection, quoted
-flag arguments, override ordering, and invalid configurations without a Windows
-SDK or VM.
+`scripts/windows_build_profile.sh` encapsulates profile selection, quoted flag
+arguments, override ordering, and invalid-configuration checks for
+`Makefile.win`.
 
 `make -f Makefile.win lua-source-check` can run on Linux with Clang and
 `llvm-readobj`. It compiles real x64 COFF header consumers with the consumer
@@ -612,9 +544,8 @@ request, an in-memory SQLite query and shared data address, and OpenSSL
 SHA-256 and TLS-context creation. `SSL_CTX_new` success does not prove a TLS
 handshake or that usable certificate trust roots were loaded. These checks do
 not establish Titan stdlib behavior, network interoperability, or a Windows
-CA-store policy. `stdlib-check` (`spec/support/check_windows_stdlib.sh` and
-`check_windows_stdlib.lua`) likewise audits `titan.dll`'s PE imports against
-the identified OpenSSL DLL pair.
+CA-store policy. `spec/support/check_windows_native_imports.pl` and `scripts/bootstrap_sdk.mjs`
+likewise audit `titan.dll`'s PE imports against the identified OpenSSL DLL pair.
 
 After that gate, run the exact EXE path recorded in
 `out/windows-validation/native-check/native-probe-path.txt` from ordinary PowerShell
@@ -645,7 +576,7 @@ other native dependency DLLs, unchanged import libraries, and headers.
 mingw32-make -f Makefile.win luarocks PREFIX=/c/Titan/sdk
 export LUAROCKS_CONFIG=C:/Titan/sdk/etc/luarocks/config-5.5.lua
 /c/Titan/sdk/bin/luarocks.exe --lua-version=5.5 \
-  --tree=C:/Titan/sdk make titan-0.6.7-1.rockspec
+  --tree=C:/Titan/sdk make titan-0.7.0-1.rockspec
 ```
 
 Users who already have compatible Lua and LuaRocks installations can run the
@@ -662,12 +593,17 @@ the executable does not automatically find the SDK's `etc/luarocks` directory.
 On Windows the compiler entry is the native `bin/titanc.exe`. LuaRocks records
 it in the rock manifest's `bin` table and deploys it as an ordinary program;
 there is no `bin/titanc.bat` and no extensionless `bin/titanc`. The unchanged
-`titanc` script is installed as the rock's Lua file
-`share/lua/5.5/titan-compiler/titanc.lua`, which `luarocks remove` deletes with
-the rest of the compiler. `scripts/install_compiler.mk` selects this layout
-when the including Makefile sets `TITANC_NATIVE` (`Makefile.win`:
-`<WINDOWS_BUILD_ROOT>/runtime/titanc.exe`); otherwise it installs the script as
-`bin/titanc`, as on Unix. LuaRocks 3.13's Windows deployment also writes an
+compiled driver is installed as `bin/titanc.exe` + `bin/titanc-driver.exe`
+alongside `libexec/titan/0.7/{llvm-worker.exe,query.exe}`, which `luarocks remove` deletes with
+the rest of the compiler. Before starting the dynamically linked
+`bin/titanc-driver.exe`, `tools/titanc_start.c` records the caller's
+`TITAN_PATH_0_7` (or `TITAN_PATH`) in `TITAN_DRIVER_CALLER_PATH` (`"unset"` or
+`"set:<value>"`) and sets `TITAN_PATH_0_7` to `!\..\lib\titan\0.7` so custom
+target paths (such as `lib/titan-browser/0.7` or present-empty `""`) never
+prevent the driver from loading its own sibling DLLs. `scripts/abi3.mk`, `Makefile.win`, and
+`scripts/titan_install.lua` install and publish `bin/titanc.exe`,
+`bin/titanc-driver.exe`, `libexec/titan/0.7/{llvm-worker.exe,query.exe}`, and
+the Windows `target.tpk` packs. LuaRocks 3.13's Windows deployment also writes an
 unrecorded `bin/titanc.lua` package-path helper beside the deployed `.exe`,
 which `luarocks remove` would leave behind. The Windows `post_install` publish
 step (`retire_windows_exe_helper` in `scripts/titan_install.lua`) deletes
@@ -693,45 +629,34 @@ module missing from the SDK can be found in the current directory, as with
 the Unix compiler's `./?.lua`. An executable with no directory above its own
 fails with `titanc: cannot locate the installation root above this
 executable`. `titanc.exe --print-root` reports the usual [compiler
-root](driver.md#the-compiler-root). The executable compiles no Lua engine of its
+root](driver.md#the-titanc-command-line). The executable compiles no Lua engine of its
 own: it imports only `lua55.dll`, `kernel32.dll`, and UCRT, and has no exports.
 Since it always runs its script, build workers use the `lua.exe` beside it and
 validation subprocesses use `<root>\bin\lua.exe`, never `titanc.exe`.
 
-Build and native test helpers run `bin/titanc.exe` directly.
-`spec/support/check_windows_compiler.sh` verifies installed dependencies, their PE
-imports, the compiler modules, and CLI loading from a different CWD in an SDK
-copy whose path contains spaces and Unicode. It requires that no `bin/titanc`,
-`bin/titanc.bat`, or `bin/titanc.lua` is installed and that
-`titan-compiler/titanc.lua` equals the checkout `titanc`. In the relocated copy
-it checks `titanc.exe`'s PE imports and exports and its embedded manifest, runs
-`--help`, requires `--print-root` (also with `-v`) to print the relocated root,
-and builds a provider with `-j 2`. It then checks the `PATH`-only SDK fallback
-from a plain `lua.exe` host whose executable-relative roots hold no provider,
-with `TITAN_ROOT`, `TITANC`, `TITAN_PATH_0_6`, and `TITAN_PATH` unset: the
-default name, `TITANC=titanc`, and `TITANC=titanc.exe` with only the SDK `bin`
-on `PATH` select the SDK's provider, while with `titanc.exe` in the current and
-application directories but not on `PATH`, the default and `TITANC=titanc`
-report `'titanc' was not found on PATH`.
+Multi-input archive, program, and shared-library invocations in
+`src/titan-compiler/build/host.native.titan` write GNU-quoted response files
+(`@<staged>.args.rsp`, escaping `\` and `"` and rejecting NUL/CR/LF bytes)
+inside the transaction's private `.titan-stage-*` directory so links never hit
+Windows's 32,767-character `CreateProcessW` command-line cap. `llvm-ar`
+receives `--rsp-quoting=posix` ahead of `@<staged>.args.rsp` so it matches
+Clang's `TokenizeGNUCommandLine` parser, and each response file is removed via
+`defer` when the tool exits or fails.
 
-`scripts/build_windows_runtime.sh` builds `libtitan.a` from exactly `titan.o`,
-`minicoro.o`, `titan_path.o`, and `ltitanlib.o` (the Unix member order), and
-the support module `<WINDOWS_BUILD_ROOT>/runtime/titan.dll` from `ltitanlib.o`,
-`titan_path.o`, and the `lua55.dll` import library, linked with
-`-Wl,--exclude-all-symbols` so that `luaopen_titan` is its only export. It
-also builds the native compiler frontend `<WINDOWS_BUILD_ROOT>/runtime/titanc.exe`
-from the installed, configured `<prefix>/src/lua-5.5.1/lua.c` (compiled with
-`-DLUA_BUILD_AS_DLL -Dmain=titan_lua_main`), `titan-runtime/titanc_windows.c`,
-and the `vendor/windows-compiler/titanc.rc` resource, which embeds the
-`asInvoker`, UTF-8, long-path-aware `titanc.manifest`, linked against the
-`lua55.dll` import library with `-municode -Wl,--no-insert-timestamp`. Its
-objects use the compiler-host flags, like the private parser, and
-`runtime-build` passes the `RC` command (default `llvm-rc`). The shared
-`scripts/install_compiler.mk` recipe installs the support DLL as the ordinary
-Lua C module `lib/lua/5.5/titan.dll` (`Makefile.win` defines
-`TITAN_SUPPORT_MODULE` and `TITANC_NATIVE`) and the frontend as
-`bin/titanc.exe`. A direct `install` builds both through `runtime-build`; the
-LuaRocks install pass only checks that they exist (`check-support-module`).
+Build and native test helpers run `bin/titanc.exe` directly. Relocation,
+`--print-root`, `PATH`-only fallback, and absence of stray `bin/titanc.bat` /
+`bin/titanc.lua` helpers are verified on Windows by `Makefile.win` and
+`spec/compiler/titan/compiler_tests/installer_test.native.titan`.
+
+`scripts/abi3_base.mjs` and `scripts/bootstrap_sdk.mjs` (invoked by
+`Makefile.win` via `scripts/abi3.mk`) build `lib/titan/0.7/lib/titan-runtime.a`,
+the ABI 3 runtime
+objects (`titan.o`, `minicoro.o`, `titan_path.o`, `ltitanlib.o`, `abi3_entry.o`,
+`abi3_values.o`, `abi3_codecs.o`), the `lib/lua/5.5/titan.dll` support module
+(exporting `luaopen_titan`), the host bridge binaries
+`libexec/titan/0.7/{llvm-worker.exe,query.exe}`, and the native `bin/titanc.exe`
++ `bin/titanc-driver.exe` executables, with `scripts/titan_install.lua`
+publishing the staged payload into the target prefix.
 The private, namespaced LPegLabel archive contains exactly its five upstream
 translation units and remains build payload. All objects use the installed,
 configured Lua source headers and matching `lua55.dll` import library. The
@@ -753,7 +678,7 @@ mingw32-make -f Makefile.win compiler-check runtime-check PREFIX=/c/Titan/sdk-va
 
 `install-titan-sdk` copies the runtime archive, public headers, license texts,
 and profile record directly; it never writes a provider under
-`lib/titan/0.6`. Callers own cleanup and SDK compatibility when changing
+`lib/titan/0.7`. Callers own cleanup and SDK compatibility when changing
 native inputs.
 
 The runtime build compiles four runtime and five private parser translation
@@ -777,35 +702,24 @@ native compiler program that `ROCK_TITANC` names, run directly) and the
 controlled runtime/native SDK:
 
 ```sh
-mingw32-make -f Makefile.win install-stdlib PREFIX=/c/Titan/sdk
+mingw32-make -f Makefile.win all PREFIX=/c/Titan/sdk SEED_SHA256="$SEED_SHA256"
+mingw32-make -f Makefile.win install PREFIX=/c/Titan/sdk
 ```
 
-The `stdlib` target uses the already installed compiler and prepared
-runtime/native SDK to compile every root in `Makefile.win` `STDLIB_MODULES`
-(the same list as the [standard-library
-image](multi-module-libraries.md#reserved-titan-and-the-standard-library-image))
-into one `titan.dll`.
-`scripts/build_windows_stdlib.sh` passes `--output <WINDOWS_BUILD_ROOT>/out
---source-first --incremental -j "$TITAN_JOBS" --tree "$winsource"` with the 26
-`STDLIB_ROOTS` and `-X "$winbuild/runtime/libtitan-lpeglabel.a"`, keeping
-generated C, objects, headers, the provider DLL, and the final-link certificate
-(`<WINDOWS_BUILD_ROOT>/out/.titan-links/<key>/record`) below that stage. The
-provider carries no `ltitanlib.o` and does not export `luaopen_titan`.
-`publish-stdlib` copies only `<WINDOWS_BUILD_ROOT>/out/titan.dll` to
-`lib/titan/0.6/titan.dll`; it does not read source-adjacent outputs.
-`TITAN_JOBS` bounds concurrent module-frontend workers,
-generated-C compilation, and C validation probe batches under the coordinator's
-slot ledger. The target neither reinstalls the compiler nor prepares those
-native inputs. `install-stdlib` builds that provider and then copies it;
-`publish-stdlib` copies an existing provider without rebuilding
-or validating it. The source rock instead builds the provider in
-its default `all` target with the unpacked compiler sources, the controlled Lua
-program and the support module, as described in [build and installation
-responsibilities](build-script-audit.md#installation-and-publication).
+`scripts/bootstrap_sdk.mjs` (invoked through `Makefile.win` / `scripts/abi3.mk`,
+with `install-local` available for direct local prefix publication) compiles
+all 26 standard-library roots into the Windows ABI 3 `titan.dll` provider
+(paired with `target.tpk` metadata; no Titan `.a` import archive is published
+on Windows) and publishes it into `lib/titan/0.7/` via
+`scripts/titan_install.lua`, keeping all compiled objects and final-link
+certificates below the stage build root.
+The provider carries no `ltitanlib.o` and does not export `luaopen_titan`.
+`TITAN_JOBS` bounds concurrent LLVM compilations and C-FFI query workers under
+the coordinator's slot ledger.
 
-`mingw32-make -f Makefile.win binary-rock` uses the shared
-`scripts/install_compiler.mk` rule with the SDK's LuaRocks configuration,
-including its module-based ZIP backend. Plain LuaRocks 3.13 packing retains the
+`mingw32-make -f Makefile.win` delegates packaging and publication to
+`scripts/abi3.mk` and `scripts/titan_install.lua` with the SDK's LuaRocks
+configuration, including its module-based ZIP backend. Plain LuaRocks 3.13 packing retains the
 native payload but labels it `.all.rock`, so use the Make target rather than the
 one-step `--pack-binary-rock` path. `titan-uninstall` follows the shared
 contract; on Windows the shared native dependency DLLs, import libraries, and
@@ -831,11 +745,8 @@ then `luarocks.exe` on `PATH`.
 validates an existing stage: an isolated copy and a fresh Lua process check
 exact PE exports (the generated module protocols only), permitted imports,
 callable metadata against source objects, and the installed support module's
-`_executable_dir`, `_compiler_root`, and `_expand_titan_path` members. It finds
-each module's source object through the compiler's own source selection
-(`spec/support/stdlib_objects.lua`): a folder module's object is
-`titan/<name>/<name>.o` and a flat module's `titan/<name>.o`, so splitting a
-module into a folder needs no change to the gate. Compiler
+`_executable_dir`, `_compiler_root`, and `_expand_titan_path` members. A folder module's object is `titan/<name>/<name>.o` and a flat module's is
+`titan/<name>.o`, matching the compiler's own source selection. Compiler
 provider publication retains its own ABI and transactional behavior;
 `compiler-publication-check` exercises that contract independently of stdlib
 installation.
@@ -845,7 +756,7 @@ UV address helper's byte-order conversion. Its PE import audit permits
 `WS2_32.dll` explicitly. Ordinary compiled Titan clients call the provider and
 do not need this import library or private UV headers themselves.
 
-The installed files are `lib/titan/0.6/titan.dll` and, from compiler
+The installed files are `lib/titan/0.7/titan.dll` and, from compiler
 installation, the support module `lib/lua/5.5/titan.dll`. Native tests use the
 DLL's ordinary `titan.test` implementation; no test-source payload is
 installed. No Titan `.a` provider or Titan import library is published.
@@ -855,107 +766,34 @@ installation does not back up or roll back files.
 
 ## Windows DLL publication
 
-This is the compiler's no-main Windows branch, distinct from the copy-only
-`publish-stdlib` above. It validates the generated source-object inventory
-against the linked DLL's callable ABI/types/layouts in a fresh Lua child,
-checking the plain-C ABI before any Lua metadata call. Only after that child
-exits does `driver.publish_windows_provider(staged, destination,
-before_commit)` publish the DLL. Unix uses the paired archive/DSO path in
-[Publication and installation](static-compiled-modules.md#publication-and-installation).
+`src/titan-compiler/build/stage.titan` handles staged publication uniformly for
+Windows library DLLs (`Transaction:library`) and single-EXE programs
+(`Transaction:program`) while holding the output locks (Unix uses the paired
+archive/DSO path in
+[Publication and installation](static-compiled-modules.md#publication-and-installation)):
 
-`titan-compiler/windows_publication.lua` has no native-loader or driver
-dependency; its caller supplies native filesystem operations. `publish`
-takes `{ source, destination }` entries, prepares destination-local copies,
-copies predecessor bytes into sibling backups, invokes any `before_commit`
-hook (used by `titanc` to invalidate `<output>/.titan-links/<key>/record`
-before the first public mutation), and commits the entries in caller order,
-the commit point last. The library branch publishes exactly one entry, the
-provider DLL. `publish_program` applies the same
-recoverable transaction to a standalone or test `{ provider, executable }`
-pair (even when `--exe` places the launcher outside `--output`), committing
-the provider DLL and then the launcher EXE. Neither path
-moves an existing DLL or EXE aside: Windows can rename a mapped image but then
-refuse its deletion. Replacing the still-existing mapped image fails before
-changing its public pathname; caught failures restore only already committed
-files in reverse order. Failed restoration keeps its backup and reports the
-path's error. This is byte recovery, not metadata preservation, process-crash
-atomicity, or protection against concurrent publishers.
-
-After publication, both program staging directories (or the library's) are
-removed by one strategy-backed recursive helper that does not follow links and
-reports the exact path that failed. A cleanup failure after a successful
-publication is reported as such: the public images stay committed and are not
-rolled back, but the invocation fails and records no final-link certificate.
-A failed validation or publication keeps its own diagnostic and also reports
-any cleanup failure.
-
-On the next linking invocation, while it still holds the output locks,
-`titanc` retires leftover stage directories for its known final outputs
-(`driver.cleanup_stale_staging`). It does so after `linkcertificate.prepare`
-has resolved the final link's inputs and before generated headers are
-restored, the final-link certificate is checked, or a final-link hit returns.
-Only non-link directories named exactly
-`<final-basename>.stage.tmp.<nonempty>` qualify; unrelated names, other
-temporary namespaces, and matching files or links are left alone. Each final
-output must lie in a held lock domain: either its parent is lexically inside a
-held lock directory, or the parent or one of its ancestors contains a regular
-`.titan-build.lock` with the same volume serial number and file ID as a held
-lock file. An `--output` or `--exe` spelled through a junction of a held
-directory is therefore covered, because lock acquisition deduplicates the two
-spellings to one physical lock file. A lock file without a native file ID or
-a linked lock file never proves coverage. This requires Windows
-to let the process follow that junction: Redirection Guard can refuse a junction
-created by a non-administrator with `ERROR_UNTRUSTED_MOUNT_POINT` (448), and
-Titan does not bypass that policy. The real-junction CLI regression reports
-error 448 on its own junction as a pending capability, never as a pass.
-
-Before removing anything, cleanup lists every candidate's complete tree
-without following links. When the native inventory is complete, it checks
-those trees through `perf.new_output_path_index` against everything the
-invocation accepted or reserved: the preflight's `plan.reservations` and
-`plan.inputs` ([Pre-dispatch output
-preflight](build-coordinator.md#pre-dispatch-output-preflight)), the source
-files and non-`search` C headers that the build recorded for each module in
-`plan.order`, each `--c-source` file with every dependency its one
-preprocessing run recorded (the `nativeinputs.compile` result's
-`dependencies`), the final link's explicit inputs (objects, compiled C
-objects, `-X` payloads, providers, archives, and runtime inputs), the files
-that the prepared link's
-[native library policy](build-coordinator.md#recipe-file-digests-and-native-library-policy)
-resolved from the linker arguments (`native_policy.files`, such as a raw
-`--ldflag` archive or an `-L`/`-l` library), and the native tools identified
-by path. Those tools are the certified compiler with any ccache, sccache, or
-distcc delegate and its `cc1`/`as` stages (`compiler_tools` on the output-tool
-request), and every selected output tool: the linker, resource compiler,
-archiver, link driver, LTO wrapper and compiler, and each LTO plugin. Exact,
-case-folded, component-hierarchy, and physical-identity matches all count, so
-an input reached through another spelling of a staged file is caught, and a
-stage file hard-linked to an input is refused as well. A link inside a stage
-is unlinked, never followed, so its target does not block retirement. Any
-match or observation error fails the invocation with `refusing to retire stale
-Windows staging: <conflict>` and retains every candidate, including unrelated
-abandoned ones; the user must move the input. When no candidate exists, no
-protected path is observed. A call without the preflighted plan, the native C
-results with their `source` and `dependencies`, the final-link inputs, the
-prepared native link policy, or the output-tool selection fails closed before
-scanning; an absent `compiler_tools` is valid and marks an uncertified
-toolchain.
-
-The inventory is incomplete when the native library policy produced no
-resolved-file list (`native_policy.files` is absent because the final link is
-uncertified, or its linker arguments or `--c-source` compile flags use a
-mechanism the policy does not recognize; a resolved but empty list is
-complete), when the toolchain is uncertified, or when the output-tool
-selection is uncertified. A candidate could then hold an input or tool that no
-evidence names, so if any candidate exists, cleanup fails the invocation with
-`refusing to retire stale Windows staging '<first candidate>': the native link
-and tool inventory is incomplete (<reason>)` before the protected-path check
-or any removal. Every candidate and its contents are kept, and no final-link
-hit or certificate follows. Without a candidate, such a build continues
-unchanged. To let `titanc` reclaim stages automatically, use a certifiable
-toolchain and linker arguments that the native library policy recognizes;
-otherwise inspect the stage directories, move any data you need, and delete
-the abandoned ones yourself. There is no flag to force or skip retirement.
+- **Staging and optional audit:** `Transaction:reserve` creates a fresh
+  `.titan-stage-*` directory beside each output, preserving `.dll`/`.exe`
+  suffixes on staged paths so MinGW Clang never appends an extra `.exe` under
+  `-shared`. Library builds audit the staged DLL with `objects.check_provider`
+  when `--provider-support` is enabled (`audit = true` in `build/build.titan`).
+- **Commit order (`stage.titan` `Transaction:publish`):** Before replacing any
+  file, `publish` verifies no pending destination collides with protected
+  inputs. Then, for each pending output, `publish` checks the existing entry
+  kind (`file` vs `directory`), renames any existing file aside to its sibling
+  backup path (`fs.rename(item.final, item.backup)`), renames the staged output
+  into `item.final` (`fs.rename(staged, item.final)`), writes or clears the
+  `.titan-links/` certificate, and deletes the backup and staging directory on
+  close. Close
+  running programs and consumers holding mapped DLLs before rebuilding: because
+  the old file is moved aside before the new file is renamed into place, do not
+  rely on a running executable or mapped DLL failing cleanly before its final
+  pathname is replaced.
+- **Interrupted builds:** On normal completion or caught failure, the
+  transaction cleans up its own `.titan-stage-*` directory. If a process is
+  killed abruptly, leftover `.titan-stage-*` directories remain until removed
+  manually; later builds do not scan for or auto-retire stale stage
+  directories.
 
 ## Shared native standard-library tests
 
@@ -972,10 +810,9 @@ mingw32-make -f Makefile.win titan-stdlib-test-run \
   PREFIX=/c/Titan/sdk-validation TITAN_TEST_BUILD_DIR=/c/Titan/native-tests-validation
 ```
 
-`titan-stdlib-test` composes both steps. `TITAN_FILTER` selects a runtime Lua
-pattern without narrowing compilation; omit it for complete validation. The
-compatibility entrypoint `spec/support/check_windows_stdlib_behavior.sh WORKSPACE SDK`
-also builds and runs the full shared suite. There is no separate Windows case
+`titan-stdlib-test` composes both steps via `spec/support/windows_stdlib_tests.sh`.
+`TITAN_FILTER` selects a runtime Lua pattern without narrowing compilation;
+omit it for complete validation. There is no separate Windows case
 allowlist: `--test-dir` discovers the same owners under `spec/stdlib/titan`
 on all three platforms, with `test.tests` passed explicitly first and verified
 against `spec/support/stdlib_test_modules.mk`, including filesystem, SQLite,
@@ -1029,10 +866,9 @@ for manifest set differences:
    `ssl_allocator_fixture`, `ssl_error_strings`, and `os_descriptor_limit`, the
    harness runs the workspace's `sdk/bin/titanc.exe`
    with `-c --incremental --print-c-objects -j "$TITAN_JOBS" --output
-   "$work/native/$fixture"`, `--cflag=-std=c99 --cflag=-Wall --cflag=-Wextra
-   --cflag=-Werror -I "$winprefix/src/lua-5.5.1"`, one `--cflag` per token of
-   `cppflags` and `cflags` (with `TITAN_EXTRA_*FLAGS` cleared in the
-   environment so flags are not applied twice), and `--c-source
+   "$work/native/$fixture"`, `-I "$winprefix/src/lua-5.5.1"` (using the active
+   `target.tpk` pack flags rather than removed `--cflag` / ambient
+   `TITAN_EXTRA_*` overrides), and `--c-source
    "$work/source/spec/fixtures/stdlib/native/$fixture.c"`. It strips a
    trailing carriage return from the single reported path, requires it to name
    a regular file, and copies it to `work/cwd/.titan-tests/$fixture.o` only
@@ -1066,7 +902,7 @@ executable-relative provider lookup. Both settings are private to the harness.
 Standalone compiler fixtures link in a fresh Lua process, which releases the
 DLL mappings created by validation before the next fixture rebuilds that
 provider. They remove their own previous direct-module DLL so it cannot shadow
-the standalone provider under `lib/titan/0.6`.
+the standalone provider under `lib/titan/0.7`.
 
 Compiler fixtures that create native symbolic links require permission from the
 Windows process token. When creation is denied, the owning cases report a
@@ -1090,32 +926,22 @@ test objects retain validation flags when consuming a production SDK.
 
 ### Test ownership and keep-going
 
-`luarocks test` reaches `mingw32-make -f Makefile.win rock-test` through
-`spec/support/run_rock_tests.sh`. Windows keeps its native-build-first
-ownership: `rock-test` first builds and runs the complete native aggregate
-(`titan-stdlib-test`) in its private NTFS workspace, then runs the Busted phase
-through `run_rock_tests.sh` and the native Job Object supervisor. It does not
-mix the Unix Make jobserver into either phase. A failed native build or run
-does not suppress the Busted phase. Each phase that fails prints its status,
-and the target fails when either phase failed.
+`mingw32-make -f Makefile.win rock-test` (and `test`) runs the Windows ABI 3
+compiler tests (`compiler-test`) and native standard-library aggregate
+(`titan-stdlib-test`) in its private NTFS workspace with zero Busted
+dependencies. It does not mix the Unix Make jobserver into either phase; each
+phase reports its status, and the target fails when either phase fails.
 
 The native aggregate runs as one serial process here; the Unix parallel owner
 groups are not used, because this workspace owns one supervisor, log, SDK copy,
 and scratch tree. Its build still compiles up to `TITAN_JOBS` (default four)
-generated-C objects at once. The Busted phase plans every classified spec file
-per file with the shared timing dataset, like Unix: the exclusive files run
-first and alone, then `TITAN_ROCK_TEST_JOBS` ordinary workers (default four)
-share the FIFO scheduler, so the exclusive files' explicit native job bounds
-never multiply with another active worker. Each worker records one result per
-file and continues after a failed file, and the supervisor preserves the
-worker's complete native exit status; see [Busted
-partitions](test-runner.md#busted-partitions).
+objects at once; see
+[compiler and stdlib test partitions](test-runner.md#compiler-and-stdlib-test-partitions).
 
 The [hosted Windows workflow](continuous-integration.md#windows-native-lane)
-runs the retained Busted files and native aggregate in a native cell, with
-the compiler and installed-stdlib integration files in a separate compiler
-cell with four isolated ordinary workers.
-The runner still uses the same NTFS and Job Object boundaries.
+runs `compiler-lint`, `compiler-browser-lint`, `compiler-test`,
+`titan-stdlib-test`, `titan-stdlib-browser-lint`, `titan-stdlib-browser-test`,
+and the browser runner/loader/VFS suites inside MSYS2 CLANG64 on local NTFS.
 
 ### Portable compiler fixtures
 
@@ -1123,7 +949,7 @@ Run the MSYS2 harness with `LC_ALL=C.UTF-8`. `Makefile.win` converts its SDK,
 build-root, and LuaRocks configuration paths with `cygpath`, which can truncate
 non-ASCII paths under the plain `C` locale. The setting reaches those harness
 utilities, not fixture children: commands started through
-`titan-compiler/process.lua` run with `LANG=C` and `LC_ALL=C` unless the caller
+`src/titan-compiler/bridge.native.titan` / `build/host.native.titan` run with `LANG=C` and `LC_ALL=C` unless the caller
 explicitly inherits the environment. Fixture source and generated-C snapshots
 use binary-mode reads and writes, and child Lua commands select the SDK's
 `bin/lua.exe`. A child that loads compiler Lua from the checkout must also
@@ -1145,7 +971,7 @@ assert the same disabled-line-directive diagnostic on all three hosts.
 Browser object compilation uses the fork's browser Lua, `wasi-sdk` 34, and
 Binaryen `version_133`, not the native DLL and compiler. Run `lua-browser` and `browser-sdk` through
 `Makefile.win` under MSYS2 CLANG64. The SDK's Wasm archives and JavaScript
-are published under `lib/titan-browser/0.6/`; the runner's job supervisor
+are published under `lib/titan-browser/0.7/`; the runner's job supervisor
 uses the ordinary native executable/DLL layout. The runner is part of
 SDK publication because its Node protocol check exercises the linked
 provider. See [Windows browser builds](browser-target.md#windows-and-other-hosts).
@@ -1155,18 +981,14 @@ exercises both LF and CRLF output. Removing generated preamble lines must
 accept either ending: the driver's text-mode C writer uses native Windows
 newlines, while the emulated legacy files are written without translation.
 
-An end-to-end compiler fixture should track the logical modules it generates
-and, after each case, remove only those modules' providers (`.so`, `.dll`,
-`.dylib`, `.a`), objects, and generated companions. Follow the tracked-module
-cleanup in `spec/coder/coder_spec.lua` and `spec/coder/closures_spec.lua`,
-including recursive directory removal and retention of generated C in verbose
-mode, rather than extension globs: a `*.so` glob misses Windows `.dll`
-providers, and a broader glob could reach unrelated checker metadata DLLs that
-are still mapped in the process. Missing-module checker unit cases use the
-table-backed `run_checker_modules` helper (`spec/support/helpers.lua`) with
-only their consumer source, so a provider left on disk cannot replace an
-expected missing-module diagnostic. Filesystem resolver behavior remains the
-responsibility of the driver specs.
+An end-to-end compiler fixture should write into an isolated temporary output
+directory (`-o <temp>`) and remove that directory cleanly after the case rather
+than scattering extension globs across a shared workspace: a `*.so` glob misses
+Windows `.dll` providers, and a broader glob could reach unrelated DLLs still
+mapped in the process. Missing-module checker unit cases run in memory via
+`src/titan-compiler/checker/` with an explicit `resolver.Memory` table rather
+than touching on-disk providers; filesystem resolver behavior is tested by the
+driver and resolver test suites under `spec/compiler/titan/compiler_tests/`.
 
 ## Native line coverage
 
@@ -1180,7 +1002,7 @@ NTFS workspace (`$(WINDOWS_BUILD_ROOT)/native-coverage`). It passes `--output
 "$work/coverage"` and `--exe "$winprefix/bin/titan-stdlib-tests.exe"`, keeping
 coverage objects, `.gcno` notes, `.native` helpers, and `.titan-links`
 certificates in `work/coverage` while the launcher in `work/sdk/bin` embeds the
-relative path to `work/coverage/lib/titan/0.6/test/tests.dll`. Backend checks,
+relative path to `work/coverage/lib/titan/0.7/test/tests.dll`. Backend checks,
 provider-local counter dumping, reports, and target variables are in [native
 coverage](native-coverage.md#repository-integration-and-verification).
 

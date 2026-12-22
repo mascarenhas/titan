@@ -119,7 +119,7 @@ a unique filename"`, and `io.tmpfile` failing with `ENOSYS`). Instead, Titan's
 browser runtime (`titan-runtime/titan.c`, `titan_browser_install_tmp_io(L)`
 declared in `titan-runtime/titan/ffi.h`) installs `/tmp/lua_XXXXXXXXXXXX`
 replacements for `io.tmpfile` and `os.tmpname` via Lua's public `luaL_Stream`
-and `LUA_FILEHANDLE` in both the owner browser entrypoint (`driver.lua`) and
+and `LUA_FILEHANDLE` in both the owner browser entrypoint (`titan-runtime/abi3_entry.c`) and
 `lua.new()` child states (`titan/lua/native.h` `titan_lua_openlibs`), so stock
 Lua 5.5.1 builds also receive full browser temporary-file support. Candidates
 are opened with `O_RDWR | O_CREAT | O_EXCL` (retrying `EEXIST` up to 64 times

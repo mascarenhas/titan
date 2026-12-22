@@ -1,0 +1,8 @@
+-- S0 c_ffi_surface_types_spec.lua@142: surface C99 type code generation exports *lua_State across module boundaries
+local provider = import "compiler_tests.execution.cffi_surface_142_surface_provider"
+
+function roundtrip(): boolean
+    const h = provider.make_holder(L)
+    const s: foreign *lua_State = provider.extract(h)
+    return (s as foreign *void) == (L as foreign *void)
+end

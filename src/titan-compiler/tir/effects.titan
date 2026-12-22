@@ -1,0 +1,220 @@
+-- Reuse immutable summaries. Unknown callees include all reentrant paths,
+-- while a protected boundary converts Lua raises into explicit statuses.
+local const pure = abi.Effects {
+  reads = false, writes = false, allocates = false, collects = false, moves_stack = false,
+  reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
+}
+local const read = abi.Effects {
+  reads = true, writes = false, allocates = false, collects = false, moves_stack = false,
+  reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
+}
+local const write = abi.Effects {
+  reads = false, writes = true, allocates = false, collects = false, moves_stack = false,
+  reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
+}
+-- Formatting the error (and running the error handler) can allocate,
+-- collect and reenter even though the successful projection is a pure check.
+local const guard = abi.Helper.gc_poll():effects()
+local const call = abi.Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = true, suspends = true, external = true, fresh_identity = true,
+}
+-- Both constructors include the post-initialization GC poll. No reentry is
+-- possible between creating the fresh white owner and filling its fields.
+local const construction = abi.Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = true, suspends = false, external = true, fresh_identity = true,
+}
+local const lookup = abi.Helper.map_lookup()
+local const poll = abi.Helper.gc_poll()
+local const close = abi.Helper.protect_close()
+
+local function float_rank(kind: cmodel.FloatKind): integer
+  case kind when f32() then return 1 when f64() then return 2 when long_double() then return 3 end
+end
+
+-- In ordinary Titan, explicit native integer casts keep C semantics, but a
+-- narrowing floating conversion must check representability before casting.
+local function numeric_conversion(from: cmodel.CType, to: cmodel.CType): abi.Effects
+  case cmodel.normalized(from)
+  when floating(source_kind) then
+    case cmodel.normalized(to)
+    when floating(target_kind) then if float_rank(target_kind) >= float_rank(source_kind) then return pure end
+    end
+    return guard
+  else return pure end
+end
+
+function effects(op: Op): abi.Effects
+  case op
+  when constant() then return pure
+  when add_wrap() then return pure
+  when sub_wrap() then return pure
+  when mul_wrap() then return pure
+  when less_signed() then return pure
+  when arithmetic(op, left) then
+    case left.ty
+    when integer() then case op when idiv() then return guard when mod() then return guard end
+    end
+    return pure
+  when compare(_, _, _, mode) then
+    case mode when map() then return call else return read end
+  when unary() then return pure
+  when is_nil() then return pure
+  when length(owner) then case owner.ty when map() then return call else return read end
+  when for_init(_, _, _, mode) then
+    case mode when c_integer() then return pure when c_floating() then return pure else return guard end
+  when for_step() then return pure
+  when number_text() then return poll:effects()
+  when concat() then return poll:effects()
+  when string_length() then return read
+  when convert(input, plan) then
+    case plan
+    when identity() then return pure
+    when to_tvalue() then
+      case input.ty when foreign() then return guard else return read end
+    when from_tvalue(ty) then case ty when value() then return read else return guard end
+    when to_udata() then return read
+    when from_udata(ty) then case ty when value() then return read else return guard end
+    when int_to_float() then return pure
+    when wrap() then return pure
+    when test() then return pure
+    when present() then return guard
+    when strict() then return guard
+    when dynamic() then return guard
+    when foreign(target) then
+      case input.ty
+      when foreign(ty) then return numeric_conversion(ty, target)
+      when nil_type() then return pure
+      else return guard end
+    end
+  when load() then return read
+  when store() then return write
+  when address() then return pure
+  when dots_count() then return read
+  when run_range(origin, _, _, upper) then
+    case origin when map() then if not upper then return call end end
+    return read
+  when run_read(run, _, nil_fill) then
+    case run.source
+    when map() then return call
+    when array() then return guard
+    else return nil_fill and read or guard end
+  when pack(_, _, rest) then
+    if rest then case rest.run.source when map() then return call end end
+    return guard
+  when collect(_, _, rest) then
+    if rest then case rest.run.source when map() then return call end end
+    return construction
+  when flex_begin() then return write
+  when flex_push() then return guard
+  when flex_append(_, rest) then
+    case rest.run.source when map() then return call else return guard end
+  when flex_finish() then return write
+  when tail_params() then return read
+  when tail_results() then return write
+  when direct() then return call
+  when indirect() then return call
+  when foreign() then return call
+  when raw_call() then return call
+  when raw_address() then return read
+  when from_foreign(input) then
+    case input.ty
+    when foreign(ty) then
+      case cmodel.normalized(ty)
+      when integer(_, bits, signed) then if bits >= 64 and not signed then return guard end
+      when tag(_, _, _, _, carrier) then
+        if carrier and carrier.bits >= 64 and not carrier.signed then return guard end
+      when floating(format) then case format when long_double() then return guard end
+      end
+    end
+    return pure
+  when c_constant() then return pure
+  when c_cast() then return pure
+  when c_binary() then return pure
+  when c_unary() then return pure
+  when c_compare() then return pure
+  when c_truth() then return pure
+  when c_global() then return read
+  when c_global_address() then return read
+  when c_reference() then return write
+  when c_field_address() then return read
+  when c_member() then return read
+  when lua_state() then return pure
+  when module_self() then return pure
+  when record_field() then return read
+  when embedded() then return read
+  when scope_publish() then return guard
+  when scope_token() then return read
+  when scope_retract() then return write
+  when c_literal() then return pure
+  when c_read() then return read
+  when c_write() then return write
+  when alloc_record() then return construction
+  when alloc_variant() then return construction
+  when case_part() then return read
+  when bound_method() then return construction
+  when closure() then return construction
+  when capture() then return read
+  when cell_capture() then return write
+  when cell_new() then return construction
+  when cell_get() then return read
+  when cell_set() then return write
+  when instantiate(_, application) then
+    -- No relay is needed when both signatures use the same erasure.
+    return application.erased:same(application.applied) and pure or construction
+  when adjust(_, _, plan) then
+    case plan
+    when view() then return pure
+    when array_check() then return guard
+    when array_freeze(in_place) then return in_place and write or construction
+    when unwrap() then return guard
+    else return construction end
+  when type_test() then return read
+  when c_bytes(_, _, test_only) then return test_only and read or poll:effects()
+  when borrow() then return read
+  when inline_storage() then return guard
+  when allocate_c(_, _, storage) then
+    case storage when owned() then return construction else return write end
+  when own_c() then return construction
+  when c_storage() then return read
+  when c_subarray() then return read
+  when c_index() then return guard
+  when raw_index() then return pure
+  when c_load() then return read
+  when c_store() then return write
+  when field_read() then return read
+  when field_write() then return write
+  when alloc_array() then return construction
+  when array_init() then return write
+  when array_get() then return guard
+  when array_set() then return poll:effects()
+  when alloc_map() then return construction
+  when map_init() then return poll:effects()
+  when map_get() then return lookup:effects()
+  when map_set() then return call
+  when global_read() then return read
+  when global_write() then return write
+  when keep_alive() then return read
+  when pin_begin() then return write
+  when pin_end() then return write
+  -- The semantic boundary includes the body. The runtime's status-returning
+  -- primitive is a separate operation with its own, narrower ABI contract.
+  when protect() then return call
+  when save_exit() then return write
+  when resume_exit() then return read
+  when close_protected() then return close:effects()
+  when module_ref() then return read
+  when null_closure() then return pure
+  when result_address() then return pure
+  when native_call() then return call
+  when runtime(helper) then return helper:effects()
+  when root_publish() then return write
+  when root_clear() then return write
+  when stack_save() then return read
+  when stack_rebase() then return read
+  when gc_poll() then return poll:effects()
+  when coverage_hit() then return write
+  when barrier() then return write
+  end
+end

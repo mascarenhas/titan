@@ -1,0 +1,51 @@
+local resolver = import "titan-compiler.resolver"
+
+function host_target(): string?
+  return nil
+end
+
+function is_windows(): boolean
+  return false
+end
+
+function stderr_is_tty(): boolean
+  return false
+end
+
+function open_interrupt_guard(): (function(): boolean, function(): integer?, function())
+  return function(): boolean return false end, function(): integer? return nil end, function() end
+end
+
+function open_terminal_width(): ((function(): integer?)?, (function())?)
+  return nil, nil
+end
+
+function exe_dir(): string?
+  return nil
+end
+
+-- The runner mounts the selected SDK under a fixed, private VFS prefix.
+function root(): string
+  return "/sdk"
+end
+
+function compiler_root(override: string?): (string?, string?)
+  if override and #override > 0 then return override, nil end
+  return "/sdk", nil
+end
+
+function default_system_includes(_: resolver.Files, _: string, _: string, _: string): (const {string})?
+  return nil
+end
+
+function default_library_dirs(_: resolver.Files, _: string): const {string}
+  return {}
+end
+
+function wasi_sdk_from_path(_: resolver.Files): string?
+  return nil
+end
+
+function clang_resources(_: string, _: boolean?): string
+  return ""
+end

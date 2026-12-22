@@ -1,0 +1,468 @@
+--- One value SSA graph, with explicit storage and ordered effects. A block's
+-- identity exists before its incoming edges; its body is published once.
+local strings = import "string"
+local source = import "titan-compiler.source"
+local types = import "titan-compiler.types"
+local target = import "titan-compiler.target"
+local abi = import "titan-compiler.abi"
+local cmodel = import "titan-compiler.cmodel"
+
+union Phase
+  semantic()
+  physical()
+end
+
+--- Interface declarations have no function body from which to recover the
+-- definition site of an owner-side dispatch trampoline.
+record MethodSite
+  const method: types.Callable
+  const span: source.Span
+end
+
+record CoverageSite
+  const file: source.SourceFile
+  const line: integer
+end
+
+record TirModule
+  const name: string
+  const target: target.TargetSpec
+  const phase: Phase
+  const declared: types.InterfaceSnapshot
+  const requirements: const {types.Requirement}
+  const functions: const {Func}
+  const environment: cmodel.Environment?
+  const adapters: const {cmodel.Adapter}
+  const local_entries: const {types.Export}
+  const imported_layouts: const {types.Layout}
+  const local_layouts: const {types.Layout}
+  const c_declarations: const {cmodel.Declaration}
+  const source_shapes: const {types.Export}
+  const witnesses: const {types.Witness}
+  const method_sites: const {MethodSite}
+  -- Public members of module-local nominals, never binary exports.
+  const local_surface: const {types.Export}
+  const coverage_enabled: boolean
+  const coverage: const {CoverageSite}
+  const coverage_build: boolean
+end
+
+function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, declared: types.InterfaceSnapshot,
+                       requirements: const {types.Requirement}, functions: const {Func}, environment: cmodel.Environment?,
+                       adapters: const {cmodel.Adapter}, local_entries: const {types.Export},
+                       imported_layouts: const {types.Layout}, local_layouts: const {types.Layout},
+                       c_declarations: (const {cmodel.Declaration})?, source_shapes: (const {types.Export})?,
+                       witnesses: (const {types.Witness})?, method_sites: (const {MethodSite})?,
+                       local_surface: (const {types.Export})?, coverage_enabled: boolean?,
+                       coverage: (const {CoverageSite})?, coverage_build: boolean?): TirModule
+  return { name = name, target = target, phase = phase, declared = declared, requirements = requirements,
+           functions = functions, environment = environment, adapters = adapters, local_entries = local_entries,
+           imported_layouts = imported_layouts, local_layouts = local_layouts, c_declarations = c_declarations or {},
+           source_shapes = source_shapes or {}, witnesses = witnesses or {}, method_sites = method_sites or {},
+           local_surface = local_surface or {}, coverage_enabled = coverage_enabled == true,
+           coverage = coverage or {}, coverage_build = coverage_build == true }
+end
+
+record CInit
+  const field: cmodel.CField
+  const input: Def
+end
+
+--- Capture ordinals are one-based in this list. A cell is the same rooted
+-- object throughout a live activation, not a copy of its current contents.
+record Capture
+  const ty: types.Type
+  const boxed: boolean
+end
+
+union CaptureSource
+  copy(input: Def)
+  cell(home: Home)
+end
+
+union Role
+  body()
+  initializer()
+  lambda(ordinal: integer, captures: const {Capture}, owner_scheme: types.Scheme?, function_scheme: types.Scheme?)
+  lua_entry()
+  strict_entry()
+  protected_body(ordinal: integer)
+  raw(symbol: types.RawEntry)
+  adopt(ordinal: integer, captures: const {types.Type})
+  adapter()
+end
+
+record Func
+  const symbol: types.Callable
+  const role: Role
+  const signature: abi.Signature?
+  const entry: Block
+  const blocks: const {Block}
+  const homes: const {Home}
+  const regions: const {Region}
+end
+
+record Def
+  const ty: types.Type
+  const rep: abi.Rep?
+  const span: source.Span
+end
+
+record Block
+  const span: source.Span
+  local content: Body?
+end
+
+--- A logical invocation sharing its caller's physical activation. The
+-- signature determines returns saved across this literal's own cleanups.
+-- `root_parent` tracks the enclosing root-ownership boundary when an immediate
+-- call is evaluated inside another immediate call's arguments.
+record InlineFrame
+  const parent: InlineFrame?
+  const declaration: source.Span
+  const call_site: source.Span
+  const signature: types.Signature
+  const input: Home?
+  const output: Flex?
+  const root_parent: InlineFrame?
+end
+
+function InlineFrame.new(parent: InlineFrame?, declaration: source.Span, call_site: source.Span,
+                         signature: types.Signature, input: Home?, output: Flex?,
+                         root_parent: InlineFrame?): InlineFrame
+  return {parent = parent, declaration = declaration, call_site = call_site, signature = signature,
+          input = input, output = output, root_parent = root_parent}
+end
+
+record Body
+  const parameters: const {Def}
+  const instructions: const {Inst}
+  const terminator: Term
+  const scope: Region?
+  const inline_frame: InlineFrame?
+  const root_frame: InlineFrame?
+end
+
+function Body.new(parameters: const {Def}, instructions: const {Inst}, terminator: Term,
+                  scope: Region?, inline_frame: InlineFrame?, root_frame: InlineFrame?): Body
+  return {parameters = parameters, instructions = instructions, terminator = terminator, scope = scope,
+          inline_frame = inline_frame, root_frame = root_frame}
+end
+
+function Block.new(span: source.Span): Block
+  return { span = span, content = nil }
+end
+
+function Block:seal(body: Body)
+  if self.content then raise "TIR block already sealed" end
+  self.content = body
+end
+
+function Block:body(): Body?
+  return self.content
+end
+
+record Inst
+  const outputs: const {Def}
+  const op: Op
+  const span: source.Span
+end
+
+record Edge
+  const target: Block
+  const arguments: const {Def}
+end
+
+--- Produced values belong to this edge only. They become ordinary definitions
+-- inside the successor through its corresponding block parameters.
+record ExitEdge
+  const produced: const {Def}
+  const continuation: Edge
+end
+
+union TraceMode
+  capture()
+  rethrow(trace: Def)
+  pin(trace: Def)
+end
+
+--- A typed variant, never the ordinal of its arm in source order.
+record Choice
+  const variant: types.Variant
+  const target: Edge
+end
+
+--- The effective address of a published scope is selected before entering
+-- the block. Owned or embedded storage keeps its original owner anchored.
+union ScopePlace
+  local_storage(home: Home)
+  owned_storage(owner: Def)
+  field(owner: Def, field: types.Field)
+end
+
+union Term
+  jump(Edge)
+  branch(condition: Def, yes: Edge, no: Edge)
+  select_variant(subject: Def, choices: const {Choice}, otherwise: Edge)
+  invoke(op: Op, normal: ExitEdge, error: ExitEdge?, abandon: Edge?, span: source.Span)
+  ret(results: const {Def})
+  raise_error(payload: Def, mode: TraceMode, exit: ExitEdge?, span: source.Span)
+  leave(region: Region, edge: Edge)
+  dispatch(region: Region, arms: const {Resume})
+  adopt(token: Def, helper: types.Callable, captures: const {Home}, done: Edge?, returned: ExitEdge?,
+        refused: Edge, span: source.Span)
+  adopt_done()
+  propagate(error: Def, trace: Def)
+  unwind()
+  unreachable()
+end
+
+record Home
+  const ty: types.Type
+  const kind: HomeKind
+  const span: source.Span
+end
+
+union HomeKind
+  cell()
+  stable_local(flexible: integer?)
+  recovery_field()
+  root_slot()
+  tail_backing(roots: Home?)
+  tail_roots(capacity: integer)
+  foreign_auto(flexible: integer?)
+  external(ordinal: integer)
+end
+
+record Region
+  const parent: Region?
+  const handler: Block?
+  const cleanup: Block?
+  local live: (const {Home})?
+end
+
+function Region.new(parent: Region?, handler: Block?, cleanup: Block?, homes: (const {Home})?): Region
+  return { parent = parent, handler = handler, cleanup = cleanup, live = homes }
+end
+
+--- Body lowering discovers the recovery environment before the graph freezes.
+function Region:seal_homes(homes: const {Home})
+  if self.live then raise "TIR region already sealed" end
+  self.live = homes
+end
+
+function Region:live_homes(): (const {Home})?
+  return self.live
+end
+
+union Action
+  fallthrough()
+  return_saved(values: const {Home}, flex: Home?)
+  break_loop()
+  propagate(error: Home, trace: Home)
+  unwind()
+end
+
+--- A dispatch edge is reachable only with its corresponding saved action.
+record Resume
+  const action: Action
+  const target: Edge
+end
+
+union Barrier
+  backward()
+  forward()
+end
+
+--- A materialized tail belongs to a specific activation. `want` is the
+-- native capacity, not a Lua VM result request. When forwarding a tail the
+-- enclosing budget applies only after the consumed fixed prefix.
+record Flex
+  const home: Home
+  const want: integer
+  const inherit: Home?
+  const prefix: integer?
+end
+
+union RunSource
+  dots(input: Home?)
+  array(base: Def)
+  map(base: Def)
+  buffer(home: Home)
+end
+
+--- `first` is a one-based source index; `count` carries unsigned distance
+-- bits. Neither endpoint is recomputed while stepping through a spread.
+record Run
+  const source: RunSource
+  const element: types.Type
+  const first: Def
+  const count: Def
+end
+
+record Append
+  const run: Run
+  const plan: types.OpenRun
+end
+
+--- Only demanded fixed results become typed SSA values. A native entry
+-- still receives its complete erased result tuple at the ABI boundary.
+function visible_results(sig: types.Signature, request: integer): integer
+  if request >= 0 and request < #sig.results then return request end
+  return #sig.results
+end
+
+union Arithmetic
+  add()
+  sub()
+  mul()
+  div()
+  idiv()
+  mod()
+  pow()
+  bit_or()
+  bit_xor()
+  bit_and()
+  shl()
+  shr()
+end
+
+union Predicate
+  eq()
+  ne()
+  lt()
+  le()
+  gt()
+  ge()
+end
+
+union Unary
+  negate()
+  logical_not()
+  bit_not()
+end
+
+union Op
+  constant(types.Constant)
+  add_wrap(left: Def, right: Def)
+  sub_wrap(left: Def, right: Def)
+  mul_wrap(left: Def, right: Def)
+  less_signed(left: Def, right: Def)
+  arithmetic(op: Arithmetic, left: Def, right: Def)
+  compare(op: Predicate, left: Def, right: Def, mode: types.Comparison)
+  unary(op: Unary, input: Def)
+  is_nil(input: Def)
+  length(owner: Def)
+  -- Integer loops use the remaining unsigned count in an i64 carrier;
+  -- floating loops have no count. The boolean controls the next body edge.
+  for_init(first: Def, last: Def, step: Def, mode: types.Step)
+  for_step(index: Def, last: Def, step: Def, remaining: Def?)
+  number_text(input: Def)
+  concat(parts: const {Def})
+  string_length(input: Def)
+  convert(input: Def, plan: types.Conversion, implicit: boolean?)
+  load(home: Home)
+  store(home: Home, input: Def)
+  address(home: Home)
+  direct(callee: types.Callable, receiver: Def?, arguments: const {Def}, application: types.Application?,
+         input: Home?, output: Flex?)
+  indirect(callee: Def, signature: types.Signature, arguments: const {Def}, lua_request: integer,
+           input: Home?, output: Flex?, raw_tail: Append?)
+  dots_count(input: Home?)
+  run_range(source: RunSource, element: types.Type, lower: Def?, upper: Def?)
+  run_read(run: Run, index: Def, nil_fill: boolean)
+  pack(home: Home, scalars: const {Def}, rest: Append?)
+  collect(ty: types.Type, prefix: const {Def}, rest: Append?)
+  flex_begin(home: Home)
+  flex_push(home: Home, input: Def, plan: types.Projection)
+  flex_append(home: Home, rest: Append)
+  flex_finish(home: Home)
+  tail_params(home: Home)
+  tail_results(output: Flex)
+  foreign(adapter: cmodel.Adapter, pointer: Def?, arguments: const {Def})
+  raw_call(callee: types.RawEntry, arguments: const {Def})
+  raw_address(callee: types.RawEntry)
+  from_foreign(input: Def, target: types.Type)
+  c_constant(value: types.Constant)
+  c_cast(input: Def, target: cmodel.CType)
+  c_binary(op: Arithmetic, left: Def, right: Def)
+  c_unary(op: Unary, input: Def)
+  c_compare(op: Predicate, left: Def, right: Def)
+  c_truth(input: Def)
+  c_global(declaration: cmodel.Declaration)
+  c_global_address(declaration: cmodel.Declaration)
+  c_reference(input: Def, target: cmodel.CType)
+  c_field_address(address: Def, path: const {cmodel.CField}, target: cmodel.CType)
+  c_member(address: Def, field: cmodel.CField)
+  lua_state()
+  module_self()
+  record_field(object: Def, owner: types.Owner, field: types.Field)
+  embedded(owner: Def, field: types.Field)
+  scope_publish(place: ScopePlace)
+  scope_token(place: ScopePlace)
+  scope_retract(place: ScopePlace, token: Def)
+  c_literal(layout: cmodel.CRecordLayout, fields: const {CInit})
+  c_read(receiver: Def, field: cmodel.CField)
+  c_write(home: Home, path: const {cmodel.CField}, input: Def)
+  alloc_record(owner: types.Owner, fields: const {Def})
+  alloc_variant(owner: types.Owner, variant: types.Variant, parts: const {Def})
+  case_part(subject: Def, variant: types.Variant, part: types.Field)
+  bound_method(receiver: Def, method: types.Callable)
+  closure(target: types.Callable, values: const {CaptureSource})
+  capture(ordinal: integer)
+  cell_capture(home: Home, ordinal: integer)
+  cell_new(home: Home, initial: Def?)
+  cell_get(home: Home)
+  cell_set(home: Home, input: Def)
+  instantiate(input: Def, application: types.Application)
+  adjust(input: Def, target: types.Type, plan: types.Adjustment)
+  type_test(input: Def, target: types.Type, plan: types.Adjustment)
+  c_bytes(input: Def, count: Def?, test_only: boolean)
+  borrow(owner: Def, target: cmodel.CType)
+  allocate_c(payload: cmodel.CType, count: Def?, storage: types.CStorage)
+  -- A fresh owner holding a copy of a C value or fixed array, or of an
+  -- automatic object's flexible member through its address.
+  own_c(input: Def, count: integer?)
+  -- Preflight only. This descriptor is confined to one construction; no C
+  -- object or raw backing is materialized before its final nominal owner.
+  inline_storage(payload: cmodel.CType, count: Def?, storage: types.CStorage, previous: Def?,
+                 owner: types.Owner, variant: types.Variant?)
+  -- Fixed arrays retain the actual enclosing storage, never an aggregate copy.
+  c_storage(home: Home, path: const {cmodel.CField})
+  c_subarray(address: Def, path: const {cmodel.CField})
+  c_index(owner: Def, key: Def, element: cmodel.CType, bounds: types.IndexBounds)
+  raw_index(owner: Def, key: Def, element: cmodel.CType)
+  c_load(address: Def)
+  c_store(address: Def, path: const {cmodel.CField}, input: Def)
+  field_read(owner: Def, field: types.Field)
+  field_write(owner: Def, field: types.Field, input: Def)
+  alloc_array(ty: types.Type, count: integer)
+  array_init(owner: Def, index: integer, input: Def)
+  array_get(owner: Def, key: Def)
+  array_set(owner: Def, key: Def, input: Def)
+  alloc_map(key: types.Type, item: types.Type)
+  map_init(owner: Def, key: Def, input: Def)
+  map_get(owner: Def, key: Def)
+  map_set(owner: Def, key: Def, input: Def)
+  global_read(module: string, name: string)
+  global_write(module: string, name: string, input: Def)
+  keep_alive(Def)
+  pin_begin(home: Home, input: Def)
+  pin_end(Home)
+  protect(region: Region, entry: Block)
+  save_exit(region: Region, action: Action)
+  resume_exit(Region)
+  close_protected(Region)
+  module_ref(module: string)
+  null_closure()
+  result_address(ordinal: integer, ty: types.Type)
+  native_call(callee: types.Callable, signature: abi.Signature, arguments: const {Def})
+  runtime(helper: abi.Helper, arguments: const {Def})
+  root_publish(slot: Home, input: Def)
+  root_clear(slot: Home)
+  stack_save()
+  stack_rebase(offset: Def)
+  gc_poll()
+  coverage_hit(site: integer)
+  barrier(owner: Def, input: Def, kind: Barrier)
+end

@@ -1,0 +1,308 @@
+-- Portable ABI 3 execution suite for spec/coder/interfaces_spec.lua.
+
+local async = import "async"
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.interfaces_mod"
+local _bridge = import "compiler_tests.execution.interface_bridge"
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=interfaces_test", nil)
+  const _ = fn()
+end
+
+function test_interfaces_wrappers_fields_and_witnesses(_: test.Context)
+  -- @175, @224, @508, @580, @641, @694, @729
+  test.assert(_m.run_implements_dynamic())
+  test.assert(_m.gen_int_item(_m.gen_int_view()) == 42)
+  test.assert(_m.gen_str_item(_m.gen_str_view()) == "forty-two")
+  const _, snap_view = _m.make_snap()
+  const sl, st, sn = _m.read_snap(snap_view)
+  test.assert(sl == "answer" and st == 42.0 and sn == 7)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.interfaces_mod"
+
+    -- @175 type-only Interface has no Lua module member
+    assert(not pcall(function () return m.TypeOnly end))
+
+    -- @224 exact wrappers, dispatch, unwrap, option, containers, spread, witness discovery
+    local first = m.make_getter(41)
+    local second = m.make_getter(41)
+    assert(first:get() == 41 and first ~= second)
+    assert(m.is_getter(first) and m.as_getter(first) == first)
+    assert(m.maybe_getter(42, false) == nil)
+    local present = m.maybe_getter(42, true)
+    assert(present:get() == 42 and m.call_getter(present) == 42)
+    local bound = m.bind_getter(present)
+    assert(bound() == 42 and m.call_adjusted(present) == 42)
+    assert(m.box_is_getter(m.unwrap_box(present)))
+    assert(m.wraps_box(present) and not m.wraps_box(m.make_other(9)))
+    assert(m.optional_wraps_box(present) and not m.optional_wraps_box(nil))
+    assert(m.optional_unwrap_box(present) == m.unwrap_box(present))
+    local ok, err = pcall(m.unwrap_box, m.make_other(9))
+    assert(not ok and tostring(err):find("Box", 1, true), tostring(err))
+    ok, err = pcall(m.optional_unwrap_box, nil)
+    assert(not ok and tostring(err):find("Box", 1, true), tostring(err))
+
+    local adder = m.make_adder(40)
+    assert(m.named_add(adder) == 42 and adder:add(2.0) == 42)
+    local add = m.bind_adder(adder)
+    assert(add(2.0) == 42)
+    ok, err = pcall(m.strict_adjusted_add, adder, 2.0)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+
+    local choice = m.make_score(42)
+    assert(choice:score() == 42 and m.call_score(choice) == 42)
+    assert(m.unwrap_choice(choice) == m.unwrap_choice(choice))
+
+    local present_box = m.maybe_box(45, true)
+    assert(m.map_box(present_box):get() == 45 and m.map_box(nil) == nil)
+    assert(m.force_box(present_box):get() == 45)
+    ok, err = pcall(m.force_box, nil)
+    local fmsg = tostring(err)
+    assert(not ok and fmsg:find("Getter", 1, true), fmsg)
+    ok, err = pcall(m.force_float, nil)
+    local nmsg = tostring(err)
+    assert(not ok and nmsg:find("expected float but found nil", 1, true), nmsg)
+
+    assert(m.make_holder(46).getter:get() == 46)
+    local getters = m.make_getter_array(47)
+    assert(getters[1]:get() == 47 and getters[2]:get() == 48)
+    assert(m.make_getter_map(49)["getter"]:get() == 49)
+    assert(m.named_sink(50) == 50)
+    local collected = m.collect_boxes(51)
+    assert(collected[1]:get() == 51 and collected[2]:get() == 52)
+
+    local bare = m.unwrap_box(present)
+    assert(m.call_getter(bare) == 42 and m.is_getter(bare))
+    local discovered = m.as_getter(bare)
+    assert(discovered:get() == 42 and not rawequal(discovered, bare))
+    assert(present.get(bare) == 42)
+
+    local iface_only = m.make_getter(43)
+    collectgarbage("collect")
+    assert(iface_only:get() == 43)
+    local bound_only = m.bind_getter(m.make_getter(44))
+    iface_only = nil
+    collectgarbage("collect"); collectgarbage("generational"); collectgarbage("step"); collectgarbage("collect")
+    assert(bound_only() == 44 and present:get() == 42 and bound() == 42)
+    collectgarbage("incremental")
+
+    -- @508 boxed field accessors for records and Interfaces
+    local abox, aview = m.make_array_view()
+    assert(abox.numbers == abox.maybe and aview.numbers == abox.numbers and aview.maybe == abox.numbers)
+    assert(not pcall(function () return abox.hidden end))
+    assert(not pcall(function () return aview.hidden end))
+    abox.numbers[1] = 43
+    assert(aview.numbers[1] == 43)
+    abox = nil
+    collectgarbage("collect")
+    assert(aview.maybe[2] == 42)
+    ok, err = pcall(function () aview.numbers = nil end)
+    local ro_msg = tostring(err)
+    assert(not ok and (ro_msg:find("cannot assign", 1, true) or ro_msg:find("numbers", 1, true)), ro_msg)
+
+    -- @580 shallow const-field snapshots in Interface order
+    local ssrc, sview = m.make_snap()
+    assert(sview.label == "answer" and sview.total == 42.0 and math.type(sview.total) == "float")
+    assert(sview.payload.number == 7 and sview:get() == 42)
+    ssrc.payload.number = 9
+    assert(sview.payload.number == 9)
+    ssrc = nil
+    collectgarbage("collect")
+    assert(sview.label == "answer" and sview.total == 42.0 and sview.payload.number == 9)
+
+    -- @641 nested Interface and callable field snapshots
+    local bdirect = m.make_bundle()
+    assert(bdirect.leaf.amount == 41.0 and bdirect.apply(41) == 42)
+    local bdisc = m.as_bundle(m.bare_bundle())
+    collectgarbage("collect"); collectgarbage("generational"); collectgarbage("step"); collectgarbage("collect")
+    assert(bdisc.leaf.amount == 41.0 and bdisc.apply(41) == 42)
+    collectgarbage("incremental")
+
+    -- @694 generic Interface field carriers
+    assert(m.gen_int_view().item == 42 and m.gen_str_view().item == "forty-two")
+
+    -- @729 dynamic Interface witness discovery, relocating witness, unwitnessed refusal, GC churn
+    local bb = m.bare_box(41)
+    assert(m.read_getter_from_val(bb):get() == 41)
+    assert(m.dyn_result_getter(function () return bb end):get() == 41)
+    local drs = m.dyn_result_getters(function () return bb, m.bare_box(44) end)
+    assert(#drs == 2 and drs[1]:get() == 41 and drs[2]:get() == 44)
+    assert(m.make_dyn_producer(bb):produce():get() == 41)
+
+    local ch = m.bare_choice(42)
+    assert(m.is_scorer(ch) and m.as_scorer(ch):score() == 42 and m.call_scorer(ch) == 42)
+
+    local unw = m.bare_unwitnessed(43)
+    assert(not m.is_getter(unw))
+    ok, err = pcall(m.as_getter, unw)
+    local msg1 = tostring(err)
+    assert(not ok and (msg1:find("compatible Interface receiver", 1, true) or msg1:find("Getter", 1, true)), msg1)
+    ok, err = pcall(m.call_getter, unw)
+    local msg2 = tostring(err)
+    assert(not ok and (msg2:find("compatible Interface receiver", 1, true) or msg2:find("Getter", 1, true)), msg2)
+
+    local surplus = {}
+    for i = 1, 170 do surplus[i] = i end
+    assert(m.fixed_entry_witness(m.bare_box(3), "mark", m.bare_box(4), table.unpack(surplus)) == 344)
+
+    local tail, tail_sum = {}, 0
+    for i = 1, 80 do tail[i] = m.bare_box(i); tail_sum = tail_sum + i end
+    assert(m.variadic_entry_witness(m.bare_box(5), "abc", table.unpack(tail)) == 500000 + 30000 + 80 + tail_sum)
+
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage("collect")
+      if mode == "incremental" then collectgarbage("incremental", 1, 1, 1)
+      else collectgarbage("generational", 1, 1) end
+      for i = 1, 30 do
+        local dyn = m.bare_box(i)
+        local g = m.as_getter(dyn)
+        dyn = nil
+        collectgarbage("step", 1000)
+        assert(g:get() == i)
+      end
+    end
+    collectgarbage("incremental")
+  ]])
+end
+
+function test_interfaces_adapters_open_runs_bridge_and_multistate(_: test.Context)
+  -- @1113, @1273, @1416, @1525, @1607, @1790, @1866, @2037, @2184
+  test.assert(_m.direct_views() == 158)
+  test.assert(_m.open_interfaces() == 60)
+  test.assert(_m.direct_protect(7) == 7)
+  test.assert(_bridge.direct() == 42 and _bridge.bound() == 42)
+  test.assert(_bridge.adjusted() == 42 and _bridge.adjusted_bound() == 42)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.interfaces_mod"
+
+    -- @1113 frozen callable-shape adapter actions
+    assert(m.implements_matrix(m.MatrixImpl(true)))
+    local full, empty = m.wrap_matrix(true), m.wrap_matrix(false)
+    assert(full:exact(42) == 42)
+    full:ignore(1, "ignored")
+    full:fill(2)
+    full:tailfill(3); full:tailfill(4, 5)
+    full:gather(6, 7)
+    full:passthrough_args(8, 9)
+    full:discardtail(10, "a", "b")
+    assert(select("#", full:hide()) == 0)
+    assert(full:flex_optional() == 11 and empty:flex_optional() == nil)
+    assert(full:flex_required() == 12)
+    local ok, err = pcall(function () return empty:flex_required() end)
+    assert(not ok and (tostring(err):find("missing flexible result", 1, true)
+      or tostring(err):find("expected result 1", 1, true)), tostring(err))
+    local head, tail, surplus = full:collect()
+    assert(head == 13 and tail == 14 and surplus == nil)
+    assert(select("#", full:stop()) == 0)
+    local p1, p2 = full:passthrough()
+    assert(p1 == 17 and p2 == 18)
+    assert(select("#", full:empty()) == 0)
+    ok, err = pcall(function () full:tailfill(1, "wrong") end)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+    ok, err = pcall(function () full:passthrough_args(1, 2.0) end)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+    full:passthrough_args(3, 4)
+    assert(m.direct_matrix(full) == 92)
+
+    -- @1273 gradual, delayed-container, callable, and Array views
+    local views = m.make_views()
+    local item = m.make_getter(1)
+    local boxed, checked, arr, mp, cb = views:bridge(item, 40, m.make_int_array(2), { x = 3 },
+      function (x) return x + 1 end)
+    assert(boxed == 44 and checked == 40 and arr[1] == 40 and mp.x == 7 and cb(5, 999) == 5)
+    views:box(m.make_int_array(31)); assert(m.views_seen(views) == 31)
+    views:box_optional(nil); assert(m.views_seen(views) == 0)
+    views:box_optional(m.make_int_array(32)); assert(m.views_seen(views) == 32)
+    ok, err = pcall(function ()
+      return views:bridge(item, 40.0, m.make_int_array(2), { x = 3 }, function (x) return x end)
+    end)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+    collectgarbage("incremental"); collectgarbage("collect")
+    views:box(m.make_int_array(33))
+    collectgarbage("generational"); collectgarbage("collect")
+    assert(m.views_seen(views) == 33)
+    collectgarbage("incremental")
+
+    -- @1416 open Array runs across allocating adapter conversions
+    local runs = m.make_runs()
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage(mode)
+      for i = 1, 40 do
+        m.direct_runs(runs)
+        runs:consume(m.make_int_array(i), m.make_int_array(i + 1), m.make_int_array(i + 2))
+        local f1, f2, f3 = runs:produce()
+        assert(f1[1] == 1 and f2[1] == 2 and f3[1] == 3)
+        f1, f2, f3 = nil, nil, nil
+        if i % 5 == 0 then collectgarbage("collect") else collectgarbage("step") end
+      end
+    end
+
+    -- @1525 freshly allocated Interfaces in an open input run
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage(mode)
+      for i = 1, 30 do
+        assert(m.open_interfaces() == 60)
+        if i % 5 == 0 then collectgarbage("collect") else collectgarbage("step") end
+      end
+    end
+
+    -- @1607 live Interface argument survives dynamic witness lookup
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage(mode)
+      for i = 1, 30 do
+        assert(m.direct_protect(i) == i)
+        if i % 5 == 0 then collectgarbage("collect") else collectgarbage("step") end
+      end
+    end
+    collectgarbage("incremental")
+
+    -- @1866 DEPTH_PROBE fast tag preservation across record/interface/lambda
+    local function depth()
+      local n = 0
+      while debug.getinfo(n + 1, "n") do n = n + 1 end
+      return n
+    end
+    local function slow_g(p)
+      local r = p()
+      return r
+    end
+    assert(m.run_record_fast(function () return 7 end) == 7)
+    assert(m.run_interface_fast(function () return 8 end) == 8)
+    assert(m.run_lambda_fast(function () return 9 end) == 9)
+    local slow = m.run_slow_probe(slow_g, depth)
+    local rec_d = m.run_record_fast(depth)
+    local iface_d = m.run_interface_fast(depth)
+    local lam_d = m.run_lambda_fast(depth)
+    assert(slow > rec_d, ("record fast=%d slow=%d"):format(rec_d, slow))
+    assert(slow > iface_d, ("interface fast=%d slow=%d"):format(iface_d, slow))
+    assert(slow > lam_d, ("lambda fast=%d slow=%d"):format(lam_d, slow))
+  ]])
+
+  -- @2184 independent Lua states initialize exact pair payloads independently
+  for round = 1, 2 do
+    const state = lua.new()
+    defer state:close()
+    const gc_mode = round == 1 and "incremental" or "generational"
+    const res: async.TransferValue = state:run([[
+      collectgarbage("]] .. gc_mode .. [[")
+      local m = require "compiler_tests.execution.interfaces_mod"
+      local i = m.make_state_getter(42)
+      assert(i.item == 42 and i:get() == 42 and i:adapt(1) == 44)
+      local f = m.bind_state_getter(i)
+      local a = m.bind_state_adjust(i)
+      assert(not pcall(function () i.item = 0 end))
+      i = nil
+      collectgarbage("collect")
+      assert(f() == 42 and a(1) == 44)
+      return 1
+    ]], "=iface_multistate")
+    case res
+    when is_integer(n) then test.assert(n == 1)
+    else raise "expected integer transfer result"
+    end
+  end
+end

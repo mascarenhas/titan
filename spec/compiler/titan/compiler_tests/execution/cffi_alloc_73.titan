@@ -1,0 +1,25 @@
+-- S0 c_ffi_allocation_constructors_spec.lua@73: constructor-selected C allocation code generation allocates automatic and owned flexible tails with exact counts
+foreign import "cffi_alloc_2.h"
+
+function automatic(): integer
+    local packet = foreign ffi_packet.new(3)
+    packet.tag = 4
+    packet.items[0] = 5
+    packet.items[1] = 6
+    packet.items[2] = 7
+    local copy: owned *ffi_packet = packet
+    packet.items[1] = 90
+    return packet.tag as integer + #packet.items
+        + copy.items[0] as integer
+        + copy.items[1] as integer
+        + copy.items[2] as integer
+        + #copy.items
+end
+
+function dynamic_owned(count: integer): integer
+    local packet: owned *ffi_packet =
+        foreign ffi_packet.new(count as foreign ffi_int)
+    packet.items[count - 1] = 11
+    return #packet.items
+        + packet.items[count - 1] as integer
+end

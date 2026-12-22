@@ -1,0 +1,324 @@
+local function boundary(entry: tir.Block): (tir.Region, tir.Block, tir.Block, tir.Block)
+  case entry:body().terminator
+  when invoke(op, normal, failure, abandon) then
+    case op
+    when protect(region, body) then
+      test.assert(normal.continuation.target == body and body:body().scope == region)
+      test.assert(#failure.produced == 2 and #abandon.arguments == 0)
+      return region, body, failure.continuation.target, abandon.target
+    else raise "entry is not a protection boundary" end
+  else raise "expected protected entry" end
+end
+
+local function stored(inst: tir.Inst): (tir.Home, tir.Def)
+  case inst.op when store(home, input) then return home, input else raise "expected store" end
+end
+
+local function loaded(inst: tir.Inst): tir.Home
+  case inst.op when load(home) then return home else raise "expected load" end
+end
+
+local function action_at(block: tir.Block): tir.Action
+  const code = block:body().instructions
+  case code[#code].op when save_exit(_, action) then return action else raise "missing saved action" end
+end
+
+local function dispatch(fn: tir.Func, region: tir.Region): const {tir.Resume}
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when dispatch(owner, arms) then if owner == region then return arms end
+    end
+  end
+  raise "missing cleanup dispatch"
+end
+
+function test_catch_uses_final_mutable_home(_: test.Context)
+  const fn = compile([[function update(x: integer): integer
+  do
+    x = x + 1
+    if x < 5 then raise x end
+  catch x = x + 2 end
+  return x
+end]]).functions[1]
+  const region, body, handler, abandoned = boundary(fn.entry)
+  test.assert(#fn.regions == 1 and not region.cleanup and region.handler == handler)
+  test.assert(handler:body().scope == nil)
+  const slot, x = stored(fn.entry:body().instructions[1])
+  test.assert(x == fn.entry:body().parameters[1] and slot.ty:same(int))
+  test.assert(loaded(body:body().instructions[1]) == slot)
+  test.assert(stored(body:body().instructions[4]) == slot)
+  const code = handler:body().instructions
+  const err, payload = stored(code[1])
+  const trace, text = stored(code[2])
+  test.assert(err.ty:same(value_type) and trace.ty:same(string_type))
+  test.assert(payload == handler:body().parameters[1] and text == handler:body().parameters[2])
+  test.assert(loaded(code[3]) == slot and stored(code[6]) == slot)
+  test.assert(#region:live_homes() == 3)
+  const join = jump(handler).target
+  test.assert(loaded(join:body().instructions[1]) == slot and returned(join)[1] == join:body().instructions[1].outputs[1])
+  case abandoned:body().terminator when unwind() then else raise "abandonment ran a handler" end
+end
+
+function test_trace_origin_survives_rethrow(_: test.Context)
+  const fn = compile([[function guarded(): integer
+  raise nil
+catch
+  if error then raise error, traceback end
+  raise
+end]]).functions[1]
+  const _, raised, handler = boundary(fn.entry)
+  case raised:body().terminator
+  when raise_error(payload, mode, exit) then
+    test.assert(payload.ty:same(value_type) and exit.continuation.target == handler)
+    case mode when capture() then else raise "raise nil did not capture" end
+  else raise "missing raise" end
+  const err, trace = stored(handler:body().instructions[1]), (stored(handler:body().instructions[2]))
+  local pinned, rethrow = false, false
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]:body()
+    case block.terminator
+    when raise_error(payload, mode, exit) then
+      if block.scope == nil then
+        test.assert(exit == nil and payload == block.instructions[1].outputs[1])
+        test.assert(loaded(block.instructions[1]) == err and loaded(block.instructions[2]) == trace)
+        case mode
+        when pin(input) then pinned = input == block.instructions[2].outputs[1]
+        when rethrow(input) then rethrow = input == block.instructions[2].outputs[1]
+        else raise "rethrow recaptured the trace" end
+      end
+    end
+  end
+  test.assert(pinned and rethrow)
+end
+
+function test_defer_saves_independent_fixed_results(_: test.Context)
+  const fn = compile([[function pair(): (integer, string) return 1, "x" end
+function cleanup(i: integer) end
+function run(): (integer, string)
+  defer cleanup(1)
+  local v = 2
+  defer do cleanup(v) end
+  return pair()
+end]]).functions[3]
+  const outer, body = boundary(fn.entry)
+  const inner, call, failure, abandon = boundary(body)
+  test.assert(#fn.regions == 2 and inner.parent == outer and outer.parent == nil)
+  local forward: tir.Block?
+  case call:body().terminator
+  when invoke(op, normal, raised, dropped) then
+    case op when direct(symbol) then test.assert(symbol.name == "pair") else raise "missing pair call" end
+    test.assert(raised.continuation.target == failure and dropped.target == abandon)
+    forward = normal.continuation.target
+  else raise "missing protected invoke" end
+  const saved = action_at(forward)
+  case saved
+  when return_saved(homes) then
+    test.assert(#homes == 2 and homes[1].ty:same(int) and homes[2].ty:same(string_type))
+    for i = 1, #homes do
+      const home, input = stored(forward:body().instructions[i])
+      test.assert(home == homes[i] and input == forward:body().parameters[i])
+    end
+  else raise "lost the return tuple" end
+  const arms = dispatch(fn, inner)
+  test.assert(#arms == 3 and arms[1].action == action_at(failure) and arms[2].action == action_at(abandon))
+  test.assert(arms[3].action == saved and arms[3].target.target:body().scope == outer)
+  const outgoing = action_at(arms[3].target.target)
+  test.assert(outgoing ~= saved)
+  const outer_arms = dispatch(fn, outer)
+  test.assert(outer_arms[3].action == outgoing)
+  const returned_values = returned(outer_arms[3].target.target)
+  test.assert(#returned_values == 2 and returned_values[1].ty:same(int) and returned_values[2].ty:same(string_type))
+  case arms[1].action when propagate() then else raise "missing pending error" end
+  case arms[2].action when unwind() then else raise "missing pending unwind" end
+end
+
+function test_replacing_cleanup_and_deep_suffixes(_: test.Context)
+  const fn = compile("function f(): integer defer raise 'replacement' return 42 end").functions[1]
+  const region, original = boundary(fn.entry)
+  case action_at(original) when return_saved(values) then test.assert(#values == 1) else raise "missing pending return" end
+  case region.cleanup:body().terminator
+  when raise_error(_, mode, exit) then
+    test.assert(exit == nil)
+    case mode when capture() then else raise "replacement kept the old trace" end
+  else raise "overriding cleanup resumed the pending return" end
+  const deep = compile("function f() " .. strings.rep("defer raise 1; ", 220) .. "raise 2 end").functions[1]
+  test.assert(#deep.regions == 220 and deep.regions[220].parent == deep.regions[219])
+end
+
+function test_normal_cleanup_and_catch_return_crossing(_: test.Context)
+  const module = compile([[function cleanup(i: integer) end
+function f(x: integer): integer
+  do defer cleanup(x) x = 7 end
+  return x
+end
+function g(): integer
+  defer cleanup(1)
+  do return 9 catch return 10 end
+end]])
+  const fn = module.functions[2]
+  const region = boundary(fn.entry)
+  const arms = dispatch(fn, region)
+  case arms[3].action
+  when fallthrough() then test.assert(returned(arms[3].target.target)[1].ty:same(int))
+  else raise "missing normal continuation" end
+  const other = module.functions[3]
+  const outer, start = boundary(other.entry)
+  const inner, wrapped, handler = boundary(start)
+  case wrapped:body().terminator
+  when leave(owner, edge) then
+    test.assert(owner == inner and edge.target:body().scope == outer)
+    test.assert(action_at(edge.target) == action_at(handler) and action_at(handler) == dispatch(other, outer)[3].action)
+  else raise "return skipped the enclosing cleanup" end
+end
+
+function test_cleanup_outline_isolates_ssa_values(_: test.Context)
+  -- Nested defer inside defer and sibling raising defers sharing top-level
+  -- escape sinks must verify cleanly as disjoint cleanup outlines.
+  const nested = compile([[function step(n: integer): integer return n + 1 end
+  function f(x: integer): integer
+    defer do
+      defer do x = step(x) end
+      x = step(x)
+    end
+    return x
+  end
+  function siblings(flag: boolean): integer
+    local n = 0
+    if flag then defer n = step(n) end
+    if not flag then defer n = step(n) end
+    return n
+  end]])
+  test.assert(#nested.functions[2].regions == 2 and #nested.functions[3].regions == 2)
+
+  const forged = function(leak_out: boolean): diagnostic.Result<|tir.TirModule|>
+    const span = location()
+    const symbol = scalar_symbol({int}, {})
+    const param = tir.Def(int, nil, span)
+    const err_home = tir.Home(value_type, tir.HomeKind.root_slot(), span)
+    const trace_home = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+    const entry = tir.Block(span)
+    const body = tir.Block(span)
+    const fail = tir.Block(span)
+    const ab = tir.Block(span)
+    const cleanup = tir.Block(span)
+    const cont = tir.Block(span)
+    const rethrow = tir.Block(span)
+    const drop = tir.Block(span)
+    const region = tir.Region(nil, nil, cleanup, {err_home, trace_home})
+    const fall_act = tir.Action.fallthrough()
+    const prop_act = tir.Action.propagate(err_home, trace_home)
+    const unw_act = tir.Action.unwind()
+    const err_p, trace_p = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    const err_in, trace_in = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    entry:seal(tir.Body({param}, {}, tir.Term.invoke(tir.Op.protect(region, body),
+        tir.ExitEdge({}, tir.Edge(body, {})),
+        tir.ExitEdge({err_p, trace_p}, tir.Edge(fail, {err_p, trace_p})),
+        tir.Edge(ab, {}), span), nil, nil))
+    body:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, fall_act), span)},
+        tir.Term.leave(region, tir.Edge(cleanup, {})), region, nil))
+    fail:seal(tir.Body({err_in, trace_in}, {
+        tir.Inst({}, tir.Op.store(err_home, err_in), span),
+        tir.Inst({}, tir.Op.store(trace_home, trace_in), span),
+        tir.Inst({}, tir.Op.save_exit(region, prop_act), span),
+      }, tir.Term.jump(tir.Edge(cleanup, {})), nil, nil))
+    ab:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, unw_act), span)},
+        tir.Term.jump(tir.Edge(cleanup, {})), nil, nil))
+    const inner = tir.Def(int, nil, span)
+    local cleanup_insts: {tir.Inst}, cont_insts: {tir.Inst}
+    if leak_out then
+      cleanup_insts = {iconst(inner, 7), tir.Inst({}, tir.Op.resume_exit(region), span)}
+      cont_insts = {tir.Inst({}, tir.Op.keep_alive(inner), span)}
+    else
+      cleanup_insts = {tir.Inst({}, tir.Op.keep_alive(param), span), tir.Inst({}, tir.Op.resume_exit(region), span)}
+      cont_insts = {}
+    end
+    cleanup:seal(tir.Body({}, cleanup_insts as const {tir.Inst}, tir.Term.dispatch(region, {
+        tir.Resume(fall_act, tir.Edge(cont, {})),
+        tir.Resume(prop_act, tir.Edge(rethrow, {})),
+        tir.Resume(unw_act, tir.Edge(drop, {})),
+      }), nil, nil))
+    cont:seal(tir.Body({}, cont_insts as const {tir.Inst}, tir.Term.ret({}), nil, nil))
+    const e_load, t_load = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    rethrow:seal(tir.Body({}, {
+        tir.Inst({e_load}, tir.Op.load(err_home), span),
+        tir.Inst({t_load}, tir.Op.load(trace_home), span),
+      }, tir.Term.raise_error(e_load, tir.TraceMode.rethrow(t_load), nil, span), nil, nil))
+    drop:seal(tir.Body({}, {}, tir.Term.unwind(), nil, nil))
+    const fn = tir.Func(symbol, tir.Role.body(), nil, entry,
+                        {entry, body, fail, ab, cleanup, cont, rethrow, drop},
+                        {err_home, trace_home}, {region})
+    return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
+  end
+
+  rejected(forged(false), "OutlineUse")
+  rejected(forged(true), "OutlineUse")
+
+  -- Cross-outline cleanup dispatch and ingress edges cannot smuggle SSA args.
+  const forged_edge = function(dispatch_arg: boolean): diagnostic.Result<|tir.TirModule|>
+    const span = location()
+    const symbol = scalar_symbol({int}, {})
+    const param = tir.Def(int, nil, span)
+    const err_home = tir.Home(value_type, tir.HomeKind.root_slot(), span)
+    const trace_home = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+    const entry, body, fail, ab = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const cleanup, cont, rethrow, drop = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const region = tir.Region(nil, nil, cleanup, {err_home, trace_home})
+    const fall_act, prop_act, unw_act = tir.Action.fallthrough(), tir.Action.propagate(err_home, trace_home), tir.Action.unwind()
+    const err_p, trace_p = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    const err_in, trace_in = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    entry:seal(tir.Body({param}, {}, tir.Term.invoke(tir.Op.protect(region, body),
+        tir.ExitEdge({}, tir.Edge(body, {})),
+        tir.ExitEdge({err_p, trace_p}, tir.Edge(fail, {err_p, trace_p})),
+        tir.Edge(ab, {}), span), nil, nil))
+    const ingress_params: {tir.Def} = {}
+    const ingress_args: {tir.Def} = {}
+    const body_args: {tir.Def} = {}
+    const body_insts: {tir.Inst} = {}
+    if not dispatch_arg then
+      const p = tir.Def(int, nil, span)
+      ingress_params[1] = p
+      ingress_args[1] = param
+      const b = tir.Def(int, nil, span)
+      body_insts[1] = iconst(b, 1)
+      body_args[1] = b
+    end
+    body_insts[#body_insts + 1] = tir.Inst({}, tir.Op.save_exit(region, fall_act), span)
+    body:seal(tir.Body({}, body_insts as const {tir.Inst},
+        tir.Term.leave(region, tir.Edge(cleanup, body_args as const {tir.Def})), region, nil))
+    fail:seal(tir.Body({err_in, trace_in}, {
+        tir.Inst({}, tir.Op.store(err_home, err_in), span),
+        tir.Inst({}, tir.Op.store(trace_home, trace_in), span),
+        tir.Inst({}, tir.Op.save_exit(region, prop_act), span),
+      }, tir.Term.jump(tir.Edge(cleanup, ingress_args as const {tir.Def})), nil, nil))
+    ab:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, unw_act), span)},
+        tir.Term.jump(tir.Edge(cleanup, ingress_args as const {tir.Def})), nil, nil))
+    const inner = tir.Def(int, nil, span)
+    const cont_params: {tir.Def} = {}
+    const fall_args: {tir.Def} = {}
+    if dispatch_arg then
+      cont_params[1] = tir.Def(int, nil, span)
+      fall_args[1] = inner
+    end
+    cleanup:seal(tir.Body(ingress_params as const {tir.Def}, {
+        iconst(inner, 9),
+        tir.Inst({}, tir.Op.resume_exit(region), span),
+      }, tir.Term.dispatch(region, {
+        tir.Resume(fall_act, tir.Edge(cont, fall_args as const {tir.Def})),
+        tir.Resume(prop_act, tir.Edge(rethrow, {})),
+        tir.Resume(unw_act, tir.Edge(drop, {})),
+      }), nil, nil))
+    cont:seal(tir.Body(cont_params as const {tir.Def}, {}, tir.Term.ret({}), nil, nil))
+    const e_load, t_load = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    rethrow:seal(tir.Body({}, {
+        tir.Inst({e_load}, tir.Op.load(err_home), span),
+        tir.Inst({t_load}, tir.Op.load(trace_home), span),
+      }, tir.Term.raise_error(e_load, tir.TraceMode.rethrow(t_load), nil, span), nil, nil))
+    drop:seal(tir.Body({}, {}, tir.Term.unwind(), nil, nil))
+    const fn = tir.Func(symbol, tir.Role.body(), nil, entry,
+                        {entry, body, fail, ab, cleanup, cont, rethrow, drop},
+                        {err_home, trace_home}, {region})
+    return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
+  end
+  rejected(forged_edge(true), "OutlineEdge")
+  rejected(forged_edge(false), "OutlineEdge")
+end

@@ -1,0 +1,31 @@
+-- Portable ABI 3 execution tests for spec/coder/foreign_scope_callback_spec.lua (L149, L159, L224, L275, L339).
+local strings = import "string"
+local test = import "test"
+local scopes = import "compiler_tests.execution.foreign_scopes_mod"
+
+function test_state_scopes_nested_fault_retract_yield_and_owner_rooting(_: test.Context)
+  -- L149: nested/re-entrant adoption under stack growth and GC (portable depth safe for Wasm shadow stack;
+  -- native host test also exercises 400/300/50 depth).
+  for _ = 1, 3 do
+    const got = scopes.run_nested(40, 30, 15)
+    test.assert(got == 1030 * 1000000 + 1015 * 100, "nested=" .. got)
+  end
+
+  -- L159: C captures and outcome determinate across a fault (20 iterations).
+  for _ = 1, 20 do
+    const got = scopes.run_fault_captures()
+    test.assert(got == 12 * 10000 + 123 * 10 + 7, "fault=" .. got)
+  end
+
+  -- L275: refuses yield that would suspend a publishing coroutine while allowing inner coroutine yield.
+  const msg = scopes.run_refuse_yield()
+  test.assert(strings.find(msg, "would suspend a stack inside a state scope", 1, true) ~= nil, msg)
+
+  -- L224: module-level owned *titan_scope retracts on return, raise, and break exits.
+  const l224 = scopes.run_l224_retract_exits()
+  test.assert(l224 == 1010, "l224=" .. l224)
+
+  -- L339 (C3): reassigned embedded/nested scope owner stays rooted through retraction.
+  const c3 = scopes.run_reassigned_owner_c3()
+  test.assert(c3 == 77, "c3=" .. c3)
+end

@@ -1,0 +1,19 @@
+-- S0 c_ffi_pointer_conversions_spec.lua@242: unsafe C object-pointer conversion code generation reanchors GC out-values written through an unsafe local address
+foreign import "cffi_pointers_5.h"
+
+function survives_unsafe_gc_write(): integer
+    local raw: foreign TValue = nil
+    ffi.ffi_reset_unsafe_outparam_finalized()
+    ffi.ffi_write_unsafe_gc_value(
+        L, raw as foreign *TValue)
+    ffi.ffi_collect_unsafe_outparam(L)
+    if (ffi.ffi_was_unsafe_outparam_finalized()
+            as integer) ~= 0 then
+        return -1
+    end
+    if (ffi.ffi_unsafe_outparam_is_userdata(raw)
+            as integer) == 0 then
+        return -2
+    end
+    return 1
+end

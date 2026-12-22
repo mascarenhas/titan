@@ -1,0 +1,30 @@
+-- S0 c_ffi_allocation_constructors_spec.lua@28: constructor-selected C allocation code generation uses automatic objects and arrays and copies them into owners
+foreign import "cffi_alloc_1.h"
+
+function exercise(): integer
+    local pair = foreign ffi_pair.new()
+    pair.left = 10
+    pair.right = 2
+
+    local pairs = foreign ffi_pair.new_array(2)
+    pairs[0].left = pair.left
+    pairs[1].right = 7
+
+    local copy: owned *ffi_pair = pair
+    local copied_pairs: owned ffi_pair[] = pairs
+    pair.left = 99
+    pairs[0].left = 88
+
+    return (copy.left as integer)
+        + (copied_pairs[0].left as integer)
+        + (copied_pairs[1].right as integer)
+end
+
+function nested_arrays(): integer
+    local rows =
+        foreign ffi_pair_row.new_array(2)
+    rows[0][1].left = 13
+    rows[1][0].right = 17
+    return rows[0][1].left as integer
+        + rows[1][0].right as integer
+end

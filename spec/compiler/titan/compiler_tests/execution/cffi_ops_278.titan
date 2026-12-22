@@ -1,0 +1,34 @@
+-- S0 c_ffi_operators_spec.lua@278: C FFI operator code generation covers C arithmetic, bitwise, comparison, and pointer lowering once
+foreign import "cffi_ops_2.h"
+
+function arithmetic(): integer
+    return (ffi.ffi_neg() / ffi.ffi_three()) as integer
+        + (ffi.ffi_neg() % ffi.ffi_three()) as integer
+        + (-ffi.ffi_three()) as integer
+end
+
+function bitwise(): integer
+    const mixed =
+        (ffi.ffi_bits() & ffi.ffi_mask())
+        | (~ffi.ffi_mask())
+    return ((mixed ~ ffi.ffi_bits())
+        >> ffi.ffi_one()) as integer
+        + (ffi.ffi_one() << ffi.ffi_one()) as integer
+end
+
+function comparisons(): boolean
+    return ffi.ffi_max() ~= ffi.ffi_one()
+        and ffi.ffi_end() - ffi.ffi_begin() == 3
+        and ffi.ffi_null() == nil
+        and ffi.ffi_left_pointer()
+            == ffi.ffi_right_pointer()
+        and ffi.ffi_get_callback()
+            == ffi.ffi_get_callback()
+end
+
+function evaluation_order(): integer
+    ffi.ffi_reset_log()
+    const sum = ffi.ffi_first() + ffi.ffi_second()
+    return (sum as integer) * 100
+        + (ffi.ffi_get_log() as integer)
+end

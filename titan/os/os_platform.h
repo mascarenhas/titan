@@ -177,6 +177,15 @@ static inline void titan_inspect_parent_tcp(int descriptor,
   probe->status = TITAN_OS_ENOTSUP;
   probe->operation = "socket-backed parent stdio is not supported on Windows";
 }
+
+static inline int titan_parent_stdio_was_blocking(int descriptor) {
+  (void)descriptor;
+  return 0;
+}
+
+static inline void titan_restore_parent_stdio_blocking(int descriptor) {
+  (void)descriptor;
+}
 #else
 #define TITAN_OS_WINDOWS 0
 #include <fcntl.h>
@@ -305,6 +314,26 @@ static inline void titan_inspect_parent_tcp(int descriptor,
     return;
   }
   probe->is_connected = 1;
+}
+
+static inline int titan_parent_stdio_was_blocking(int descriptor) {
+  int flags;
+  do {
+    flags = fcntl(descriptor, F_GETFL);
+  } while (flags < 0 && errno == EINTR);
+  return flags >= 0 && (flags & O_NONBLOCK) == 0;
+}
+
+static inline void titan_restore_parent_stdio_blocking(int descriptor) {
+  int flags, status;
+  do {
+    flags = fcntl(descriptor, F_GETFL);
+  } while (flags < 0 && errno == EINTR);
+  if (flags < 0 || (flags & O_NONBLOCK) == 0)
+    return;
+  do {
+    status = fcntl(descriptor, F_SETFL, flags & ~O_NONBLOCK);
+  } while (status < 0 && errno == EINTR);
 }
 #endif
 

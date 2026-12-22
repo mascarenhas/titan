@@ -1,0 +1,158 @@
+-- Native runtime regressions migrating spec/dense_array_runtime_spec.lua (4 rows):
+--   L1383: compiler-internal dense Array helpers stay inline in titan.h and off the Lua stack
+--   L1418: capacity, length, proxy, callback, and GC invariants against ABI 3 titan-runtime
+--   L1423: construction rooting under -DHARDMEMTESTS
+--   L1428: embedded runtime helpers stay hidden under -rdynamic / dlsym(NULL, ...)
+local fs = import "fs"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+
+local function run_checked(program: string, args: {string},
+                           env: {string: string}?, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(program, args, env, cwd)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+local function extract_c_body(src: string, name: string): string
+  const needle = name .. "("
+  local pos = 1
+  while true do
+    const hit? = strings.find(src, needle, pos)
+    if not hit then raise "C function definition not found: " .. name end
+    const prev_ok = hit == 1 or (strings.match(strings.sub(src, hit - 1, hit - 1), "[A-Za-z0-9_]") == nil)
+    if prev_ok then
+      -- Balance parentheses from hit + #name to find ')' followed by '{'.
+      local i = hit + #name
+      local depth = 0
+      while i <= #src do
+        const ch = strings.byte(src, i)
+        if ch == 40 then depth = depth + 1
+        elseif ch == 41 then
+          depth = depth - 1
+          if depth == 0 then break end
+        end
+        i = i + 1
+      end
+      i = i + 1
+      while i <= #src do
+        const ch = strings.byte(src, i)
+        if ch ~= 32 and ch ~= 9 and ch ~= 10 and ch ~= 13 then break end
+        i = i + 1
+      end
+      if i <= #src and strings.byte(src, i) == 123 then
+        const start = i
+        local bdepth = 0
+        while i <= #src do
+          const ch = strings.byte(src, i)
+          if ch == 123 then bdepth = bdepth + 1
+          elseif ch == 125 then
+            bdepth = bdepth - 1
+            if bdepth == 0 then return strings.sub(src, start, i) end
+          end
+          i = i + 1
+        end
+        raise "unbalanced braces in " .. name
+      end
+    end
+    pos = hit + 1
+  end
+end
+
+local function has_word_call(body: string, prefix: string): boolean
+  return strings.match("\n" .. body, "[^A-Za-z0-9_]" .. prefix .. "[A-Za-z0-9_]*\\s*\\(") ~= nil
+end
+
+local function compile_and_run_harness(hardmem: boolean, visibility_probe: boolean)
+  const ap = proc.abi3_prefix()
+  const sdk = path.join(ap, "lib", "titan", "0.7")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const exe = path.join(dir, "dense_array_harness")
+
+  const args: {string} = {
+    "-std=c99", "-O2", "-Wall", "-Wextra",
+    "-DTITAN_BUILD_ABI3", "-D_GNU_SOURCE", "-DLUA_USE_LINUX",
+    "-Ititan-runtime",
+    "-I" .. path.join(sdk, "include", "lua"),
+    "-I" .. path.join(sdk, "include", "deps"),
+  }
+  if hardmem then args[#args + 1] = "-DHARDMEMTESTS" end
+  if visibility_probe then
+    args[#args + 1] = "-DTITAN_RUNTIME_VISIBILITY_PROBE"
+    args[#args + 1] = "-rdynamic"
+  end
+  args[#args + 1] = "spec/compiler/runtime/dense_array_harness.c"
+  if visibility_probe then
+    args[#args + 1] = path.join(sdk, "lib", "titan-runtime.a")
+  else
+    args[#args + 1] = "titan-runtime/titan.c"
+    args[#args + 1] = "titan-runtime/titan_path.c"
+  end
+  args[#args + 1] = path.join(sdk, "lib", "liblua.a")
+  args[#args + 1] = path.join(sdk, "lib", "libbacktrace.a")
+  args[#args + 1] = "-lm"
+  args[#args + 1] = "-ldl"
+  args[#args + 1] = "-pthread"
+  args[#args + 1] = "-o"
+  args[#args + 1] = exe
+
+  run_checked(proc.clang_bin(), args, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  const res = run_checked(exe, {}, proc.clean_env())
+  test.assert(strings.find(res.stdout, "dense array runtime ok") ~= nil, res.stdout .. res.stderr)
+end
+
+-- L1383: compiler-internal dense Array construction helpers stay inline in titan.h and off the Lua stack.
+function test_dense_array_helpers_stay_inline_and_off_lua_stack(_: test.Context)
+  const runtime = fs.read_file("titan-runtime/titan.c")
+  const header = fs.read_file("titan-runtime/titan.h")
+  const combined = runtime .. "\n" .. header
+
+  const inline_helpers: const {string} = {
+    "titan_array_try_proxy_either",
+    "titan_const_array_metatable",
+    "titan_const_array_new",
+  }
+  for i = 1, #inline_helpers do
+    const name = inline_helpers[i]
+    test.assert(strings.match(header, "static\\s+l_inline\\s+[^\n]*" .. name .. "\\s*\\(") ~= nil,
+                name .. " must be static l_inline in titan-runtime/titan.h")
+    test.assert(strings.match("\n" .. runtime, "[^A-Za-z0-9_]" .. name .. "\\s*\\([^;]*\\{") == nil,
+                name .. " must stay out of titan-runtime/titan.c")
+  end
+
+  const off_stack: const {string} = {
+    "titan_array_new_impl",
+    "titan_array_new",
+    "titan_const_array_new",
+    "titan_array_shallow_copy",
+    "titan_array_freeze",
+  }
+  for i = 1, #off_stack do
+    const name = off_stack[i]
+    const body = extract_c_body(combined, name)
+    const stripped = strings.gsub(body, "lua_assert\\s*\\([^)]*\\)", function(_: string): string return "" end)
+    test.assert(not has_word_call(stripped, "lua_"), name .. " calls the public Lua stack API")
+    test.assert(not has_word_call(body, "luaL_"), name .. " raises a public auxiliary-library error")
+    test.assert(strings.match(body, "L\\s*->\\s*top") == nil, name .. " touches L->top directly")
+  end
+end
+
+-- L1418: capacity, length, proxy, callback, and GC invariants.
+function test_dense_array_runtime_invariants(_: test.Context)
+  compile_and_run_harness(false, false)
+end
+
+-- L1423: construction rooting survives Lua HARDMEMTESTS GC stress.
+function test_dense_array_runtime_hardmemtests(_: test.Context)
+  compile_and_run_harness(true, false)
+end
+
+-- L1428: embedded runtime helpers stay hidden in ABI 3 titan-runtime.a under -rdynamic.
+function test_dense_array_runtime_visibility_hidden(_: test.Context)
+  compile_and_run_harness(false, true)
+end

@@ -1,0 +1,23 @@
+-- S0 c_ffi_spec.lua@1312: C FFI code generation emits and executes public scalar cast-macro spellings
+foreign import "cffi_core_28.h"
+
+function use_cast_macros(): integer
+    const typedef_callback: foreign ffi_macro_callback =
+        ffi.FFI_TYPEDEF_CALLBACK
+    const direct_callback: foreign ffi_macro_callback =
+        ffi.FFI_DIRECT_CALLBACK
+    const count: foreign ffi_macro_long = ffi.FFI_CAST_INT
+    const fraction: foreign ffi_macro_double = ffi.FFI_CAST_DOUBLE
+    const pointer: foreign ffi_macro_int_ptr = ffi.FFI_CAST_POINTER
+
+    if typedef_callback ~= direct_callback
+       and count == ffi.FFI_CAST_INT
+       and fraction < 2.0
+       and pointer == ffi.FFI_CAST_POINTER then
+        return (typedef_callback(1) as integer)
+            + (direct_callback(1) as integer)
+            + (pointer[0] as integer)
+            + (count as integer)
+    end
+    return 0
+end

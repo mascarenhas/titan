@@ -1,0 +1,318 @@
+local function tag_name(ty: cmodel.CType): string?
+  case ty
+  when tag(origin) then return origin.name
+  when typedef(origin) then return origin.name
+  when qualified(base) then return tag_name(base)
+  else return nil
+  end
+end
+
+local function outer_c_type(ty: cmodel.CType): cmodel.CType
+  local current = cmodel.strip_outer_qualifiers(ty)
+  while true do
+    case current
+    when typedef(origin, inner) then
+      if strings.sub(origin.root, 1, 7) == "module:" then
+        current = cmodel.strip_outer_qualifiers(inner)
+      else return current end
+    else return current end
+  end
+end
+
+local function State:c_layout(ty: cmodel.CType, at: source.Span): cmodel.CRecordLayout?
+  case cmodel.normalized(ty)
+  when tag(_, kind, complete) then
+    case kind when c_enum() then return nil end
+    if not complete then return nil end
+    const c_ty = outer_c_type(ty)
+    const unit? = self.c
+    if unit and unit.answer then
+      case c_ty
+      when typedef(origin) then
+        const exact? = cmodel.find_typedef_layout(unit.answer.declarations, origin)
+        if exact then return exact end
+        if #unit.headers > 0 and self.foreign_config and not self.probe and
+           origin.name ~= "" and strings.sub(origin.name, 1, 1) ~= "@" then
+          const decl? = self:question(cmodel.Query.type_name(origin.name, at))
+          if decl and decl.layout and cmodel.find_typedef_layout({decl}, origin) then return decl.layout end
+        end
+      end
+      const layout? = cmodel.find_layout(unit.answer.declarations, ty)
+      if layout then return layout end
+    end
+    const name? = tag_name(c_ty)
+    if name and name ~= "" and strings.sub(name, 1, 1) ~= "@" then
+      const type_decl? = self:question(cmodel.Query.type_name(name, at))
+      if type_decl and type_decl.layout and unqualified(type_decl.ty):same(unqualified(ty)) then return type_decl.layout end
+    end
+  end
+  return nil
+end
+
+local function State:c_field(layout: cmodel.CRecordLayout, ty: cmodel.CType,
+                             name: syntax.Identifier): cmodel.CField?
+  const probe? = self.probe
+  if probe and probe:matches(name.span) then
+    probe.lookup = Lookup.dot()
+    for i = 1, #layout.fields do
+      const field = layout.fields[i]
+      const detail = field.name .. ": " .. types.Type.foreign(field.ty):display()
+      if layout:lookup(field.name) == field then
+        probe.items[#probe.items + 1] = Suggestion(field.name, SuggestionKind.field(), detail, tag_name(ty), 0, i, nil)
+      end
+    end
+    return nil
+  end
+  const field? = layout:lookup(name.text)
+  if field then return field end
+  const root = types.Type.foreign(ty):display()
+  -- Preprocessing comes before member lookup: an active macro spelling the
+  -- name hides any physical field of that name.
+  const blocked? = layout:blocked_field(name.text)
+  if blocked then
+    local reason: string
+    case blocked.kind
+    when unsupported() then
+      self:problem(name.span, "BlockedCField", "C field token '" .. name.text .. "' is an active object-like macro whose " ..
+                   "final expansion '" .. blocked.expansion .. "' is not a supported pure dotted field projection in C type '" ..
+                   root .. "'")
+      return nil
+    when missing_segment(segment, owner) then
+      reason = "physical field '" .. segment .. "' is not present in C type '" .. types.Type.foreign(owner):display() .. "'"
+    when non_aggregate(segment, owner) then
+      reason = "segment '" .. segment .. "' follows non-aggregate C type '" .. types.Type.foreign(owner):display() .. "'"
+    when incomplete_owner(segment, owner) then
+      reason = "C type '" .. types.Type.foreign(owner):display() .. "' is incomplete or not yet visible before segment '" ..
+               segment .. "'"
+    end
+    self:problem(name.span, "BlockedCField", "C field macro '" .. name.text .. "' expands to '" .. blocked.expansion ..
+                 "', which is not a valid physical field path in C type '" .. root .. "': " .. reason)
+    return nil
+  end
+  self:problem(name.span, "MissingCField", "field '" .. name.text .. "' not found in C type '" .. root .. "'")
+  return nil
+end
+
+-- Why a place cannot be written, or lend a mutable address when `address`
+-- (the sink suffix of the diagnostic) is given.
+local record CFault
+  const label: string
+  const message: string
+end
+
+-- A pointer starts a new storage chain: the pointed qualifiers matter,
+-- but constness of the pointer's own binding or containing field does not.
+local function State:c_receiver_fault(base: Expression, address: string?): CFault?
+  local raw? = as_foreign(base.ty)
+  case base.ty when owned(storage) then raw = storage end
+  const pointed? = pointer_item(raw)
+  if not pointed then return self:c_storage_fault(base, address) end
+  const _, readonly = cmodel.normalized(pointed)
+  if readonly then return CFault("ConstCField", "cannot modify a const C object") end
+  return nil
+end
+
+-- Clang reports a C array as a nonmodifiable lvalue because it cannot be
+-- assigned whole; its storage is writable unless its elements are const.
+local function c_object_readonly(ty: cmodel.CType, readonly: boolean): boolean
+  case cmodel.normalized(ty) when array(element) then
+    const immutable = c_qualifiers(element)
+    return immutable
+  end
+  return readonly
+end
+
+-- A C struct literal, even behind a cast to its own type.
+local function struct_literal(expr: Expression): boolean
+  case expr.kind
+  when c_literal() then return true
+  when convert(inner) then return struct_literal(inner)
+  end
+  return false
+end
+
+-- A by-value member read drops its top-level qualifiers. For a write or a
+-- writable borrow, walk the actual places back to the storage declaration.
+local function State:c_storage_fault(expr: Expression, address: string?): CFault?
+  case expr.kind
+  when read(place) then
+    case place
+    when binding(binding) then
+      case binding.ty
+      when foreign(ty) then
+        const _, immutable = cmodel.normalized(ty)
+        if address and binding.is_const then
+          return CFault("ConstCField", "cannot take a mutable C address of inline storage from const local '" ..
+                        binding.name .. "'" .. address)
+        elseif immutable or binding.is_const then
+          return CFault("ConstCField", "cannot mutate inline C storage of const local '" .. binding.name .. "'")
+        end
+        return nil
+      end
+    when c_index(base, _, element, bounds) then
+      const _, immutable = cmodel.normalized(element)
+      if immutable then return CFault("ConstCElement", "cannot assign to a const C element") end
+      case bounds
+      when fixed() then return self:c_storage_fault(base, address)
+      when flexible() then return self:c_storage_fault(base, address)
+      end
+      return nil
+    when c_value(declaration) then
+      case declaration.category
+      when lvalue(readonly) then
+        if c_object_readonly(declaration.ty, readonly) then
+          return CFault("ConstCField", "cannot mutate inline storage of a const C object")
+        end
+        return nil
+      when rvalue() then
+        if not address then
+          return CFault("ReadonlyCValue", "cannot assign to C macro constant '" .. declaration.origin.name .. "'")
+        end
+      end
+    when c_field(base, field) then
+      const _, immutable = cmodel.normalized(field.ty)
+      if immutable then return CFault("ConstCField", "cannot assign to const C field '" .. field.name .. "'") end
+      return self:c_receiver_fault(base, address)
+    end
+  end
+  if struct_literal(expr) then
+    return CFault("TemporaryCField", "a C struct literal is a temporary; bind it to a local to assign its members")
+  end
+  return CFault("TemporaryCField", "C assignment receiver must have persistent storage; expression of type '" ..
+                expr.ty:display() .. "' is a by-value C aggregate")
+end
+
+local function State:check_c_receiver(base: Expression, at: source.Span, address: string?)
+  const fault? = self:c_receiver_fault(base, address)
+  if fault then self:problem(at, fault.label, fault.message) end
+end
+
+local function State:check_c_storage(expr: Expression, at: source.Span, address: string?)
+  const fault? = self:c_storage_fault(expr, address)
+  if fault then self:problem(at, fault.label, fault.message) end
+end
+
+local function Frame:c_member(base: Expression, ty: cmodel.CType, name: syntax.Identifier, write: boolean): Access?
+  const pointee? = pointer_item(ty)
+  if pointee then ty = pointee end
+  const role? = scope_builtin(ty)
+  if role then
+    if not scope_storage(ty) or name.text ~= "token" then
+      self.state:problem(name.span, "MissingCField", "C type '" .. types.Type.foreign(ty):display() ..
+                         "' has no member '" .. name.text .. "' visible to Titan")
+      return nil
+    end
+    if write then
+      self.state:problem(name.span, "ScopeTokenWrite", "the 'token' of a 'titan_scope' is read-only; " ..
+                         "publish the scope with 'in <scope> do ... end'")
+    end
+  end
+  const layout? = self.state:c_layout(ty, name.span)
+  if not layout then
+    local reason = ""
+    case cmodel.normalized(ty) when tag(_, _, complete) then
+      if not complete then reason = " because its definition is incomplete or not yet visible" end
+    end
+    self.state:problem(name.span, "InvalidCMember", "field '" .. name.text .. "' not found in C type '" ..
+                       types.Type.foreign(ty):display() .. "'" .. reason)
+    return nil
+  end
+  const field? = self.state:c_field(layout, ty, name)
+  if not field then return nil end
+  if not self.raw and not self.state:c_carriers(field.ty, name.span) then return nil end
+  if write then
+    const _, immutable = cmodel.normalized(field.ty)
+    if immutable then
+      self.state:problem(name.span, "ConstCField", "cannot assign to const C field '" .. name.text .. "'")
+    else self.state:check_c_receiver(base, name.span) end
+  end
+  return Access(PlacePlan.c_field(base, field), types.Type.foreign(unqualified(field.ty)), nil)
+end
+
+-- A promoted field includes its anonymous container hops. Physical identity
+-- and union conflicts are independent of spelling and coincident byte offsets.
+local function conflict(a: cmodel.CField, b: cmodel.CField, union_root: boolean): (boolean, boolean)
+  if #a.path == 0 or #b.path == 0 then
+    const left? = #a.path == 0 and a.name or a.path[1].name
+    const right? = #b.path == 0 and b.name or b.path[1].name
+    if left and left == right then return true, false end
+    return union_root, union_root
+  end
+  local i = 1
+  while i <= #a.path and i <= #b.path do
+    if a.path[i].ordinal ~= b.path[i].ordinal then return a.path[i].owner_union, a.path[i].owner_union end
+    i = i + 1
+  end
+  return true, false
+end
+
+local function compatible_field(layout: cmodel.CRecordLayout, fields: const {syntax.NamedArgument},
+                                field: cmodel.CField, is_union: boolean): boolean
+  case cmodel.normalized(field.ty) when array() then return false end
+  for i = 1, #fields do
+    const name = fields[i].name.text
+    const earlier? = layout:lookup(name)
+    if earlier and conflict(earlier, field, is_union) then return false end
+  end
+  return true
+end
+
+local function Frame:c_literal(span: source.Span, annotation: syntax.TypeSyntax,
+                               fields: const {syntax.NamedArgument}): Expression?
+  const ty? = self.state:c_type(annotation)
+  if not ty then return nil end
+  const result = types.Type.foreign(ty)
+  const layout? = self.state:c_layout(ty, annotation.span)
+  if not layout or has_flexible_member(layout) then
+    self.state:problem(span, "InvalidCRecord", "a C struct literal needs a complete struct or union type without a flexible array member, found " .. result:display())
+    return nil
+  end
+  local single = false
+  case cmodel.normalized(ty) when tag(_, kind) then case kind when c_union() then single = true end end
+  const initializers: {CInit} = {}
+  const probe? = self.state.probe
+  for i = 1, #fields do
+    const written = fields[i]
+    const name = written.name
+    if probe and probe:matches(name.span) then
+      probe.lookup = Lookup.dot()
+      for j = 1, #layout.fields do
+        const candidate = layout.fields[j]
+        if layout:lookup(candidate.name) == candidate and compatible_field(layout, fields, candidate, single) then
+          const detail = candidate.name .. ": " .. types.Type.foreign(candidate.ty):display()
+          probe.items[#probe.items + 1] = Suggestion(candidate.name, SuggestionKind.field(), detail, tag_name(ty), 0, j, nil)
+        end
+      end
+      return nil
+    end
+    const field? = self.state:c_field(layout, ty, name)
+    if not field then return nil end
+    for j = 1, #initializers do
+      const earlier = initializers[j].field
+      const overlapping, alternatives = conflict(earlier, field, single)
+      if overlapping then
+        if alternatives then
+          self.state:problem(name.span, "UnionFields", "'" .. earlier.name .. "' and '" .. name.text .. "' are members of the same C union")
+        else
+          const suffix = earlier.name == name.text and "" or " (as '" .. earlier.name .. "')"
+          self.state:problem(name.span, "DuplicateCField", "field '" .. name.text .. "' is set more than once in this C struct literal" .. suffix)
+        end
+        return nil
+      end
+    end
+    case cmodel.normalized(field.ty)
+    when array() then
+      self.state:problem(name.span, "ArrayCField", "array field '" .. name.text .. "' cannot be set in a C struct literal; " ..
+                         "bind the value to a local and assign its elements")
+      return nil
+    end
+    const target = types.Type.foreign(unqualified(field.ty))
+    const expr? = self:expression(written.expression, 1, target)
+    if not expr then return nil end
+    const item? = self.state:adjust(expr, target, "field '" .. name.text .. "' of C struct literal", false,
+                                   not self.raw and field)
+    if not item then return nil end
+    initializers[i] = CInit(field, item)
+  end
+  return Expression(result, span, ExpressionKind.c_literal(layout, initializers as const {CInit}))
+end

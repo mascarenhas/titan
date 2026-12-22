@@ -1,0 +1,775 @@
+local function Image:node(): integer
+  self.nodes = self.nodes + 1
+  return self.nodes
+end
+
+local function Image:file(file: source.SourceFile): integer
+  const known? = self.files[file]
+  if known then return known end
+  const id = self:node()
+  const name = file.display_path
+  self:command(26, strings.pack("<I4s4s4", id, path.basename(name), path.dirname(name)))
+  self.files[file] = id
+  return id
+end
+
+local function Image:subprogram(fn: Function, span: source.Span, name: string): integer
+  const file = self:file(span.file)
+  const id = self:node()
+  const line = span:line_column()
+  self:command(27, strings.pack("<I4I4I4s4I4", id, fn.id, file, name, line))
+  return id
+end
+
+local function Image:lexical(scope: integer, span: source.Span): integer
+  const file = self:file(span.file)
+  const id = self:node()
+  const line, column = span:line_column()
+  self:command(28, strings.pack("<I4I4I4I4I4", id, scope, file, line, column & 0xffff))
+  return id
+end
+
+local function Image:position_id(scope: integer, span: source.Span, origin: integer): integer
+  const line, column = span:line_column()
+  const id = self:node()
+  self:command(29, strings.pack("<I4I4I4I4I4", id, scope, origin, line, column & 0xffff))
+  return id
+end
+
+local function Image:location(scope: integer, span: source.Span)
+  const id = self:position_id(scope, span, self.inline_origin)
+  self.active_location = id
+  self:command(30, strings.pack("<I4", id))
+end
+
+local record Inlining
+  const scope: integer
+  const origin: integer
+end
+
+-- An immediately called literal has no runtime entry or transfer ordinal.
+-- Its debug-only subprogram instead points at the enclosing call site.
+local function Image:inlining(cache: {tir.InlineFrame: Inlining}, frame: tir.InlineFrame,
+                              root: integer): Inlining
+  const known? = cache[frame]
+  if known then return known end
+  local caller, outer = root, 0
+  if frame.parent then
+    const parent = self:inlining(cache, frame.parent, root)
+    caller, outer = parent.scope, parent.origin
+  end
+  const origin = self:position_id(caller, frame.call_site, outer)
+  const scope, file = self:node(), self:file(frame.declaration.file)
+  const line = frame.declaration:line_column()
+  self:command(27, strings.pack("<I4I4I4s4I4", scope, 0, file, "<immediate>", line))
+  const result = Inlining(scope, origin)
+  cache[frame] = result
+  return result
+end
+
+local record Incoming
+  const predecessor: integer
+  const input: tir.Def
+end
+
+local record Copy
+  const destination: integer
+  const source: integer
+  const ty: types.Type
+end
+
+local record Trampoline
+  const block: integer
+  const target: integer
+  const copies: const {Copy}
+  const scope: integer
+  const span: source.Span
+  const origin: integer
+end
+
+local record Flow
+  const image: Image
+  const fn: Function
+  const blocks: {tir.Block: integer}
+  const values: {tir.Def: integer}
+  const incoming: {tir.Def: {Incoming}}
+  const snapshots: {tir.Def: boolean}
+  const trampolines: {Trampoline}
+  const order: {tir.Block}
+  const owner: tir.Def?
+  body_scope: integer
+  const slots: {tir.Home: integer}
+  state: integer
+  base: integer
+  reserve: boolean
+  const frame: Activation
+  const outline: Outline?
+  const is_cleanup: boolean
+  environment: integer
+  inline_frame: tir.InlineFrame?
+  placements: {tir.Def: Placement}?
+  fam_defs: {tir.Def: integer}?
+end
+
+-- Breadth-first discovery puts every strict dominator before its uses, with
+-- no dependence on the source order of loop headers, latches or exits.
+local function Flow:discover(block: tir.Block)
+  if self.blocks[block] then return end
+  self.blocks[block] = self.image:block(self.fn)
+  self.order[#self.order + 1] = block
+end
+
+local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolean
+  self:discover(entry)
+  const image = self.image
+  const direct: {tir.Def: boolean} = {}
+  const visit = function(edge: tir.Edge, _: tir.ExitEdge?) self:discover(edge.target) end
+  local i = 1
+  while i <= #self.order do
+    if cancel:cancelled() then return false end
+    const block = self.order[i]
+    const body = block:body()
+    const cleanup? = self:cleanup_site(block)
+    if cleanup then
+      if cleanup.arms then
+        for j = 1, #cleanup.arms do
+          const arm = cleanup.arms[j]
+          case arm.action when unwind() then else self:discover(arm.target.target) end
+        end
+      end
+    else
+      case body.terminator
+      when invoke(op, normal, failure, abandon, span) then
+        case op
+        when protect(region) then
+          const plan = self.frame.regions[region]
+          for j = 1, #plan.exits do self:discover(plan.exits[j].target) end
+          self:discover(failure.continuation.target)
+          if region.cleanup then self:discover(abandon.target) end
+        else
+          case op
+          when inline_storage() then direct[normal.continuation.target:body().parameters[1]] = true
+          when scope_publish() then direct[normal.continuation.target:body().parameters[1]] = true
+          when map_set() then self.reserve = true
+          when map_init() then self.reserve = true
+          when map_get() then self.reserve = true
+          when alloc_map() then self.reserve = true
+          when alloc_array() then self.reserve = true
+          when closure() then self.reserve = true
+          when cell_new() then self.reserve = true
+          when run_read() then self.reserve = true
+          when run_range() then self.reserve = true
+          when pack() then self.reserve = true
+          when collect() then self.reserve = true
+          when flex_append() then self.reserve = true
+          when allocate_c() then self.reserve = true
+          when own_c() then self.reserve = true
+          when c_bytes() then self.reserve = true
+          when array_set() then self.reserve = true
+          when length() then self.reserve = true
+          when alloc_record() then self.reserve = true
+          when alloc_variant() then self.reserve = true
+          when bound_method() then self.reserve = true
+          when number_text() then self.reserve = true
+          when concat() then self.reserve = true
+          end
+          if not body.scope then check_escape(failure, abandon, span) end
+          self:discover(normal.continuation.target)
+        end
+      when leave() then
+      when raise_error() then self.reserve = true
+      when dispatch() then
+      else body.terminator:each_edge(visit) end
+    end
+    i = i + 1
+  end
+  for k = 1, #self.order do
+    const block = self.order[k]
+    const body = block:body()
+    for j = 1, #body.parameters do
+      const def = body.parameters[j]
+      if block == entry then
+        local index = j - 1
+        if self.frame.raw and #self.frame.ir.symbol.erased.results > 0 then index = index + 1 end
+        self.values[def] = image:parameter(self.fn, index)
+      elseif direct[def] ~= true and image:is_snapshot(def.ty) then
+        -- Indirect by-value block parameters own dedicated stack storage so
+        -- loop-carried values never alias an overwritten per-Def result alloca.
+        self.snapshots[def] = true
+      else
+        const id = image:new_value()
+        image:command(4, strings.pack("<I4I4B", id, self.blocks[block], image:carrier(def.rep)))
+        self.values[def] = id
+        self.incoming[def] = {}
+      end
+    end
+  end
+  return true
+end
+
+local function Flow:copy_snapshot(destination: integer, ty: types.Type, source_value: integer)
+  const image = self.image
+  const object? = image:aggregate_result(ty)
+  if object then image:copy_bytes(destination, source_value, object.size); return end
+  if self.frame.raw then
+    image:copy_bytes(destination, source_value, image.spec.runtime_layout:structure("TValue").size)
+  else
+    image:external("titan_value_copy", void, {ptr, ptr, ptr}, {self.state, destination, source_value})
+  end
+end
+
+local function Flow:collect_copies(edge: tir.Edge): {Copy}
+  const params = edge.target:body().parameters
+  const copies: {Copy} = {}
+  for i = 1, #params do
+    const param = params[i]
+    if self.snapshots[param] == true then
+      const dst, src = self.values[param], self.values[edge.arguments[i]]
+      if dst ~= src then copies[#copies + 1] = Copy(dst, src, param.ty) end
+    end
+  end
+  return copies
+end
+
+-- Stage any source that another transfer in the same parallel edge overwrites
+-- so shifts (a, b, c = next, a, b) and swaps (a, b = b, a) stay exact.
+local function Flow:emit_copies(copies: const {Copy})
+  if #copies == 0 then return end
+  const written: {integer: boolean} = {}
+  for i = 1, #copies do written[copies[i].destination] = true end
+  const staged: {integer: integer} = {}
+  for i = 1, #copies do
+    const item = copies[i]
+    if written[item.source] == true and staged[item.source] == nil then
+      const temp = self.image:result_slot(item.ty)
+      self:copy_snapshot(temp, item.ty, item.source)
+      staged[item.source] = temp
+    end
+  end
+  for i = 1, #copies do
+    const item = copies[i]
+    self:copy_snapshot(item.destination, item.ty, staged[item.source] or item.source)
+  end
+end
+
+local function Flow:edge(predecessor: integer, edge: tir.Edge, split: boolean?, span: source.Span?): integer
+  const copies = self:collect_copies(edge)
+  local from, target = predecessor, self.blocks[edge.target]
+  if #copies > 0 then
+    if split then
+      const bridge = self.image:block(self.fn)
+      self.trampolines[#self.trampolines + 1] = Trampoline(bridge, target, copies as const {Copy},
+                                                           self.body_scope, span or edge.target.span,
+                                                           self.image.inline_origin)
+      from, target = bridge, bridge
+    else self:emit_copies(copies as const {Copy}) end
+  end
+  const params = edge.target:body().parameters
+  for i = 1, #params do
+    const inputs? = self.incoming[params[i]]
+    if inputs then inputs[#inputs + 1] = Incoming(from, edge.arguments[i]) end
+  end
+  return target
+end
+
+local function Flow:attach(block: tir.Block)
+  const params = block:body().parameters
+  for i = 1, #params do
+    const phi = params[i]
+    const inputs? = self.incoming[phi]
+    if inputs then
+      const row = strings.writer()
+      defer row:close()
+      row:write(strings.pack("<I4I4", self.values[phi], #inputs))
+      for j = 1, #inputs do
+        const edge = inputs[j]
+        row:write(strings.pack("<I4I4", edge.predecessor, self.values[edge.input]))
+      end
+      self.image:command(6, row:drain())
+    end
+  end
+end
+
+local function Flow:operation(inst: tir.Inst): integer
+  const image, values = self.image, self.values
+  case inst.op
+  when constant(value) then
+    case value
+    when nil_value() then return image:int(0)
+    when boolean(b) then return image:int(flag(b))
+    when integer(n) then return image:constant(i64, strings.pack("<i8", n))
+    when float(n) then return image:constant(f64, strings.pack("<d", n))
+    when string(text) then
+      const pool = image:object_at(values[self.owner], image.pool_slot)
+      return image:object_at(pool, image.pool[text])
+    end
+  when global_read(module, name) then
+    const _, address = image:global_slot(values[self.owner], module, name)
+    const ty = inst.outputs[1].ty
+    case abi.parameter(ty)
+    when boxed() then return image:copy(self.state, address)
+    when collectable() then return image:unbox(ty, address)
+    end
+    if image:native_option(ty) then
+      return image:checked(self.fn, self.state, values[self.owner], ty, address, inst.span, self.body_scope)
+    end
+    case ty
+    when foreign() then
+      return image:checked(self.fn, self.state, values[self.owner], ty, address, inst.span, self.body_scope)
+    end
+    return image:unbox(ty, address)
+  when global_write(module, name, input) then
+    const owner, address = image:global_slot(values[self.owner], module, name)
+    image:write_global(self.state, owner, address, input.ty, values[input])
+    return 0
+  when closure(symbol, captures) then return self:closure(symbol, captures)
+  when capture(ordinal) then return self:capture(ordinal, inst.outputs[1].ty, inst.span)
+  when cell_new(home, initial) then
+    const raw? = image:raw_capture_extent(home.ty)
+    if raw then
+      local init_ptr = image:none()
+      if initial then
+        init_ptr = image:storage(raw.size, raw.align)
+        image:store_c(init_ptr, raw, values[initial], nil)
+      end
+      return image:helper(abi.Helper.raw_cell_new(), {self.state, self:offset(self.slots[home]), init_ptr, image:size(raw.size)})
+    end
+    local value = image:none()
+    if initial then value = image:capture_box(self.state, initial.ty, values[initial]) end
+    return image:helper(abi.Helper.cell_new(), {self.state, self:offset(self.slots[home]), value})
+  when cell_capture(home, ordinal) then
+    const item = self:captured_slot(ordinal)
+    const raw? = image:raw_capture_extent(home.ty)
+    if raw then
+      image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type}, {self.state, item, image:size(raw.size)})
+    else image:external("titan_checked_cell", ptr, {ptr,ptr}, {self.state,item}) end
+    return image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state,self:slot(self.slots[home]),item})
+  when cell_get(home) then
+    const raw? = image:raw_capture_extent(home.ty)
+    if raw then
+      const payload = image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type},
+                                     {self.state, self:slot(self.slots[home]), image:size(raw.size)})
+      return image:load_c(payload, raw, nil)
+    end
+    return self:capture_value(self:cell_item(home), home.ty, inst.span)
+  when cell_set(home, input) then
+    const cell = self:slot(self.slots[home])
+    const raw? = image:raw_capture_extent(home.ty)
+    if raw then
+      const payload = image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type},
+                                     {self.state, cell, image:size(raw.size)})
+      image:store_c(payload, raw, values[input], nil)
+      return 0
+    end
+    const object = image:pointer(cell, image:field("TValue","value_"))
+    const destination = image:offset(object, image:uv(0))
+    image:box_capture(self.state, destination, input.ty, values[input])
+    return image:external("titan_value_barrier", void, {ptr,ptr,ptr}, {self.state,object,destination})
+  when bound_method(receiver, method) then
+    const result = image:snapshot()
+    local module = values[self.owner]
+    if method.module ~= image.name then module = image:pointer(module, image.modules[method.module]) end
+    image:helper(abi.Helper.bind_method(),
+                 {self.state, module, values[receiver], image:c_string(bound_restore_name(method)), result})
+    return result
+  when indirect(callee, signature, args, request, input, output, raw_tail) then
+    return self:indirect(callee, signature, args, inst.outputs, request, input, output, raw_tail, inst.span)
+  when dots_count(home) then return self:dots_count(home)
+  when run_range(origin, _, first, last) then return self:run_range(origin,first,last,inst.outputs,inst.span)
+  when run_read(run, index, fill) then return self:run_read(run,index,fill,inst.outputs[1].ty,inst.span)
+  when pack(home, fixed, rest) then self:pack(home,fixed,rest,inst.span); return 0
+  when collect(ty, prefix, rest) then return self:collect(ty,prefix,rest,inst.span)
+  when flex_begin(home) then self:begin_return(home); return 0
+  when flex_push(home, input, plan) then self:push_flex(home,input,plan,nil,inst.span); return 0
+  when flex_append(home, rest) then self:push_flex(home,nil,nil,rest,inst.span); return 0
+  when flex_finish(home) then self:finish_return(home); return 0
+  when tail_params(home) then
+    values[inst.outputs[2]] = image:int(0)
+    return self:local_address(home)
+  when tail_results(output) then
+    const desc, wanted = self:prepare_output(output)
+    values[inst.outputs[2]] = wanted
+    return desc
+  when mul_wrap(a, b) then return image:binary(37, values[a], values[b])
+  when arithmetic(kind, left, right) then return self:arithmetic(kind, left, right, inst.span)
+  when compare(kind, left, right, mode) then return self:compare(kind, left, right, mode)
+  when is_nil(input) then return self:is_nil(input)
+  when length(input) then return self:length(input, inst.span)
+  when unary(kind, input) then
+    case kind
+    when bit_not() then return image:binary(56, values[input], image:integer(-1))
+    when logical_not() then return image:binary(56, values[input], image:int(1))
+    when negate() then return image:unary(53, values[input])
+    end
+  when for_init(index, limit, step) then return self:for_init(index, limit, step, inst.outputs, inst.span)
+  when for_step(index, limit, step, count) then return self:for_step(index, limit, step, count, inst.outputs)
+  when gc_poll() then return image:helper(abi.Helper.gc_poll(), {self.state})
+  when coverage_hit(site) then
+    image:atomic_inc(image:element(image.coverage_counters, site - 1))
+    return 0
+  when allocate_c(payload, count, storage) then
+    return self:allocate_c(payload, count, storage, inst.outputs[1], inst.span)
+  when own_c(input, count) then return self:own_c(input, count, inst.outputs[1].ty, inst.span)
+  when c_bytes(input, count, test) then return self:c_bytes(input, count, test, inst.span)
+  when borrow(owner) then return self:borrow(owner)
+  when embedded(owner, field) then
+    case image:field_storage(owner.ty, field)
+    when native(offset) then return image:payload(values[owner], offset)
+    else raise located(inst.span, "embedded object requires a native field") end
+  when keep_alive() then
+    -- Liveness has already forced the exact owner into a caller root;
+    -- the instruction imposes no additional runtime operation.
+    return 0
+  when c_storage(home, path) then return image:c_subobject(self:local_address(home), path)
+  when c_subarray(base, path) then return image:c_subobject(values[base], path)
+  when c_index(base, key, element, bounds) then return self:c_index(base, key, element, bounds, inst.span)
+  when raw_index(base, key, element) then return self:c_index(base, key, element, nil, inst.span)
+  when c_load(base) then return image:load_c(values[base], image:c_object(c_type_of(inst.outputs[1].ty)), 1)
+  when c_store(base, path, input) then
+    if #path == 0 then image:store_c(values[base], image:c_object(c_type_of(input.ty)), values[input], 1)
+    else image:store_member(image:c_subobject(values[base], path, #path - 1), path[#path], values[input]) end
+    return 0
+  when alloc_array(ty, count) then
+    const vec = self:make_vector(ty,image:integer(count),self.base)
+    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+    return vec
+  when array_get(owner, key) then return self:array_read(owner, values[key], inst.outputs[1].ty, inst.span)
+  when array_init(owner, index, input) then return self:array_init(owner, index, input)
+  when array_set(owner, key, input) then return self:array_store(owner, values[key], input)
+  when raw_address(raw) then return image:raw_address(raw)
+  when address(home) then return self:local_address(home)
+  when c_write(home, path, input) then
+    local address = self:local_address(home)
+    for i = 1, #path - 1 do address = image:offset(address, path[i].bit_offset // 8) end
+    image:store_member(address, path[#path], values[input])
+    return 0
+  when c_binary(kind, a, b) then return self:c_binary(kind, a, b)
+  when c_compare(kind, a, b) then return self:c_compare(kind, a, b)
+  when c_truth(input) then return self:c_truth(input)
+  when c_unary(kind, input) then return self:c_unary(kind, input)
+  when scope_publish(place) then return self:publish_scope(place, inst.outputs[1])
+  when scope_retract(_, token) then return self:retract_scope(token)
+  when scope_token(place) then return self:scope_token(place, inst.outputs[1].ty)
+  when record_field(object, owner, field) then
+    const plan = image.records[record_name(owner)]
+    const address = values[object]
+    const storage = plan.storage[field.logical_index]
+    case storage
+    when traced(slot) then
+      const snapshot = image:snapshot()
+      image:copy_bytes(snapshot, image:offset(address,image:uv(slot)), image.spec.runtime_layout:structure("TValue").size)
+      return snapshot
+    when native(offset, _, alignment) then
+      const addr = image:payload(address,offset)
+      if nonboxable(field.ty) then return addr end
+      return image:load_c(addr,image:c_object(c_type_of(inst.outputs[1].ty)),alignment)
+    end
+  when lua_state() then return self.state
+  when module_self() then return values[self.owner]
+  when c_member(base, field) then return image:load_member(values[base],field)
+  when c_field_address(base, path) then return image:c_subobject(values[base], path)
+  when c_reference(input) then
+    const object = image:c_object(c_type_of(input.ty))
+    const slot = image:storage(object.size, object.align)
+    image:store_c(slot, object, values[input], nil)
+    return slot
+  when c_global(decl) then return image:access_c(decl, false, inst.outputs[1].ty)
+  when c_global_address(decl) then return image:access_c(decl, true, inst.outputs[1].ty)
+  when c_read(receiver, field) then return image:load_member(values[receiver], field)
+  when c_literal(layout, fields) then
+    const slot = image:storage(layout.size, layout.alignment)
+    image:command(40, strings.pack("<I4I4", slot, layout.size))
+    for i = 1, #fields do image:store_member(slot, fields[i].field, values[fields[i].input]) end
+    return slot
+  when c_constant(value) then return self:numeric():c_constant(value, inst.outputs[1].ty, inst.span)
+  when c_cast(input, ct) then return self:numeric():to_c(input.ty, values[input], ct, inst.span)
+  when from_foreign(input, ty) then return self:numeric():from_c(c_type_of(input.ty), values[input], ty, inst.span)
+  when foreign(adapter, callee, args) then
+    case adapter
+    when forward(symbol, _, proto) then return self:c_call(symbol, proto, args, callee, inst.span, false)
+    else raise located(inst.span, "cannot call a reverse C adapter") end
+  when raw_call(raw, args) then
+    local symbol = cmodel.raw_body(raw.module, raw.name, image.name)
+    if not image.declarations[symbol] then
+      symbol = cmodel.raw_body(raw.module, raw.name, raw.module) .. "_cov"
+      if not image.declarations[symbol] then
+        image:native(symbol, abi.raw_signature(raw.prototype), imported)
+      end
+    end
+    return self:c_call(symbol, raw.prototype, args, nil, inst.span, true)
+  when result_address(_, ty) then return image:result_slot(ty)
+  when load(home) then return self:read_home(home)
+  when store(home, input) then
+    const destination = self:local_address(home)
+    case home.ty
+    when foreign(ct) then
+      local fam_copied = false
+      case home.kind
+      when stable_local(flexible) then
+        if flexible ~= nil and self.fam_defs and self.fam_defs[input] == flexible then
+          const bytes = image:fam_extent(ct, flexible, inst.span)
+          image:copy_bytes(destination, values[input], bytes)
+          fam_copied = true
+        end
+      end
+      if not fam_copied then image:store_c(destination, image:c_object(ct), values[input], nil) end
+    else image:store_result(self.state,destination,home.ty,values[input]) end
+    return 0
+  when save_exit(region, action) then
+    image:store(self:selector(self.frame.regions[region]), image:int(self.frame.actions[action]), 4)
+    return 0
+  when resume_exit() then return 0
+  when null_closure() then return image:none()
+  when module_ref(module) then
+    const offset = image.modules[module]
+    return image:pointer(values[self.owner], offset)
+  when native_call(symbol, signature, inputs) then
+    const name = body_name(symbol)
+    const args: {integer} = {}
+    for i = 1, #inputs do args[i] = values[inputs[i]] end
+    local target: Function, address: integer?
+    if symbol.owner then
+      case symbol.owner.kind
+      when interface_type() then return image:invoke_interface(symbol, self.values[self.owner], args) end
+    end
+    if symbol.module == image.name then target = image.declarations[name]
+    else
+      -- The type witness supplies only the LLVM signature. Read the address
+      -- from this state's elected row, never from an external symbol.
+      target = image:native(name, signature, imported)
+      const binding = image:binding(values[self.owner],name)
+      address = image:pointer(binding, image:field("TitanRuntimeMember", "native"))
+    end
+    return image:call(target, args as const {integer}, address)
+  when add_wrap(a, b) then return image:binary(add, values[a], values[b])
+  when sub_wrap(a, b) then return image:binary(sub, values[a], values[b])
+  when less_signed(a, b) then return image:binary(slt, values[a], values[b])
+  when convert(input, plan) then
+    case plan
+    when foreign(ct) then return self:numeric():to_c(input.ty, values[input], ct, inst.span)
+    when identity() then
+      if image:carrier(input.rep) == i1 and image:carrier(inst.outputs[1].rep) == i32 then
+        return image:cast(zext, values[input], i32)
+      end
+      return values[input]
+    when int_to_float() then return image:cast(sitofp, values[input], f64)
+    end
+  end
+  return self:managed(inst)
+end
+
+local function Flow:exit(block: tir.Block, term: tir.Term)
+  const image, current = self.image, self.image.current
+  case term
+  when jump(edge) then image:jump(self:edge(current, edge))
+  when adopt_done() then self:leave_adoption(0)
+  when adopt(token, helper, captures, done, returned, refused, span) then
+    self:adopt(token, helper, captures, done, returned, refused, span)
+  when select_variant(subject, choices, otherwise) then
+    const tag = image:load(image:payload(self.values[subject], 0), i32, 4)
+    for i = 1, #choices do
+      const choice = choices[i]
+      const next_arm = image:block(self.fn)
+      image:branch(image:binary(eq, tag, image:int(choice.variant.tag)),
+                   self:edge(image.current, choice.target, true, block.span), next_arm)
+      image:position(next_arm)
+      image:location(self.body_scope, block.span)
+    end
+    image:jump(self:edge(image.current, otherwise))
+  when branch(test, yes, no) then
+    local predicate = self.values[test]
+    if image:carrier(test.rep) == i32 then predicate = image:binary(ne, predicate, image:int(0)) end
+    if yes.target == no.target and #yes.arguments > 0 then
+      -- LLVM indexes PHIs by predecessor, not by edge. Give the second
+      -- transfer its own identity even when both successors are the same.
+      const split = image:block(self.fn)
+      image:branch(predicate, self:edge(current, yes, true, block.span), split)
+      image:position(split)
+      image:location(self.body_scope, block.span)
+      image:jump(self:edge(split, no))
+    else
+      image:branch(predicate, self:edge(current, yes, true, block.span),
+                   self:edge(current, no, true, block.span))
+    end
+  when invoke(op, normal, failure, abandon, span) then
+    image:location(self.body_scope, span)
+    case op
+    when protect(region) then self:protect(self.frame.regions[region], failure, abandon, span)
+    when inline_storage(payload, count, storage, previous, owner, tag) then
+      const cursor = normal.continuation.target:body().parameters[1]
+      self.values[normal.produced[1]] = self:preflight(cursor, payload, count, storage, previous, owner, tag, span)
+      image:jump(self:edge(image.current, normal.continuation))
+    else
+      const result = self:operation(tir.Inst(normal.produced, op, span))
+      if #normal.produced > 0 then self.values[normal.produced[1]] = result end
+      case op
+      when native_call(symbol, signature, args) then
+        local last = #args
+        if symbol.erased.flex then
+          const code = block:body().instructions
+          case code[#code].op when tail_results(output) then self:publish_tail(output.home) end
+          last = last - 2
+        end
+        for i = signature.result and 2 or 1, #normal.produced do
+          const slot = self.values[args[last - #normal.produced + i]]
+          const output = normal.produced[i]
+          self.values[output] = image:load_result(slot, output.ty)
+        end
+      end
+      image:jump(self:edge(image.current, normal.continuation))
+    end
+  when leave(region, edge) then
+    image:store(self:route(), image:int(self.frame.regions[region].ids[edge.target]), 4)
+    image:ret()
+  when dispatch() then image:ret()
+  when raise_error(input, mode, _, span) then
+    local trace = image:none()
+    case mode when pin(t) then trace = self.values[t] when rethrow(t) then trace = self.values[t] end
+    image:location(self.body_scope, span)
+    const payload = image:boxed(self.state, input.ty, self.values[input])
+    image:helper(abi.Helper.recovery_raise(), {self.state, payload, trace})
+    image:external("lua_error", i32, {ptr}, {self.state})
+    image:command(25, "")
+  when ret(results) then
+    const returned: {integer} = {}
+    for i = 1, #results do returned[i] = self.values[results[i]] end
+    image:location(self.body_scope, #results > 0 and results[1].span or block.span)
+    self:finish(returned as const {integer})
+  when unreachable() then image:command(25, "")
+  else raise located(block.span, "unsupported physical terminator")
+  end
+end
+
+local function root_scope(body: tir.Body): tir.InlineFrame?
+  return body.root_frame or body.inline_frame
+end
+
+local function root_ancestor(ancestor: tir.InlineFrame?, frame: tir.InlineFrame?): boolean
+  if ancestor == nil then return true end
+  local cur? = frame
+  while cur do
+    if cur == ancestor then return true end
+    cur = cur.root_parent or cur.parent
+  end
+  return false
+end
+
+local function Flow:inline_exits(): {tir.Block: boolean}
+  const exits: {tir.Block: boolean} = {}
+  const blocks = self.frame.ir.blocks
+  for i = 1, #blocks do
+    const body = blocks[i]:body()
+    const src? = root_scope(body)
+    if src then
+      body.terminator:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+        const target = edge.target
+        if self.blocks[target] and not root_ancestor(src, root_scope(target:body())) then
+          exits[target] = true
+        end
+      end)
+    end
+  end
+  return exits
+end
+
+local function Flow:clear_scratch()
+  const image = self.image
+  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  if #self.frame.ir.regions > 0 then
+    image:external("titan_value_nil", void, {ptr}, {self:slot(1)})
+    image:external("titan_value_nil", void, {ptr}, {self:slot(2)})
+  end
+end
+
+local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
+  const image = self.image
+  image.active = self.fn
+  if not self:declare(entry, cancel) then return false end
+  const root = self.body_scope
+  const cache: {tir.InlineFrame: Inlining} = {}
+  const exits = self:inline_exits()
+  for i = 1, #self.order do
+    if cancel:cancelled() then return false end
+    const block = self.order[i]
+    const body = block:body()
+    self.body_scope, image.inline_origin = root, 0
+    self.inline_frame = body.inline_frame
+    if body.inline_frame then
+      const inline = image:inlining(cache, body.inline_frame, root)
+      self.body_scope, image.inline_origin = inline.scope, inline.origin
+    end
+    const block_scope = image:lexical(self.body_scope, block.span)
+    image.active_location = 0
+    image:position(self.blocks[block])
+    image:location(block_scope, block.span)
+    if i == 1 then
+      for k = 2, #self.order do
+        const params = self.order[k]:body().parameters
+        for m = 1, #params do
+          const param = params[m]
+          if self.snapshots[param] == true then self.values[param] = image:result_slot(param.ty) end
+        end
+      end
+      self:open_frame()
+    end
+    const cleanup? = self:cleanup_site(block)
+    if cleanup then self:cleanup(cleanup)
+    else
+      local need_clear = exits[block] == true and self.base ~= 0
+      if need_clear then
+        case body.terminator
+        when propagate() then need_clear = false
+        when unwind() then need_clear = false
+        when adopt_done() then need_clear = false
+        when unreachable() then need_clear = false
+        end
+      end
+      for j = 1, #body.instructions do
+        const inst = body.instructions[j]
+        if need_clear then
+          local publishing = false
+          case inst.op when root_publish() then publishing = true end
+          if not publishing then
+            self:clear_scratch()
+            need_clear = false
+          end
+        end
+        image:location(block_scope, inst.span)
+        const result = self:operation(inst)
+        if #inst.outputs > 0 then self.values[inst.outputs[1]] = result end
+      end
+      if need_clear then self:clear_scratch() end
+      self:exit(block, body.terminator)
+    end
+  end
+  for i = 1, #self.trampolines do
+    const item = self.trampolines[i]
+    image.inline_origin = item.origin
+    image.active_location = 0
+    image:position(item.block)
+    image:location(item.scope, item.span)
+    self:emit_copies(item.copies)
+    image:jump(item.target)
+  end
+  image.inline_origin = 0
+  image.active_location = 0
+  for i = 2, #self.order do self:attach(self.order[i]) end
+  return true
+end
+
+local function Image:body(ir: tir.Func, fn: Function, display: string, cancel: diagnostic.Cancel): boolean
+  const frame = activation(self, ir, fn)
+  const root = frame:flow(self, fn, ir.entry, display, nil, false)
+  if not root:emit(ir.entry, cancel) then return false end
+  for i = 1, #ir.regions do
+    const plan = frame.regions[ir.regions[i]]
+    const child = frame:flow(self, plan.body, plan.entry, display, plan, false)
+    if not child:emit(plan.entry, cancel) then return false end
+    if plan.cleanup then
+      const first = plan.region.cleanup
+      const cleanup = frame:flow(self, plan.cleanup, first, display, plan, true)
+      if not cleanup:emit(first, cancel) then return false end
+    end
+  end
+  return true
+end

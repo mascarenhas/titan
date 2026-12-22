@@ -1,0 +1,27 @@
+-- S0 c_ffi_counted_strings_spec.lua@128: counted C pointer-to-string code generation checks signed, unsigned and oversized native counts before copying
+foreign type Count = unsigned long long
+local type Bytes = string
+function negative(length: integer): string
+    local pointer: foreign const *char = "x"
+    return pointer as string(length)
+end
+function negative_native(): string
+    local pointer: foreign const *char = "x"
+    local length = -1 as foreign long long
+    return pointer as string(length)
+end
+function huge(): string
+    local pointer: foreign const *char = "x"
+    local length = (-1 as foreign long long) as foreign Count
+    return pointer as string(length)
+end
+function huge_accepts(): boolean
+    local pointer: foreign const *char = "x"
+    local length = (-1 as foreign long long) as foreign Count
+    return pointer is string(length)
+end
+function native_count(): Bytes
+    local pointer: foreign const *unsigned char = "A\0B"
+    local length = 3 as foreign Count
+    return pointer as Bytes(length)
+end

@@ -1,0 +1,208 @@
+-- Portable ABI 3 execution suite for spec/coder/unions_spec.lua and unions_stdlib_spec.lua.
+
+local test = import "test"
+local lua = import "lua"
+local reflect = import "reflect"
+local _m = import "compiler_tests.execution.unions_mod"
+local _ffi = import "compiler_tests.execution.unions_ffi_mod"
+local _msg = import "compiler_tests.execution.unions_msg_consumer"
+local _cons = import "compiler_tests.execution.unions_consumer"
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=unions_test", nil)
+  const _ = fn()
+end
+
+function test_unions_dispatch_named_generic_boundaries_and_cleanup(_: test.Context)
+  -- @85, @155, @237, @293, @320, @353, @382, @416, @448, @504, @637, @794, @950
+  test.assert(_m.gen_inferred() == "answer:42" and _m.gen_contextual() == 42)
+  test.assert(_m.read_builtin_names(_m.make_builtin_names()) == "label:42")
+  test.assert(_m.read_builtin_fields() == "record:7")
+  test.assert(_msg.total() == 3.0)
+  test.assert(_m.numbers_total(_m.numbers_sample()) == 42)
+  test.assert(_m.numbers_is_typed_nil(_m.numbers_typed_nil()))
+  test.assert(_m.numbers_mutate_and_rebind(_m.numbers_sample()) == 62)
+
+  -- @637 if-block vs case-arm cleanup parity
+  const cnt = _m.Message.count(9)
+  const qt = _m.Message.quit()
+  test.assert(_m.if_vs_case_parity(0, cnt) == 12)
+  test.assert(_m.if_vs_case_parity(1, cnt) == 12)
+  test.assert(_m.if_vs_case_parity(2, cnt) == 12)
+  test.assert(_m.if_vs_case_parity(3, cnt) == 12)
+  test.assert(_m.if_vs_case_parity(0, qt) == 34)
+
+  -- @794 loop break, nesting, compounds
+  test.assert(_m.case_iterations(qt) == 1 and _m.case_iterations(_m.Message.count(3)) == 3)
+  test.assert(_m.case_nested(_m.Message.count(4), _m.Message.count(2)) == 42)
+  test.assert(_m.case_break_with_finally(qt) == 111)
+  test.assert(_m.case_loop_inside_arm(_m.Message.count(3)) == 3)
+  test.assert(_m.fallthrough_compounds(qt, true) == 1111)
+  test.assert(_m.fallthrough_compounds(_m.Message.count(1), false) == 1020)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.unions_mod"
+
+    -- @85 empty & payload variants, dispatch without fallthrough, surplus effects
+    local quit = m.Message.quit()
+    assert(m.describe_msg(quit) == "quit")
+    assert(m.describe_msg(m.Message.write("hello")) == "write:hello")
+    assert(m.describe_msg(m.Message.count(42)) == "count:42")
+    assert(m.unmatched_msg(m.Message.write("ignored")) == -1)
+    assert(quit == quit and quit ~= m.Message.quit())
+    assert(m.is_message(quit) and not m.is_message(m.Other.item()))
+    assert(m.cast_message(quit) == quit)
+    local ok = pcall(m.cast_message, m.Other.item())
+    assert(not ok)
+    local sb = m.surplus_effects
+    local _ = m.make_with_surplus()
+    assert(m.surplus_effects == sb + 1)
+
+    -- @155 named payload parts & evaluation order
+    local total, defaults = m.packed_named()
+    assert(total == 6 and defaults and m.packed_trace == "231")
+    local packed = m.packed_example()
+    assert(m.packed_first(packed) == 17 and m.packed_no_parts(packed))
+    assert(not m.packed_no_parts(m.PackedMsg.legacy(9)) and m.packed_old_sugar() == 42)
+
+    -- @237 multiple payloads + captures across GC and catch spills
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage(mode)
+      local b = m.make_bundle("hi", 41, function (x) return x + 1 end)
+      local cap = m.capture_bundle(b, function () collectgarbage("collect") end)
+      assert(m.spill_bundle(b) == 46)
+      b = nil
+      collectgarbage("collect")
+      assert(cap() == "hi:42")
+    end
+    collectgarbage("incremental")
+
+    -- @320 builtin-local spelling Lua constructor
+    assert(m.read_builtin_names(m.BuiltinNames.pair(8, "Lua")) == "Lua:8")
+
+    -- @353 generic arm projections before catch
+    local cap = m.gen_recover(m.Pair.pair(41, "answer"))
+    collectgarbage("collect")
+    assert(cap() == "answer:42")
+    local rok, rerr = pcall(m.gen_recover, m.Pair.pair("bad", "answer"))
+    assert(not rok and tostring(rerr):find("integer", 1, true), tostring(rerr))
+
+    -- @382 ordinary Lua constructor boundary
+    local pkt = m.Packet.data(42.0, "answer")
+    assert(type(pkt) == "userdata")
+    local cnt2, lbl, note, en = pkt:read()
+    assert(cnt2 == 42 and math.type(cnt2) == "integer" and lbl == "answer" and note == nil and en == false)
+    pkt = m.Packet.data(7, "kept", "optional", true, "ignored")
+    cnt2, lbl, note, en = pkt:read()
+    assert(cnt2 == 7 and lbl == "kept" and note == "optional" and en)
+    assert(not pcall(function () return m.Packet.data(1.5, "bad") end))
+    assert(not pcall(function () return m.Packet.data(1, {}) end))
+    assert(not pcall(function () return m.Packet.data(1, "label", {}) end))
+    assert(not pcall(function () return m.Packet.data(1) end))
+    assert(not pcall(function () return pkt.count end))
+    assert(not pcall(function () pkt.count = 9 end))
+
+    -- @448 optional scrutinee forced once before arm handlers
+    assert(m.inspect_opt(true) == 42)
+    local s, a, c, f, e = m.opt_counters()
+    assert(s == 1 and a == 1 and c == 0 and f == 1 and e == 0)
+    local ook, oerr = pcall(m.inspect_opt, false)
+    assert(not ook and tostring(oerr):find("Maybe", 1, true), tostring(oerr))
+    s, a, c, f, e = m.opt_counters()
+    assert(s == 2 and a == 1 and c == 0 and f == 1 and e == 0)
+
+    -- @504 full case arm blocks with catch & defer
+    assert(m.arm_protected(m.Message.write("abc")) == 119)
+    assert(m.arm_protected(m.Message.quit()) == 1001)
+    assert(m.arm_deferred(m.Message.write("abc")) == 103)
+    m.reset_cleanup(); assert(m.cleanup_fallthrough(m.Message.write("abc")) == 14)
+    m.reset_cleanup(); assert(m.cleanup_fallthrough(m.Message.quit()) == 111100)
+    m.reset_cleanup(); assert(m.cleanup_return(m.Message.write("abc")) == 3 and m.cleanup_effects == 11)
+    m.reset_cleanup(); assert(m.cleanup_return(m.Message.quit()) == -1 and m.cleanup_effects == 1100)
+    m.reset_cleanup()
+    local eok, eerr = pcall(m.cleanup_raise, m.Message.write("x"))
+    assert(not eok and tostring(eerr):find("raised arm", 1, true) and m.cleanup_effects == 11)
+    m.reset_cleanup()
+    eok, eerr = pcall(m.scrutinee_handler_isolation)
+    assert(not eok and tostring(eerr):find("raised scrutinee", 1, true) and m.cleanup_effects == 1)
+  ]])
+end
+
+function test_unions_ffi_gc_opaque_cross_module_and_reflect(_: test.Context)
+  -- @1020, @1113 C FFI union payload matrices
+  test.assert(_ffi.exercise_representative() == 39)
+  test.assert(_ffi.exercise_full_matrix(false) == 214)
+  test.assert(_ffi.array_option_is_nil(false))
+  test.assert(_ffi.exercise_full_matrix(true) == 214)
+  test.assert(_ffi.array_option_is_nil(true))
+
+  -- @1576 & @1644 cross-module union provider/consumer
+  test.assert(_cons.run() == 42 and _cons.same())
+  test.assert(_cons.named_parts() == 42 and _cons.first_class_parts() == 42)
+  test.assert(_cons.direct() == 41 and _cons.record_static() == 42)
+  test.assert(_cons.static_value() == 42 and _cons.bound_value() == 42)
+  test.assert(_cons.hidden_else() == 99)
+
+  -- unions_stdlib_spec.lua@19 boxed payload reader including private Array variants
+  const p_nums, p_hid, p_emp = _m.make_reflect_samples()
+  local tag_nums, tag_hid, tag_emp = -1, -1, -1
+  case reflect.inspect(p_nums)
+  when is_union(view) then
+    tag_nums = view.tag
+    test.assert(view.n_parts == 1)
+    const nums = view:get(1) as {integer}
+    test.assert(#nums == 2 and nums[1] == 41 and nums[2] == 42)
+  else raise "expected numbers union view"
+  end
+  case reflect.inspect(p_hid)
+  when is_union(view) then
+    tag_hid = view.tag
+    test.assert(view.n_parts == 1)
+    const nums = view:get(1) as {integer}
+    test.assert(#nums == 2 and nums[1] == 7 and nums[2] == 8)
+  else raise "expected hidden union view"
+  end
+  case reflect.inspect(p_emp)
+  when is_union(view) then
+    tag_emp = view.tag
+    test.assert(view.n_parts == 0)
+  else raise "expected empty union view"
+  end
+  test.assert(tag_nums ~= tag_hid and tag_nums ~= tag_emp and tag_hid ~= tag_emp)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.unions_mod"
+
+    -- @1414 payloads and captured binders survive GC
+    collectgarbage("generational")
+    local msg = m.LiveMsg.text("still alive")
+    collectgarbage("collect")
+    local get = m.capture_live(msg)
+    msg = nil
+    collectgarbage("collect"); collectgarbage("collect")
+    assert(get() == "still alive")
+    local cb = m.make_live_cb(2)
+    collectgarbage("collect"); collectgarbage("collect")
+    assert(m.invoke_live_cb(cb, 40) == 42)
+    cb = nil
+    collectgarbage("collect")
+
+    -- @1469 sibling-arm binder boxes and catch spills
+    local left = m.arm_closure(m.Choice.left(1))
+    local right = m.arm_closure(m.Choice.right(2))
+    assert(m.protected_case_scrutinee(42) == 42)
+    collectgarbage("collect"); collectgarbage("collect")
+    assert(left() == 12 and right() == 24 and left() == 13 and right() == 26)
+    left, right = nil, nil
+    collectgarbage("collect"); collectgarbage("incremental")
+
+    -- @1534 constructors & methods exposed, hidden omitted, opaque representation
+    assert(m.OpaqueMsg.write == m.OpaqueMsg.write)
+    assert(m.OpaqueMsg.hidden == nil)
+    local op = m.OpaqueMsg.write("hello")
+    assert(op:length() == 5 and m.consume_opaque(op) == 5)
+    assert(getmetatable(op) == "Titan union compiler_tests.execution.unions_mod.OpaqueMsg")
+    assert(not pcall(function () return op.tag end))
+    assert(not pcall(function () op.payload = 1 end))
+  ]])
+end

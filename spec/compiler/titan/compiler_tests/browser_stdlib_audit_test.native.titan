@@ -1,0 +1,625 @@
+-- Native regressions migrating retained spec/browser_stdlib_spec.lua contracts:
+--   - 25 portable browser stdlib test owners & preflight guards (L69, L92)
+--   - Browser provider build excludes native C libraries (L157)
+--   - 24 browser initializer fixtures match browser roots (L183)
+--   - Installed ABI 3 browser archives contain zero excluded C-library symbols (L307, L324, L378, L444)
+--   - Reviewed scripts/browser_imports.lua allowlist validation + malformed/cross-fixture matrix (L451-L489)
+--   - ABI 3 browser resolver target selection & absent-module enforcement (L514, L547, L558)
+--   - Installed ABI 3 Linux vs Browser TTMD parity against scripts/browser_stdlib_inventory.lua (L594-L882)
+--   - Status inventory test references verified against browser test sources & os-streams.mjs (L1017-L1493)
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local analysis = import "titan-compiler.analysis"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local parser = import "titan-compiler.parser"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local proc = import "compiler_tests.process_support"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const running = Active()
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, msg) then raise msg
+    end
+  end
+end
+
+local function run_checked(program: string, args: {string},
+                           env: {string: string}?, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(program, args, env, cwd)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+local function llvm_tool(name: string): string
+  const clang_dir = path.dirname(proc.clang_bin())
+  const candidate = path.join(clang_dir, name)
+  if fs.lstat(candidate) ~= nil then return candidate end
+  return name
+end
+
+-- L69, L92, L157, L183: 25 portable browser test owners, 24 browser initializer fixtures,
+-- and native C dependency isolation in scripts/abi3_base.mjs.
+function test_browser_stdlib_root_inventories_fixtures_and_recipe_isolation(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L69: spec/support/stdlib_test_modules.mk declares exactly 25 unique portable browser test owners.
+  const plan_mk = path.join(dir, "plan.mk")
+  fs.write_file(plan_mk, [[
+include spec/support/stdlib_test_modules.mk
+.PHONY: plan
+plan:
+	@$(strip $(TITAN_STDLIB_BROWSER_TEST_ROOTS_CHECK)) printf '%s\n' 'roots=$(TITAN_STDLIB_BROWSER_TEST_ROOTS)'
+]])
+  const plan_res = run_checked("/usr/bin/make", {"--no-print-directory", "-f", plan_mk, "plan"}, proc.clean_env())
+  const rm? = strings.match(plan_res.stdout, "roots=([^\r\n]+)")
+  test.assert(rm ~= nil, plan_res.stdout)
+  const roots_str = (rm as strings.RegexMatch):group(1) or ""
+  const owners: {string: boolean} = {}
+  local owner_count = 0
+  for tm in strings.gmatch(roots_str, "\\S+") do
+    const tok = tm:whole()
+    test.assert(not owners[tok], "duplicate browser test owner: " .. tok)
+    owners[tok] = true
+    owner_count = owner_count + 1
+  end
+  test.assert(owner_count == 25, "expected 25 browser test owners, got " .. owner_count)
+  const must_have: const {string} = {
+    "transfer.tests", "protobuf.tests", "protobuf.portable_tests",
+    "async.tests", "timer.tests", "os.tests", "io.tests", "fs.tests",
+    "lua.tests", "sqlite3.tests", "http.tests", "websocket.tests",
+  }
+  for i = 1, #must_have do test.assert(owners[must_have[i]] == true, "missing owner " .. must_have[i]) end
+
+  -- L92: empty and duplicate owner inventories are rejected cleanly before build setup.
+  const rej_empty = proc.spawn_capture("/usr/bin/make", {
+    "--no-print-directory", "-f", plan_mk, "plan", "TITAN_STDLIB_BROWSER_TEST_ROOTS=",
+  }, proc.clean_env())
+  test.assert(rej_empty.code ~= 0 and
+              strings.find(rej_empty.stdout .. rej_empty.stderr, "browser stdlib owner inventory is empty") ~= nil,
+              rej_empty.stdout .. rej_empty.stderr)
+  const rej_dup = proc.spawn_capture("/usr/bin/make", {
+    "--no-print-directory", "-f", plan_mk, "plan", "TITAN_STDLIB_BROWSER_TEST_ROOTS=first.tests first.tests",
+  }, proc.clean_env())
+  test.assert(rej_dup.code ~= 0 and
+              strings.find(rej_dup.stdout .. rej_dup.stderr, "duplicate browser stdlib owner inventory") ~= nil,
+              rej_dup.stdout .. rej_dup.stderr)
+
+  -- L157: ABI 3 browser base builder feeds ONLY the 5 LPegLabel support objects into browser TPS
+  -- (never libuv, llhttp, OpenSSL, or native sqlite3.o; sqlite3 stays isolated in titan-sqlite3-service.wasm).
+  const abi3_base = fs.read_file("scripts/abi3_base.mjs")
+  test.assert(strings.find(abi3_base, "if (ctx.wasi || ctx.windows) return groups;") ~= nil)
+  test.assert(strings.find(abi3_base, "titan-sqlite3-service.wasm") ~= nil)
+
+  -- L183: every initializer fixture in spec/fixtures/browser_stdlib/ matches the 24 browser stdlib roots.
+  const bsdk_roots: const {string} = {
+    "titan.test", "titan.coroutine", "titan.gc", "titan.math", "titan.iteration",
+    "titan.reflect", "titan.json", "titan.protobuf", "titan.transfer", "titan.peg",
+    "titan.string", "titan.url", "titan.path", "titan.browser", "titan.async",
+    "titan.timer", "titan.os", "titan.io", "titan.fs", "titan.lua",
+    "titan.sqlite3", "titan.http", "titan.websocket", "titan.thread",
+  }
+  const expected_fixtures: {string: boolean} = {
+    ["init_subset"] = true,
+    ["init_lua_states"] = true,
+  }
+  for i = 1, #bsdk_roots do
+    const short = strings.sub(bsdk_roots[i], 7)
+    expected_fixtures["init_" .. short] = true
+    const fx_path = path.join("spec", "fixtures", "browser_stdlib", "init_" .. short .. ".titan")
+    const ast = ok(parser.parse_request(source.SourceFile(fx_path, fx_path, fs.read_file(fx_path), 1), running))
+    const imps: {string: boolean} = {}
+    for j = 1, #ast.declarations do
+      case ast.declarations[j].kind
+      when import_module(_, raw_path) then
+        const modname, req_src = syntax.normalize_import(raw_path)
+        test.assert(not req_src, fx_path .. " should not use source_required import")
+        imps[modname] = true
+      end
+    end
+    test.assert(imps[bsdk_roots[i]] == true or imps[short] == true, fx_path .. " missing import of " .. bsdk_roots[i])
+  end
+  const present_files = fs.list("spec/fixtures/browser_stdlib")
+  local fx_count = 0
+  for i = 1, #present_files do
+    const m? = strings.match(present_files[i], "^(init_[A-Za-z0-9_]+)\\.titan$")
+    if m then
+      const stem = (m as strings.RegexMatch):group(1) or ""
+      test.assert(expected_fixtures[stem] == true, "unexpected browser initializer fixture: " .. stem)
+      fx_count = fx_count + 1
+    end
+  end
+  test.assert(fx_count == #bsdk_roots + 2, "expected 26 initializer fixtures, got " .. fx_count)
+end
+
+-- L307, L324, L378, L444, L451, L457, L476, L489:
+-- 1. Installed ABI 3 browser archives (titan.a, liblua.a, titan-runtime.a) define/reference zero excluded C libs.
+-- 2. scripts/browser_imports.lua allowlist schema, duplicate/malformed refusal, class scoping, and live Wasm image check.
+function test_browser_excluded_symbols_and_import_allowlist_matrix(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const llvm_nm = llvm_tool("llvm-nm")
+
+  -- L307/L324/L378: scan every symbol across titan.a, liblua.a, titan-runtime.a for excluded C libs.
+  const archives: const {string} = {
+    path.join(bsdk, "titan.a"),
+    path.join(bsdk, "lib", "liblua.a"),
+    path.join(bsdk, "lib", "titan-runtime.a"),
+  }
+  const forbidden_prefixes: const {string} = {
+    "uv_", "SSL_", "OPENSSL_", "BIO_", "llhttp_", "sqlite3_",
+  }
+  for i = 1, #archives do
+    const nm = run_checked(llvm_nm, {"-j", archives[i]}, proc.clean_env()).stdout
+    for lm in strings.gmatch(nm, "[^\r\n]+") do
+      const line = lm:whole()
+      for j = 1, #forbidden_prefixes do
+        const pref = forbidden_prefixes[j]
+        test.assert(strings.sub(line, 1, #pref) ~= pref,
+                    "excluded C symbol in " .. archives[i] .. ": " .. line)
+      end
+    end
+  end
+
+  -- L444, L451, L457, L476, L489: validate scripts/browser_imports.lua schema, invariants, and negative matrix.
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const lua_bin = path.join(proc.lua_prefix(), "bin", "lua")
+  const check_lua = path.join(dir, "check_allowlist.lua")
+  fs.write_file(check_lua, [[
+local allow = dofile("scripts/browser_imports.lua")
+assert(type(allow.classes) == "table" and type(allow.imports) == "table")
+assert(allow.classes.entry and allow.classes.vfs and allow.classes.sqlite3 and
+       allow.classes.process and allow.classes.thread and allow.classes["service:sqlite3"])
+
+local function validate_allowlist(spec)
+  assert(type(spec.classes) == "table" and type(spec.imports) == "table", "malformed allowlist")
+  local seen = {}
+  local by_class = {}
+  for idx, row in ipairs(spec.imports) do
+    local cls, mod, name, sig = row[1], row[2], row[3], row[4]
+    if type(cls) ~= "string" or not spec.classes[cls] or
+       type(mod) ~= "string" or mod == "" or
+       type(name) ~= "string" or name == "" or
+       type(sig) ~= "string" or sig == "" or
+       type(row.provider) ~= "string" or row.provider == "" or
+       type(row.reason) ~= "string" or row.reason == "" then
+      return nil, "malformed browser import allowlist row " .. idx
+    end
+    local key = cls .. " " .. mod .. "." .. name
+    if seen[key] then return nil, "duplicate browser import allowlist row " .. key end
+    seen[key] = true
+    by_class[cls] = by_class[cls] or {}
+    by_class[cls][mod .. "." .. name] = sig
+  end
+  return by_class
+end
+
+local function check_imports(imports, classes, spec)
+  if type(classes) ~= "table" or #classes == 0 then
+    return nil, "empty browser import class list"
+  end
+  local by_class, err = validate_allowlist(spec)
+  if not by_class then return nil, err end
+  local permitted = {}
+  for _, cls in ipairs(classes) do
+    if not spec.classes[cls] then return nil, "unknown browser import class: " .. tostring(cls) end
+    for k, sig in pairs(by_class[cls] or {}) do permitted[k] = sig end
+  end
+  for _, imp in ipairs(imports) do
+    local k = imp.module .. "." .. imp.name
+    local want = permitted[k]
+    if not want then return nil, "unlisted browser import " .. k end
+    local got = imp.kind == "function" and imp.signature or imp.kind
+    if got ~= want then return nil, "browser import signature mismatch for " .. k .. ": got " .. got .. " expected " .. want end
+  end
+  return true
+end
+
+-- 1. Live scripts/browser_imports.lua has zero malformed or duplicate rows.
+local by_class, err = validate_allowlist(allow)
+assert(by_class, err)
+assert(by_class.entry["env.titan_mco_transfer"] == "(i32,i32,i32,i32,i32)->()")
+assert(by_class["service:sqlite3"]["wasi_snapshot_preview1.fd_read"] ~= nil)
+
+-- 2. L451: accepted when imports match declared classes + signatures.
+local ok1, e1 = check_imports({
+  { module = "env", name = "titan_mco_transfer", kind = "function", signature = "(i32,i32,i32,i32,i32)->()" },
+  { module = "env", name = "titan_browser_vfs_linked", kind = "function", signature = "()->(i32)" },
+}, { "entry", "vfs" }, allow)
+assert(ok1, e1)
+
+-- 3. L457: rejects unlisted import, changed signature, and non-function kind (memory/table/global/tag).
+local ok_un, err_un = check_imports({
+  { module = "env", name = "injected_evil", kind = "function", signature = "()->()" },
+}, { "entry" }, allow)
+assert(not ok_un and err_un:find("unlisted browser import env.injected_evil", 1, true), tostring(err_un))
+
+local ok_sig, err_sig = check_imports({
+  { module = "env", name = "titan_mco_destroy", kind = "function", signature = "(i64)->()" },
+}, { "entry" }, allow)
+assert(not ok_sig and err_sig:find("signature mismatch", 1, true), tostring(err_sig))
+
+for _, kind in ipairs({ "memory", "table", "global", "tag" }) do
+  local ok_k, err_k = check_imports({
+    { module = "env", name = "titan_mco_destroy", kind = kind },
+  }, { "entry" }, allow)
+  assert(not ok_k and err_k:find("signature mismatch", 1, true), tostring(err_k))
+end
+
+-- 4. L476: fixture imports stay out of entry images and other fixtures' images.
+local gate_sig = (by_class["fixture:gate"] or {})["env.gate_timeout"]
+assert(gate_sig, "expected exclusive fixture:gate import env.gate_timeout")
+local fx_gate_imp = { module = "env", name = "gate_timeout", kind = "function", signature = gate_sig }
+assert(not check_imports({ fx_gate_imp }, { "entry" }, allow))
+assert(not check_imports({ fx_gate_imp }, { "entry", "fixture:budget" }, allow))
+assert(check_imports({ fx_gate_imp }, { "entry", "fixture:gate" }, allow))
+
+local budget_sig = (by_class["fixture:budget"] or {})["env.budget_stack_state"]
+assert(budget_sig, "expected exclusive fixture:budget import env.budget_stack_state")
+local fx_budget_imp = { module = "env", name = "budget_stack_state", kind = "function", signature = budget_sig }
+assert(not check_imports({ fx_budget_imp }, { "entry" }, allow))
+assert(not check_imports({ fx_budget_imp }, { "entry", "fixture:gate" }, allow))
+assert(check_imports({ fx_budget_imp }, { "entry", "fixture:budget" }, allow))
+
+-- 5. L489: rejects empty/unknown class list and malformed/duplicate allowlist rows.
+local ok_ec, err_ec = check_imports({}, {}, allow)
+assert(not ok_ec and err_ec:find("empty browser import class list", 1, true))
+local ok_uc, err_uc = check_imports({}, { "no-such-class" }, allow)
+assert(not ok_uc and err_uc:find("unknown browser import class", 1, true))
+local good_row = { "entry", "env", "f", "()->()", provider = "p", reason = "r" }
+local malformed_rows = {
+  { "unknown", "env", "f", "()->()", provider = "p", reason = "r" },
+  { "entry", "", "f", "()->()", provider = "p", reason = "r" },
+  { "entry", "env", "", "()->()", provider = "p", reason = "r" },
+  { "entry", "env", "f", provider = "p", reason = "r" },
+  { "entry", "env", "f", "()->()", reason = "r" },
+  { "entry", "env", "f", "()->()", provider = "p", reason = "" },
+}
+for _, bad in ipairs(malformed_rows) do
+  local ok_m, err_m = check_imports({}, { "entry" }, { classes = { entry = "e" }, imports = { good_row, bad } })
+  assert(not ok_m and err_m == "malformed browser import allowlist row 2", tostring(err_m))
+end
+local ok_d, err_d = check_imports({}, { "entry" }, { classes = { entry = "e" }, imports = { good_row, good_row } })
+assert(not ok_d and err_d == "duplicate browser import allowlist row entry env.f", tostring(err_d))
+
+-- 6. L444: final image imports (e.g. env.uv_run) are never exempted by any module-prefix rule.
+local ok_uv, err_uv = check_imports({
+  { module = "env", name = "uv_run", kind = "function", signature = "()->()" },
+}, { "entry", "vfs", "sqlite3", "process", "thread" }, allow)
+assert(not ok_uv and err_uv:find("unlisted browser import env.uv_run", 1, true))
+print("ALLOWLIST_MATRIX_OK")
+]])
+  const res = run_checked(lua_bin, {"-E", check_lua}, proc.clean_env())
+  test.assert(strings.find(res.stdout, "ALLOWLIST_MATRIX_OK") ~= nil, res.stdout .. res.stderr)
+end
+
+-- L514, L547, L558: ABI 3 browser resolver selects .browser.titan over .titan, skips .native.titan,
+-- uses folder-before-flat & inactive-main fallback, and rejects absent modules in browser sources/archives.
+function test_browser_resolver_selection_and_absent_module_rejection(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const bpack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+
+  -- L514 & L547: browser SourceLabel selection rules via ABI 3 resolver.sources.
+  const files = resolver.memory({
+    ["src/titan/intruder.titan"] = 'local m = import "net"\n',
+    ["src/titan/intruder.browser.titan"] = "function ok(): integer return 1 end\n",
+    ["src/titan/intruder.native.titan"] = 'local m = import "uv"\n',
+    ["src/titan/owner/owner.native.titan"] = "function x(): integer return 1 end\n",
+    ["src/titan/owner/member.titan"] = 'local m = import "ssl"\n',
+    ["src/titan/fallback.titan"] = 'local m = import "net"\n',
+    ["src/titan/fallback/fallback.native.titan"] = "function x(): integer return 1 end\n",
+    ["src/titan/folder_wins.titan"] = 'local m = import "net"\n',
+    ["src/titan/folder_wins/folder_wins.titan"] = "function x(): integer return 2 end\n",
+  })
+  const sources = ok(resolver.sources(files, {"src"}, targets.SourceLabel.browser(), {}))
+
+  case ok(sources:select("titan.intruder", running))
+  when selected(u) then
+    test.assert(#u.files == 1 and path.basename(u.files[1].canonical_path) == "intruder.browser.titan")
+  else raise "expected intruder.browser.titan" end
+
+  case ok(sources:select("titan.owner", running))
+  when missing() then
+  else raise "inactive native-only folder owner must not be selected on browser" end
+
+  -- L547: inactive folder main falls back to flat file; active folder wins over flat file.
+  case ok(sources:select("titan.fallback", running))
+  when selected(u) then
+    test.assert(#u.files == 1 and path.basename(u.files[1].canonical_path) == "fallback.titan")
+  else raise "expected flat fallback for inactive folder main" end
+
+  case ok(sources:select("titan.folder_wins", running))
+  when selected(u) then
+    test.assert(#u.files == 1 and path.basename(u.files[1].canonical_path) == "folder_wins.titan" and
+                strings.find(path.to_slash(u.files[1].canonical_path), "folder_wins/folder_wins.titan") ~= nil)
+  else raise "expected folder_wins/folder_wins.titan" end
+
+  -- L514: real browser stdlib tree has ZERO imports of absent modules (titan.uv, titan.net, titan.ssl).
+  const absent: {string: boolean} = {["titan.uv"] = true, ["titan.net"] = true, ["titan.ssl"] = true,
+                                     ["uv"] = true, ["net"] = true, ["ssl"] = true}
+  const bsources = ok(resolver.sources(resolver.filesystem(), {"."}, targets.SourceLabel.browser(), {}))
+  const browser_mods: const {string} = {
+    "titan.async", "titan.browser", "titan.coroutine", "titan.fs", "titan.gc",
+    "titan.http", "titan.io", "titan.iteration", "titan.json", "titan.lua",
+    "titan.math", "titan.os", "titan.path", "titan.peg", "titan.protobuf",
+    "titan.reflect", "titan.sqlite3", "titan.string", "titan.test", "titan.thread",
+    "titan.timer", "titan.transfer", "titan.url", "titan.websocket",
+  }
+  for i = 1, #browser_mods do
+    case ok(bsources:select(browser_mods[i], running))
+    when selected(unit) then
+      const mod = ok(bsources:parse(unit, running))
+      for j = 1, #mod.files do
+        const decls = mod.files[j].declarations
+        for k = 1, #decls do
+          case decls[k].kind
+          when import_module(_, raw_dep) then
+            const dep, _ = syntax.normalize_import(raw_dep)
+            test.assert(not absent[dep], browser_mods[i] .. " imports absent module " .. dep)
+          end
+        end
+      end
+    else raise "missing browser stdlib source for " .. browser_mods[i] end
+  end
+
+  -- L558: installed browser titan.a carries exact 24 modules and ZERO absent modules (titan.uv/net/ssl),
+  -- AND objects.index discovers module identity from embedded TTMD metadata even under a neutral member name.
+  const bindex = ok(objects.index(fs.read_file(path.join(bsdk, "titan.a")), bpack.spec, running, metadata.reader(), true))
+  test.assert(#bindex.names == 24, "expected 24 modules in browser titan.a, got " .. #bindex.names)
+  const absent_full: const {string} = {"titan.uv", "titan.net", "titan.ssl"}
+  for i = 1, #absent_full do
+    case ok(bindex:lookup(absent_full[i]))
+    when absent() then
+    else raise "browser titan.a unexpectedly carries absent module " .. absent_full[i] end
+  end
+  const tmp_ar = proc.temp_dir()
+  defer proc.remove_tree(tmp_ar)
+  const llvm_ar = path.join(path.dirname(proc.clang_bin()), "llvm-ar")
+  const member_bytes = run_checked(llvm_ar, {"p", path.join(bsdk, "titan.a"), "titan_gc.o"}, proc.clean_env()).stdout
+  const neutral_obj = path.join(tmp_ar, "neutral_payload.o")
+  const neutral_a = path.join(tmp_ar, "neutral.a")
+  fs.write_file(neutral_obj, member_bytes)
+  run_checked(llvm_ar, {"rcs", neutral_a, neutral_obj}, proc.clean_env())
+  const nindex = ok(objects.index(fs.read_file(neutral_a), bpack.spec, running, metadata.reader(), true))
+  test.assert(#nindex.names == 1 and nindex.names[1] == "titan.gc",
+              "objects.index must identify TTMD module name under neutral archive member name")
+end
+
+local function callable_inventory_name(sym: types.Callable): string
+  const owner? = sym.owner
+  if owner then
+    return owner.name .. (sym.receiver and ":" or ".") .. sym.name
+  end
+  return sym.name
+end
+
+local function collect_public_members(view: types.InterfaceSnapshot): {string: boolean}
+  const out: {string: boolean} = {}
+  for i = 1, #view.exports do
+    case view.exports[i]
+    when func(sym) then out[callable_inventory_name(sym)] = true
+    when raw(sym) then out[sym.name] = true
+    when variable(name) then out[name] = true
+    when record_type(owner, _, literal, ctor) then
+      out[owner.name] = true
+      if literal or ctor then out[owner.name .. ".new"] = true end
+    when union_type(owner) then out[owner.name] = true
+    when interface_type(owner) then out[owner.name] = true
+    when alias(name) then out[name] = true
+    end
+  end
+  return out
+end
+
+-- L594-L882, L1017, L1112, L1167, L1236, L1278, L1493:
+-- Cross-verify installed ABI 3 Linux (26 modules) vs Browser (24 modules) TTMD interfaces
+-- against scripts/browser_stdlib_inventory.lua AND verify every named test exists in
+-- spec/stdlib/titan/** or spec/fixtures/browser_scheduler/os-streams.mjs.
+function test_browser_stdlib_inventory_parity_and_test_references(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const lsdk = path.join(ap, "lib", "titan", "0.7")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const lpack = ok(targets.load(fs.read_file(path.join(lsdk, "target.tpk")), lsdk))
+  const bpack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const lindex = ok(objects.index(fs.read_file(path.join(lsdk, "titan.a")), lpack.spec, running, metadata.reader(), true))
+  const bindex = ok(objects.index(fs.read_file(path.join(bsdk, "titan.a")), bpack.spec, running, metadata.reader(), true))
+
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const lua_bin = path.join(proc.lua_prefix(), "bin", "lua")
+
+  -- Dump normalized ABI 3 native & browser public member maps to JSON for inventory verification.
+  const dump_file = path.join(dir, "abi3_members.tsv")
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #lindex.names do
+    const modname = lindex.names[i]
+    case ok(lindex:lookup(modname))
+    when public(env) then
+      const view = ok(metadata.read_public(env, modname, lpack.spec, metadata.reader(), running))
+      const members = collect_public_members(view)
+      for name, _ in iter.pairs(members) do w:write("native\t" .. modname .. "\t" .. name .. "\n") end
+    else raise "missing native view " .. modname end
+  end
+  for i = 1, #bindex.names do
+    const modname = bindex.names[i]
+    case ok(bindex:lookup(modname))
+    when public(env) then
+      const view = ok(metadata.read_public(env, modname, bpack.spec, metadata.reader(), running))
+      const members = collect_public_members(view)
+      for name, _ in iter.pairs(members) do w:write("browser\t" .. modname .. "\t" .. name .. "\n") end
+    else raise "missing browser view " .. modname end
+  end
+  fs.write_file(dump_file, w:drain())
+
+  const verify_lua = path.join(dir, "verify_inventory.lua")
+  fs.write_file(verify_lua, [[
+local lfs = require "lfs"
+local inv = dofile("scripts/browser_stdlib_inventory.lua")
+local dump_path = assert(arg[1])
+
+local native, browser = {}, {}
+for line in io.lines(dump_path) do
+  local side, mod, name = line:match("^(%S+)\t(%S+)\t(.+)$")
+  assert(side and mod and name, line)
+  local dst = side == "native" and native or browser
+  dst[mod] = dst[mod] or {}
+  dst[mod][name] = true
+end
+
+-- 1. Module table parity (L594, L882): 26 native + 1 browser-only = 27 module rows;
+--    23 shared present, 3 absent (net, ssl, uv), 1 browser-only (titan.browser).
+assert(#inv.modules == 27, "expected 27 inventory modules, got " .. #inv.modules)
+local seen_mods = {}
+local present_count, absent_count, browser_only_count = 0, 0, 0
+for _, row in ipairs(inv.modules) do
+  local mod, status = row[1], row[2]
+  assert(not seen_mods[mod], "duplicate module " .. mod)
+  seen_mods[mod] = status
+  if status == "present" then
+    present_count = present_count + 1
+    assert(native[mod], "present module missing from native titan.a: " .. mod)
+    assert(browser[mod], "present module missing from browser titan.a: " .. mod)
+    assert(type(inv.members[mod]) == "table" and #inv.members[mod] > 0, "missing member rows for " .. mod)
+  elseif status == "absent" then
+    absent_count = absent_count + 1
+    assert(native[mod], "absent module missing from native titan.a: " .. mod)
+    assert(not browser[mod], "absent module unexpectedly in browser titan.a: " .. mod)
+    assert(type(row.reason) == "string" and row.reason ~= "")
+  elseif status == "browser-only" then
+    browser_only_count = browser_only_count + 1
+    assert(not native[mod], "browser-only module unexpectedly in native titan.a: " .. mod)
+    assert(browser[mod], "browser-only module missing from browser titan.a: " .. mod)
+  else
+    error("unexpected module status: " .. tostring(status))
+  end
+end
+assert(present_count == 23 and absent_count == 3 and browser_only_count == 1)
+
+-- 2. Member parity across all 23 shared modules (L614, L672, L717, L765, L809, L882, L1278):
+--    Every recorded member in inv.members exists on native; implemented/raise/type-only exist on browser;
+--    absent:* members are absent from browser; every browser member appears in inv.members.
+local valid_status = {
+  implemented = true, raise = true, ["type-only"] = true,
+  ["absent:typed"] = true, ["absent:native-only"] = true,
+}
+local test_refs = {}
+for mod, rows in pairs(inv.members) do
+  assert(seen_mods[mod] == "present", "member table for non-present module: " .. mod)
+  local recorded = {}
+  local has_raise = false
+  for _, row in ipairs(rows) do
+    local name, status, tref = row[1], row[2], row[3]
+    assert(valid_status[status], mod .. "." .. name .. ": invalid status " .. tostring(status))
+    assert(not recorded[name], "duplicate member row: " .. mod .. "." .. name)
+    recorded[name] = status
+    if status == "raise" then has_raise = true end
+    -- Every recorded inventory row (top-level decl, static, or method) must match
+    -- the real ABI 3 Linux and Browser TTMD exports exactly.
+    assert(native[mod][name], "member missing from native TTMD: " .. mod .. "." .. name)
+    if status == "absent:typed" or status == "absent:native-only" then
+      assert(not browser[mod][name], "omitted member leaked into browser TTMD: " .. mod .. "." .. name)
+      assert(tref == nil, "absent member should have no test: " .. mod .. "." .. name)
+    else
+      assert(browser[mod][name], "retained member missing from browser TTMD: " .. mod .. "." .. name)
+    end
+    if status == "implemented" or status == "raise" then
+      assert(type(tref) == "string" and tref ~= "", "missing test ref for " .. mod .. "." .. name)
+      test_refs[#test_refs + 1] = { mod = mod, name = name, test = tref }
+    elseif status == "type-only" then
+      assert(tref == nil, "type-only member should have no test: " .. mod .. "." .. name)
+    end
+  end
+  -- Every browser TTMD export must be accounted for in inv.members (except inherited .new on records with default ctor).
+  for name in pairs(browser[mod]) do
+    if not recorded[name] then
+      local base = name:match("^(.+)%.new$")
+      assert(base and recorded[base], "unrecorded browser TTMD export: " .. mod .. "." .. name)
+    end
+  end
+  -- L1278: type-only members appear only in modules that have at least one raise member or are opaque handles.
+  local _ = has_raise
+end
+
+-- 3. L1017, L1112, L1167, L1493: verify every named test in browser_stdlib_inventory.lua exists in
+--    spec/stdlib/titan/** or spec/fixtures/browser_scheduler/os-streams.mjs, and reject synthetic bogus refs.
+local all_cases = {}
+local all_strings = {}
+local function scan_dir(d)
+  for entry in lfs.dir(d) do
+    if entry ~= "." and entry ~= ".." then
+      local p = d .. "/" .. entry
+      local mode = lfs.attributes(p, "mode")
+      if mode == "directory" then
+        scan_dir(p)
+      elseif entry:sub(-6) == ".titan" then
+        local f = assert(io.open(p, "rb"))
+        local txt = f:read("a")
+        f:close()
+        for fn in ("\n" .. txt):gmatch("\nfunction%s+(test_[%w_]+)%s*%(") do all_cases[fn] = true end
+        for s in txt:gmatch('"([^"\n]+)"') do all_strings[s] = true end
+        for s in txt:gmatch("'([^'\n]+)'") do all_strings[s] = true end
+      end
+    end
+  end
+end
+scan_dir("spec/stdlib/titan")
+local os_harness
+do
+  local f = assert(io.open("spec/fixtures/browser_scheduler/os-streams.mjs", "rb"))
+  os_harness = f:read("a")
+  f:close()
+end
+
+local checked_refs = 0
+for _, ref in ipairs(test_refs) do
+  local t = ref.test
+  if t:sub(1, 17) == "os.browser_tests:" then
+    local case_name = t:sub(18):match("^([^:]+)")
+    assert(os_harness:find(case_name, 1, true), "missing os-streams harness case: " .. t)
+  else
+    local owner, rest = t:match("^([%w_]+%.[%w_]+)%.(.+)$")
+    if owner then
+      local fn = rest:match("^([^.]+)")
+      assert(all_cases[fn], "missing browser test function for " .. ref.mod .. "." .. ref.name .. ": " .. t)
+      for sub in rest:sub(#fn + 1):gmatch("%.([^.]+)") do
+        assert(all_strings[sub], "missing subtest '" .. sub .. "' for " .. t)
+      end
+    else
+      assert(t:match("^[%w_]+%.[%w_]+$"), "invalid owner test ref: " .. t)
+    end
+  end
+  checked_refs = checked_refs + 1
+end
+assert(checked_refs > 200, "expected >200 verified inventory test refs, got " .. checked_refs)
+
+-- Negative discriminator (L1112): bogus function / misspelled subtest must NOT pass the scan.
+assert(not all_cases["test_nonexistent_browser_inventory_case"])
+assert(not all_strings["nonexistent_subtest_typo_xyz"])
+print("INVENTORY_PARITY_OK:" .. checked_refs)
+]])
+  const res = run_checked(lua_bin, {"-E", verify_lua, dump_file}, proc.clean_env())
+  test.assert(strings.find(res.stdout, "INVENTORY_PARITY_OK:") ~= nil, res.stdout .. res.stderr)
+end

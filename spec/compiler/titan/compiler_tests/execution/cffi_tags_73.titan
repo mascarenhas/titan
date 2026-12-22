@@ -1,0 +1,15 @@
+-- S0 c_ffi_tag_names_spec.lua@73: named C tag code generation keeps a same-named function callable beside the tag type
+foreign import "cffi_tags_2.h"
+
+function function_value(): integer
+    return ffi.stat() as integer
+end
+
+function external_function_value(): integer
+    return ffi.external_stat() as integer
+end
+
+function field_value(): integer
+    local result: foreign stat = ffi.make_stat()
+    return result.new as integer
+end

@@ -1,0 +1,61 @@
+-- S0 ffi_bool_spec.lua@747: C bool and Titan boolean keeps typed containers on the integer carrier
+foreign import "cffi_bool_1.h"
+            local function view_first<|T|>(items: {T}): T
+                return items[1]
+            end
+
+            local function view_truthy<|T|>(items: {T}): boolean
+                local item? = items[1]
+                if item then return true end
+                return false
+            end
+
+            function make_array(): {foreign bool}
+                local items: {foreign bool} = { true, false }
+                return items
+            end
+
+            function read_array(items: {foreign bool}, index: integer): string
+                local item? = items[index]
+                if item == nil then return "absent" end
+                if item then return "true" end
+                return "false"
+            end
+
+            function make_map(): {string: foreign bool}
+                local entries: {string: foreign bool} = {}
+                entries["yes"] = true
+                entries["no"] = false
+                return entries
+            end
+
+            function literal_map(): {string: foreign bool}
+                local yes: foreign bool = true
+                return { ["yes"] = yes, ["no"] = not yes }
+            end
+
+            function read_map(entries: {string: foreign bool}, key: string): string
+                local item? = entries[key]
+                if item == nil then return "absent" end
+                if item then return "true" end
+                return "false"
+            end
+
+            function view_back(x: integer): integer
+                local items: {foreign bool} = { x > 0 }
+                local raw: foreign bool = view_first(items)
+                return ffi.fb_as_int(raw) as integer
+            end
+
+            -- A generic view shares the backing, so it sees the carrier: the
+            -- integer 0, which is truthy. `{boolean}` is the container to use
+            -- when generic or Lua code inspects the elements.
+            function view_sees_carrier(x: integer): boolean
+                local items: {foreign bool} = { x > 0 }
+                return view_truthy(items)
+            end
+
+            function view_value(x: integer): value
+                local items: {foreign bool} = { x > 0 }
+                return view_first<|value|>(items)
+            end

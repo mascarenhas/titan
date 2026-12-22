@@ -1,0 +1,322 @@
+-- First-class Titan function values, and calls through `value` whose
+-- signature is synthesized from the call site's context.
+
+function test_function_values(_: test.Context)
+  const annotated = program([[function apply(f: function (integer): integer, x: integer): integer
+  return f(x)
+end]])
+  same(shapes(statement(annotated, "apply", 1)),
+       "[call indirect f as function (integer): integer(x) slots[take1.1] -> (integer) finite 1 lua 1] : integer")
+  const referenced = program([[function dbl(x: integer): integer return x * 2 end
+function get(): function (integer): integer return dbl end]])
+  same(shapes(statement(referenced, "get", 1)), "test.dbl : function (integer): integer")
+  const stored = program([[function dbl(x: integer): integer return x * 2 end
+function use(): integer
+  local f = dbl
+  return f(21)
+end]])
+  same(shapes(statement(stored, "use", 2)),
+       "[call indirect f as function (integer): integer(21) slots[take1.1] -> (integer) finite 1 lua 1] : integer")
+  const assigned = program([[function a(x: integer): integer return x end
+function b(x: integer): integer return x + 1 end
+function use(): integer
+  local f: function (integer): integer = a
+  f = b
+  return f(1)
+end]])
+  same(shapes(statement(assigned, "use", 2)), "test.b : function (integer): integer")
+  const higher = program([[function inc(y: integer): integer return y + 1 end
+function twice(f: function (integer): integer, x: integer): integer
+  return f(f(x))
+end
+function make(): function (integer): integer return inc end]])
+  same(shapes(statement(higher, "twice", 1)), "[call indirect f as function (integer): integer([call indirect f as " ..
+       "function (integer): integer(x) slots[take1.1] -> (integer) finite 1 lua 1]) slots[take1.1] -> (integer) " ..
+       "finite 1 lua 1] : integer")
+end
+
+function test_function_name_assignment(_: test.Context)
+  rejects("function foo(): integer foo = 2 return 0 end", "FunctionAssignment",
+          "type error: trying to assign to a function")
+end
+
+function test_contextual_fixed_signature(_: test.Context)
+  const module = program([[function use(f: value): (integer, string?)
+  return f(1, "label")
+end]])
+  same(shapes(statement(module, "use", 1)), "[call indirect f as function (integer, string): (integer, string?)" ..
+       "(1,\"label\") slots[take1.1,take2.1] -> (integer,string?) finite 2 lua 2] : integer")
+end
+
+function test_contextual_scalar_and_statement(_: test.Context)
+  const module = program([[function use(f: value): value
+  local inferred = f()
+  f()
+  return inferred
+end]])
+  same(shapes(statement(module, "use", 1)), "[call indirect f as function (): value() slots[] -> (value) finite 1 lua 1] : value")
+  same(shown(bindings_of(statement(module, "use", 1))[1].ty), "value")
+  same(shapes(statement(module, "use", 2)), "[call indirect f as function (): ()() slots[] -> () finite 0 lua 0] : nil")
+end
+
+function test_contextual_discarded_slots(_: test.Context)
+  const module = program([[function take(number: integer): nil
+  return nil
+end
+function use(f: value): integer
+  local number: integer = 1, f()
+  take(1, f())
+  return 1, f()
+end]])
+  const discarded = "[call indirect f as function (): ()() slots[] -> () finite 0 lua 0]"
+  same(shapes(statement(module, "use", 1)), "1 : integer," .. discarded .. " : nil")
+  same(shapes(statement(module, "use", 2)), "[call take(1," .. discarded .. ") slots[take1.1] -> (nil) finite 0 lua 0] : nil")
+  same(shapes(statement(module, "use", 3)), "1 : integer," .. discarded .. " : nil")
+end
+
+function test_contextual_arguments_checked_once(_: test.Context)
+  rejects("function use(f: value): nil\n  f(missing)\n  return nil\nend", "UndeclaredVariable",
+          "type error: variable 'missing' not declared")
+  rejects([[function agree<|T|>(left: T, right: T): T return left end
+function use(callback: value): integer
+  return agree(callback(missing), 42)
+end]], "UndeclaredVariable", "type error: variable 'missing' not declared")
+end
+
+function test_contextual_open_results(_: test.Context)
+  const module = program([[function collect(f: value): {integer}
+  local xs: {integer} = { f() }
+  return xs
+end
+function forward(f: value): (boolean, ...: string)
+  return f()
+end
+function untyped(f: value): {value}
+  local xs = { f() }
+  return xs
+end]])
+  same(shapes(statement(module, "collect", 1)), "{expand([call indirect f as function (): (...: integer)() slots[] -> " ..
+       "(;...integer) open 0 lua -1];;tail@1 identity:integer)} : { integer }")
+  same(shapes(statement(module, "forward", 1)), "expand([call indirect f as function (): (boolean, ...: string)() " ..
+       "slots[] -> (boolean;...string) open 1 lua -1];identity:boolean;tail@1 identity:string) : boolean")
+  same(shapes(statement(module, "untyped", 1)), "{expand([call indirect f as function (): (...: value)() slots[] -> " ..
+       "(;...value) open 0 lua -1];;tail@1 identity:value)} : { value }")
+end
+
+function test_contextual_outer_arguments(_: test.Context)
+  const variadic = program([[function take(head: integer, maybe: integer?, ...: string): nil
+  return nil
+end
+function use(f: value): nil
+  take(f())
+  return nil
+end]])
+  same(shapes(statement(variadic, "use", 1)), "[call take(expand([call indirect f as function (): " ..
+       "(integer, integer?, ...: string)() slots[] -> (integer,integer?;...string) open 2 lua -1];" ..
+       "identity:integer,identity:integer?;tail@1 identity:string)) slots[take1.1,take1.2] rest[;open1] -> (nil) finite 0 lua 0] : nil")
+  const fixed = program([[function take(number: integer, label: string): nil
+  return nil
+end
+function use(f: value): nil
+  take(f())
+  return nil
+end]])
+  same(shapes(statement(fixed, "use", 1)), "[call take([call indirect f as function (): (integer, string)() " ..
+       "slots[] -> (integer,string) finite 2 lua 2]) slots[take1.1,take1.2] -> (nil) finite 0 lua 0] : nil")
+  const named = program([[function take(number: integer): nil
+  return nil
+end
+function use(f: value): nil
+  take { number = f() }
+  return nil
+end]])
+  same(shapes(statement(named, "use", 1)), "[call take([call indirect f as function (): integer() slots[] -> " ..
+       "(integer) finite 1 lua 1]) slots[take1.1] -> (nil) finite 0 lua 0] : nil")
+end
+
+local const generic_sinks = [[function agree<|T|>(left: T, right: T): T
+  return left
+end
+function make_fixed<|T|>(): function (T, T): T
+  return function(left: T, right: T): T return left end
+end
+function make_open<|T|>(): function (...: T): T
+  return function(...: T): T return ...[1] end
+end
+record Box<|T|>
+  item: T
+end
+function take_array<|T|>(items: {T}, witness: T): T
+  return witness
+end
+function take_map<|T|>(items: {string: T}, witness: T): T
+  return witness
+end
+function take_box<|T|>(box: Box<|T|>, witness: T): T
+  return witness
+end
+function left(callback: value): integer
+  return agree(callback(), 42)
+end
+function right(callback: value): integer
+  return agree(42, callback())
+end
+function named(callback: value): integer
+  return agree { left = callback(), right = 42 }
+end
+function parenthesized(callback: value): integer
+  return agree((callback()), 42)
+end
+function fixed(callback: value): integer
+  return agree(make_fixed()(callback()), 42)
+end
+function open(callback: value): integer
+  return agree(make_open()(callback()), 42)
+end
+function array(callback: value): integer
+  local got = take_array({ callback() }, 42)
+  return got
+end
+function map(callback: value): integer
+  local got = take_map({ ["item"] = callback() }, 42)
+  return got
+end
+function boxed(callback: value): integer
+  local got = take_box({ item = callback() }, 42)
+  return got
+end]]
+
+function test_contextual_generic_closure(_: test.Context)
+  const module = program(generic_sinks)
+  const scalar = "[call indirect callback as function (): integer() slots[] -> (integer) finite 1 lua 1]"
+  const tail = "slots[take1.1,take2.1] -> (integer) finite 1 lua 1] : integer"
+  same(shapes(statement(module, "left", 1)), "[call agree(" .. scalar .. ",42) " .. tail)
+  same(shapes(statement(module, "right", 1)), "[call agree(42," .. scalar .. ") " .. tail)
+  same(shapes(statement(module, "named", 1)), "[call agree(" .. scalar .. ",42) " .. tail)
+  same(shapes(statement(module, "parenthesized", 1)), "[call agree(" .. scalar .. ",42) " .. tail)
+  same(shapes(statement(module, "fixed", 1)), "[call agree([call indirect [call make_fixed() slots[] -> " ..
+       "(function (integer, integer): integer) finite 1 lua 1] as function (integer, integer): integer([call indirect " ..
+       "callback as function (): (integer, integer)() slots[] -> (integer,integer) finite 2 lua 2]) slots[take1.1,take1.2] " ..
+       "-> (integer) finite 1 lua 1],42) " .. tail)
+  const run = "expand([call indirect callback as function (): (...: integer)() slots[] -> (;...integer) open 0 lua -1];;" ..
+              "tail@1 identity:integer)"
+  same(shapes(statement(module, "open", 1)), "[call agree([call indirect [call make_open() slots[] -> " ..
+       "(function (...: integer): integer) finite 1 lua 1] as function (...: integer): integer(" .. run ..
+       ") slots[] rest[;open1] -> (integer) finite 1 lua 1],42) " .. tail)
+  same(shapes(statement(module, "array", 1)), "[call take_array({" .. run .. "},42) " .. tail)
+  same(shapes(statement(module, "map", 1)), "[call take_map({[\"item\"]=" .. scalar .. "},42) " .. tail)
+  same(shapes(statement(module, "boxed", 1)), "[call take_box(new Box(" .. scalar .. ") slots[take1.1],42) " .. tail)
+  same(shown(bindings_of(statement(module, "boxed", 1))[1].ty), "integer")
+end
+
+function test_contextual_derived_demands(_: test.Context)
+  const module = program([[function agree<|T|>(left: T, right: T): T return left end
+function take<|T|>(items: {T}, witness: T): T return witness end
+function pick<|T|>(left: T?, right: T): T return right end
+function make_map<|T|>(): {T: T} return {} end
+function spread<|T|>(): (...: T)
+  return (42 as value) as T
+end
+function parenthesized(callback: value): integer
+  return take({(callback())}, 42)
+end
+function key(callback: value): string
+  return pick(make_map()[callback()], "item")
+end
+function open_input(callback: value): integer
+  return agree(callback(spread()), 42)
+end]])
+  same(shapes(statement(module, "parenthesized", 1)), "[call take({[call indirect callback as function (): integer() " ..
+       "slots[] -> (integer) finite 1 lua 1]},42) slots[take1.1,take2.1] -> (integer) finite 1 lua 1] : integer")
+  same(shapes(statement(module, "key", 1)), "[call pick([call make_map() slots[] -> ({ string : string }) finite 1 lua 1]" ..
+       "[strict(string)([call indirect callback as function (): value() slots[] -> (value) finite 1 lua 1])],\"item\") " ..
+       "slots[take1.1,take2.1] -> (string) finite 1 lua 1] : string")
+  same(shapes(statement(module, "open_input", 1)), "[call agree([call indirect callback as function (...: value): integer" ..
+       "(expand([call spread() slots[] -> (;...value) open 0 lua -1];;tail@1 identity:value)) slots[] rest[;open1] -> " ..
+       "(integer) finite 1 lua 1],42) slots[take1.1,take2.1] -> (integer) finite 1 lua 1] : integer")
+end
+
+function test_contextual_trailing_producers(_: test.Context)
+  const module = program([[function pair(): (integer, string)
+  return 1, "x"
+end
+function many(): (boolean, ...: integer)
+  return true
+end
+function use(fixed: value, open: value): nil
+  fixed(pair())
+  open(many())
+  return nil
+end
+function nested(outer: value, inner: value): integer?
+  return outer(inner())
+end]])
+  same(shapes(statement(module, "use", 1)), "[call indirect fixed as function (integer, string): ()([call pair() " ..
+       "slots[] -> (integer,string) finite 2 lua 2]) slots[take1.1,take1.2] -> () finite 0 lua 0] : nil")
+  same(shapes(statement(module, "use", 2)), "[call indirect open as function (boolean, ...: integer): ()(expand([call " ..
+       "many() slots[] -> (boolean;...integer) open 0 lua -1];identity:boolean;tail@1 identity:integer)) slots[take1.1] " ..
+       "rest[;open1] -> () finite 0 lua 0] : nil")
+  same(shapes(statement(module, "nested", 1)), "[call indirect outer as function (...: value): integer?(expand([call " ..
+       "indirect inner as function (): (...: value)() slots[] -> (;...value) open 0 lua -1];;tail@1 identity:value)) " ..
+       "slots[] rest[;open1] -> (integer?) finite 1 lua 1] : integer?")
+end
+
+function test_contextual_scalar_boundaries(_: test.Context)
+  const grouped = program([[function use(f: value): {integer}
+  local xs: {integer} = { (f()) }
+  return xs
+end]])
+  same(shapes(statement(grouped, "use", 1)), "{[call indirect f as function (): integer() slots[] -> (integer) " ..
+       "finite 1 lua 1]} : { integer }")
+  rejects("function use(f: value): integer\n  return f() + 1\nend", "OperandType",
+          "type error: left hand side of arithmetic expression is a value instead of a number")
+end
+
+function test_contextual_known_functions(_: test.Context)
+  const exact = program([[function original(number: integer): string
+  return "ok"
+end
+function use(): string
+  local dynamic: value = original
+  return dynamic(1)
+end]])
+  same(shapes(statement(exact, "use", 2)), "[call indirect dynamic as function (integer): string(1) slots[take1.1] -> " ..
+       "(string) finite 1 lua 1] : string")
+  const tails = program([[function strings(): (...: string)
+end
+function original(head: integer, ...: string): (integer, ...: integer)
+  return head
+end
+function consume(head: integer, ...: integer): nil
+  return nil
+end
+function use(): nil
+  local dynamic: value = original
+  consume(dynamic(1, strings()))
+  return nil
+end]])
+  const inner = call_of(call_of(values_of(statement(tails, "use", 2))[1]).actuals[1].expr)
+  same(callee_text(inner.callee), "indirect dynamic as function (integer, ...: string): (integer, ...: integer)")
+  same(demand_text(inner.results.demand), "open 1")
+  const narrowed = program([[function wide(): (integer, ...: string)
+  return 1, "hidden"
+end
+function use(): {integer}
+  local narrow: function (): integer = wide
+  local xs: {integer} = { narrow() }
+  return xs
+end]])
+  same(shapes(statement(narrowed, "use", 1)), "adjust callable(->slot1:identity,discard_tail)(test.wide) : function (): integer")
+  same(shapes(statement(narrowed, "use", 2)), "{[call indirect narrow as function (): integer() slots[] -> (integer) " ..
+       "finite 1 lua 1]} : { integer }")
+end
+
+function test_named_value_callees(_: test.Context)
+  const message = "type error: named arguments require a direct Titan module function, record function, method, " ..
+                  "or fixed-arity FFI function"
+  rejects("function use(f: value): nil\n  f { x = 1 }\n  return nil\nend", "NamedTarget", message)
+  const found = problems("function use(f: value): nil\n  f { x = missing }\n  return nil\nend")
+  test.assert(#found == 2, "the named target and its one field")
+  same(found[1].message, message)
+  same(found[2].message, "type error: variable 'missing' not declared")
+end

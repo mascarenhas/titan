@@ -1,0 +1,14 @@
+-- L108: preserves `type M = Record` constructor calls in module initializers
+record MBox
+  n: integer
+end
+
+type M = MBox
+
+-- titan-lint: allow(prefer-record-call-shorthand)
+const a = M.new(11)
+const b = M(31)
+
+function total(): integer
+  return a.n + b.n
+end

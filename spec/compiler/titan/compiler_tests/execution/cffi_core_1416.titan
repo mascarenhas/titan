@@ -1,0 +1,11 @@
+-- S0 c_ffi_spec.lua@1416: C FFI code generation generates field access for named C structs completed after forward typedefs
+foreign import "cffi_core_31.h"
+
+local function next_node(): foreign ffi_node_ref
+    return ffi.ffi_head_ptr.next
+end
+
+function sum(): integer
+    return (ffi.ffi_head_ptr.x as integer)
+        + (next_node().x as integer)
+end

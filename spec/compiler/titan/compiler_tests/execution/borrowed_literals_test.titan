@@ -1,0 +1,58 @@
+-- C reads string bytes that a collection ran over while nothing but C
+-- values still pointed at them; churn then reuses every freed block of
+-- their size, so a lost owner reads foreign bytes.
+local gc = import "gc"
+local literals = import "compiler_tests.execution.borrowed_literals_mod"
+local strings = import "string"
+local test = import "test"
+
+local const fill: {string} = {}
+
+local function seed(): string
+  local s = ""
+  for _ = 1, 20 do s = s .. "ab" end
+  return s
+end
+
+local function churn()
+  gc.collect()
+  local z = ""
+  for _ = 1, 40 do z = z .. "z" end
+  for i = 1, 2000 do fill[i] = z .. "q" end
+end
+
+local function bytes(s: string): integer
+  local n = 0
+  for i = 1, #s do n = n + strings.byte(s, i) end
+  return n
+end
+
+function test_c_calls_keep_every_literal_owner(_: test.Context)
+  const s = seed()
+  const two = bytes(s .. "x") + bytes(s .. "y")
+  test.assert(literals.direct(s, churn) == two)
+  test.assert(literals.by_value(s, churn) == two)
+  test.assert(literals.nested(s, churn) == two + bytes(s .. "z"))
+  test.assert(literals.field(s, churn) == bytes(s .. "x"))
+end
+
+function test_stored_values_keep_their_owners(_: test.Context)
+  const s = seed()
+  const two = bytes(s .. "x") + bytes(s .. "y")
+  test.assert(literals.bound(s, churn) == two)
+  test.assert(literals.assigned(s, churn) == two)
+  test.assert(literals.stored(s, churn) == two)
+  test.assert(literals.held(s, churn) == two)
+end
+
+function test_copies_and_derived_pointers_keep_their_owners(_: test.Context)
+  const s = seed()
+  const two = bytes(s .. "x") + bytes(s .. "y")
+  test.assert(literals.fused(s, churn) == two)
+  test.assert(literals.copied(s, churn) == two)
+  test.assert(literals.spread(s, churn) == bytes(s .. "x"))
+  test.assert(literals.offset(s, churn) == two - strings.byte(s, 1))
+  test.assert(literals.chosen(true, s, churn) == bytes(s .. "x"))
+  test.assert(literals.chosen(false, s, churn) == bytes(s .. "y"))
+  test.assert(literals.iterated(s, churn) == bytes(s .. "x"))
+end

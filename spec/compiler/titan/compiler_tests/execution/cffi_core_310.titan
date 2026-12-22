@@ -1,0 +1,16 @@
+-- S0 c_ffi_spec.lua@310: C FFI code generation uses the compiler-selected enum carrier without wide lowering
+foreign import "cffi_core_7.h"
+function short(x: integer): integer
+    const item: foreign ffi_short_enum =
+        x as foreign ffi_short_enum
+    return ffi.ffi_short_take(item) as integer
+end
+function short_pointer(x: integer): integer
+    const callback = ffi.ffi_short_pointer()
+    return callback(x as foreign ffi_short_enum) as integer
+end
+function ushort(x: integer): integer
+    const item: foreign ffi_ushort_enum =
+        x as foreign ffi_ushort_enum
+    return ffi.ffi_ushort_take(item) as integer
+end

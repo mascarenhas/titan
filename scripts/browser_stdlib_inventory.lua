@@ -1,5 +1,5 @@
 -- Browser standard-library operation-status inventory. The maintainer reviews
--- every change to this file; scripts/browser_stdlib.lua checks it against the
+-- every change to this file; scripts/check_browser_gate.lua checks it against the
 -- installed native and browser providers.
 --
 -- `modules` has a row for every native module and every browser-only module:
@@ -543,6 +543,9 @@ return {
             { "zero_or_more", "implemented", "peg.tests" },
         },
         ["titan.protobuf"] = {
+            { "DecodeBudget", "implemented", "protobuf.tests.test_metered_work_and_allocation" },
+            { "DecodeBudget.new", "implemented", "protobuf.tests.test_metered_work_and_allocation" },
+            { "DecodeBudget:charge", "implemented", "protobuf.tests.test_metered_work_and_allocation" },
             { "PortableCodec", "implemented", "protobuf.tests" },
             { "PortableCodec:decode", "implemented", "protobuf.tests" },
             { "PortableCodec:describe", "implemented", "protobuf.tests" },
@@ -554,6 +557,7 @@ return {
             { "deserialize_fields", "implemented", "protobuf.tests" },
             { "deserialize_fields_buffer", "implemented", "protobuf.tests" },
             { "deserialize_fields_buffer_with_context", "implemented", "protobuf.tests" },
+            { "deserialize_metered", "implemented", "protobuf.tests.test_metered_repeated_and_merged_fields" },
             { "deserialize_nominal", "implemented", "protobuf.tests" },
             { "deserialize_nominal_buffer", "implemented", "protobuf.tests" },
             { "deserialize_nominal_buffer_with_context", "implemented", "protobuf.tests" },

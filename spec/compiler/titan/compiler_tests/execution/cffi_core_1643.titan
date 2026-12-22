@@ -1,0 +1,10 @@
+-- S0 c_ffi_spec.lua@1643: C FFI code generation uses runtime truthiness for C pointer typedefs
+foreign import "cffi_core_37.h"
+
+function null_and(): integer
+    return (ffi.ffi_null and 99) or 7
+end
+
+function nonnull_and(): integer
+    return (ffi.ffi_ptr and 99) or 7
+end

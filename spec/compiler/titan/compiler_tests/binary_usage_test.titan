@@ -1,0 +1,519 @@
+-- ABI 3 checker requirement-tracking tests covering every single contract
+-- of spec/checker/binary_compatibility_spec.lua (all 30 registrations).
+local test = import "test"
+local strings = import "string"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local parser = import "titan-compiler.parser"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Active
+  const views: {string: types.InterfaceSnapshot}
+end
+
+function Active:cancelled(): boolean return false end
+
+function Active:public_view(name: string): types.InterfaceSnapshot?
+  return self.views[name]
+end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function problem(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(detail) then return detail:format()
+  when external(_, _, text) then return text
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise problem(issues[1])
+  end
+end
+
+local function check_module(name: string, text: string, imports: const {checker.Imported},
+                            catalog: {string: types.InterfaceSnapshot}?): checker.CheckedModule
+  const active = Active(catalog or {})
+  const file = source.SourceFile(name .. ".titan", "/test/" .. name .. ".titan", text, 1)
+  const unit = ok(checker.assemble(name, {ok(parser.parse_request(file, active))}))
+  const result = ok(checker.check(unit, imports, destination(), nil, active, nil, active))
+  if #result.issues > 0 then raise problem(result.issues[1]) end
+  return result.checked
+end
+
+-- Round-trip through real TTMD public metadata so no live checker objects cross.
+local function published(module: checker.CheckedModule): types.InterfaceSnapshot
+  const spec = destination()
+  const wire = ok(metadata.encode_public(module:declared_interface(), spec))
+  return ok(metadata.read_public(wire, module.name, spec, metadata.reader(), Active({})))
+end
+
+local function has_callable(m: checker.CheckedModule, mod_name: string, qualified: string): boolean
+  for i = 1, #m.requirements do
+    case m.requirements[i]
+    when callable(symbol) then
+      if symbol.module == mod_name and symbol:qualified_name() == qualified then return true end
+    end
+  end
+  return false
+end
+
+local function has_variable(m: checker.CheckedModule, mod_name: string, name: string): boolean
+  for i = 1, #m.requirements do
+    case m.requirements[i]
+    when variable(owner, var_name) then
+      if owner == mod_name and var_name == name then return true end
+    end
+  end
+  return false
+end
+
+local function record_req(m: checker.CheckedModule, mod_name: string, name: string): (boolean, boolean)
+  for i = 1, #m.requirements do
+    case m.requirements[i]
+    when record_shape(owner, _, literal) then
+      if owner.module == mod_name and owner.name == name then return true, literal end
+    end
+  end
+  return false, false
+end
+
+local function has_alias(m: checker.CheckedModule, mod_name: string, name: string): boolean
+  for i = 1, #m.requirements do
+    case m.requirements[i]
+    when alias(owner, alias_name) then
+      if owner == mod_name and alias_name == name then return true end
+    end
+  end
+  return false
+end
+
+local function has_interface(m: checker.CheckedModule, mod_name: string, name: string): boolean
+  for i = 1, #m.requirements do
+    case m.requirements[i]
+    when interface_shape(owner) then
+      if owner.module == mod_name and owner.name == name then return true end
+    end
+  end
+  return false
+end
+
+local function union_closed(m: checker.CheckedModule, mod_name: string, name: string): (boolean, integer?)
+  for i = 1, #m.requirements do
+    case m.requirements[i]
+    when union_shape(owner, _, closed) then
+      if owner.module == mod_name and owner.name == name then return true, closed end
+    end
+  end
+  return false, nil
+end
+
+local function count_for_module(m: checker.CheckedModule, mod_name: string): integer
+  local n = 0
+  for i = 1, #m.requirements do
+    case m.requirements[i]
+    when callable(symbol) then if symbol.module == mod_name then n = n + 1 end
+    when variable(owner) then if owner == mod_name then n = n + 1 end
+    when record_shape(owner) then if owner.module == mod_name then n = n + 1 end
+    when union_shape(owner) then if owner.module == mod_name then n = n + 1 end
+    when interface_shape(owner) then if owner.module == mod_name then n = n + 1 end
+    when alias(owner) then if owner == mod_name then n = n + 1 end
+    when raw(entry) then if entry.module == mod_name then n = n + 1 end
+    end
+  end
+  return n
+end
+
+function test_selected_functions_and_variables_without_unused_exports(_: test.Context)
+  const provider = published(check_module("provider", [[
+read = 1
+written = 2
+unused = 3
+function called(x: integer): integer return x end
+function referenced(x: integer): integer return x end
+function ignored(): integer return 0 end]], {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+function use(): integer
+  p.written = 4
+  local f = p.referenced
+  return p.called(p.read) + f(2)
+end]], {checker.Imported.public(provider)})
+  test.assert(has_callable(consumer, "provider", "called"))
+  test.assert(has_callable(consumer, "provider", "referenced"))
+  test.assert(not has_callable(consumer, "provider", "ignored"))
+  test.assert(has_variable(consumer, "provider", "read"))
+  test.assert(has_variable(consumer, "provider", "written"))
+  test.assert(not has_variable(consumer, "provider", "unused"))
+  test.assert(count_for_module(consumer, "provider") == 4)
+end
+
+function test_independent_consumer_selections(_: test.Context)
+  const provider = published(check_module("provider", [[
+function left(): integer return 1 end
+function right(): integer return 2 end]], {}))
+  const left = check_module("left", [[
+local p = import "provider"
+function run(): integer return p.left() end]], {checker.Imported.public(provider)})
+  const right = check_module("right", [[
+local p = import "provider"
+function run(): integer return p.right() end]], {checker.Imported.public(provider)})
+  const consumer = check_module("consumer", [[
+local left = import "left"
+local right = import "right"]], {
+    checker.Imported.public(published(left)),
+    checker.Imported.public(published(right)),
+  })
+  test.assert(has_callable(left, "provider", "left") and not has_callable(left, "provider", "right"))
+  test.assert(has_callable(right, "provider", "right") and not has_callable(right, "provider", "left"))
+  test.assert(count_for_module(consumer, "provider") == 0)
+end
+
+function test_inferred_nominal_owners_statics_and_bound_methods(_: test.Context)
+  const provider = published(check_module("provider", [[
+record Item number: integer end
+record Unused end
+function Item.make(): Item return Item.new(7) end
+function Item:read(): integer return self.number end
+function Item:unused(): integer return 0 end]], {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+function use(): integer
+  local item = p.Item.make()
+  local read = item:read
+  return read() + item.number
+end]], {checker.Imported.public(provider)})
+  const has_item, lit = record_req(consumer, "provider", "Item")
+  const has_unused, _ = record_req(consumer, "provider", "Unused")
+  test.assert(has_item and not lit and not has_unused)
+  test.assert(has_callable(consumer, "provider", "Item.make"))
+  test.assert(has_callable(consumer, "provider", "Item.read"))
+  test.assert(not has_callable(consumer, "provider", "Item.unused"))
+end
+
+function test_alias_selections_and_transitive_canonical_owners(_: test.Context)
+  const owner = published(check_module("owner", [[
+record Box<|T|> item: T end
+function Box:get(): T return self.item end]], {}))
+  const facade = published(check_module("facade", [[
+local owner = import "owner"
+type Alias = owner.Box]], {checker.Imported.public(owner)}))
+  const consumer = check_module("consumer", [[
+local f = import "facade"
+function use(item: f.Alias<|integer|>): integer
+  return item:get()
+end]], {checker.Imported.public(facade)}, {["owner"] = owner})
+  test.assert(has_alias(consumer, "facade", "Alias"))
+  const has_box, lit = record_req(consumer, "owner", "Box")
+  test.assert(has_box and not lit)
+  test.assert(has_callable(consumer, "owner", "Box.get"))
+end
+
+function test_contextual_record_literal_independent_of_new(_: test.Context)
+  const provider = published(check_module("provider", "record Item number: integer end", {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+function make(): p.Item return {number = 42} end]], {checker.Imported.public(provider)})
+  const has_item, lit = record_req(consumer, "provider", "Item")
+  test.assert(has_item and lit and not has_callable(consumer, "provider", "Item.new"))
+end
+
+function test_callback_free_initializer_calls_independent_of_default_authority(_: test.Context)
+  const provider = published(check_module("provider", "record Item number: integer end", {}))
+  const cases: const {string} = {
+    "item: p.Item = p.Item(42)",
+    "items: {p.Item} = {p.Item.new(42)}",
+    "record Wrapper item: p.Item end\nitem = Wrapper(p.Item{number = 42})",
+  }
+  for i = 1, #cases do
+    const consumer = check_module("consumer", "local p = import \"provider\"\n" .. cases[i],
+                                  {checker.Imported.public(provider)})
+    const has_item, lit = record_req(consumer, "provider", "Item")
+    test.assert(has_item and not lit and has_callable(consumer, "provider", "Item.new"), cases[i])
+  end
+end
+
+local const stored_callback = "function(): integer return seed end"
+
+local function check_stored_initializer(expr: string, expect_inner: boolean)
+  const provider = published(check_module("provider", [[
+interface Reader function read(): integer end
+record Holder item: value end
+record Inner item: value end]], {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+local seed: integer?
+record Own number: integer end
+function Own:read(): integer return seed or 0 end
+union OwnChoice Some() end
+function OwnChoice:read(): integer return seed or 0 end
+record LocalHolder item: function(): integer end
+union Choice Some(function(): integer) end
+local held = p.Holder(]] .. expr .. ")", {checker.Imported.public(provider)})
+  const has_holder, holder_lit = record_req(consumer, "provider", "Holder")
+  test.assert(has_holder and holder_lit, "Holder must require literal authority for: " .. expr)
+  if expect_inner then
+    const has_inner, inner_lit = record_req(consumer, "provider", "Inner")
+    test.assert(has_inner and inner_lit, "Inner must require literal authority for: " .. expr)
+  end
+end
+
+function test_initializer_default_authority_lambda(_: test.Context)
+  check_stored_initializer(stored_callback, false)
+end
+
+function test_initializer_default_authority_array(_: test.Context)
+  check_stored_initializer("{" .. stored_callback .. "}", false)
+end
+
+function test_initializer_default_authority_map(_: test.Context)
+  check_stored_initializer("{[\"read\"] = " .. stored_callback .. "}", false)
+end
+
+function test_initializer_default_authority_cast(_: test.Context)
+  check_stored_initializer("(" .. stored_callback .. ") as value", false)
+end
+
+function test_initializer_default_authority_operator(_: test.Context)
+  check_stored_initializer("true and " .. stored_callback, false)
+end
+
+function test_initializer_default_authority_own_bound_method(_: test.Context)
+  check_stored_initializer("Own(1):read", false)
+end
+
+function test_initializer_default_authority_own_record(_: test.Context)
+  check_stored_initializer("Own(1)", false)
+end
+
+function test_initializer_default_authority_own_union(_: test.Context)
+  check_stored_initializer("OwnChoice.Some()", false)
+end
+
+function test_initializer_default_authority_own_interface(_: test.Context)
+  check_stored_initializer("Own(1) as p.Reader", false)
+end
+
+function test_initializer_default_authority_nested_interface(_: test.Context)
+  check_stored_initializer("{[\"reader\"] = Own(1) as p.Reader}", false)
+end
+
+function test_initializer_default_authority_imported_generated_record(_: test.Context)
+  check_stored_initializer("p.Inner(" .. stored_callback .. ")", true)
+end
+
+function test_initializer_default_authority_own_generated_record(_: test.Context)
+  check_stored_initializer("LocalHolder(" .. stored_callback .. ")", false)
+end
+
+function test_initializer_default_authority_generated_union(_: test.Context)
+  check_stored_initializer("Choice.Some(" .. stored_callback .. ")", false)
+end
+
+function test_initializer_default_authority_projected_generated_record(_: test.Context)
+  check_stored_initializer("p.Inner(" .. stored_callback .. ").item", true)
+end
+
+function test_callback_free_values_and_imported_implementations_replaceable(_: test.Context)
+  const provider = published(check_module("provider", [[
+record Holder item: value end
+function external(): integer return 42 end
+record ForeignBox number: integer end
+function ForeignBox:read(): integer return self.number end]], {}))
+  const cases: const {string} = {
+    "p.external",
+    "p.ForeignBox(1)",
+    "p.ForeignBox(1):read",
+    "(p.ForeignBox(1) as Reader):read",
+    "#{" .. stored_callback .. "}",
+    "Plain(1)",
+    "nil as Own?",
+    "Own(1).number",
+  }
+  for i = 1, #cases do
+    const consumer = check_module("consumer", [[
+local p = import "provider"
+local seed: integer?
+interface Reader function read(): integer end
+record Plain number: integer end
+record Own number: integer end
+function Own:read(): integer return seed or 0 end
+local held = p.Holder(]] .. cases[i] .. ")", {checker.Imported.public(provider)})
+    const has_holder, lit = record_req(consumer, "provider", "Holder")
+    test.assert(has_holder and not lit, "unexpected literal requirement for: " .. cases[i])
+  end
+end
+
+function test_deferred_constructor_inside_lambda_needs_no_default_body(_: test.Context)
+  const provider = published(check_module("provider", "record Holder item: function(): integer end", {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+local seed: integer?
+local factory = function(): p.Holder
+  return p.Holder(function(): integer return seed or 0 end)
+end]], {checker.Imported.public(provider)})
+  const has_holder, lit = record_req(consumer, "provider", "Holder")
+  test.assert(has_holder and not lit)
+end
+
+function test_spread_callable_facts_only_for_delivered_arguments(_: test.Context)
+  const holder_provider = published(check_module("provider", "record Holder item: function(): integer end", {}))
+  const delivered: const {string} = {
+    "local held = p.Holder(...{" .. stored_callback .. "})",
+    "local held = p.Holder(...{[1] = " .. stored_callback .. "})",
+    "local held = p.Holder((...{" .. stored_callback .. "}))",
+    "local held = p.Holder {item = (...{" .. stored_callback .. "})}",
+  }
+  for i = 1, #delivered do
+    const consumer = check_module("consumer", "local p = import \"provider\"\nlocal seed: integer?\n" .. delivered[i],
+                                  {checker.Imported.public(holder_provider)})
+    const has_holder, lit = record_req(consumer, "provider", "Holder")
+    test.assert(has_holder and lit, delivered[i])
+  end
+  const scalar_provider = published(check_module("provider", [[
+record Scalar number: integer end
+record Outer item: Scalar end]], {}))
+  const dropped: const {string} = {
+    "local held = p.Scalar(1, " .. stored_callback .. ")",
+    "local held = p.Scalar(1, ...{" .. stored_callback .. "})",
+    "local held = p.Scalar(...{1 as value, (" .. stored_callback .. ") as value})",
+    "local held = p.Scalar(#{" .. stored_callback .. "})",
+    "local held = p.Outer(p.Scalar(1, ...{" .. stored_callback .. "}))",
+  }
+  for i = 1, #dropped do
+    const consumer = check_module("consumer", "local p = import \"provider\"\nlocal seed: integer?\n" .. dropped[i],
+                                  {checker.Imported.public(scalar_provider)})
+    const has_scalar, scalar_lit = record_req(consumer, "provider", "Scalar")
+    const has_outer, outer_lit = record_req(consumer, "provider", "Outer")
+    test.assert(has_callable(consumer, "provider", "Scalar.new") and not scalar_lit, dropped[i])
+    if i == 5 then
+      test.assert(has_outer and not outer_lit and has_callable(consumer, "provider", "Outer.new"), dropped[i])
+    else
+      test.assert(has_scalar and not has_outer, dropped[i])
+    end
+  end
+end
+
+function test_raw_module_variable_literal_requires_literal_authority(_: test.Context)
+  const provider = published(check_module("provider", "record Item number: integer end", {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+const item: p.Item = {number = 42}]], {checker.Imported.public(provider)})
+  const has_item, lit = record_req(consumer, "provider", "Item")
+  test.assert(has_item and lit and not has_callable(consumer, "provider", "Item.new"))
+end
+
+function test_ordinary_calls_independent_of_default_authority(_: test.Context)
+  const provider = published(check_module("provider", "record Item number: integer end", {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+factory: function(): p.Item = function(): p.Item return p.Item(1) end
+item: p.Item?
+function make(): p.Item return p.Item.new(2) end
+do item = p.Item{number = 3} end]], {checker.Imported.public(provider)})
+  const has_item, lit = record_req(consumer, "provider", "Item")
+  test.assert(has_item and not lit and has_callable(consumer, "provider", "Item.new"))
+end
+
+function test_implicit_interface_conversion_tracks_concrete_methods(_: test.Context)
+  const provider = published(check_module("provider", [[
+record Item number: integer end
+function Item:read(): integer return self.number end
+function Item:unused(): integer return 0 end
+function make(): Item return Item.new(7) end
+interface Reader function read(): integer end]], {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+function use(): p.Reader return p.make() end]], {checker.Imported.public(provider)})
+  test.assert(has_callable(consumer, "provider", "Item.read"))
+  test.assert(not has_callable(consumer, "provider", "Item.unused"))
+  test.assert(has_interface(consumer, "provider", "Reader"))
+end
+
+function test_nested_and_open_run_interface_conversions(_: test.Context)
+  const provider = published(check_module("provider", [[
+record Item number: integer end
+function Item:read(): integer return self.number end
+interface Reader function read(): integer end
+record Container const item: Item end
+interface View item: Reader end]], {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+function nested(container: p.Container): p.View return container end
+function many(...: p.Item): (...: p.Reader) return ... end]], {checker.Imported.public(provider)})
+  test.assert(has_callable(consumer, "provider", "Item.read"))
+  test.assert(has_interface(consumer, "provider", "Reader"))
+  test.assert(has_interface(consumer, "provider", "View"))
+end
+
+function test_constrained_generic_lowering_tracks_interface_methods(_: test.Context)
+  const provider = published(check_module("provider", [[
+record Item number: integer end
+function Item:read(): integer return self.number end
+interface Reader function read(): integer end
+function identity<|T: Reader|>(item: T): T return item end]], {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+function use(item: p.Item): p.Item return p.identity(item) end]], {checker.Imported.public(provider)})
+  test.assert(has_callable(consumer, "provider", "identity"))
+  test.assert(has_callable(consumer, "provider", "Item.read"))
+  test.assert(has_interface(consumer, "provider", "Reader"))
+end
+
+function test_closed_union_inventory_only_when_proving_termination(_: test.Context)
+  const provider = published(check_module("provider", "union Result yes() no() end", {}))
+  const dependent = check_module("consumer", [[
+local p = import "provider"
+function read(result: p.Result): integer
+  case result
+  when yes() then return 1
+  when no() then return 0
+  else local ignored = 1
+  end
+end]], {checker.Imported.public(provider)})
+  const has_dep, dep_closed = union_closed(dependent, "provider", "Result")
+  test.assert(has_dep and dep_closed == 2)
+  const independent = check_module("consumer", [[
+local p = import "provider"
+function read(result: p.Result): integer
+  case result
+  when yes() then return 1
+  when no() then return 0
+  else return -1
+  end
+end]], {checker.Imported.public(provider)})
+  const has_ind, ind_closed? = union_closed(independent, "provider", "Result")
+  test.assert(has_ind and ind_closed == nil)
+  const partial = check_module("consumer", [[
+local p = import "provider"
+function inspect(result: p.Result)
+  case result when yes() then local ignored = 1 end
+end]], {checker.Imported.public(provider)})
+  const has_part, part_closed? = union_closed(partial, "provider", "Result")
+  test.assert(has_part and part_closed == nil)
+end
+
+function test_generic_callable_declarations_without_unused_methods(_: test.Context)
+  const provider = published(check_module("provider", [[
+record Box<|T|> item: T end
+function identity<|T|>(item: T): T return item end
+function Box:unused(): T return self.item end]], {}))
+  const consumer = check_module("consumer", [[
+local p = import "provider"
+function use(box: p.Box<|integer|>): p.Box<|integer|>
+  return p.identity(box)
+end]], {checker.Imported.public(provider)})
+  test.assert(has_callable(consumer, "provider", "identity"))
+  const has_box, lit = record_req(consumer, "provider", "Box")
+  test.assert(has_box and not lit and not has_callable(consumer, "provider", "Box.unused"))
+end

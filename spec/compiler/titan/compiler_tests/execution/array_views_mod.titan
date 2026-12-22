@@ -1,0 +1,79 @@
+-- A pointer typedef lends its pointee to an uncounted `foreign T[]` view,
+-- which then behaves as the element pointer it is.
+foreign import "titan/ffi.h"
+foreign import "array_views.h"
+
+function startup(present: boolean): integer
+  const info = ffi.av_startup(present and 1 or 0)
+  local reserved: foreign av_byte[] = info.bytes
+  if not reserved or info.count < 4 then return -1 end
+  if reserved then reserved[1] = 9 end
+  return reserved[1] as integer
+end
+
+-- The shape of reading inherited CRT descriptor flags out of STARTUPINFO.
+function nested(): integer
+  local outer = foreign av_outer.new()
+  ffi.av_fill(outer)
+  local reserved: foreign av_byte[] = outer.inner.bytes
+  if not reserved or outer.inner.count < 4 then return -1 end
+  local odd = 0
+  for i = 0, 3 do
+    if reserved[i] & 1 ~= 0 then odd = odd + 1 end
+  end
+  return odd
+end
+
+function either(present: boolean): integer
+  const fallback: foreign av_byte[] = ffi.av_second()
+  const reserved: foreign av_byte[] = present and ffi.av_first() or ffi.av_none()
+  const chosen = reserved or fallback
+  return chosen[0] as integer
+end
+
+function both(present: boolean): integer?
+  const reserved: foreign av_byte[] = present and ffi.av_first() or ffi.av_none()
+  return reserved and 1
+end
+
+function offset(): integer
+  const reserved: foreign av_byte[] = ffi.av_first()
+  const whole = reserved as foreign *void
+  const shifted = (reserved + 2) as foreign *void
+  const back = shifted as foreign *av_byte
+  return (back[0] as integer) + (whole == nil and 100 or 0)
+end
+
+function captured(): integer
+  const reserved: foreign av_byte[] = ffi.av_first()
+  const read = function(): integer return reserved[3] as integer end
+  return read()
+end
+
+function boxed(): integer
+  const reserved: foreign av_byte[] = ffi.av_first()
+  const v: value = reserved
+  const back = v as foreign av_byte[]
+  return back[0] as integer
+end
+
+function untyped(): integer
+  const reserved = ffi.av_untyped() as foreign av_byte[]
+  return reserved[2] as integer
+end
+
+function is_view(v: value): boolean
+  return v is foreign av_byte[]
+end
+
+function view_value(): value
+  const reserved: foreign av_byte[] = ffi.av_first()
+  return reserved
+end
+
+function through_tvalue(): integer
+  const reserved: foreign av_byte[] = ffi.av_first()
+  const slot: foreign TValue = reserved
+  const back: foreign av_byte[] = slot
+  return back[1] as integer
+end

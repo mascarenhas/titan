@@ -1,0 +1,8 @@
+-- Cross-module consumer B for closures_spec.lua@1116.
+
+local a = import "compiler_tests.execution.closures_mod_a"
+
+function run(): integer
+  const f: function (integer): integer = a.make(100)
+  return f(1) + f(2)
+end

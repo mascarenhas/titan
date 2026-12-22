@@ -1,0 +1,13 @@
+-- S0 c_ffi_spec.lua@1994: C FFI code generation checks owned C userdata identity when casting from value
+foreign import "cffi_core_46.h"
+
+record R
+    x: integer
+end
+
+function bad(): integer
+    local p: owned *ffi_point = foreign ffi_point.new()
+    const v: value = R(7)
+    p = v
+    return p.x as integer
+end

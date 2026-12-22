@@ -1,0 +1,80 @@
+foreign import "limits.h"
+foreign import "stdlib.h"
+foreign import "refl_proj_ffi.h"
+
+-- L10: typed default construction and lossless native projections (bypassing custom .new)
+record Message
+  const bits: foreign unsigned long long
+  const text: string
+  const last: integer?
+  const wide: foreign long double
+end
+
+function Message.new(_: foreign unsigned long long): Message
+  raise "custom constructor must not implement reflection"
+end
+
+function make_message(): Message
+  return {bits = ffi.ULLONG_MAX, text = "seven", last = nil, wide = ffi.rp_precise_long_double()}
+end
+
+function verify_message(m: Message): boolean
+  return m.bits == ffi.ULLONG_MAX and m.text == "seven" and m.last == nil
+    and m.wide == ffi.rp_precise_long_double()
+end
+
+-- L38: embedded C struct projection (div_t)
+local record NativeDiv
+  value: foreign div_t
+end
+
+function make_native_div(): value
+  return NativeDiv(ffi.div(17, 5))
+end
+
+function check_native_div(v: value): boolean
+  const d = v as NativeDiv
+  return (d.value.quot as integer) == 3 and (d.value.rem as integer) == 2
+end
+
+-- L54: owned foreign values in traced slots for projection and construction
+local record NativeOwned
+  const value: owned int[]
+  const optional: (owned int[])?
+end
+
+function make_native_owned(): value
+  const storage: owned int[] = foreign int.new_array(2)
+  storage[0] = 11
+  storage[1] = 29
+  return NativeOwned(storage, storage)
+end
+
+function check_native_owned(v: value): boolean
+  const o = v as NativeOwned
+  const opt = o.optional as owned int[]
+  return (o.value[0] as integer) == 11 and (o.value[1] as integer) == 29
+    and (opt[0] as integer) == 11 and (opt[1] as integer) == 29
+end
+
+-- L69: qualified pointers and adjacent bitfields
+local record Qualified
+  const pointer: foreign rp_const_pointer
+  const data: foreign rp_qualified
+end
+
+function make_qualified(): value
+  return Qualified(nil, ffi.rp_make_qualified())
+end
+
+function check_qualified(v: value): boolean
+  const q = v as Qualified
+  return q.pointer == nil
+    and (q.data.before as integer) == 23
+    and (q.data.first as integer) == 5
+    and (q.data.second as integer) == -3
+    and (q.data.third as integer) == 19
+    and (q.data.after as integer) == 29
+    and (q.data.row[0] as integer) == 31
+    and (q.data.row[1] as integer) == 37
+end

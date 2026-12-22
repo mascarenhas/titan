@@ -1,0 +1,217 @@
+record Callables
+  base: integer
+end
+
+function Callables.add(n: integer): integer return n + 10 end
+function Callables.identity<|T|>(item: T): T return item end
+function Callables:add_to(n: integer): integer return self.base + n end
+function Callables:echo<|T|>(item: T): T return item end
+
+union Choice
+  item(integer)
+  empty()
+end
+
+function call_wide(fn: function (...: value): (...: value), ...: value): (...: value)
+  return fn(...)
+end
+
+function call_method(fn: function (value, ...: value): (...: value),
+                     receiver: value, ...: value): (...: value)
+  return fn(receiver, ...)
+end
+
+function choice_payload(choice: Choice): integer
+  case choice
+  when item(n) then return n
+  when empty() then return 0
+  end
+end
+
+function demand_finite(f: value): (integer, integer?)
+  return f()
+end
+
+function demand_open(f: value): {integer}
+  return { f() }
+end
+
+function demand_discard(f: value): integer
+  f()
+  return 42
+end
+
+function demand_cfunction(f: value, text: string): integer
+  return f(text)
+end
+
+-- Dependent contextual call evaluation order (L193)
+function agree<|T|>(left: T, right: T): T return left end
+function make_fixed<|T|>(): function (T, T): T
+  return function (left: T, right: T): T return left end
+end
+function make_open<|T|>(): function (...: T): T
+  return function (...: T): T return ...[1] end
+end
+
+record Box<|T|>
+  item: T
+end
+
+function take_array<|T|>(items: {T}, witness: T): T return witness end
+function take_map<|T|>(items: {string: T}, witness: T): T return witness end
+function take_box<|T|>(box: Box<|T|>, witness: T): T return witness end
+
+local phase: integer = 0
+local selections: integer = 0
+
+function select_callback(callback: value): value
+  selections = selections + 1
+  phase = phase * 10 + 1
+  return callback
+end
+
+function callback_result(): integer
+  phase = phase * 10 + 2
+  return 42
+end
+
+local function witness(): integer
+  phase = phase * 10 + 3
+  return 42
+end
+
+local function reset_trace()
+  phase = 0
+  selections = 0
+end
+
+function dep_trace(): integer
+  return phase * 10 + selections
+end
+
+function dep_scalar(callback: value): integer
+  reset_trace()
+  return agree(select_callback(callback)(), witness())
+end
+
+function dep_named(callback: value): integer
+  reset_trace()
+  return agree { left = select_callback(callback)(), right = witness() }
+end
+
+function dep_fixed(callback: value): integer
+  reset_trace()
+  return agree(make_fixed()(select_callback(callback)()), witness())
+end
+
+function dep_open(callback: value): integer
+  reset_trace()
+  return agree(make_open()(select_callback(callback)()), witness())
+end
+
+function dep_array(callback: value): integer
+  reset_trace()
+  return take_array({ select_callback(callback)() }, witness())
+end
+
+function dep_map(callback: value): integer
+  reset_trace()
+  return take_map({ ["item"] = select_callback(callback)() }, witness())
+end
+
+function dep_boxed(callback: value): integer
+  reset_trace()
+  return take_box({ item = select_callback(callback)() }, witness())
+end
+
+-- Dependent derived demands and open inputs (L317)
+local function pick_opt<|T|>(left: T?, right: T): T return right end
+local function make_map<|T|>(): {T: T} return {} end
+
+local steps: integer = 0
+local d_selections: integer = 0
+local order_okay: boolean = true
+local function reset_derived()
+  steps = 0
+  d_selections = 0
+  order_okay = true
+end
+local function mark(expected: integer)
+  steps = steps + 1
+  if steps ~= expected then order_okay = false end
+end
+function derived_count(): integer return steps end
+function derived_selected(): integer return d_selections end
+function derived_ordered(): boolean return order_okay end
+
+function select_derived(callback: value): value
+  mark(1)
+  d_selections = d_selections + 1
+  return callback
+end
+
+function integer_result(expected: integer): integer
+  mark(expected)
+  return 42
+end
+
+function string_result(expected: integer): string
+  mark(expected)
+  return "item"
+end
+
+function spread_gen<|T|>(expected: integer): (...: T)
+  mark(expected)
+  return (40 as value) as T, (41 as value) as T
+end
+
+function derived_parenthesized(callback: value): integer
+  reset_derived()
+  return take_array({ (select_derived(callback)()) }, integer_result(3))
+end
+
+function derived_key(callback: value): string
+  reset_derived()
+  return pick_opt(make_map()[select_derived(callback)()], string_result(3))
+end
+
+function derived_open_input(callback: value): integer
+  reset_derived()
+  return agree(select_derived(callback)(spread_gen(2)), integer_result(4))
+end
+
+-- Nested outer(inner()) (L410)
+function nested_finite(outer: value, inner: value): integer
+  return outer(inner())
+end
+
+function nested_open(outer: value, inner: value): {integer}
+  return { outer(inner()) }
+end
+
+-- Exact contextual tag recovery depth probe (L443)
+function original_probe(probe: function (): integer): integer
+  return probe()
+end
+
+function contextual_probe(callable: value, probe: function (): integer): integer
+  return callable(probe)
+end
+
+-- Fixed static function type hides surplus results (L463)
+function wide_three(): (integer, integer, integer)
+  return 11, 22, 33
+end
+
+function count_ints(...: integer): integer return #... end
+function fixed_array_sink(f: function (): integer): {integer} return { f() } end
+function fixed_arg_sink(f: function (): integer): integer return count_ints(f()) end
+function fixed_return_sink(f: function (): integer): (...: integer) return f() end
+
+-- Absent flexible slot forced to non-option (L519)
+function absent_flex(): (...: integer) return end
+function present_flex(): (...: integer) return 17 end
+function exact_required(): integer return absent_flex() end
+function exact_present(): integer return present_flex() end
+function generic_required(f: function (): (...: integer)): integer return f() end

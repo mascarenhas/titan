@@ -1,0 +1,272 @@
+--- Audited pure-Lua `.d.ts` bridge for the browser playground Wasm runner.
+-- Executes the trusted bundled `titan-compiler/dts*.lua` generator (loaded
+-- strictly in text-only `"t"` mode) inside a minimal pure-Lua `_ENV` (base/
+-- math/string/table/utf8 tables plus private LPegLabel from
+-- `titan_lpeglabel_open`, without `io`/`os`/`debug` or `titan.lua`).
+-- Note on trust model: sharing standard library tables in `_ENV` restricts
+-- accidental host access for trusted bundled compiler code; it is NOT a
+-- security sandbox against untrusted Lua code.
+foreign import "lua.h"
+foreign import "lauxlib.h"
+foreign import "stddef.h"
+foreign import "titan/ffi.h"
+foreign import "titan_lpeglabel.h"
+
+local iteration = import "iteration"
+local strings = import "string"
+local playground = import "titan-compiler.playground"
+
+local const safe_globals: const {string} = {
+  "assert", "error", "ipairs", "next", "pairs", "pcall", "select",
+  "setmetatable", "getmetatable", "tonumber", "tostring", "type", "xpcall",
+  "math", "string", "table", "utf8",
+}
+
+local function byte_less(a: string, b: string): boolean
+  const na, nb = #a, #b
+  const lim = na < nb and na or nb
+  for i = 1, lim do
+    const ba, bb = strings.byte(a, i), strings.byte(b, i)
+    if ba ~= bb then return ba < bb end
+  end
+  return na < nb
+end
+
+local function sort_strings(list: {string})
+  for i = 2, #list do
+    const cur = list[i]
+    local j = i - 1
+    while j >= 1 and byte_less(cur, list[j]) do
+      list[j + 1] = list[j]
+      j = j - 1
+    end
+    list[j + 1] = cur
+  end
+end
+
+local function parse_nonneg_int(text: string): integer?
+  if #text == 0 then return nil end
+  local acc = 0
+  for i = 1, #text do
+    const b = strings.byte(text, i)
+    if b < 48 or b > 57 then return nil end
+    acc = acc * 10 + (b - 48)
+    if acc > 100000000 then return nil end
+  end
+  return acc
+end
+
+local function error_text(err: value): string
+  if err is string then return err as string end
+  return "dts bundle runtime error"
+end
+
+--- Traced owner holding the narrowed Lua `.d.ts` generator callable directly.
+-- No registry slots or manual release protocol are needed: the GC traces
+-- `generator` with the hook record, and every call goes through Titan's
+-- ordinary typed generic-call boundary under `catch`.
+record LuaDtsHook
+  local const generator: function (string): string
+end
+
+-- Trusted raw Lua boundary: push the private LPegLabel C loader and copy it
+-- into a traced Titan `value` before restoring the Lua stack.
+-- Stack effect: net 0 (snapshots `top`, reserves +2, max height +1, restores
+-- `top` via `defer`). May allocate one C closure; never yields or calls Lua.
+local function lpeg_opener(): (value, string?)
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 2) == 0 then
+    return nil, "cannot reserve Lua stack for LPegLabel loader"
+  end
+  ffi.lua_pushcclosure(L, ffi.titan_lpeglabel_open, 0)
+  return ffi.lua_totvalue(L, -1), nil
+end
+
+-- Trusted raw Lua boundary: build a minimal pure-Lua `_ENV` with `lpeg_table`,
+-- compile `bundle_lua` strictly as text (`"t"` mode, rejecting bytecode), bind
+-- `_ENV` as upvalue 1, and copy the compiled chunk into a traced Titan `value`.
+-- Stack effect: net 0 (snapshots `top`, reserves +6, max height +3:
+-- `[env, chunk, env_copy]`, restores `top` via `defer`). Does not execute Lua.
+local function compile_bundle(bundle_lua: string, lpeg_table: value): (value, string?)
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 6) == 0 then
+    return nil, "cannot reserve Lua stack for dts bundle"
+  end
+
+  -- Stack: +1 (`env`)
+  ffi.lua_createtable(L, 0, (#safe_globals + 2) as foreign int)
+  for i = 1, #safe_globals do
+    const name = safe_globals[i]
+    ffi.lua_getglobal(L, name)  -- +1 (height +2)
+    ffi.lua_setfield(L, -2, name) -- -1 (height +1)
+  end
+  ffi.lua_pushvalue(L, -1) -- +1 (height +2)
+  ffi.lua_setfield(L, -2, "_G") -- -1 (height +1)
+
+  ffi.lua_pushtvalue(L, lpeg_table) -- +1 (height +2)
+  ffi.lua_setfield(L, -2, "__titan_lpeglabel") -- -1 (height +1)
+
+  -- Compile trusted Lua source text-only ("t" refuses binary bytecode).
+  -- Stack on LUA_OK: +1 (`chunk`, height +2); on error: +1 (`errmsg`, height +2).
+  const load_status = ffi.luaL_loadbufferx(
+      L, bundle_lua, #bundle_lua as foreign size_t, "=(dts-bundle)", "t")
+  if load_status ~= ffi.LUA_OK then
+    return nil, "invalid dts bundle: " .. error_text(ffi.lua_totvalue(L, -1))
+  end
+
+  -- Bind `env` as upvalue 1 of `chunk` (consumes `env_copy`, height returns to +2).
+  ffi.lua_pushvalue(L, -2) -- +1 (height +3)
+  if ffi.lua_setupvalue(L, -2, 1) == nil then
+    return nil, "dts bundle has no environment upvalue"
+  end
+  return ffi.lua_totvalue(L, -1), nil
+end
+
+--- Load trusted pure-Lua `dts-bundle.lua` source (text-only) and return its
+-- traced generator hook.
+function load(bundle_lua: string): (LuaDtsHook?, string?)
+  const raw_opener, open_err? = lpeg_opener()
+  if open_err then return nil, open_err end
+  if not (raw_opener is function (): value) then
+    return nil, "LPegLabel loader is not callable"
+  end
+  const opener = raw_opener as function (): value
+  local lpeg_table: value = nil
+  do
+    lpeg_table = opener()
+  catch
+    return nil, "cannot initialize LPegLabel for dts bundle: " .. error_text(error)
+  end
+
+  const raw_chunk, compile_err? = compile_bundle(bundle_lua, lpeg_table)
+  if compile_err then return nil, compile_err end
+  if not (raw_chunk is function (): value) then
+    return nil, "compiled dts bundle is not callable"
+  end
+  const init_chunk = raw_chunk as function (): value
+  local raw_gen: value = nil
+  do
+    raw_gen = init_chunk()
+  catch
+    return nil, "dts bundle failed to initialize: " .. error_text(error)
+  end
+  if not (raw_gen is function (string): string) then
+    return nil, "dts bundle did not return a generator function"
+  end
+  return LuaDtsHook(raw_gen as function (string): string), nil
+end
+
+local function dts_error_result(message: string): playground.DtsResult
+  const diags: const {playground.PgDiagnostic} = {
+    playground.PgDiagnostic(nil, nil, nil, "error", message),
+  }
+  return playground.DtsResult({}, {}, nil, {}, {}, {}, diags)
+end
+
+local function decode_dts_reply(payload: string): playground.DtsResult
+  const parts?, err? = playground.decode_frame(payload)
+  if not parts or err or #parts < 1 then
+    return dts_error_result(err or "malformed dts reply frame")
+  end
+  if parts[1] ~= "ok" then
+    const msg = #parts >= 2 and parts[2] or "dts generation failed"
+    return dts_error_result(msg)
+  end
+  local at = 2
+  const take_count = function(): integer?
+    if at > #parts then return nil end
+    const n? = parse_nonneg_int(parts[at])
+    at = at + 1
+    return n
+  end
+
+  const fcount? = take_count()
+  if not fcount or at + (fcount as integer) * 2 - 1 > #parts then
+    return dts_error_result("malformed dts files section")
+  end
+  const out_files: {string: string} = {}
+  for _ = 1, fcount as integer do
+    out_files[parts[at]] = parts[at + 1]
+    at = at + 2
+  end
+
+  const bcount? = take_count()
+  if not bcount or at + (bcount as integer) * 2 - 1 > #parts then
+    return dts_error_result("malformed dts bindings section")
+  end
+  const out_bindings: {string: string} = {}
+  for _ = 1, bcount as integer do
+    out_bindings[parts[at]] = parts[at + 1]
+    at = at + 2
+  end
+
+  if at > #parts then return dts_error_result("missing dts combined_bindings flag") end
+  local combined: string?
+  if parts[at] == "1" then
+    at = at + 1
+    if at > #parts then return dts_error_result("missing dts combined_bindings payload") end
+    combined = parts[at]
+    at = at + 1
+  elseif parts[at] == "0" then
+    at = at + 1
+  else
+    return dts_error_result("invalid dts combined_bindings flag")
+  end
+
+  const read_list = function(): (const {string})?
+    const n? = take_count()
+    if not n or at + (n as integer) - 1 > #parts then return nil end
+    const list: {string} = {}
+    for i = 1, n as integer do
+      list[i] = parts[at]
+      at = at + 1
+    end
+    return list as const {string}
+  end
+
+  const imports? = read_list()
+  const roots? = read_list()
+  const anchors? = read_list()
+  if not imports or not roots or not anchors then
+    return dts_error_result("malformed dts metadata lists")
+  end
+
+  const dcount? = take_count()
+  if not dcount or at + (dcount as integer) * 5 - 1 > #parts then
+    return dts_error_result("malformed dts diagnostics section")
+  end
+  const diags: {playground.PgDiagnostic} = {}
+  for i = 1, dcount as integer do
+    const p = parts[at]
+    const l? = parse_nonneg_int(parts[at + 1])
+    const c? = parse_nonneg_int(parts[at + 2])
+    const sev = parts[at + 3]
+    const msg = parts[at + 4]
+    at = at + 5
+    local path_opt: string? = nil
+    if #p > 0 then path_opt = p end
+    diags[i] = playground.PgDiagnostic(path_opt, l, c, #sev > 0 and sev or "error", msg)
+  end
+  return playground.DtsResult(out_files, out_bindings, combined, imports, roots, anchors,
+                              diags as const {playground.PgDiagnostic})
+end
+
+--- Compile `.d.ts` files in `files` through the loaded `dts-bundle.lua` hook.
+function LuaDtsHook:generate(files: {string: string}): playground.DtsResult
+  const keys: {string} = {}
+  for k in iteration.pairs(files) do keys[#keys + 1] = k end
+  sort_strings(keys)
+  const req_parts: {string} = {}
+  for i = 1, #keys do
+    req_parts[#req_parts + 1] = keys[i]
+    req_parts[#req_parts + 1] = files[keys[i]]
+  end
+  const encoded = playground.encode_frame(req_parts as const {string})
+  do
+    return decode_dts_reply(self.generator(encoded))
+  catch
+    return dts_error_result("dts generation error: " .. error_text(error))
+  end
+end

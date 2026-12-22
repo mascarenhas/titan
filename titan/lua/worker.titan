@@ -67,37 +67,45 @@ local foreign function lua_state_transfer_function(state: *lua_State,
   return 0
 end
 
--- A remote TransferValue is a policy, not a borrowed userdata address. Its
--- generated payload reader handles the real native/UV layout; never assume
--- payload indices are userdata uservalue indices. The original result slot
--- retains the union and every borrowed string until host conversion finishes.
+-- A remote TransferValue is a policy, not a borrowed userdata address.
+-- Authenticate its union metatable against the canonical titan.transfer
+-- reflection view and read its variant tag and payload through ABI 3
+-- reflection; never assume userdata slot layouts. The original result slot
+-- retains the union and borrowed strings until host copying finishes.
 local foreign function lua_state_transfer_value(state: *lua_State, position: int,
                                          result: *titan_lua_value): int
   local top = ffi.lua_gettop(state)
-  if ffi.lua_checkstack(state, 3) == 0 then
+  if ffi.lua_checkstack(state, 4) == 0 then
     return ffi.luaL_error(state, "cannot reserve independent Lua transfer stack")
   end
-  if ffi.luaL_testudata(state, position,
-      "Titan union titan.transfer.TransferValue metatable") == nil then
+  if ffi.lua_type(state, position) ~= ffi.LUA_TUSERDATA then return 0 end
+  local owner = ffi.lua_togco(state, position) as *Udata
+  if owner.metatable == nil then return 0 end
+  local view = foreign TitanReflectView {}
+  if ffi.titan_reflect_metatable(state, owner.metatable, view) == 0 then
     return 0
   end
-  ffi.lua_getmetatable(state, position)
-  ffi.lua_rawgetp(state, -1, ffi.TITAN_MT_PAYLOAD)
-  local reader = ffi.lua_touserdata(state, -1)
-    as function (*lua_State, *Udata, lua_Integer, *TValue): void
-  local owner = ffi.lua_togco(state, position) as *Udata
-  -- A by-value C temporary borrows from the still-rooted result owner. The
-  -- canonical payload reader copies a scalar/string/pointer and cannot collect.
-  local part = ffi.lua_totvalue(state, position)
-  reader(state, owner, 0 as lua_Integer, part)
-  ffi.lua_pushtvalue(state, part)
-  local tag = ffi.lua_tointegerx(state, -1, nil)
-  ffi.lua_settop(state, top)
+  local expected = "titan.transfer.TransferValue"
+  local want = foreign TitanReflectView {}
+  if ffi.titan_reflect_named(state, expected, ffi.strlen(expected), want) == 0 then
+    return 0
+  end
+  if view.module ~= want.module then return 0 end
+  if view.index ~= want.index then return 0 end
+  local tag = 0 as lua_Integer
+  local arity = 0 as lua_Integer
+  ffi.titan_reflect_union(state, owner, tag, arity)
   if tag == 0 then
+    if arity ~= 0 then
+      return ffi.luaL_error(state, "invalid independent Lua TransferValue variant")
+    end
     result.kind = ffi.TITAN_LUA_NIL
     return 1
   end
-  reader(state, owner, 1 as lua_Integer, part)
+  -- A by-value C temporary borrows from the still-rooted result owner.
+  -- titan_reflect_field copies a scalar/string/pointer and cannot collect.
+  local part = ffi.lua_totvalue(state, position)
+  ffi.titan_reflect_field(state, owner, 1 as lua_Integer, part, 0)
   ffi.lua_pushtvalue(state, part)
   if tag == 1 then
     result.kind = ffi.TITAN_LUA_BOOLEAN
@@ -135,7 +143,7 @@ local foreign function lua_state_transfer_value(state: *lua_State, position: int
     local type_length = 0 as size_t
     result.name = ffi.lua_tolstring(state, -1, type_length)
     result.name_length = type_length
-    reader(state, owner, 2 as lua_Integer, part)
+    ffi.titan_reflect_field(state, owner, 2 as lua_Integer, part, 0)
     ffi.lua_pushtvalue(state, part)
     local length = 0 as size_t
     result.bytes = ffi.lua_tolstring(state, -1, length)
@@ -149,7 +157,7 @@ local foreign function lua_state_transfer_value(state: *lua_State, position: int
     local module_length = 0 as size_t
     result.module = ffi.lua_tolstring(state, -1, module_length)
     result.module_length = module_length
-    reader(state, owner, 2 as lua_Integer, part)
+    ffi.titan_reflect_field(state, owner, 2 as lua_Integer, part, 0)
     ffi.lua_pushtvalue(state, part)
     if tag == 10 then result.entry = ffi.lua_touserdata(state, -1)
     else
@@ -157,7 +165,7 @@ local foreign function lua_state_transfer_value(state: *lua_State, position: int
       result.name = ffi.lua_tolstring(state, -1, name_length)
       result.name_length = name_length
     end
-    reader(state, owner, 3 as lua_Integer, part)
+    ffi.titan_reflect_field(state, owner, 3 as lua_Integer, part, 0)
     ffi.lua_pushtvalue(state, part)
     local length = 0 as size_t
     result.bytes = ffi.lua_tolstring(state, -1, length)

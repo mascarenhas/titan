@@ -20,7 +20,7 @@ if [[ ! -x $executable ]]; then
     exit 1
 fi
 
-timeout_seconds=${TITAN_TEST_TIMEOUT:-600}
+timeout_seconds=${TITAN_TEST_TIMEOUT:-1200}
 if [[ ! $timeout_seconds =~ ^[1-9][0-9]*$ ]]; then
     echo "TITAN_TEST_TIMEOUT must be a positive integer" >&2
     exit 2

@@ -1,0 +1,17 @@
+-- S0 c_ffi_spec.lua@549: C FFI code generation preserves Udata pointers as full-userdata TValues
+foreign import "cffi_core_12.h"
+
+function module_value(): value
+    return M as foreign *Udata
+end
+
+function same_module(item: value): boolean
+    const module = item as foreign *Udata
+    return module == (M as foreign *Udata)
+end
+
+function null_roundtrip(): boolean
+    const module: foreign *Udata = nil
+    const item: value = module
+    return item == nil and (item as foreign *Udata) == nil
+end

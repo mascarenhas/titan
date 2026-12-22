@@ -1,0 +1,320 @@
+-- Stack indices are one-based. Never keep a stack-derived address over a
+-- call: load CallInfo.func again after padding or any potentially moving call.
+local record Wrapper
+  const image: Image
+  const fn: Function
+  const state: integer
+  const span: source.Span
+  const scope: integer
+  const strict: boolean
+end
+
+local function Image:field(name: string, field: string): integer
+  const layout? = self.spec.runtime_layout:structure(name)
+  if layout then
+    const offset? = layout:offset(field)
+    if offset ~= nil then return offset end
+  end
+  raise Failure("LLVMLayout", "missing addressable field " .. name .. "." .. field)
+end
+
+local function Wrapper:argument(index: integer): integer
+  const image = self.image
+  const ci = image:pointer(self.state, image:field("lua_State", "ci"))
+  const base = image:pointer(ci, image:field("CallInfo", "func") + image:field("StkIdRel", "p"))
+  const size = image.spec.runtime_layout:structure("StackValue").size
+  return image:offset(base, index * size + image:field("TValue", "value_"))
+end
+
+local function Wrapper:check(predicate: integer, index: integer, expected: string)
+  const image = self.image
+  const success, fail = image:block(self.fn), image:block(self.fn)
+  image:branch(predicate, success, fail)
+  image:position(fail)
+  image:location(self.scope, self.span)
+  const line, column = self.span:line_column()
+  const file = image:c_string(self.span.file.display_path)
+  if index == 0 then
+    image:ret(image:external("titan_entry_bad_carrier", i32, {ptr}, {self.state}))
+  elseif expected == "" then
+    image:ret(image:external("titan_entry_nonintegral", i32, {ptr, i32, ptr, i32, i32},
+                             {self.state, image:int(index), file, image:int(line), image:int(column)}))
+  else
+    image:ret(image:external("titan_entry_wrong_type", i32, {ptr, i32, ptr, ptr, i32, i32},
+                             {self.state, image:int(index), image:c_string(expected), file, image:int(line), image:int(column)}))
+  end
+  image:position(success)
+  image:location(self.scope, self.span)
+end
+
+local function Wrapper:tag(index: integer, tag: integer, expected: string)
+  const image = self.image
+  const actual = image:external("lua_type", i32, {ptr, i32}, {self.state, image:int(index)})
+  self:check(image:binary(eq, actual, image:int(tag)), index, expected)
+end
+
+local function scalar_boundary(ct: cmodel.CType, span: source.Span): types.Type
+  case cmodel.normalized(ct)
+  when integer() then return types.Type.integer()
+  when plain_char() then return types.Type.integer()
+  when floating() then return types.Type.float()
+  when c_bool() then return types.Type.boolean()
+  when tag(_, _, _, _, carrier) then
+    if carrier then return types.Type.integer() end
+    raise located(span, "unsupported direct C aggregate entry")
+  else raise located(span, "unsupported direct C scalar entry") end
+end
+
+local function Wrapper:input(ty: types.Type, index: integer, module: integer): integer
+  const image, state = self.image, self.state
+  if not guardable_value(ty) then
+    image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
+    if image:is_snapshot(ty) then return image:result_slot(ty) end
+    return image:none()
+  end
+  const arg = image:int(index)
+  case ty
+  when foreign(ct) then
+    if abi.traced(ty) then
+      return image:checked(self.fn,state,module,ty,image:copy(state,self:argument(index)),self.span,self.scope)
+    end
+    case cmodel.normalized(ct)
+    when c_bool() then
+      const line, column = self.span:line_column()
+      return image:helper(abi.Helper.checked_c_bool(),
+                          {state, self:argument(index), image:int(flag(not self.strict)),
+                           image:c_string(self.span.file.display_path), image:int(line), image:int(column)})
+    end
+    const source_type = scalar_boundary(ct, self.span)
+    return self:numeric():to_c(source_type, self:input(source_type, index, module), ct, self.span)
+  when nil_type() then self:tag(index, 0, "nil"); return image:int(0)
+  when boolean() then
+    if self.strict then self:tag(index, 1, "boolean tag") end
+    return image:external("lua_toboolean", i32, {ptr, i32}, {state, arg})
+  when integer() then
+    if self.strict then
+      const ok = image:external("lua_isinteger", i32, {ptr, i32}, {state, arg})
+      self:check(image:binary(ne, ok, image:int(0)), index, "integer tag")
+      return image:external("lua_tointegerx", i64, {ptr, i32, ptr}, {state, arg, image:none()})
+    end
+    -- lua_tointegerx on its own would also accept numeric strings.
+    self:tag(index, 3, "integer")
+    const ok = image:alloca(i32, 4)
+    const value = image:external("lua_tointegerx", i64, {ptr, i32, ptr}, {state, arg, ok})
+    self:check(image:binary(ne, image:load(ok, i32, 4), image:int(0)), index, "")
+    return value
+  when float() then
+    self:tag(index, 3, self.strict and "float tag" or "float")
+    if self.strict then
+      const integer = image:external("lua_isinteger", i32, {ptr, i32}, {state, arg})
+      self:check(image:binary(eq, integer, image:int(0)), index, "float tag")
+    end
+    return image:external("lua_tonumberx", f64, {ptr, i32, ptr}, {state, arg, image:none()})
+  when string() then self:tag(index, 4, "string"); return image:pointer(self:argument(index), 0)
+  when map() then
+    self:tag(index, 5, "table")
+    return image:pointer(self:argument(index), 0)
+  when nominal(id) then
+    self:tag(index, 7, ty:display())
+    case id.kind
+    when interface_type() then
+      const value = image:copy(state, self:argument(index))
+      return image:helper(abi.Helper.interface_argument(), {state, value, image:metatable(module, id)})
+    end
+    const object = image:pointer(self:argument(index), 0)
+    const metatable = image:pointer(object, image:field("Udata", "metatable"))
+    self:check(image:binary(eq, metatable, image:metatable(module, id)), index, ty:display())
+    return object
+  when value() then return image:copy(state, self:argument(index))
+  when owned() then
+    return image:checked(self.fn, state, module, ty, image:copy(state, self:argument(index)), self.span, self.scope)
+  when callable() then return image:copy(state, self:argument(index))
+  when option(base) then
+    const value = image:copy(state, self:argument(index))
+    case base
+    when nominal(owner) then
+      case owner.kind
+      when interface_type() then
+        -- Reserve before a fresh wrapper exists. Keep the projection
+        -- through every later argument conversion and the native call.
+        image:external("luaL_checkstack", void, {ptr, i32, ptr},
+                       {state, image:int(1), image:c_string("anchoring an Interface argument")})
+        const item = image:checked(self.fn, state, module, ty, value, self.span, self.scope)
+        image:external("titan_value_push", void, {ptr, ptr}, {state, item})
+        return item
+      end
+    end
+    if not self.strict then return image:dynamic(self.fn, state, module, ty, value, self.span, self.scope) end
+    return image:checked(self.fn, state, module, ty, value, self.span, self.scope, true)
+  when array(q) then
+    const input = image:copy(state, self:argument(index))
+    return image:check_array(self.fn, state, input, q, self.span, self.scope)
+  else raise located(self.span, "unsupported input boundary: " .. ty:display())
+  end
+end
+
+local function Wrapper:carrier(entry: Entry, payload: integer): integer
+  const image, state = self.image, self.state
+  if not self.strict then
+    const active = image:pointer(self:argument(0), 0)
+    return image:external("titan_lua_entry_unwrap", ptr, {ptr, ptr, ptr}, {state, active, image:address(entry.native)})
+  end
+  const fn = image:external("titan_strict_entry_carrier", ptr, {ptr, ptr, ptr, image.size_type},
+                            {state, image:address(entry.lua), image:address(entry.strict), image:size(payload)})
+  const offset = image:field("CClosure", "upvalue") + image.spec.runtime_layout:structure("TValue").size
+  const key = image:pointer(fn, offset + image:field("TValue", "value_"))
+  const ok = image:external("titan_runtime_key_equal", i32, {ptr, ptr}, {key, entry.key})
+  self:check(image:binary(ne, ok, image:int(0)), 0, "")
+  return fn
+end
+
+local function Wrapper:output(ty: types.Type, result: integer)
+  const image, state = self.image, self.state
+  case ty
+  when foreign(ct) then
+    if abi.traced(ty) then
+      image:external("titan_value_push",void,{ptr,ptr},{state,image:boxed(state,ty,result)})
+      return
+    end
+    case cmodel.normalized(ct)
+    when pointer() then image:external("lua_pushlightuserdata", void, {ptr, ptr}, {state, result}); return
+    when array() then image:external("lua_pushlightuserdata", void, {ptr, ptr}, {state, result}); return
+    end
+    const target = scalar_boundary(ct, self.span)
+    self:output(target, self:numeric():from_c(ct, result, target, self.span))
+  when nil_type() then image:external("lua_pushnil", void, {ptr}, {state})
+  when boolean() then image:external("lua_pushboolean", void, {ptr, i32}, {state, result})
+  when integer() then image:external("lua_pushinteger", void, {ptr, i64}, {state, result})
+  when float() then image:external("lua_pushnumber", void, {ptr, f64}, {state, result})
+  else
+    const value = image:boxed(state, ty, result)
+    image:external("titan_value_push", void, {ptr, ptr}, {state, value})
+  end
+end
+
+local function Image:wrapper(entry: Entry, display: string, payload: integer, strict: boolean)
+  const fn = strict and entry.strict or entry.lua
+  const span = entry.span
+  const scope = self:subprogram(fn, span, display .. (strict and "_titanentry_strict" or "_titanentry_lua"))
+  self:start(fn)
+  self:location(scope, span)
+  const state = self:parameter(fn, 0)
+  const wrapper = Wrapper(self, fn, state, span, scope, strict)
+  const carrier = wrapper:carrier(entry, payload)
+  local receiver: types.Type?
+  if not entry.bound then receiver = entry.symbol.receiver end
+  self:stack_call(wrapper, carrier, entry.native, receiver, entry.symbol.erased, entry.symbol.name)
+end
+
+local function nonboxable(ty: types.Type): boolean
+  case ty
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when tag(_, _, _, _, carrier) then
+      case abi.parameter(ty) when boxed() then return false end
+      return carrier == nil
+    when array(_, count) then return count ~= nil
+    end
+  when option(base) then return nonboxable(base)
+  end
+  return false
+end
+
+local function nonboxable_signature(shape: types.Signature): string?
+  for i = 1, #shape.results do
+    if nonboxable(shape.results[i]) then
+      return "return " .. i .. " has type '" .. shape.results[i]:display() ..
+             "', which has no Lua/TValue representation"
+    end
+  end
+  if shape.flex and nonboxable(shape.flex) then
+    return "flexible return has type '" .. shape.flex:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  for i = 1, #shape.inputs do
+    if nonboxable(shape.inputs[i]) then
+      return "parameter " .. i .. " has type '" .. shape.inputs[i]:display() ..
+             "', which has no Lua/TValue representation"
+    end
+  end
+  if shape.vararg and nonboxable(shape.vararg) then
+    return "variadic parameter has type '" .. shape.vararg:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  return nil
+end
+
+local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Function, receiver: types.Type?,
+                                shape: types.Signature, name: string)
+  const state, hidden = wrapper.state, flag(wrapper.strict)
+  const blocked? = nonboxable_signature(shape)
+  if blocked then
+    self:helper(abi.Helper.value_error(), {state, self:c_string(blocked)})
+    self:command(25, "")
+    return
+  end
+  const count = #shape.inputs + flag(receiver ~= nil)
+  local n, want = 0, 0
+  if shape.vararg then n = self:helper(abi.Helper.argument_count(), {state,self:int(count + hidden)}) end
+  if shape.flex then want = self:helper(abi.Helper.flex_want(), {state,self:int(#shape.results),self:c_string(name)}) end
+  const previous = self:external("titan_entry_begin", self.size_type, {ptr, i32, i32},
+                                 {state, self:int(count), self:int(hidden)})
+  const module = self:pointer(carrier, self:field("CClosure", "upvalue") + self:field("TValue", "value_"))
+  const args = {state, module, carrier}
+  if receiver then args[4] = wrapper:input(receiver, 1 + hidden, module) end
+  for i = 1, #shape.inputs do
+    args[#args + 1] = wrapper:input(shape.inputs[i], i + hidden + flag(receiver ~= nil), module)
+  end
+  if shape.vararg then
+    const item = shape.vararg
+    const desc = self:tail_slot(item)
+    self:init_tail(desc,item,self:int(-1))
+    const base = self:helper(abi.Helper.values_open(),{state,self:cast(trunc,n,i32)})
+    const tag = self:snapshot()
+    self:each_index(wrapper.fn,n,function(i:integer)
+      self:location(wrapper.scope,wrapper.span)
+      const index = self:binary(add,self:int(count + hidden + 1),self:cast(trunc,i,i32))
+      self:external("titan_stack_argument",void,{ptr,i32,i32,i32,ptr},
+                    {state,index,self:int(lua_result_kind(item)),self:int(hidden),tag})
+      const value = self:checked(wrapper.fn,state,module,item,tag,wrapper.span,wrapper.scope,wrapper.strict,not wrapper.strict)
+      if abi.traced(item) then self:box(state,self:dynamic_root(state,base,i),item,value) end
+      self:tail_store(state,desc,item,i,value)
+    end)
+    self:set_count(desc,n)
+    args[#args + 1], args[#args + 2] = desc, self:int(0)
+  end
+  const first = native.result == void and 1 or 2
+  if #shape.results > 1 or shape.flex then
+    -- No stack growth or allocation once a native result is unrooted.
+    self:external("luaL_checkstack", void, {ptr, i32, ptr},
+                  {state, self:int(#shape.results + (shape.flex and 200 or 0)), self:c_string("returning results")})
+  end
+  for i = first, #shape.results do args[#args + 1] = self:result_slot(shape.results[i]) end
+  const last = #args
+  local tail = 0
+  if shape.flex then
+    tail = self:tail_slot(shape.flex)
+    self:init_tail(tail,shape.flex,want)
+    args[#args + 1], args[#args + 2] = tail, want
+  end
+  self:location(wrapper.scope,wrapper.span)
+  const result = self:call(native, args as const {integer})
+  if first == 2 then wrapper:output(shape.results[1], result) end
+  for i = first, #shape.results do
+    const ty = shape.results[i]
+    wrapper:output(ty, self:load_result(args[last - #shape.results + i], ty))
+  end
+  local returned = self:int(#shape.results)
+  if shape.flex then
+    const item = shape.flex
+    const size = self:tail_count(tail)
+    self:each_index(wrapper.fn,size,function(i:integer)
+      self:location(wrapper.scope,wrapper.span)
+      wrapper:output(item,self:tail_load(tail,item,i))
+    end)
+    returned = self:binary(add,returned,self:cast(trunc,size,i32))
+  end
+  const errfunc = self:offset(state, self:field("lua_State", "errfunc"))
+  self:command(20, strings.pack("<I4I4I4", errfunc, previous, self.pointer_bytes))
+  self:ret(returned)
+end

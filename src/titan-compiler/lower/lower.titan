@@ -1,0 +1,422 @@
+--- Lower checked expressions only. The source checker already selected every
+-- declaration, evaluation schedule, conversion, and assignment destination.
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local types = import "titan-compiler.types"
+local checker = import "titan-compiler.checker"
+local syntax = import "titan-compiler.syntax"
+local cmodel = import "titan-compiler.cmodel"
+local tir = import "titan-compiler.tir"
+local abi = import "titan-compiler.abi"
+
+local const nil_type = types.Type.nil_type()
+local const value_type = types.Type.value()
+local const string_type = types.Type.string()
+local const float_type = types.Type.float()
+local const boolean_type = types.Type.boolean()
+local const integer_type = types.Type.integer()
+
+-- A forward merge knows all predecessors before its first read. Keep each
+-- incoming vector open until the last downstream read requests a parameter.
+local union Incoming
+  entry()
+  path(parent: Draft)
+  join(parents: const {Draft}, arguments: {{tir.Def}})
+  cycle(control: Recurrence)
+end
+
+local record Draft
+  const block: tir.Block
+  const incoming: Incoming
+  const parameters: {tir.Def}
+  const code: {tir.Inst}
+  const definitions: {checker.Binding: tir.Def}
+  scope: tir.Region?
+  exit: tir.Term?
+  inline_frame: tir.InlineFrame?
+  root_frame: tir.InlineFrame?
+end
+
+local function draft(span: source.Span, incoming: Incoming): Draft
+  return Draft(tir.Block(span), incoming, {}, {}, {}, nil, nil, nil, nil)
+end
+
+local function Draft:read(binding: checker.Binding): tir.Def
+  local node = self
+  while true do
+    const found? = node.definitions[binding]
+    if found then
+      if node ~= self then self.definitions[binding] = found end
+      return found
+    end
+    case node.incoming
+    when entry() then raise "unassigned binding reached lowering: " .. binding.name
+    when path(parent) then node = parent
+    when cycle(control) then
+      if binding.is_const or not control.assigned[binding] then node = control.before
+      else
+        -- Install the definition before asking the backedge, which can
+        -- legitimately read this same parameter along an untouched path.
+        const initial = control.before:read(binding)
+        const index = #node.parameters + 1
+        const result = tir.Def(binding.ty, nil, node.block.span)
+        node.definitions[binding], node.parameters[index], control.inputs[index] = result, result, initial
+        if control.sealed then
+          if control.latch then control.updates[index] = control.latch:read(binding) end
+        else control.pending[#control.pending + 1] = binding end
+        return result
+      end
+    when join(parents, arguments) then
+      const first = parents[1]:read(binding)
+      local result = first
+      for i = 2, #parents do
+        const value = parents[i]:read(binding)
+        if result == first and value ~= first then
+          result = tir.Def(binding.ty, nil, node.block.span)
+          const index = #node.parameters + 1
+          node.parameters[index] = result
+          if index == 1 then for j = 1, #parents do arguments[j] = {} end end
+          for j = 1, i - 1 do arguments[j][index] = first end
+        end
+        if result ~= first then arguments[i][#node.parameters] = value end
+      end
+      node.definitions[binding] = result
+      if node ~= self then self.definitions[binding] = result end
+      return result
+    end
+  end
+end
+
+local record Mirror
+  const loc: tir.Home
+  const root: tir.Home
+end
+
+local function embedded_c_type(ty: types.Type): cmodel.CType?
+  case ty
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when tag(_, _, _, _, carrier) then
+      if carrier == nil and not abi.traced(ty) then return ct end
+    when array(_, count) then
+      if count ~= nil then return ct end
+    end
+  end
+  return nil
+end
+
+local record Builder
+  const cancel: diagnostic.Cancel
+  const blocks: {Draft}
+  const unit: Unit
+  const measure: boolean
+  const role: tir.Role
+  results: const {types.Type}
+  vararg: types.Type?
+  flex: tir.Home?
+  const owner_scheme: types.Scheme?
+  const function_scheme: types.Scheme?
+  immediate: Immediate?
+  root_frame: tir.InlineFrame?
+  const homes: {tir.Home}
+  const locations: {checker.Binding: tir.Home}
+  const lexical_roots: {checker.Binding: tir.Home}
+  const param_mirrors: {Mirror}
+  has_stable_root: boolean
+  const regions: {tir.Region}
+  scope: Boundary?
+  caught: Caught?
+  current: Draft
+  failure: tir.Block?
+  abandon: tir.Block?
+  stopped: boolean
+  prune: boolean
+  loop: Loop?
+  const assigned: {checker.Binding: boolean}
+  borrows: {tir.Def: {tir.Def}}?
+  anchors: Anchor?
+end
+
+local function Builder:block(span: source.Span, incoming: Incoming): Draft
+  const node = draft(span, incoming)
+  if self.scope then node.scope = self.scope.region end
+  if self.immediate then node.inline_frame = self.immediate.frame end
+  if self.root_frame and self.root_frame ~= node.inline_frame then node.root_frame = self.root_frame end
+  self.blocks[#self.blocks + 1] = node
+  return node
+end
+
+local function Builder:freeze(): const {tir.Block}
+  -- A read requested by a later join can force a loop-carried parameter
+  -- even when the condition and body never read the old value themselves.
+  for i = #self.blocks, 1, -1 do
+    const node = self.blocks[i]
+    case node.incoming when cycle(control) then control:finish() end
+  end
+  -- Finish every merge before publishing bodies, regardless of block order.
+  for i = 1, #self.blocks do
+    const node = self.blocks[i]
+    case node.incoming
+    when cycle(control) then
+      control.before.exit = tir.Term.jump(tir.Edge(node.block, control.inputs as const {tir.Def}))
+      if control.latch then control.latch.exit = tir.Term.jump(tir.Edge(node.block, control.updates as const {tir.Def})) end
+    when join(parents, vectors) then
+      for j = 1, #parents do
+        local args: const {tir.Def}
+        if #vectors == 0 then args = {}
+        else
+          const vector = vectors[j]
+          args = vector as const {tir.Def}
+        end
+        parents[j].exit = tir.Term.jump(tir.Edge(node.block, args))
+      end
+    end
+  end
+  const blocks: {tir.Block} = {}
+  for i = 1, #self.blocks do
+    const node = self.blocks[i]
+    node.block:seal(tir.Body(node.parameters as const {tir.Def}, node.code as const {tir.Inst},
+                             node.exit, node.scope, node.inline_frame, node.root_frame))
+    blocks[i] = node.block
+  end
+  if self.prune then return self:reachable(blocks) end
+  return blocks as const {tir.Block}
+end
+
+local function Builder:error_exit(span: source.Span): tir.ExitEdge
+  const produced: const {tir.Def} = {tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)}
+  if self.scope then return tir.ExitEdge(produced, tir.Edge(self.scope.failure.block, produced)) end
+  if not self.failure then
+    const failure = self:block(span, Incoming.entry())
+    const payload, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    failure.parameters[1], failure.parameters[2] = payload, trace
+    failure.inline_frame = nil
+    failure.root_frame = nil
+    failure.exit = tir.Term.propagate(payload, trace)
+    self.failure = failure.block
+  end
+  return tir.ExitEdge(produced, tir.Edge(self.failure, produced))
+end
+
+local function Builder:abandon_exit(span: source.Span): tir.Edge
+  if self.scope then return self.scope.abandon end
+  if not self.abandon then
+    const abandon = self:block(span, Incoming.entry())
+    abandon.inline_frame = nil
+    abandon.root_frame = nil
+    abandon.exit = tir.Term.unwind()
+    self.abandon = abandon.block
+  end
+  return tir.Edge(self.abandon, {})
+end
+
+local function Builder:emit(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
+  const effect = tir.effects(op)
+  if self.loop and (effect.allocates or effect.collects) then self.loop.poll = true end
+  const node = self.current
+  if not effect.raises and not effect.suspends then
+    node.code[#node.code + 1] = tir.Inst(outputs, op, span)
+    return
+  end
+  const next_block = self:block(span, Incoming.path(node))
+  const produced: {tir.Def} = {}
+  for i = 1, #outputs do
+    const output = outputs[i]
+    next_block.parameters[i] = output
+    produced[i] = tir.Def(output.ty, nil, output.span)
+  end
+  const values = produced as const {tir.Def}
+  const normal = tir.ExitEdge(values, tir.Edge(next_block.block, values))
+  local failure: tir.ExitEdge?, abandon: tir.Edge?
+  if effect.raises then failure = self:error_exit(span) end
+  if effect.suspends then abandon = self:abandon_exit(span) end
+  node.exit = tir.Term.invoke(op, normal, failure, abandon, span)
+  self.current = next_block
+end
+
+local function Builder:mark_line(span: source.Span)
+  if not self.measure then return end
+  const file = span.file
+  if #file.canonical_path == 0 then return end
+  const line = span:line_column()
+  if line < 1 then return end
+  const key = file.canonical_path .. "\0" .. line
+  local site? = self.unit.coverage_index[key]
+  if not site then
+    site = #self.unit.coverage_sites + 1
+    self.unit.coverage_sites[site] = tir.CoverageSite(file, line)
+    self.unit.coverage_index[key] = site
+  end
+  const code = self.current.code
+  if #code > 0 then
+    case code[#code].op
+    when coverage_hit(previous) then if previous == site then return end
+    end
+  end
+  self:emit(tir.Op.coverage_hit(site), {}, span)
+end
+
+local function Builder:define(op: tir.Op, ty: types.Type, span: source.Span): tir.Def
+  const output = tir.Def(ty, nil, span)
+  self:emit(op, {output}, span)
+  return output
+end
+
+local function is_synthesized_constructor(fn: checker.Function): boolean
+  if not fn.symbol.owner or fn.symbol.receiver then return false end
+  if fn.body.span ~= fn.span or #fn.body.statements ~= 1 then return false end
+  const stmt = fn.body.statements[1]
+  if stmt.span ~= fn.span then return false end
+  case stmt.kind
+  when return_values(values) then
+    if #values ~= 1 or values[1].span ~= fn.span then return false end
+    case values[1].kind
+    when construct() then return true
+    when construct_variant() then return true
+    end
+  end
+  return false
+end
+
+local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, cancel: diagnostic.Cancel,
+                               literal: checker.Closure?, borrowed: (const {checker.Binding})?): tir.Func?
+  const entry = draft(fn.span, Incoming.entry())
+  const results = fn.symbol.declared.results
+  local owner_scheme? = unit:owner_scheme(fn.symbol)
+  local function_scheme? = fn.symbol.scheme
+  case role when lambda(_, _, owner, member) then owner_scheme, function_scheme = owner, member end
+  const builder: Builder = {
+    cancel = cancel, blocks = {entry}, unit = unit,
+    measure = unit.coverage_enabled and not is_synthesized_constructor(fn),
+    role = role, results = results,
+    homes = {}, locations = {}, lexical_roots = {}, param_mirrors = {}, has_stable_root = false, regions = {}, current = entry, stopped = false,
+    prune = false, assigned = {}, owner_scheme = owner_scheme, function_scheme = function_scheme,
+  }
+  builder.vararg = fn.symbol.declared.vararg
+  if fn.symbol.declared.flex then builder.flex = builder:backing(fn.symbol.declared.flex, 200, fn.span) end
+  const crosses = builder:prepare_storage(fn)
+  if literal then builder:read_captures(literal, crosses) end
+  if borrowed then
+    for i = 1, #borrowed do
+      const binding = borrowed[i]
+      builder.locations[binding] = builder:home(binding.ty, tir.HomeKind.external(i), binding.span)
+    end
+  end
+  local offset = 0
+  if fn.receiver then
+    builder:storage(fn.receiver)
+    const receiver = tir.Def(fn.receiver.ty, nil, fn.receiver.span)
+    entry.parameters[1] = receiver
+    builder:declare(fn.receiver, receiver, true)
+    offset = 1
+  end
+  for i = 1, #fn.parameters do
+    const binding = fn.parameters[i]
+    const def = tir.Def(binding.ty, nil, binding.span)
+    entry.parameters[offset + i] = def
+    builder:declare(binding, def, true)
+  end
+  builder:statements(fn.body)
+  if builder.stopped then return nil end
+  if not builder.current.exit then
+    case role when adopt() then builder.current.exit = tir.Term.adopt_done() end
+  end
+  if not builder.current.exit then
+    if builder.flex then builder:emit(tir.Op.flex_begin(builder.flex), {}, fn.body.span) end
+    if #results == 0 then builder:return_values({}, fn.body.span)
+    elseif #results == 1 and results[1]:same(nil_type) then
+      builder:return_values({builder:nil_value(fn.body.span)}, fn.body.span)
+    else raise "checked function falls through with missing results" end
+  end
+  return tir.Func(fn.symbol, role, nil, entry.block, builder:freeze(), builder.homes as const {tir.Home},
+                  builder.regions as const {tir.Region})
+end
+
+local function local_entries(checked: checker.CheckedModule): const {types.Export}
+  case checked:source_view()
+  when source(_, entries) then return entries
+  else raise "checked module has no source view"
+  end
+end
+
+-- Keep the exact lexical identifier from each owner file, not the location
+-- of a use (which may be in another module) or an arbitrary nearby body.
+local function method_sites(checked: checker.CheckedModule): const {tir.MethodSite}
+  const sites: {tir.MethodSite} = {}
+  const entries = checked:declared_interface().exports
+  for i = 1, #entries do
+    case entries[i]
+    when interface_type(_, _, methods) then
+      for j = 1, #methods do
+        const method = methods[j]
+        sites[#sites + 1] = tir.MethodSite(method, checked:method_origin(method))
+      end
+    end
+  end
+  return sites as const {tir.MethodSite}
+end
+
+function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
+               obligations: (const {string})?, link: types.LinkGroup?,
+               coverage: boolean?, coverage_build: boolean?): diagnostic.Result<|tir.TirModule|>
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const functions: {tir.Func} = {}
+  const unit = Unit(checked.name, {}, {}, {}, 0, checked.requirements, checked:source_shapes(), checked, {}, {},
+                    coverage == true, {}, {})
+  for i = 1, #checked.functions do
+    const fn? = function_body(checked.functions[i], tir.Role.body(), unit, cancel)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[i] = fn
+  end
+  const init? = checked.initializer
+  if init then
+    const sig = types.Signature({}, nil, {}, nil)
+    const symbol = types.Callable(checked.name, nil, "$init", {}, nil, sig, sig)
+    const source_fn = checker.Function(symbol, {}, init, init.span)
+    const fn? = function_body(source_fn, tir.Role.initializer(), unit, cancel)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[#functions + 1] = fn
+  end
+  const keep_local_raw_at_owner = coverage_build == true
+  for i = 1, #checked.raw_functions do
+    const raw_fn = checked.raw_functions[i]
+    if not keep_local_raw_at_owner or raw_fn.symbol.module == checked.name then
+      const fn? = unit:raw_function(raw_fn, cancel)
+      if not fn then return diagnostic.Result.cancelled() end
+      functions[#functions + 1] = fn
+    end
+  end
+  for i = 1, #unit.helpers do functions[#functions + 1] = unit.helpers[i] end
+  -- Registration discovers nested literal bodies without adding a compiler
+  -- stack frame per escaping function. Never publish an incomplete body.
+  local i = 1
+  while i <= #unit.literals do
+    const item = unit.literals[i]
+    const literal = item.closure
+    const body = checker.Function(item.symbol, literal.parameters, literal.body, literal.span)
+    const fn? = function_body(body, item.role, unit, cancel, literal)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[#functions + 1] = fn
+    i = i + 1
+  end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  local environment? = checked.environment
+  if not environment and #unit.adapters > 0 then
+    -- Header-less raw functions still require Clang to classify their C
+    -- entry, but have no include-origin namespace or query dependencies.
+    environment = cmodel.Environment(checked.name, {}, {}, {}, checked.target.abi_key)
+  end
+  local declared = checked:declared_interface()
+  if link or (obligations and #obligations > 0) then
+    declared = types.InterfaceSnapshot(declared.name, declared.abi_key, declared.exports, declared.imports,
+                                       declared.layouts, obligations or declared.obligations, declared.docs, link)
+  end
+  return diagnostic.Result.ok(tir.TirModule(checked.name, checked.target, tir.Phase.semantic(),
+      declared, checked.requirements, functions as const {tir.Func}, environment,
+      unit.adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}, checked.c_declarations,
+      unit.source_shapes, checked.witnesses, method_sites(checked), checked:local_surface(),
+      unit.coverage_enabled, unit.coverage_sites as const {tir.CoverageSite}, keep_local_raw_at_owner))
+catch
+  if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
+  raise
+end

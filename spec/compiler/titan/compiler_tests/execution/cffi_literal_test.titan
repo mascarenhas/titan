@@ -1,0 +1,102 @@
+-- Execution cases migrated from spec/coder/ffi_struct_literal_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _literal_161 = import "compiler_tests.execution.cffi_literal_161"
+local _literal_188 = import "compiler_tests.execution.cffi_literal_188"
+local _literal_215 = import "compiler_tests.execution.cffi_literal_215"
+local _literal_256 = import "compiler_tests.execution.cffi_literal_256"
+local _literal_293 = import "compiler_tests.execution.cffi_literal_293.titan"
+local _literal_96 = import "compiler_tests.execution.cffi_literal_96"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_literal_test", nil)
+  chunk()
+end
+
+-- S0 ffi_struct_literal_spec.lua@96: C struct literal code generation builds aggregates member by member
+function test_builds_aggregates_member_by_member(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_literal_96"
+local ok, err = pcall(function()
+assert(test.point(3, 4) == 34)
+assert(test.empty() == 0)
+assert(test.omitted() == 7)
+assert(test.nested() == 15)
+assert(test.alias_and_union() == 10)
+assert(test.self_ending_macro() == 427)
+assert(test.member_read() == 9)
+assert(test.mutable_copy() == 82)
+assert(test.const_pointer() == 34)
+assert(test.initialized == 25)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_struct_literal_spec.lua@161: C struct literal code generation sets const, bool and bit-field members
+function test_sets_const_bool_and_bit_field_members(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_literal_161"
+local ok, err = pcall(function()
+assert(test.named(true, 5) == 3415)
+assert(test.named(false, 0) == 3400)
+assert(test.const_members() == 6)
+assert(test.const_member_local() == 5)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_struct_literal_spec.lua@188: C struct literal code generation evaluates fields once, in written order, before the aggregate
+function test_evaluates_fields_once_in_written_order_before_the_aggregate(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_literal_188"
+local ok, err = pcall(function()
+assert(test.order() == 1221)
+assert(test.from_varargs(4, 5, 6) == 43)
+assert(test.shadowing(2) == 32)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_struct_literal_spec.lua@215: C struct literal code generation keeps borrowed string bytes alive through the call
+function test_keeps_borrowed_string_bytes_alive_through_the_call(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_literal_215"
+local ok, err = pcall(function()
+for _ = 1, 3 do
+    assert(test.lengths(function() collectgarbage("collect") end) == 61)
+    assert(test.owned_lengths(function() collectgarbage("collect") end) == 11)
+end
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_struct_literal_spec.lua@256: C struct literal code generation reads a fixed array member of a temporary by element
+function test_reads_a_fixed_array_member_of_a_temporary_by_element(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_literal_256"
+local ok, err = pcall(function()
+assert(test.element() == 0)
+assert(test.borrowed() == 0)
+assert(test.run_pointer() == 41)
+assert(test.call_result_pointer() == 37)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_struct_literal_spec.lua@293: C struct literal code generation lowers literals inside foreign function bodies
+function test_lowers_literals_inside_foreign_function_bodies(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_literal_293"
+local ok, err = pcall(function()
+assert(test.call() == 5000000 + 60000 + 900 + 12, tostring(test.call()))
+assert(test.call_raw_self_ending_macro() == 93)
+assert(test.constant() == 56)
+end)
+assert(ok, err)
+]])
+end

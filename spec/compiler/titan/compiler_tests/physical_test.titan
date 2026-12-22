@@ -1,0 +1,1662 @@
+local test = import "test"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Cancel
+  const stop: boolean
+end
+
+function Cancel:cancelled(): boolean return self.stop end
+
+local const active = Cancel(false)
+local const sample = [[function adjust(x: integer): integer
+  local y: integer
+  if x < 0 then
+    y = x + 7
+  else
+    y = x - 7
+  end
+  return y
+end
+]]
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function make_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function semantic(text: string, imports: (const {checker.Imported})?): tir.TirModule
+  const spec = make_spec()
+  const file = source.SourceFile("demo.titan", "/src/demo.titan", text, 1)
+  const tree = ok(parser.parse_request(file, active))
+  const module = ok(checker.assemble("demo", {tree}))
+  const result = ok(checker.check(module, imports or {}, spec, nil, active))
+  test.assert(#result.issues == 0 and result.checked ~= nil)
+  return ok(lower.build(result.checked, active))
+end
+
+local function exit_of(arm: tir.Block, input: tir.Def, plus: boolean): tir.Edge
+  const body = arm:body()
+  case body.terminator
+  when jump(edge) then
+    test.assert(#edge.arguments == 1 and edge.arguments[1].rep:same(abi.Rep.i64()))
+    const last = body.instructions[#body.instructions]
+    test.assert(last.outputs[1] == edge.arguments[1])
+    case last.op
+    when add_wrap(left) then test.assert(plus and left == input)
+    when sub_wrap(left) then test.assert(not plus and left == input)
+    else raise "expected a wrapping operation"
+    end
+    return edge
+  else raise "expected a jump into the join"
+  end
+end
+
+function test_physical_diamond(_: test.Context)
+  const before = semantic(sample)
+  const ir = ok(physical.lower(before, active)).ir
+  const fn = ir.functions[1]
+  test.assert(fn.signature:same(abi.signature(fn.symbol, ir.target)))
+  const entry = fn.entry:body()
+  const params = entry.parameters
+  test.assert(#params == 4 and params[1].rep:same(abi.Rep.pointer()))
+  test.assert(params[2].rep:same(abi.Rep.collectable()) and params[3].rep:same(abi.Rep.collectable()))
+  test.assert(params[4].ty:same(types.Type.integer()) and params[4].rep:same(abi.Rep.i64()))
+  const original = before.functions[1]
+  test.assert(original.signature == nil and original.entry ~= fn.entry)
+  test.assert(#original.entry:body().parameters == 1 and original.entry:body().parameters[1].rep == nil)
+  case entry.terminator
+  when branch(condition, yes, no) then
+    test.assert(condition.rep:same(abi.Rep.i1()))
+    const positive = exit_of(yes.target, params[4], true)
+    const negative = exit_of(no.target, params[4], false)
+    test.assert(positive.target == negative.target and positive.arguments[1] ~= negative.arguments[1])
+    const join = positive.target:body()
+    test.assert(#join.parameters == 1 and join.parameters[1].rep:same(abi.Rep.i64()))
+    case join.terminator
+    when ret(results) then test.assert(#results == 1 and results[1] == join.parameters[1])
+    else raise "physical join lost its return"
+    end
+  else raise "expected the signed comparison branch"
+  end
+end
+
+function test_returned_comparison_width(_: test.Context)
+  const ir = ok(physical.lower(semantic("function negative(x: integer): boolean return x < 0 end"), active)).ir
+  const fn = ir.functions[1]
+  const body = fn.entry:body()
+  test.assert(fn.signature.result:same(abi.Rep.i32()))
+  const extend = body.instructions[#body.instructions]
+  case extend.op
+  when convert(input, plan) then
+    test.assert(input.rep:same(abi.Rep.i1()) and extend.outputs[1].rep:same(abi.Rep.i32()))
+    case plan when identity() then else raise "changed comparison value at ABI boundary" end
+  else raise "returned a narrow predicate"
+  end
+  case body.terminator when ret(values) then test.assert(values[1] == extend.outputs[1])
+  else raise "missing boolean return" end
+end
+
+local function reject(result: diagnostic.Result<|verifier.VerifiedModule|>)
+  case result
+  when failed(issues) then
+    test.assert(#issues > 0)
+    case issues[1].stage when verify() then else raise "not a verifier failure" end
+  else raise "unsafe physical graph was certified"
+  end
+end
+
+local function module_with(ir: tir.TirModule, fn: tir.Func): tir.TirModule
+  return tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, {fn}, ir.environment, ir.adapters,
+                       ir.local_entries, ir.imported_layouts, ir.local_layouts)
+end
+
+function test_missing_physical_evidence(_: test.Context)
+  const good = ok(physical.lower(semantic("function id(x: integer): integer return x end"), active)).ir
+  const fn = good.functions[1]
+  const body = fn.entry:body()
+  const missing = tir.Func(fn.symbol, fn.role, nil, fn.entry, fn.blocks, fn.homes, fn.regions)
+  reject(verifier.physical(module_with(good, missing), active))
+  const entry = tir.Block(fn.entry.span)
+  entry:seal(tir.Body({body.parameters[4]}, body.instructions, body.terminator))
+  const no_hidden = tir.Func(fn.symbol, fn.role, fn.signature, entry, {entry}, fn.homes, fn.regions)
+  reject(verifier.physical(module_with(good, no_hidden), active))
+  const wrong = abi.Signature(fn.signature.parameters, abi.Rep.i32())
+  const bad_abi = tir.Func(fn.symbol, fn.role, wrong, fn.entry, fn.blocks, fn.homes, fn.regions)
+  reject(verifier.physical(module_with(good, bad_abi), active))
+end
+
+function test_semantic_gate_and_cancellation(_: test.Context)
+  const before = semantic(sample)
+  const fn = before.functions[1]
+  const premature = tir.Func(fn.symbol, fn.role, abi.signature(fn.symbol, before.target),
+                             fn.entry, fn.blocks, fn.homes, fn.regions)
+  reject(physical.lower(module_with(before, premature), active))
+  case physical.lower(before, Cancel(true))
+  when cancelled() then
+  else raise "cancelled lowering produced a module or an error"
+  end
+  const next = ok(physical.lower(before, active))
+  test.assert(next.ir.functions[1].signature.result:same(abi.Rep.i64()))
+end
+
+function test_constrained_record_wrapper_lowering(_: test.Context)
+  const source_text = [[
+interface Getter<|T|>
+  function get(): T
+end
+record IntGetter
+  const item: integer
+end
+function IntGetter:get(): integer return self.item end
+record Box<|T: Getter<|integer|>|>
+  item: T
+end
+record OptBox<|T: Getter<|integer|>|>
+  item: T?
+end
+function run(): integer
+  const g: IntGetter = {item = 41}
+  const b: Box<|IntGetter|> = {item = g}
+  b.item = IntGetter(58)
+  const o: OptBox<|IntGetter|> = {item = g}
+  o.item = nil
+  return b.item:get()
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local direct, optional = 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "run" then
+      for j = 1, #fn.blocks do
+        const body = fn.blocks[j]:body()
+        case body.terminator
+        when invoke(op) then
+          case op
+          when adjust(_, _, plan) then
+            case plan
+            when wrapper() then direct = direct + 1
+            when optional(_, _, inner) then case inner when wrapper() then optional = optional + 1 end
+            end
+          end
+        end
+      end
+    end
+  end
+  test.assert(direct == 2 and optional == 2)
+end
+
+function test_immediate_inline_root_clearing(_: test.Context)
+  const source_text = [[
+record Item
+  const n: integer
+end
+function run(fail: boolean): Item
+  const kept = (function (): Item
+    const dead = Item(1)
+    if fail then raise "stop" end
+    return Item(dead.n + 1)
+  end)()
+  return kept
+catch
+  return Item(9)
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local normal_clears, unwind_clears = 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "run" then
+      for j = 1, #fn.blocks do
+        const body = fn.blocks[j]:body()
+        if not body.inline_frame then
+          local seen_clear = false
+          for k = 1, #body.instructions do
+            case body.instructions[k].op
+            when root_clear() then seen_clear = true
+            end
+          end
+          if seen_clear then
+            if #body.parameters == 1 then normal_clears = normal_clears + 1
+            elseif #body.parameters == 2 then unwind_clears = unwind_clears + 1 end
+          end
+        end
+      end
+    end
+  end
+  test.assert(normal_clears >= 1 and unwind_clears >= 1)
+end
+
+function test_immediate_inline_arg_liveness(_: test.Context)
+  const source_text = [[
+record Item
+  const n: integer
+end
+local function make(n: integer): Item return Item(n) end
+function unused_arg(): integer
+  return (function (_: Item): integer return 41 end)(make(1))
+end
+function outer_stays(): integer
+  const outer = make(1)
+  return (function (x: Item): integer return 40 + x.n end)(outer)
+end
+function discarded(): integer
+  const n = (function (): (integer, Item) return 41, make(1) end)()
+  return n
+end
+function reuse_nested(): integer
+  return (function (t: Item): integer
+    const inner = (function (u: Item): integer return u.n end)(t)
+    return 40 + inner
+  end)(make(1))
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  const cleared: {string: integer} = {}
+  local outer_stays_live, reuse_outer_live, discarded_leaks = false, false, false
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    local count = 0
+    const published_homes: {tir.Home: boolean} = {}
+    const cleared_homes: {tir.Home: boolean} = {}
+    const inner_cleared: {tir.Home: boolean} = {}
+    const outer_published: {tir.Home: boolean} = {}
+    const reuse_t_published: {tir.Home: boolean} = {}
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      const scope? = body.root_frame or body.inline_frame
+      for k = 1, #body.instructions do
+        case body.instructions[k].op
+        when root_publish(home) then
+          published_homes[home] = true
+          if fn.symbol.name == "outer_stays" and scope == nil then outer_published[home] = true end
+          if fn.symbol.name == "reuse_nested" and scope ~= nil and scope.parent == nil then
+            reuse_t_published[home] = true
+          end
+        when root_clear(home) then
+          count = count + 1
+          cleared_homes[home] = true
+          if fn.symbol.name == "reuse_nested" and scope ~= nil and scope.parent ~= nil then
+            inner_cleared[home] = true
+          end
+        end
+      end
+    end
+    if fn.symbol.name == "outer_stays" then
+      for j = 1, #fn.homes do
+        if outer_published[fn.homes[j]] and not cleared_homes[fn.homes[j]] then outer_stays_live = true end
+      end
+    elseif fn.symbol.name == "discarded" then
+      for j = 1, #fn.homes do
+        if published_homes[fn.homes[j]] and not cleared_homes[fn.homes[j]] then discarded_leaks = true end
+      end
+    elseif fn.symbol.name == "reuse_nested" then
+      for j = 1, #fn.homes do
+        if reuse_t_published[fn.homes[j]] and cleared_homes[fn.homes[j]] and not inner_cleared[fn.homes[j]] then
+          reuse_outer_live = true
+        end
+      end
+    end
+    cleared[fn.symbol.name] = count
+  end
+  test.assert(cleared["unused_arg"] >= 1)
+  test.assert(outer_stays_live)
+  test.assert(not discarded_leaks)
+  test.assert(cleared["reuse_nested"] >= 1 and reuse_outer_live)
+end
+
+function test_replaced_local_and_dead_temporary_root_clearing(_: test.Context)
+  const source_text = [[
+record Item
+  const n: integer
+end
+local function make(n: integer): Item return Item(n) end
+function replaced(probe: function (): integer): integer
+  local keep: Item?
+  do keep = make(1) end
+  do keep = make(2) end
+  return probe()
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local publishes, clears = 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "replaced" then
+      const counts: {tir.Home: integer} = {}
+      for j = 1, #fn.blocks do
+        const code = fn.blocks[j]:body().instructions
+        for k = 1, #code do
+          case code[k].op
+          when root_publish(home) then counts[home] = (counts[home] or 0) + 1
+          when root_clear() then clears = clears + 1
+          end
+        end
+      end
+      for j = 1, #fn.homes do
+        if (counts[fn.homes[j]] or 0) >= 2 then publishes = publishes + 1 end
+      end
+    end
+  end
+  -- `keep` owns one lexical root_slot overwritten twice; dead SSA temps are cleared.
+  test.assert(publishes == 1 and clears >= 2)
+end
+
+function test_effect_ordered_parameter_not_rerooted(_: test.Context)
+  const source_text = [[
+local function sink(text: string, n: integer): integer
+  return #text + n
+end
+local function effect(): integer
+  return 1
+end
+function native_call(text: string): integer
+  return sink(text, effect())
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local found = false
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "native_call" then
+      found = true
+      local publishes = 0
+      for j = 1, #fn.blocks do
+        const code = fn.blocks[j]:body().instructions
+        for k = 1, #code do
+          case code[k].op when root_publish() then publishes = publishes + 1 end
+        end
+      end
+      -- Caller-rooted parameter `text` is passed directly without extra Lua stack root_publish.
+      test.assert(publishes == 0, "unexpected root_publish for already-rooted parameter")
+    end
+  end
+  test.assert(found)
+end
+
+function test_saved_action_preserves_home_initialization_across_defer(_: test.Context)
+  -- defer@122: repeat-until local declared after defer, definite assignment in
+  -- defer fallthrough, and definite assignment before break out of defer.
+  const repeat_ir = ok(physical.lower(semantic([[
+function run(): integer
+  local n = 0
+  repeat
+    defer n = n + 10
+    local done = true
+    n = n + 1
+  until done
+  return n
+end
+]]), active)).ir
+  ok(verifier.physical(repeat_ir, active))
+
+  const assign_ir = ok(physical.lower(semantic([[
+local function touch() end
+function fallthrough(): integer
+  local x: integer
+  do
+    defer touch()
+    x = 42
+  end
+  return x
+end
+function break_out(): integer
+  local x: integer
+  while true do
+    defer touch()
+    x = 42
+    break
+  end
+  return x
+end
+function nested_repeat(): integer
+  local n = 0
+  repeat
+    defer n = n + 10
+    local a = true
+    defer n = n + 100
+    local b = true
+    n = n + 1
+  until a and b
+  return n
+end
+function multi_exit(flag: boolean): integer
+  local x: integer
+  while true do
+    if flag then x = 1; break end
+    defer touch()
+    x = 2
+    break
+  end
+  return x
+end
+]]), active)).ir
+  ok(verifier.physical(assign_ir, active))
+
+  -- B3: a raising defer inside an enclosing try/loop must not let cleanup_clears
+  -- follow outer failure -> catch -> loop-header cell_new(x, nil) back edges.
+  const nested_catch_cell_ir = ok(physical.lower(semantic([[
+local function may_fail(flag: boolean)
+  if flag then raise "boom" end
+end
+function run(flag: boolean): integer
+  local n = 0
+  for i = 1, 2 do
+    local x: integer
+    local f: (function (): integer)?
+    do
+      do
+        defer may_fail(flag)
+        x = 7
+        f = function (): integer return x end
+      end
+      n = n + x + (f as function (): integer)()
+    catch
+      n = n + 1
+    end
+  end
+  return n
+end
+]]), active)).ir
+  ok(verifier.physical(nested_catch_cell_ir, active))
+end
+
+local function expect_verify_error(ir: tir.TirModule, expected_label: string)
+  case verifier.physical(ir, active)
+  when failed(issues) then
+    test.assert(#issues >= 1)
+    case issues[1].reason
+    when located(problem) then test.assert(problem.label == expected_label, problem.label)
+    when external(_, label) then test.assert(label == expected_label, label)
+    end
+  else raise "expected verifier rejection " .. expected_label
+  end
+end
+
+function test_dispatch_soundness_rejects_duplicate_arm_union_and_post_save_clear(_: test.Context)
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime,
+      strings.rep("s", 32))
+  const file = source.SourceFile("forged.titan", "/src/forged.titan", "function f() end", 1)
+  const span = source.Span(file, 1, 1)
+  const int_t = types.Type.integer()
+  const bool_t = types.Type.boolean()
+  const val_t = types.Type.value()
+  const str_t = types.Type.string()
+  const ptr_r = abi.Rep.pointer()
+  const i64_r = abi.Rep.i64()
+  const i32_r = abi.Rep.i32()
+  const box_r = abi.Rep.boxed()
+  const col_r = abi.Rep.collectable()
+  const state_t = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.void_type()))
+  const view = types.InterfaceSnapshot("forged", spec.abi_key, {}, {}, {}, {}, {})
+
+  -- B1: two dispatch arms sharing the same tir.Edge where only one initializes h.
+  const run_b1 = function(init_both: boolean): tir.TirModule
+    const sig = types.Signature({bool_t, int_t}, nil, {int_t}, nil)
+    const sym = types.Callable("forged", nil, "b1", {"flag", "x"}, nil, sig, sig, nil)
+    const b_entry, b_body, b_init, b_uninit = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const b_fail, b_abnd, b_clean, b_join = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const b_prop, b_unw = tir.Block(span), tir.Block(span)
+    const h = tir.Home(int_t, tir.HomeKind.stable_local(), span)
+    const fh = tir.Home(bool_t, tir.HomeKind.stable_local(), span)
+    const xh = tir.Home(int_t, tir.HomeKind.stable_local(), span)
+    const err_h = tir.Home(val_t, tir.HomeKind.root_slot(), span)
+    const tb_h = tir.Home(str_t, tir.HomeKind.root_slot(), span)
+    const reg = tir.Region(nil, nil, b_clean, {h, fh, xh})
+    const act_fall = tir.Action.fallthrough()
+    const act_brk = tir.Action.break_loop()
+    const act_prop = tir.Action.propagate(err_h, tb_h)
+    const act_unw = tir.Action.unwind()
+
+    const s0 = tir.Def(state_t, ptr_r, span)
+    const m0 = tir.Def(val_t, col_r, span)
+    const c0 = tir.Def(val_t, col_r, span)
+    const flag = tir.Def(bool_t, i32_r, span)
+    const x = tir.Def(int_t, i64_r, span)
+    const bf = tir.Def(bool_t, i32_r, span)
+    const bx = tir.Def(int_t, i64_r, span)
+    const err_out = tir.Def(val_t, box_r, span)
+    const tb_out = tir.Def(str_t, col_r, span)
+    const err_p = tir.Def(val_t, box_r, span)
+    const tb_p = tir.Def(str_t, col_r, span)
+    const loaded = tir.Def(int_t, i64_r, span)
+    const e_join = tir.Edge(b_join, {})
+
+    b_entry:seal(tir.Body({s0, m0, c0, flag, x}, {
+      tir.Inst({}, tir.Op.store(fh, flag), span),
+      tir.Inst({}, tir.Op.store(xh, x), span),
+    }, tir.Term.invoke(
+      tir.Op.protect(reg, b_body), tir.ExitEdge({}, tir.Edge(b_body, {})),
+      tir.ExitEdge({err_out, tb_out}, tir.Edge(b_fail, {err_out, tb_out})), tir.Edge(b_abnd, {}), span)))
+    b_body:seal(tir.Body({}, {
+      tir.Inst({bf}, tir.Op.load(fh), span),
+      tir.Inst({bx}, tir.Op.load(xh), span),
+    }, tir.Term.branch(bf, tir.Edge(b_init, {}), tir.Edge(b_uninit, {})), reg))
+    b_init:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.store(h, bx), span),
+      tir.Inst({}, tir.Op.save_exit(reg, act_fall), span),
+    }, tir.Term.leave(reg, tir.Edge(b_clean, {})), reg))
+    const uninit_ops: {tir.Inst} = {}
+    if init_both then uninit_ops[#uninit_ops + 1] = tir.Inst({}, tir.Op.store(h, bx), span) end
+    uninit_ops[#uninit_ops + 1] = tir.Inst({}, tir.Op.save_exit(reg, act_brk), span)
+    b_uninit:seal(tir.Body({}, uninit_ops as const {tir.Inst}, tir.Term.leave(reg, tir.Edge(b_clean, {})), reg))
+    b_fail:seal(tir.Body({err_p, tb_p}, {
+      tir.Inst({}, tir.Op.store(err_h, err_p), span),
+      tir.Inst({}, tir.Op.store(tb_h, tb_p), span),
+      tir.Inst({}, tir.Op.save_exit(reg, act_prop), span),
+    }, tir.Term.jump(tir.Edge(b_clean, {})), nil))
+    b_abnd:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.save_exit(reg, act_unw), span),
+    }, tir.Term.jump(tir.Edge(b_clean, {})), nil))
+    b_clean:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.resume_exit(reg), span),
+    }, tir.Term.dispatch(reg, {
+      tir.Resume(act_fall, e_join),
+      tir.Resume(act_brk, e_join),
+      tir.Resume(act_prop, tir.Edge(b_prop, {})),
+      tir.Resume(act_unw, tir.Edge(b_unw, {})),
+    }), nil))
+    b_join:seal(tir.Body({}, {
+      tir.Inst({loaded}, tir.Op.load(h), span),
+    }, tir.Term.ret({loaded}), nil))
+    const pe, pt = tir.Def(val_t, box_r, span), tir.Def(str_t, col_r, span)
+    b_prop:seal(tir.Body({}, {
+      tir.Inst({pe}, tir.Op.load(err_h), span),
+      tir.Inst({pt}, tir.Op.load(tb_h), span),
+    }, tir.Term.propagate(pe, pt), nil))
+    b_unw:seal(tir.Body({}, {}, tir.Term.unwind(), nil))
+
+    const fn = tir.Func(sym, tir.Role.body(), abi.signature(sym, spec), b_entry,
+      {b_entry, b_body, b_init, b_uninit, b_fail, b_abnd, b_clean, b_join, b_prop, b_unw},
+      {h, fh, xh, err_h, tb_h}, {reg})
+    return tir.TirModule("forged", spec, tir.Phase.physical(), view, {}, {fn}, nil, {}, {}, {}, {}, {}, {})
+  end
+  ok(verifier.physical(run_b1(true), active))
+  expect_verify_error(run_b1(false), "UninitializedHome")
+
+  -- B2: root_clear(h) executed AFTER save_exit(reg, act) in the same block must
+  -- drop h before entering cleanup (both fallthrough and return_saved actions).
+  const run_b2 = function(clear_after: boolean, use_return_saved: boolean): tir.TirModule
+    const sig = types.Signature({str_t}, nil, {str_t}, nil)
+    const sym = types.Callable("forged", nil, "b2", {"v"}, nil, sig, sig, nil)
+    const b_entry, b_body, b_fail, b_abnd = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const b_clean, b_join, b_prop, b_unw = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const vh = tir.Home(str_t, tir.HomeKind.root_slot(), span)
+    const h = tir.Home(str_t, tir.HomeKind.root_slot(), span)
+    const err_h = tir.Home(val_t, tir.HomeKind.root_slot(), span)
+    const tb_h = tir.Home(str_t, tir.HomeKind.root_slot(), span)
+    const reg = tir.Region(nil, nil, b_clean, {vh, h})
+    const act = use_return_saved and tir.Action.return_saved({h}, nil) or tir.Action.fallthrough()
+    const act_prop = tir.Action.propagate(err_h, tb_h)
+    const act_unw = tir.Action.unwind()
+
+    const s0 = tir.Def(state_t, ptr_r, span)
+    const m0 = tir.Def(val_t, col_r, span)
+    const c0 = tir.Def(val_t, col_r, span)
+    const v = tir.Def(str_t, col_r, span)
+    const bv = tir.Def(str_t, col_r, span)
+    const err_out = tir.Def(val_t, box_r, span)
+    const tb_out = tir.Def(str_t, col_r, span)
+    const err_p = tir.Def(val_t, box_r, span)
+    const tb_p = tir.Def(str_t, col_r, span)
+    const loaded = tir.Def(str_t, col_r, span)
+
+    b_entry:seal(tir.Body({s0, m0, c0, v}, {
+      tir.Inst({}, tir.Op.store(vh, v), span),
+    }, tir.Term.invoke(
+      tir.Op.protect(reg, b_body), tir.ExitEdge({}, tir.Edge(b_body, {})),
+      tir.ExitEdge({err_out, tb_out}, tir.Edge(b_fail, {err_out, tb_out})), tir.Edge(b_abnd, {}), span)))
+    const body_ops: {tir.Inst} = {
+      tir.Inst({bv}, tir.Op.load(vh), span),
+      tir.Inst({}, tir.Op.store(h, bv), span),
+      tir.Inst({}, tir.Op.save_exit(reg, act), span),
+    }
+    if clear_after then body_ops[#body_ops + 1] = tir.Inst({}, tir.Op.root_clear(h), span) end
+    b_body:seal(tir.Body({}, body_ops as const {tir.Inst}, tir.Term.leave(reg, tir.Edge(b_clean, {})), reg))
+    b_fail:seal(tir.Body({err_p, tb_p}, {
+      tir.Inst({}, tir.Op.store(err_h, err_p), span),
+      tir.Inst({}, tir.Op.store(tb_h, tb_p), span),
+      tir.Inst({}, tir.Op.save_exit(reg, act_prop), span),
+    }, tir.Term.jump(tir.Edge(b_clean, {})), nil))
+    b_abnd:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.save_exit(reg, act_unw), span),
+    }, tir.Term.jump(tir.Edge(b_clean, {})), nil))
+    b_clean:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.resume_exit(reg), span),
+    }, tir.Term.dispatch(reg, {
+      tir.Resume(act, tir.Edge(b_join, {})),
+      tir.Resume(act_prop, tir.Edge(b_prop, {})),
+      tir.Resume(act_unw, tir.Edge(b_unw, {})),
+    }), nil))
+    b_join:seal(tir.Body({}, {
+      tir.Inst({loaded}, tir.Op.load(h), span),
+    }, tir.Term.ret({loaded}), nil))
+    const pe, pt = tir.Def(val_t, box_r, span), tir.Def(str_t, col_r, span)
+    b_prop:seal(tir.Body({}, {
+      tir.Inst({pe}, tir.Op.load(err_h), span),
+      tir.Inst({pt}, tir.Op.load(tb_h), span),
+    }, tir.Term.propagate(pe, pt), nil))
+    b_unw:seal(tir.Body({}, {}, tir.Term.unwind(), nil))
+
+    const fn = tir.Func(sym, tir.Role.body(), abi.signature(sym, spec), b_entry,
+      {b_entry, b_body, b_fail, b_abnd, b_clean, b_join, b_prop, b_unw},
+      {vh, h, err_h, tb_h}, {reg})
+    return tir.TirModule("forged", spec, tir.Phase.physical(), view, {}, {fn}, nil, {}, {}, {}, {}, {}, {})
+  end
+  ok(verifier.physical(run_b2(false, false), active))
+  ok(verifier.physical(run_b2(false, true), active))
+  expect_verify_error(run_b2(true, false), "UninitializedHome")
+  expect_verify_error(run_b2(true, true), "UninitializedHome")
+end
+
+function test_indirect_raw_tail_and_dead_tail_roots(_: test.Context)
+  const source_text = [[
+function h(...: value): integer
+  return #...
+end
+function direct(...: value): integer
+  const g: function (...: value): integer = h
+  const gi: function (...: integer): integer = g
+  return gi(...)
+end
+function erased(...: value): integer
+  const g: function (...: value): integer = h
+  const v: value = g
+  const gi: function (...: integer): integer = v
+  return gi(...)
+end
+function sliced(...: value): integer
+  const g: function (...: value): integer = h
+  const v: value = g
+  const gi: function (...: integer): integer = v
+  return gi(...[1, 3])
+end
+function lower_slice(...: value): integer
+  const g: function (...: value): integer = h
+  const v: value = g
+  const gi: function (...: integer): integer = v
+  return gi(...[1,])
+end
+function upper_slice(...: value): integer
+  const g: function (...: value): integer = h
+  const v: value = g
+  const gi: function (...: integer): integer = v
+  return gi(...[,3])
+end
+function consume(first: value, ...: value): integer
+  return 1 + #...
+end
+function release_open(make: function (string): value, check: function (): boolean): boolean
+  const count = consume((function (): (...: value)
+    return make("prefix"), make("middle"), make("last")
+  end)())
+  return count == 3 and check()
+end
+function loop_defer_release(make: function (string): value, poll: function (), check: function (): boolean): boolean
+  for j = 1, 3 do
+    const count = h((function (...: value): (...: value)
+      defer poll()
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if count ~= 2 or not check() then return false end
+  end
+  return true
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local saw_direct_raw, saw_erased_raw, saw_sliced_raw = false, false, false
+  local cleared_tails, loop_cleared_tails = 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    const tail_cleared: {tir.Home: boolean} = {}
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      case body.terminator
+      when invoke(op) then
+        case op
+        when indirect(_, _, _, _, _, _, raw_tail) then
+          if raw_tail then
+            if fn.symbol.name == "direct" then saw_direct_raw = true
+            elseif fn.symbol.name == "erased" then saw_erased_raw = true
+            elseif fn.symbol.name == "sliced" or fn.symbol.name == "lower_slice" or
+                   fn.symbol.name == "upper_slice" then saw_sliced_raw = true end
+          end
+        end
+      end
+      if fn.symbol.name == "release_open" or fn.symbol.name == "loop_defer_release" then
+        for k = 1, #body.instructions do
+          case body.instructions[k].op
+          when root_clear(home) then
+            case home.kind when tail_roots() then tail_cleared[home] = true end
+          end
+        end
+      end
+    end
+    if fn.symbol.name == "release_open" then
+      for j = 1, #fn.homes do
+        if tail_cleared[fn.homes[j]] then cleared_tails = cleared_tails + 1 end
+      end
+    elseif fn.symbol.name == "loop_defer_release" then
+      for j = 1, #fn.homes do
+        if tail_cleared[fn.homes[j]] then loop_cleared_tails = loop_cleared_tails + 1 end
+      end
+    end
+  end
+  test.assert(saw_direct_raw and saw_erased_raw and not saw_sliced_raw and
+              cleared_tails >= 2 and loop_cleared_tails >= 3)
+end
+
+function test_nested_cleanup_tail_liveness_and_soundness(_: test.Context)
+  const source_text = [[
+local function ignore(...: value): integer return #... end
+local function noop() end
+function nested_secondary(): integer
+  const a = ignore((function (...: value): (...: value)
+    defer do
+      const x = ignore((function (...: value): (...: value) defer noop(); return ... end)(4, 8))
+      if x ~= 2 then raise "inner" end
+    end
+    return ...
+  end)(1, 2))
+  return 40 + a
+end
+function nested_catch_loop(make: function (string): value, poll: function (), check: function (): boolean): boolean
+  for j = 1, 3 do
+    const a = ignore((function (...: value): (...: value)
+      defer do
+        do defer poll(); raise "recovered" catch poll() end
+      end
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if a ~= 2 or not check() then return false end
+  end
+  return true
+end
+function nested_noexc_loop(make: function (string): value, poll: function (), check: function (): boolean): boolean
+  for j = 1, 3 do
+    const a = ignore((function (...: value): (...: value)
+      defer do
+        do defer poll(); poll() catch poll() end
+      end
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if a ~= 2 or not check() then return false end
+  end
+  return true
+end
+]]
+  const lowered = ok(physical.lower(semantic(source_text), active)).ir
+  local catch_clears, noexc_clears = 0, 0
+  local secondary_fn: tir.Func?
+  for i = 1, #lowered.functions do
+    const fn = lowered.functions[i]
+    if fn.symbol.name == "nested_secondary" then
+      secondary_fn = fn
+    elseif fn.symbol.name == "nested_catch_loop" or fn.symbol.name == "nested_noexc_loop" then
+      const seen: {tir.Home: boolean} = {}
+      for j = 1, #fn.blocks do
+        const code = fn.blocks[j]:body().instructions
+        for k = 1, #code do
+          case code[k].op
+          when root_clear(h) then
+            case h.kind when tail_roots() then seen[h] = true end
+          end
+        end
+      end
+      local count = 0
+      for j = 1, #fn.homes do if seen[fn.homes[j]] then count = count + 1 end end
+      if fn.symbol.name == "nested_catch_loop" then catch_clears = count else noexc_clears = count end
+    end
+  end
+  test.assert(secondary_fn ~= nil and catch_clears >= 3 and noexc_clears >= 3)
+
+  -- Soundness negative control: injecting root_clear(outer_tail_roots) inside the
+  -- reachable inner cleanup body of nested_secondary MUST be rejected by verifier.physical.
+  const orig = secondary_fn as tir.Func
+  local outer_flex_roots: tir.Home?
+  local inner_cleanup_block: tir.Block?
+  for i = 1, #orig.regions do
+    const r = orig.regions[i]
+    if r.cleanup then inner_cleanup_block = r.cleanup end
+  end
+  for i = 1, #orig.blocks do
+    const code = orig.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when save_exit(r, action) then
+        if r == orig.regions[1] then
+          case action
+          when return_saved(_, flex) then
+            if flex then
+              case flex.kind when tail_backing(roots) then outer_flex_roots = roots end
+            end
+          end
+        end
+      end
+    end
+  end
+  test.assert(outer_flex_roots ~= nil and inner_cleanup_block ~= nil)
+  const block_map: {tir.Block: tir.Block} = {}
+  const new_blocks: {tir.Block} = {}
+  for i = 1, #orig.blocks do
+    const nb = tir.Block(orig.blocks[i].span)
+    block_map[orig.blocks[i]], new_blocks[i] = nb, nb
+  end
+  const region_map: {tir.Region: tir.Region} = {}
+  const new_regions: {tir.Region} = {}
+  for i = 1, #orig.regions do
+    const r = orig.regions[i]
+    const nr = tir.Region(r.parent and region_map[r.parent], r.handler and block_map[r.handler],
+                          r.cleanup and block_map[r.cleanup], r:live_homes())
+    region_map[r], new_regions[i] = nr, nr
+  end
+  const map_edge = function(e: tir.Edge): tir.Edge return tir.Edge(block_map[e.target], e.arguments) end
+  const map_exit = function(e: tir.ExitEdge): tir.ExitEdge return tir.ExitEdge(e.produced, map_edge(e.continuation)) end
+  for i = 1, #orig.blocks do
+    const ob = orig.blocks[i]
+    const body = ob:body()
+    const insts: {tir.Inst} = {}
+    for j = 1, #body.instructions do
+      const inst = body.instructions[j]
+      local op = inst.op
+      case op
+      when save_exit(r, act) then op = tir.Op.save_exit(region_map[r], act)
+      when resume_exit(r) then op = tir.Op.resume_exit(region_map[r])
+      end
+      insts[#insts + 1] = tir.Inst(inst.outputs, op, inst.span)
+    end
+    if ob == inner_cleanup_block then
+      insts[#insts + 1] = tir.Inst({}, tir.Op.root_clear(outer_flex_roots as tir.Home), ob.span)
+    end
+    local term = body.terminator
+    case term
+    when jump(e) then term = tir.Term.jump(map_edge(e))
+    when branch(c, y, n) then term = tir.Term.branch(c, map_edge(y), map_edge(n))
+    when select_variant(s, cs, o) then
+      const ncs: {tir.Choice} = {}
+      for j = 1, #cs do ncs[j] = tir.Choice(cs[j].variant, map_edge(cs[j].target)) end
+      term = tir.Term.select_variant(s, ncs as const {tir.Choice}, map_edge(o))
+    when invoke(op, normal, failure, abandon, span) then
+      local nop = op
+      case op when protect(r, entry) then nop = tir.Op.protect(region_map[r], block_map[entry]) end
+      term = tir.Term.invoke(nop, map_exit(normal), failure and map_exit(failure), abandon and map_edge(abandon), span)
+    when leave(r, e) then term = tir.Term.leave(region_map[r], map_edge(e))
+    when dispatch(r, arms) then
+      const narms: {tir.Resume} = {}
+      for j = 1, #arms do narms[j] = tir.Resume(arms[j].action, map_edge(arms[j].target)) end
+      term = tir.Term.dispatch(region_map[r], narms as const {tir.Resume})
+    when raise_error(v, m, f, span) then term = tir.Term.raise_error(v, m, f and map_exit(f), span)
+    end
+    block_map[ob]:seal(tir.Body(body.parameters, insts as const {tir.Inst}, term,
+                                body.scope and region_map[body.scope], body.inline_frame, body.root_frame))
+  end
+  const forged_fn = tir.Func(orig.symbol, orig.role, orig.signature, block_map[orig.entry],
+                             new_blocks as const {tir.Block}, orig.homes, new_regions as const {tir.Region})
+  const forged_funcs: {tir.Func} = {}
+  for i = 1, #lowered.functions do
+    forged_funcs[i] = lowered.functions[i] == orig and forged_fn or lowered.functions[i]
+  end
+  const forged_mod = tir.TirModule(lowered.name, lowered.target, lowered.phase, lowered.declared,
+                                   lowered.requirements, forged_funcs as const {tir.Func}, lowered.environment,
+                                   lowered.adapters, lowered.local_entries, lowered.imported_layouts,
+                                   lowered.local_layouts, lowered.c_declarations,
+                                   lowered.source_shapes, lowered.witnesses, lowered.method_sites,
+                                   lowered.local_surface)
+  expect_verify_error(forged_mod, "UninitializedTail")
+end
+
+function test_deep_nested_cleanup_liveness(_: test.Context)
+  const source_text = [[
+local function ignore(...: value): integer return #... end
+local function noop() end
+function deep_five(): integer
+  const a = ignore((function (...: value): (...: value)
+    defer do
+      const b = ignore((function (...: value): (...: value)
+        defer do
+          const c = ignore((function (...: value): (...: value)
+            defer do
+              const d = ignore((function (...: value): (...: value)
+                defer do
+                  const e = ignore((function (...: value): (...: value)
+                    defer noop()
+                    return ...
+                  end)(1, 2))
+                  if e ~= 2 then raise "d5" end
+                end
+                return ...
+              end)(1, 2))
+              if d ~= 2 then raise "d4" end
+            end
+            return ...
+          end)(1, 2))
+          if c ~= 2 then raise "d3" end
+        end
+        return ...
+      end)(1, 2))
+      if b ~= 2 then raise "d2" end
+    end
+    return ...
+  end)(1, 2))
+  return 40 + a
+end
+function deep_catch_six(make: function (string): value, poll: function ()): integer
+  for j = 1, 2 do
+    const n = ignore((function (...: value): (...: value)
+      defer do
+        defer do
+          defer do
+            defer do
+              defer do
+                do defer poll(); raise "r6" catch poll() end
+              end
+              poll()
+            end
+            poll()
+          end
+          poll()
+        end
+        poll()
+      end
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if n ~= 2 then return 0 end
+  end
+  return 42
+end
+]]
+  const lowered = ok(physical.lower(semantic(source_text), active)).ir
+  local saw_deep_five, saw_deep_six_regions = false, false
+  local catch_six_clears = 0
+  for i = 1, #lowered.functions do
+    const fn = lowered.functions[i]
+    if fn.symbol.name == "deep_five" then
+      saw_deep_five = #fn.regions >= 5
+    elseif fn.symbol.name == "deep_catch_six" then
+      saw_deep_six_regions = #fn.regions >= 7
+      const seen: {tir.Home: boolean} = {}
+      for j = 1, #fn.blocks do
+        const code = fn.blocks[j]:body().instructions
+        for k = 1, #code do
+          case code[k].op
+          when root_clear(h) then
+            case h.kind when tail_roots() then seen[h] = true end
+          end
+        end
+      end
+      for j = 1, #fn.homes do if seen[fn.homes[j]] then catch_six_clears = catch_six_clears + 1 end end
+    end
+  end
+  test.assert(saw_deep_five and saw_deep_six_regions and catch_six_clears >= 3)
+end
+
+function test_generic_tail_erasure(_: test.Context)
+  const source_text = [[
+local function many<|T|>(item: T): (T, ...: T) return item, item end
+function open_int(): (integer, ...: integer) return many(41) end
+
+local function flex<|T|>(items: {T}?): (...: {T}?) return items end
+function finite_opt(items: {integer}?): integer
+  const first = flex<|integer|>(items)
+  return first[1]
+end
+
+local function optional_gen<|T|>(n: integer, a: T, b: T): (...: {T}?)
+  if n == 0 then return end
+  if n == 1 then return {a}, nil end
+  return {a}, {b}
+end
+local function sum_arr(...: {integer}): integer
+  if #... == 0 then return 0 end
+  return ...[1][1] + ...[2][1]
+end
+function via_args(n: integer): integer return sum_arr(optional_gen<|integer|>(n, 20, 22)) end
+function via_return(): (...: {integer}) return optional_gen<|integer|>(2, 20, 22) end
+function via_ctor(): {{integer}} return {optional_gen<|integer|>(2, 20, 22)} end
+
+local function raw<|T|>(item: T): (...: T?) return item end
+local function unforced<|T|>(item: T): (...: T) return item end
+local function count_gen<|T|>(...: T): integer return #... end
+function from_value_array(item: value): integer
+  return count_gen<|{integer}|>(raw<|{integer}|>(item))
+end
+function raw_flow(item: value): integer
+  return count_gen<|{integer}|>(unforced<|{integer}|>(item))
+end
+function raw_int_flow(item: value): integer
+  return count_gen<|integer|>(raw<|integer|>(item))
+end
+function try_many_in_region(): integer
+  do
+    const a, b = many(41)
+    return a + (b or 0) + count_gen<|integer|>()
+  catch
+    return -1
+  end
+end
+
+local function spread_gen<|T|>(x: T): (integer, ...: {T}) return 1, {x}, {x} end
+local function consume_open<|T|>(first: T, ...: {T}): integer
+  const left: {T} = ...[1]
+  const right: {T} = ...[2]
+  return #left + #right
+end
+function open_proj(): integer return consume_open(spread_gen(42)) end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local saw_synth_roots, saw_array_guard, saw_raw_id = false, false, false
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "open_int" then
+      for j = 1, #fn.homes do
+        case fn.homes[j].kind
+        when tail_roots(n) then if n == 200 then saw_synth_roots = true end
+        end
+      end
+    elseif fn.symbol.name == "from_value_array" or fn.symbol.name == "raw_flow" then
+      for j = 1, #fn.blocks do
+        case fn.blocks[j]:body().terminator
+        when invoke(op) then
+          case op
+          when pack(_, _, rest) then
+            if rest then
+              case rest.plan.element.adjustment
+              when scalar(step) then
+                case step
+                when strict(ty) then
+                  case ty when array() then if fn.symbol.name == "from_value_array" then saw_array_guard = true end end
+                when identity() then
+                  if fn.symbol.name == "raw_flow" then saw_raw_id = true end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  test.assert(saw_synth_roots and saw_array_guard and saw_raw_id)
+end
+
+function test_generic_finite_ingress_and_strict_convert_soundness(_: test.Context)
+  const source_text = [[
+local function skip<|T|>(_: T): integer return 11 end
+local function both<|T|>(_: T, _: T): integer return 12 end
+local function direct<|T|>(first: T, ...: T): integer return #... + 21 end
+local function fl<|T|>(v: T): (...: T) return v, v end
+local function any(v: value): (...: value) return v, v end
+local function pair(v: value): (value, value) return v, v end
+local function odd(v: value): (value, ...: value) return v, v end
+local function empty(): (...: value) return end
+function fixed2(v: value): integer return both<|integer|>(pair(v)) end
+function flex1(v: value): integer return skip<|integer|>(any(v)) end
+function flex2(v: value): integer return both<|integer|>(any(v)) end
+function dots(...: value): integer return skip<|integer|>(...) end
+function cut(...: value): integer return skip<|integer|>(...[1, 1]) end
+function box(v: value): integer local a: {value} = {v}; return skip<|integer|>(...a) end
+function mix(v: value): integer return direct<|integer|>(odd(v)) end
+function mixed(v: value): integer return direct<|integer|>(any(v)) end
+function no2(): integer return both<|integer|>(empty()) end
+function cast1(v: value): integer return skip<|integer|>(v as integer) end
+function midcast(v: value): integer return skip<|integer|>((any(v)) as integer) end
+function plain(v: value): integer local x: integer = v; return skip<|integer|>(x) end
+function exact(v: value): integer return skip<|integer|>(fl<|integer|>(v)) end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  const peeled_fns: {string: boolean} = {
+    ["fixed2"] = true, ["flex1"] = true, ["flex2"] = true, ["dots"] = true, ["cut"] = true,
+    ["box"] = true, ["mix"] = true, ["mixed"] = true, ["no2"] = true,
+  }
+  const strict_fns: {string: boolean} = {
+    ["cast1"] = true, ["midcast"] = true, ["plain"] = true, ["exact"] = true,
+  }
+  local checked_peeled, checked_strict = 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    local has_check = false
+    for j = 1, #fn.blocks do
+      case fn.blocks[j]:body().terminator
+      when invoke(op) then
+        case op
+        when convert(_, plan) then
+          case plan
+          when strict() then has_check = true
+          when dynamic() then has_check = true
+          when present() then has_check = true
+          end
+        end
+      end
+    end
+    if peeled_fns[fn.symbol.name] then
+      test.assert(not has_check, "unexpected strict check in " .. fn.symbol.name)
+      checked_peeled = checked_peeled + 1
+    elseif strict_fns[fn.symbol.name] then
+      test.assert(has_check, "missing strict check in " .. fn.symbol.name)
+      checked_strict = checked_strict + 1
+    end
+  end
+  test.assert(checked_peeled == 9 and checked_strict == 4)
+
+  -- Forged negative controls for B2: strict(T) -> value is NEVER valid in Op.convert
+  -- (semantic or physical), Op.adjust, or non-container physical projections.
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime,
+      strings.rep("a", 32))
+  const file = source.SourceFile("bad.titan", "/src/bad.titan", "function f(x: value): value return x end", 1)
+  const span = source.Span(file, 1, 4)
+  const int_t = types.Type.integer()
+  const arr_int = types.Type.array(types.Qualifier.mutable(), int_t)
+  const val_t = types.Type.value()
+  const str_t = types.Type.string()
+  const col_r = abi.Rep.collectable()
+  const box_r = abi.Rep.boxed()
+  const sig = types.Signature({val_t}, nil, {val_t}, nil)
+  const sym = types.Callable("app", nil, "f", {"x"}, nil, sig, sig)
+  const view = types.InterfaceSnapshot("app", spec.abi_key, {types.Export.func(sym)}, {}, {}, {}, {})
+
+  -- (1) Semantic Op.convert(x: value, strict(integer)) -> value MUST reject with Conversion.
+  do
+    const entry, normal, handler = tir.Block(span), tir.Block(span), tir.Block(span)
+    const p, t = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
+    const r, s = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
+    const prod, res, x = tir.Def(val_t, nil, span), tir.Def(val_t, nil, span), tir.Def(val_t, nil, span)
+    handler:seal(tir.Body({r, s}, {}, tir.Term.propagate(r, s)))
+    normal:seal(tir.Body({res}, {}, tir.Term.ret({res})))
+    entry:seal(tir.Body({x}, {}, tir.Term.invoke(
+      tir.Op.convert(x, types.Conversion.strict(int_t)),
+      tir.ExitEdge({prod}, tir.Edge(normal, {prod})),
+      tir.ExitEdge({p, t}, tir.Edge(handler, {p, t})), nil, span)))
+    const fn = tir.Func(sym, tir.Role.body(), nil, entry, {entry, normal, handler}, {}, {})
+    const bad = tir.TirModule("app", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {}, {}, {}, {})
+    case verifier.semantic(bad, active)
+    when failed(issues) then
+      test.assert(#issues >= 1)
+      case issues[1].reason
+      when located(problem) then test.assert(problem.label == "Conversion", problem.label)
+      when external(_, label) then test.assert(label == "Conversion", label)
+      end
+    else raise "expected semantic Conversion rejection"
+    end
+  end
+
+  -- (2) Physical Op.convert(x: value, strict({integer})) -> value MUST reject with Conversion.
+  -- (3) Physical Op.adjust(x: value, value, scalar(strict({integer}))) -> value MUST reject with Adjustment.
+  const phys_base = ok(physical.lower(semantic([[function f(x: value): value return x end]]), active)).ir
+  const phys_orig = phys_base.functions[1]
+  const phys_params = phys_orig.entry:body().parameters
+  const phys_x = phys_params[#phys_params]
+  const make_phys = function(use_adjust: boolean): tir.TirModule
+    const entry, normal, handler = tir.Block(span), tir.Block(span), tir.Block(span)
+    const p, t = tir.Def(val_t, box_r, span), tir.Def(str_t, col_r, span)
+    const r, s = tir.Def(val_t, box_r, span), tir.Def(str_t, col_r, span)
+    const prod, res = tir.Def(val_t, box_r, span), tir.Def(val_t, box_r, span)
+    handler:seal(tir.Body({r, s}, {}, tir.Term.propagate(r, s)))
+    normal:seal(tir.Body({res}, {}, tir.Term.ret({res})))
+    local op: tir.Op
+    if use_adjust then op = tir.Op.adjust(phys_x, val_t, types.Adjustment.scalar(types.Conversion.strict(arr_int)))
+    else op = tir.Op.convert(phys_x, types.Conversion.strict(arr_int)) end
+    entry:seal(tir.Body(phys_params, {}, tir.Term.invoke(
+      op,
+      tir.ExitEdge({prod}, tir.Edge(normal, {prod})),
+      tir.ExitEdge({p, t}, tir.Edge(handler, {p, t})), nil, span)))
+    const fn = tir.Func(phys_orig.symbol, phys_orig.role, phys_orig.signature, entry,
+                        {entry, normal, handler}, {}, {})
+    return tir.TirModule(phys_base.name, phys_base.target, phys_base.phase, phys_base.declared,
+                         phys_base.requirements, {fn}, phys_base.environment, phys_base.adapters,
+                         phys_base.local_entries, phys_base.imported_layouts, phys_base.local_layouts,
+                         phys_base.c_declarations, phys_base.source_shapes, phys_base.witnesses,
+                         phys_base.method_sites, phys_base.local_surface)
+  end
+  expect_verify_error(make_phys(false), "Conversion")
+  expect_verify_error(make_phys(true), "Adjustment")
+
+  -- (4) Physical projection (flex_push) with non-container strict(integer) -> value MUST reject with Adjustment,
+  --     while valid container strict({integer}) -> value passes verifier.physical.
+  do
+    const base_mod = ok(physical.lower(semantic([[function g(x: value): (...: value) return x end]]), active)).ir
+    const orig = base_mod.functions[1]
+    const build_proj_mod = function(guard_ty: types.Type): tir.TirModule
+      const bmap: {tir.Block: tir.Block} = {}
+      const nblocks: {tir.Block} = {}
+      for i = 1, #orig.blocks do
+        const nb = tir.Block(orig.blocks[i].span)
+        bmap[orig.blocks[i]], nblocks[i] = nb, nb
+      end
+      const remap_edge = function(e: tir.Edge): tir.Edge return tir.Edge(bmap[e.target], e.arguments) end
+      const remap_exit = function(e: tir.ExitEdge): tir.ExitEdge
+        return tir.ExitEdge(e.produced, remap_edge(e.continuation))
+      end
+      local replaced = false
+      for i = 1, #orig.blocks do
+        const body = orig.blocks[i]:body()
+        local term = body.terminator
+        case term
+        when invoke(op, normal, failure, abandoned, op_span) then
+          local new_op = op
+          case op
+          when flex_push(home, val, _) then
+            const adj = types.Adjustment.scalar(types.Conversion.strict(guard_ty))
+            new_op = tir.Op.flex_push(home, val, types.Projection(val_t, val_t, adj, nil))
+            replaced = true
+          end
+          term = tir.Term.invoke(new_op, remap_exit(normal), remap_exit(failure),
+                                 abandoned and remap_edge(abandoned), op_span)
+        when jump(edge) then term = tir.Term.jump(remap_edge(edge))
+        when branch(cond, yes, no) then term = tir.Term.branch(cond, remap_edge(yes), remap_edge(no))
+        end
+        nblocks[i]:seal(tir.Body(body.parameters, body.instructions, term, body.scope, body.inline_frame, body.root_frame))
+      end
+      test.assert(replaced)
+      const fn = tir.Func(orig.symbol, orig.role, orig.signature, bmap[orig.entry], nblocks as const {tir.Block},
+                          orig.homes, orig.regions)
+      return tir.TirModule(base_mod.name, base_mod.target, base_mod.phase, base_mod.declared,
+                           base_mod.requirements, {fn}, base_mod.environment, base_mod.adapters,
+                           base_mod.local_entries, base_mod.imported_layouts, base_mod.local_layouts,
+                           base_mod.c_declarations, base_mod.source_shapes, base_mod.witnesses,
+                           base_mod.method_sites, base_mod.local_surface)
+    end
+    ok(verifier.physical(build_proj_mod(arr_int), active))
+    expect_verify_error(build_proj_mod(int_t), "Adjustment")
+    expect_verify_error(build_proj_mod(arr_int:optional()), "Adjustment")
+  end
+end
+
+function test_item58_void_literal_negative_prefix_and_typed_option_dots(_: test.Context)
+  const sem = semantic([[
+local hits: integer = 0
+local function zero(): () hits = hits + 1 end
+function arr_void(): {integer} return { 1, zero() } end
+function arr_only_void(): {integer} return { zero() } end
+function map_void(): {integer: integer} return { 1, zero() } end
+
+local function note() hits = hits + 1 end
+function defer_neg_prefix(f: function(): (integer, ...: integer)): (...: integer)
+  defer note()
+  return f()
+end
+
+function typed_opt_dots(...: integer): float?
+  const x?: float = ...
+  return x
+end
+function bare_opt_dots(...: integer): integer?
+  const x? = ...
+  return x
+end
+]])
+  const phys = ok(physical.lower(sem, active)).ir
+  ok(verifier.physical(phys, active))
+
+  -- Trailing 0-return calls in array/map literals emit exact element count and still invoke zero().
+  const find_fn = function(name: string): tir.Func
+    for i = 1, #phys.functions do
+      if phys.functions[i].symbol.name == name then return phys.functions[i] end
+    end
+    raise "missing function " .. name
+  end
+
+  const check_arr = function(name: string, expected_count: integer)
+    const fn = find_fn(name)
+    local saw_alloc, saw_zero = false, false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      case body.terminator
+      when invoke(op) then
+        case op
+        when alloc_array(_, n) then test.assert(n == expected_count); saw_alloc = true
+        when native_call(sym) then if sym.name == "zero" then saw_zero = true end
+        end
+      end
+    end
+    test.assert(saw_alloc and saw_zero)
+  end
+  check_arr("arr_void", 1)
+  check_arr("arr_only_void", 0)
+
+  do
+    const fn = find_fn("map_void")
+    local map_inits, saw_zero = 0, false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when map_init() then map_inits = map_inits + 1 end
+      end
+      case body.terminator
+      when invoke(op) then
+        case op
+        when map_init() then map_inits = map_inits + 1
+        when native_call(sym) then if sym.name == "zero" then saw_zero = true end
+        end
+      end
+    end
+    test.assert(map_inits == 1 and saw_zero)
+  end
+
+  -- Inherited flexible budget prefix is -1 when callee fixed prefix exceeds caller remaining fixed slots.
+  do
+    const fn = find_fn("defer_neg_prefix")
+    local saw_prefix_neg1 = false
+    for i = 1, #fn.blocks do
+      case fn.blocks[i]:body().terminator
+      when invoke(op) then
+        case op
+        when indirect(_, _, _, _, _, flex) then
+          if flex and flex.inherit and flex.prefix == -1 then saw_prefix_neg1 = true end
+        end
+      end
+    end
+    test.assert(saw_prefix_neg1)
+  end
+
+  -- Forged negative prefix below -#sig.results is rejected by verifier.physical with ResultBudget.
+  do
+    const base_mod = ok(physical.lower(semantic([[
+function bad_prefix(f: function(): (integer, ...: integer)): (...: integer) return f() end
+]]), active)).ir
+    const orig = base_mod.functions[1]
+    const bmap: {tir.Block: tir.Block} = {}
+    const nblocks: {tir.Block} = {}
+    for i = 1, #orig.blocks do
+      const nb = tir.Block(orig.blocks[i].span)
+      bmap[orig.blocks[i]], nblocks[i] = nb, nb
+    end
+    const remap_edge = function(e: tir.Edge): tir.Edge return tir.Edge(bmap[e.target], e.arguments) end
+    const remap_exit = function(e: tir.ExitEdge): tir.ExitEdge
+      return tir.ExitEdge(e.produced, remap_edge(e.continuation))
+    end
+    for i = 1, #orig.blocks do
+      const body = orig.blocks[i]:body()
+      local term = body.terminator
+      case term
+      when invoke(op, normal, failure, abandoned, op_span) then
+        local new_op = op
+        case op
+        when indirect(callee, sig, args, req, inp, flex, raw_t) then
+          if flex then
+            const forged = tir.Flex(flex.home, flex.want, flex.inherit, -2)
+            new_op = tir.Op.indirect(callee, sig, args, req, inp, forged, raw_t)
+          end
+        end
+        term = tir.Term.invoke(new_op, remap_exit(normal), remap_exit(failure),
+                               abandoned and remap_edge(abandoned), op_span)
+      when jump(edge) then term = tir.Term.jump(remap_edge(edge))
+      when branch(cond, yes, no) then term = tir.Term.branch(cond, remap_edge(yes), remap_edge(no))
+      end
+      nblocks[i]:seal(tir.Body(body.parameters, body.instructions, term, body.scope, body.inline_frame, body.root_frame))
+    end
+    const forged_fn = tir.Func(orig.symbol, orig.role, orig.signature, bmap[orig.entry], nblocks as const {tir.Block},
+                               orig.homes, orig.regions)
+    const forged_mod = tir.TirModule(base_mod.name, base_mod.target, base_mod.phase, base_mod.declared,
+                                     base_mod.requirements, {forged_fn}, base_mod.environment, base_mod.adapters,
+                                     base_mod.local_entries, base_mod.imported_layouts, base_mod.local_layouts,
+                                     base_mod.c_declarations, base_mod.source_shapes, base_mod.witnesses,
+                                     base_mod.method_sites, base_mod.local_surface)
+    expect_verify_error(forged_mod, "ResultBudget")
+  end
+
+  -- const x?: float = ... sets fill = true; bare const x? = ... keeps fill = false.
+  const check_fill = function(name: string, want_fill: boolean)
+    const fn = find_fn(name)
+    local saw = false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when run_read(_, _, fill) then test.assert(fill == want_fill); saw = true end
+      end
+      case body.terminator
+      when invoke(op) then case op when run_read(_, _, fill) then test.assert(fill == want_fill); saw = true end end
+    end
+    test.assert(saw)
+  end
+  check_fill("typed_opt_dots", true)
+  check_fill("bare_opt_dots", false)
+
+  -- B1 (R2): finite generic flexible indirect call projects optional outputs directly without run_read.
+  do
+    const fin_mod = ok(physical.lower(semantic([[
+function finite_indirect(f: function (): (...: integer)): (integer?, integer?)
+  const a?: integer, b?: integer = f()
+  return a, b
+end
+]]), active)).ir
+    const fn = fin_mod.functions[1]
+    local saw_indirect, saw_run_read = false, false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when run_read() then saw_run_read = true end
+      end
+      case body.terminator
+      when invoke(op, normal) then
+        case op
+        when indirect(_, _, _, request, _, output) then
+          test.assert(request == 2 and output ~= nil and (output as tir.Flex).want == 2)
+          test.assert(#normal.produced == 2)
+          test.assert(normal.produced[1].ty:accepts_nil() and normal.produced[2].ty:accepts_nil())
+          saw_indirect = true
+        when run_read() then saw_run_read = true
+        end
+      end
+    end
+    test.assert(saw_indirect and not saw_run_read)
+  end
+end
+
+function test_gc_keep_alive_intrinsic_and_lexical_pin(_: test.Context)
+  const spec = make_spec()
+  const gc_file = source.SourceFile("gc.titan", "/src/gc.titan", "function keep_alive<|T|>(v: T): () const _ = v end\n", 1)
+  const gc_mod = ok(checker.assemble("titan.gc", {ok(parser.parse_request(gc_file, active))}))
+  const gc_checked = ok(checker.check(gc_mod, {}, spec, nil, active))
+  test.assert(#gc_checked.issues == 0 and gc_checked.checked ~= nil)
+  const imported = checker.Imported.public((gc_checked.checked as checker.CheckedModule):declared_interface())
+  const src = [[
+local gc = import "gc"
+
+record KeepBox
+  name: string
+end
+
+record KeepOwner
+  slot: KeepBox?
+  count: integer
+  raw: value
+end
+
+local function nothing() end
+
+function direct_param(text: string, n: integer)
+  gc.keep_alive(text)
+  gc.keep_alive(42)
+  gc.keep_alive(n)
+  gc.keep_alive<|integer?|>()
+  gc.keep_alive(text, n)
+  gc.keep_alive(text, nothing())
+end
+
+function unpinned_scalar(owner: KeepOwner)
+  gc.keep_alive(owner.count)
+end
+
+function generic_raw_param(raw: value)
+  gc.keep_alive<|integer|>(raw)
+end
+
+function generic_raw_field(owner: KeepOwner)
+  gc.keep_alive<|integer|>(owner.raw)
+end
+
+local function get_raw(): value return "raw" end
+local function raw_pair(): (value, string) return "raw", "second" end
+
+function generic_raw_call()
+  gc.keep_alive<|integer|>(get_raw())
+end
+
+function generic_raw_expand()
+  gc.keep_alive<|integer|>(raw_pair())
+end
+
+function generic_raw_spread(xs: {value})
+  gc.keep_alive<|integer|>(...xs)
+end
+
+function written_cast_raw(raw: value)
+  gc.keep_alive<|integer|>(raw as integer)
+end
+
+function direct_field(owner: KeepOwner)
+  gc.keep_alive(owner.slot)
+end
+
+function inner_block_field(owner: KeepOwner): integer
+  do
+    gc.keep_alive(owner.slot)
+    owner.slot = nil
+  end
+  return 1
+end
+
+function first_class(): function (string): ()
+  return gc.keep_alive
+end
+]]
+  const sem = semantic(src, {imported})
+  ok(verifier.semantic(sem, active))
+  const phys = ok(physical.lower(sem, active)).ir
+  ok(verifier.physical(phys, active))
+
+  const find_fn = function(mod: tir.TirModule, name: string): tir.Func
+    for i = 1, #mod.functions do
+      if mod.functions[i].symbol.name == name then return mod.functions[i] end
+    end
+    raise "missing " .. name
+  end
+
+  const inspect_ka = function(fn: tir.Func): (boolean, boolean, boolean, boolean, integer)
+    local saw_ka, saw_call, saw_conv, saw_clear = false, false, false, false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op
+        when keep_alive() then saw_ka = true
+        when native_call() then saw_call = true
+        when convert() then saw_conv = true
+        when root_clear() then saw_clear = true
+        end
+      end
+      case body.terminator
+      when invoke(op) then
+        case op
+        when native_call() then saw_call = true
+        when convert() then saw_conv = true
+        end
+      end
+    end
+    local roots = 0
+    for i = 1, #fn.homes do case fn.homes[i].kind when root_slot() then roots = roots + 1 end end
+    return saw_ka, saw_call, saw_conv, saw_clear, roots
+  end
+
+  -- Direct parameter/scalar/0-arg/surplus keep_alive lowers to Op.keep_alive with zero titan.gc.keep_alive call, zero convert, and zero root_slot.
+  const dp_fn = find_fn(phys, "direct_param")
+  const dp_ka, _, dp_conv, _, dp_roots = inspect_ka(dp_fn)
+  local dp_ka_call = false
+  for i = 1, #dp_fn.blocks do
+    const body = dp_fn.blocks[i]:body()
+    for j = 1, #body.instructions do
+      case body.instructions[j].op
+      when native_call(sym) then if sym.module == "titan.gc" and sym.name == "keep_alive" then dp_ka_call = true end
+      end
+    end
+    case body.terminator
+    when invoke(op) then
+      case op
+      when native_call(sym) then if sym.module == "titan.gc" and sym.name == "keep_alive" then dp_ka_call = true end
+      end
+    end
+  end
+  test.assert(dp_ka and not dp_ka_call and not dp_conv and dp_roots == 0)
+
+  -- Unpinned non-traced scalar field read gets no root_slot (only traced actuals allocate roots).
+  const us_ka, us_call, us_conv, _, us_roots = inspect_ka(find_fn(phys, "unpinned_scalar"))
+  test.assert(us_ka and not us_call and not us_conv and us_roots == 0)
+
+  -- Implicit generic value -> integer? skips strict conversion on direct gc.keep_alive.
+  const gp_ka, gp_call, gp_conv, _, gp_roots = inspect_ka(find_fn(phys, "generic_raw_param"))
+  test.assert(gp_ka and not gp_call and not gp_conv and gp_roots == 0)
+
+  -- Unpinned raw value field skips strict conversion AND still allocates a lexical root_slot.
+  const gf_ka, gf_call, gf_conv, gf_clear, gf_roots = inspect_ka(find_fn(phys, "generic_raw_field"))
+  test.assert(gf_ka and not gf_call and not gf_conv and gf_roots >= 1 and gf_clear)
+
+  -- Direct call/expand/spread supplying raw value to gc.keep_alive<|integer|>(...) skips strict conversion and pins the returned value.
+  const grc_ka, _, grc_conv, grc_clear, grc_roots = inspect_ka(find_fn(phys, "generic_raw_call"))
+  test.assert(grc_ka and not grc_conv and grc_roots >= 1 and grc_clear)
+  const gre_ka, _, gre_conv, gre_clear, gre_roots = inspect_ka(find_fn(phys, "generic_raw_expand"))
+  test.assert(gre_ka and not gre_conv and gre_roots >= 1 and gre_clear)
+  const grs_ka, _, grs_conv, grs_clear, grs_roots = inspect_ka(find_fn(phys, "generic_raw_spread"))
+  test.assert(grs_ka and not grs_conv and grs_roots >= 1 and grs_clear)
+
+  -- Written cast `raw as integer` inside gc.keep_alive<|integer|>(...) still emits its checked conversion and no root_slot.
+  const wc_ka, wc_call, wc_conv, _, wc_roots = inspect_ka(find_fn(phys, "written_cast_raw"))
+  test.assert(wc_ka and not wc_call and wc_conv and wc_roots == 0)
+
+  -- Traced field keep_alive allocates a lexical root_slot and clears it at block exit.
+  const df_ka, df_call, _, df_clear, df_roots = inspect_ka(find_fn(phys, "direct_field"))
+  test.assert(df_ka and not df_call and df_roots >= 1 and df_clear)
+
+  -- Inner do...end containing only gc.keep_alive keeps its scope and emits root_clear before return.
+  const _, _, _, ib_clear, _ = inspect_ka(find_fn(phys, "inner_block_field"))
+  test.assert(ib_clear)
+
+  -- First-class reference still loads the provider closure via global_read.
+  const fc = find_fn(phys, "first_class")
+  local saw_global = false
+  for i = 1, #fc.blocks do
+    const body = fc.blocks[i]:body()
+    for j = 1, #body.instructions do
+      case body.instructions[j].op
+      when global_read(mod, name) then if mod == "titan.gc" and name == "keep_alive" then saw_global = true end
+      end
+    end
+  end
+  test.assert(saw_global)
+end

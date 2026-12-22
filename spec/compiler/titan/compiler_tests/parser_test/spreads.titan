@@ -1,0 +1,174 @@
+local function vararg_stats(text: string): const {syntax.Stmt}
+  const tree = parse("function foo(...: integer): nil\n    " .. text .. "\nend")
+  return function_body(tree.declarations[1]).statements
+end
+
+local function rhs(stmt: syntax.Stmt): string
+  const _, values = assignment(stmt)
+  return expressions(values)
+end
+
+local function spread_call(text: string, expected: string)
+  test.assert(shape(called(vararg_stats(text)[1])) == expected, text)
+end
+
+local function spread_return(text: string, expected: string)
+  test.assert(expressions(returns(vararg_stats(text)[1])) == expected, text)
+end
+
+local function spread_value(text: string, expected: string)
+  test.assert(rhs(vararg_stats("x = " .. text)[1]) == expected, text)
+end
+
+function test_range_omit_first(_: test.Context)
+  expect_shape("items[, last]", "items[:last]")
+end
+
+function test_range_omit_last(_: test.Context)
+  expect_shape("items[first,]", "items[first:]")
+end
+
+function test_range_both(_: test.Context)
+  expect_shape("items[first, last]", "items[first:last]")
+end
+
+function test_range_chains(_: test.Context)
+  expect_shape("items[index][first, last]", "items[index][first:last]")
+  expect_shape("items[first, last][index]", "items[first:last][index]")
+end
+
+function test_collection_spread(_: test.Context)
+  spread_call("f(...items)", "f(spread(items))")
+end
+
+function test_nontail_dots(_: test.Context)
+  spread_return("return 1 + ..., ..., 1", "+(1,...),...,1")
+end
+
+function test_unary_subjects(_: test.Context)
+  spread_return("return ... - 1", "spread(-(1))")
+  spread_return("return ... ~1", "spread(~(1))")
+end
+
+function test_parenthesized_dots(_: test.Context)
+  spread_return("return (...) - 1", "-((...),1)")
+end
+
+function test_dots_grouping(_: test.Context)
+  const stats = vararg_stats([[x = (...[1])
+y = (...)[1]
+z = ((...));
+(...)()]])
+  test.assert(#stats == 4 and rhs(stats[1]) == "(...[1])" and rhs(stats[2]) == "(...)[1]")
+  test.assert(rhs(stats[3]) == "((...))" and shape(called(stats[4])) == "(...)()")
+end
+
+function test_scalar_spreads(_: test.Context)
+  const stats = vararg_stats("x=(...items) y=(...) z=(... - 1)")
+  test.assert(rhs(stats[1]) == "(spread(items))" and rhs(stats[2]) == "(...)" and rhs(stats[3]) == "(spread(-(1)))")
+end
+
+function test_grouped_spread_subject(_: test.Context)
+  spread_call("f(...(-items))", "f(spread((-(items))))")
+end
+
+function test_range_return(_: test.Context)
+  spread_return("return prefix, ...items[first, last]", "prefix,spread(items[first:last])")
+end
+
+function test_range_constructor(_: test.Context)
+  spread_value("{prefix, ...items[, last]}", "{prefix,spread(items[:last])}")
+end
+
+function test_spread_index_subject(_: test.Context)
+  spread_call("f(...items[index])", "f(spread(items[index]))")
+end
+
+function test_spread_dots_index(_: test.Context)
+  spread_call("f(... ...[1])", "f(spread(...[1]))")
+end
+
+function test_vararg_ranges(_: test.Context)
+  spread_call("f(...[1,2], ...[,2], ...[1,])", "f(...[1:2],...[:2],...[1:])")
+end
+
+function test_scalar_vararg_range(_: test.Context)
+  spread_value("(...[first, last])", "(...[first:last])")
+  spread_value("{(...[first, last]), 3}", "{(...[first:last]),3}")
+end
+
+function test_four_spread_forms(_: test.Context)
+  spread_call("f(..., ...items, ...[1], ...[1,2])", "f(...,spread(items),...[1],...[1:2])")
+end
+
+function test_nontail_spreads(_: test.Context)
+  const stats = vararg_stats([[f(prefix, ...items, suffix)
+x = {prefix, ...items, suffix}
+f(...[1, 2], suffix)
+x = {...[1, 2], suffix}]])
+  test.assert(#stats == 4 and shape(called(stats[1])) == "f(prefix,spread(items),suffix)")
+  test.assert(rhs(stats[2]) == "{prefix,spread(items),suffix}")
+  test.assert(shape(called(stats[3])) == "f(...[1:2],suffix)" and rhs(stats[4]) == "{...[1:2],suffix}")
+end
+
+function test_sole_dots_call(_: test.Context)
+  spread_call("f(...)", "f(...)")
+end
+
+function test_trailing_dots_call(_: test.Context)
+  spread_call("f(a, ...)", "f(a,...)")
+end
+
+function test_sole_dots_return(_: test.Context)
+  spread_return("return ...", "...")
+end
+
+function test_trailing_dots_return(_: test.Context)
+  spread_return("return a, ...", "a,...")
+end
+
+function test_sole_dots_field(_: test.Context)
+  spread_value("{...}", "{...}")
+end
+
+function test_trailing_dots_field(_: test.Context)
+  spread_value("{a, ...}", "{a,...}")
+end
+
+function test_sole_indexed_field(_: test.Context)
+  spread_value("{...[1]}", "{...[1]}")
+end
+
+function test_trailing_indexed_field(_: test.Context)
+  spread_value("{a, ...[i]}", "{a,...[i]}")
+end
+
+function test_dots_index(_: test.Context)
+  spread_value("...[1]", "...[1]")
+end
+
+function test_dots_compound_index(_: test.Context)
+  spread_value("...[i + 1]", "...[+(i,1)]")
+end
+
+function test_dots_scalar_index(_: test.Context)
+  spread_call("f(...[1], 2)", "f(...[1],2)")
+end
+
+function test_dots_length(_: test.Context)
+  spread_value("#...", "#...")
+end
+
+function test_indexed_dots_length(_: test.Context)
+  spread_value("#...[1]", "#(...[1])")
+end
+
+function test_dots_continuations(_: test.Context)
+  const stats = vararg_stats([[a = ...[1] + 2
+b = ...[1] as integer
+c = ...[1] ^ 2
+d = ...[1, 2] + 3]])
+  const expected = {"+(...[1],2)", "as(...[1],integer)", "^(...[1],2)", "+(...[1:2],3)"}
+  test.assert(#stats == 4)
+  for i = 1, 4 do test.assert(rhs(stats[i]) == expected[i]) end
+end

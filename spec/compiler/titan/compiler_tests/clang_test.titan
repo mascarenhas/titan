@@ -1,0 +1,866 @@
+-- Run with scripts/check_clang_bridge.mjs: both executables use the same
+-- worker, target descriptions and on-disk header tree.
+local test = import "test"
+local os = import "os"
+local strings = import "string"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+
+local record Cancel
+  remaining: integer?
+end
+
+function Cancel:cancelled(): boolean
+  if self.remaining == nil then return false end
+  if self.remaining == 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function config(name: string): string
+  const data? = os.getenv("TITAN_QUERY_" .. name)
+  if data == nil then raise "missing C query fixture setting: " .. name end
+  return data
+end
+
+local function pack(browser: boolean): target.TargetPack
+  const label = browser and target.SourceLabel.browser() or target.SourceLabel.linux()
+  const triple = browser and "wasm32-unknown-wasip1" or "x86_64-unknown-linux-gnu"
+  const format = browser and target.ObjectFormat.wasm() or target.ObjectFormat.elf()
+  const layout = config(browser and "WASM_LAYOUT" or "LINUX_LAYOUT")
+  const bits = browser and 32 or 64
+  const runtime = target.RuntimeLayout("lua-5.5.1", browser and "wasi" or "glibc", "", "c",
+                                      browser and "exnref" or "dwarf", browser and "static" or "elf", {}, {})
+  const spec = target.TargetSpec(label, triple, "generic", {}, layout, format, bits, bits, true, 3,
+                                target.Profile.validation(), runtime, strings.rep(browser and "W" or "L", 32))
+  return target.TargetPack(spec, config("ROOT"), "", {}, {"FROM_PACK=4"}, {}, {}, {}, {}, strings.rep("\0k", 16))
+end
+
+local function service(p: target.TargetPack): c.Queries
+  const tools = target.Toolchain(config("DRIVER"), config("WORKER"), "", "", "", config("RESOURCES"), config("VERSION"))
+  return clang.open(p, tools)
+end
+
+local function environment(): c.Environment
+  const root = config("ROOT")
+  return c.Environment("fixture", {c.Header(root .. "/source.titan", "model.h", false)}, {"FROM_ENV=7"},
+                       {root .. "/first", root .. "/second"}, strings.rep("E", 32))
+end
+
+local function query(name: string, namespace: c.Namespace): c.Query
+  const file = source.SourceFile("query.titan", "/query.titan", name, 1)
+  return c.Query(name, namespace, source.Span(file, 1, #name + 1))
+end
+
+local function get(result: diagnostic.Result<|c.Answer|>): c.Answer
+  case result
+  when ok(answer) then return answer
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  end
+end
+
+local function scope_header(browser: boolean)
+  const p = pack(browser)
+  const runtime = config("RUNTIME")
+  const sysroot = browser and config("WASI") or ""
+  const includes: {string} = {runtime}
+  if browser then includes[2] = sysroot .. "/include/wasm32-wasip1" end
+  const selected = target.TargetPack(p.spec, p.root, sysroot, includes as const {string}, {}, {}, {}, {}, {}, p.build_key)
+  const raw_env? = os.getenv("TITAN_QUERY_SYSTEM")
+  local raw_system = "/usr/include"
+  if raw_env and #raw_env > 0 then raw_system = raw_env end
+  const system: {string} = {}
+  for item in strings.split(raw_system, ";") do
+    if #item > 0 then system[#system + 1] = item end
+  end
+  const tools = target.Toolchain(config("DRIVER"), config("WORKER"), "", "", "", config("RESOURCES"),
+                                config("VERSION"), system as const {string})
+  const service = clang.open(selected, tools)
+  defer service:close()
+  const headers: const {c.Header} = {
+    c.Header("", "titan/scope.h", false), c.Header("", "math.h", false),
+    c.Header("", "stdarg.h", false), c.Header("", "stddef.h", false),
+    c.Header("", "errno.h", false), c.Header("", "stdint.h", false),
+  }
+  const where = query("size_t", c.Namespace.ordinary()).span
+  const questions: const {c.Query} = {c.Query.type_name("titan_scope", where),
+    c.Query.type_name("titan_scope_token", where), c.Query.type_name("size_t", where),
+    c.Query("sin", c.Namespace.ordinary(), where), c.Query.value_name("errno", where),
+    c.Query.value_name("EIO", where), c.Query.value_name("SIZE_MAX", where)}
+  local previous: c.CType?
+  const prev_sys_roots: {string} = {}
+  local prev_errno_root: string?
+  for i = 1, 2 do
+    const env = c.Environment("unit", headers, {}, {}, strings.rep(i == 1 and "A" or "B", 32))
+    const unit = env:unit(selected, tools)
+    test.assert(unit.roles[1] == p.spec.abi_key .. "pack:1")
+    test.assert(unit.roles[2] == p.spec.abi_key .. "resource:1")
+    if browser then
+      test.assert(#unit.roles == 3)
+      test.assert(unit.roles[3] == p.spec.abi_key .. "pack:2")
+    else
+      test.assert(#unit.roles == 2 + #system)
+      for j = 1, #system do
+        const role = unit.roles[2 + j]
+        test.assert(strings.sub(role, 33) == "system:" .. j)
+        if i == 1 then prev_sys_roots[j] = role
+        else test.assert(role == prev_sys_roots[j]) end
+      end
+    end
+    const response = get(service:resolve(p.spec, env, questions, Cancel()))
+    const decls = response.declarations
+    const storage, token = c.normalized(decls[1].ty), (c.normalized(decls[2].ty))
+    case storage when tag(origin, _, complete, builtin) then
+      test.assert(complete and origin.root == p.spec.abi_key .. "pack:1" and origin.relative_path == "titan/scope.h")
+      if builtin then case builtin when scope_storage() then else raise "wrong scope authority" end
+      else raise "unbranded scope storage" end
+    else raise "expected scope tag" end
+    case token when tag(origin, _, _, builtin) then
+      test.assert(origin.root == p.spec.abi_key .. "pack:1")
+      if builtin then case builtin when scope_token() then else raise "wrong token authority" end
+      else raise "unbranded scope token" end
+    else raise "expected token tag" end
+    if previous then test.assert(previous:same(token)) end
+    previous = token
+    case c.normalized(decls[3].ty)
+    when integer(_, width, sign) then test.assert(not sign and width == p.spec.pointer_bits)
+    else raise "wrong size_t" end
+    case decls[4].ty when function_type(sig) then test.assert(#sig.inputs == 1) else raise "missing sin" end
+    test.assert(decls[5].origin.name == "errno" and decls[5].constant_bits == nil)
+    if prev_errno_root then test.assert(decls[5].origin.root == prev_errno_root) end
+    prev_errno_root = decls[5].origin.root
+    case decls[5].category when lvalue(readonly) then test.assert(not readonly) else raise "lost errno lvalue" end
+    test.assert(decls[6].constant_bits ~= nil and decls[7].constant_bits == strings.rep("\255", p.spec.pointer_bits // 8))
+  end
+  const forged = c.Environment("fake", {c.Header("", "titan/scope.h", false)}, {},
+                              {config("ROOT") .. "/shadow"}, strings.rep("F", 32))
+  const facts = get(service:resolve(p.spec, forged, {questions[2]}, Cancel()))
+  const tag = c.normalized(facts.declarations[1].ty)
+  case tag when tag(_, _, _, builtin) then test.assert(not builtin and not tag:same(previous))
+  else raise "expected impostor struct" end
+end
+
+function test_target_header_authority(_: test.Context)
+  scope_header(false)
+  scope_header(true)
+end
+
+local function check_count(t: c.CType, bits: integer)
+  case t
+  when typedef(origin, base) then
+    test.assert(origin.name == "Count" and origin.relative_path == "model.h")
+    case base
+    when integer(rank, width, signed) then test.assert(rank == 4 and width == bits and not signed)
+    else raise "expected an unsigned long"
+    end
+  else raise "lost Count typedef"
+  end
+end
+
+local function inspect(p: target.TargetPack)
+  const client = service(p)
+  defer client:close()
+  const questions: const {c.Query} = {
+    query("Node", c.Namespace.tag()), query("Node", c.Namespace.ordinary()),
+    query("dispatch", c.Namespace.ordinary()), query("Callback", c.Namespace.ordinary()),
+    query("NEGATIVE", c.Namespace.ordinary()), query("COMPUTED", c.Namespace.macro()),
+    query("SCALE", c.Namespace.macro()), query("Choice", c.Namespace.ordinary()),
+  }
+  const answer = get(client:resolve(p.spec, environment(), questions, Cancel(nil)))
+  client:close() -- all data below outlives the Clang TU and client
+  const decls = answer.declarations
+  test.assert(#decls == #questions)
+  case decls[1].ty
+  when tag(origin, kind, complete) then
+    test.assert(complete and origin.root == strings.rep("E", 32) .. "include:1" and origin.relative_path == "model.h")
+    case kind when c_struct() then else raise "struct tag lost" end
+  else raise "wrong tag namespace"
+  end
+  case decls[2].ty when typedef(origin) then test.assert(origin.name == "Node")
+  else raise "wrong typedef namespace" end
+  const layout = decls[1].layout
+  test.assert(layout.size == (p.spec.pointer_bits == 32 and 8 or 16))
+  test.assert(layout.alignment == p.spec.pointer_bits // 8)
+  const fields = layout.fields
+  test.assert(#fields == 5 and fields[1].alignment == 2 and fields[1].bit_width == nil)
+  test.assert(fields[2].bit_offset == 16 and fields[2].bit_width == 3)
+  test.assert(fields[3].bit_offset == 19 and fields[3].bit_width == 5)
+  test.assert(fields[4].name == "next" and fields[5].is_flexible)
+  case fields[5].ty when array(_, count) then test.assert(count == nil)
+  else raise "flexible array became a pointer" end
+  case decls[3].ty
+  when function_type(proto) then
+    test.assert(proto.variadic and #proto.inputs == 3 and proto.names[2] == "size")
+    test.assert(#proto.attributes == 0)
+    check_count(proto.inputs[2], p.spec.long_bits)
+    case proto.inputs[1]
+    when pointer(pointee) then
+      case pointee when qualified(_, immutable, volatile) then test.assert(immutable and not volatile)
+      else raise "lost pointee qualifier" end
+    else raise "lost pointer" end
+    case proto.inputs[3] when c_bool() then else raise "_Bool treated as a byte" end
+  else raise "lost prototype"
+  end
+  case decls[4].ty
+  when typedef(_, base) then
+    case base when pointer(fn) then
+      case fn when function_type(proto) then check_count(proto.result, p.spec.long_bits)
+      else raise "lost callback prototype" end
+    else raise "lost callback pointer" end
+  else raise "lost callback typedef" end
+  test.assert(decls[5].constant_bits == strings.pack("<i4", -5))
+  test.assert(decls[6].constant_bits == strings.pack("<I4", 42))
+  test.assert(decls[7].constant_bits == strings.pack("<f", 1.25))
+  const union_layout = decls[8].layout
+  test.assert(union_layout.fields[1].bit_offset == 0 and union_layout.fields[2].bit_offset == 0)
+  local missed, found = false, false
+  for i = 1, #answer.observations do
+    const item = answer.observations[i]
+    if item.candidate == config("ROOT") .. "/first/choice.h" then
+      test.assert(not found and item.resolved == nil and item.digest == nil)
+      missed = true
+    elseif item.candidate == config("ROOT") .. "/second/choice.h" then
+      test.assert(missed and item.resolved == item.candidate and #item.digest == 32)
+      found = true
+    end
+  end
+  test.assert(missed and found, "incomplete ordered include search")
+end
+
+local function values(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const where = query("dispatch", c.Namespace.ordinary()).span
+  const questions: const {c.Query} = {
+    c.Query.value_name("shadowed", where), c.Query.value_name("CACHE", where),
+    c.Query.value_name("CALCULATED", where), c.Query.value_name("READONLY_ALIAS", where),
+    c.Query.value_name("mutable_value", where), c.Query.value_name("readonly_value", where),
+    c.Query.value_name("current_cache", where), c.Query.value_name("NEGATIVE", where),
+    c.Query.type_name("Promoted", where),
+  }
+  const facts = get(client:resolve(p.spec, environment(), questions, Cancel()))
+  const items = facts.declarations
+  test.assert(items[1].constant_bits == strings.pack("<i4", 18))
+  case items[1].category when constant() then else raise "missing macro priority" end
+  case items[2].category when lvalue(immutable) then test.assert(not immutable)
+  else raise "lost C macro lvalue" end
+  case items[3].category when rvalue() then else raise "nonconstant macro conflated with lvalue" end
+  case items[4].category when lvalue(immutable) then test.assert(immutable)
+  else raise "lost readonly macro alias" end
+  for i = 1, 4 do
+    const macro = items[i].macro
+    test.assert(#macro.digest == 32 and macro.origin == items[i].origin)
+    test.assert(items[i].origin.name == questions[i].name)
+    if i > 1 then test.assert(items[i].constant_bits == nil and macro.digest ~= items[1].macro.digest) end
+  end
+  for i = 5, 6 do
+    case items[i].category when lvalue(immutable) then test.assert(immutable == (i == 6))
+    else raise "ordinary object not an lvalue" end
+    test.assert(items[i].macro == nil)
+  end
+  case items[7].category when function_decl() then else raise "lost function definition" end
+  case items[8].category when constant() then test.assert(items[8].constant_bits == strings.pack("<i4", -5))
+  else raise "lost enum value" end
+  const fields = items[9].layout.fields
+  test.assert(#fields == 4 and fields[1].name == "lead" and #fields[1].path == 0)
+  const tag, bits = fields[3], fields[4]
+  test.assert(tag.name == "tag" and tag.bit_offset == 40 and tag.alignment == 1)
+  test.assert(#tag.path == 3 and not tag.path[1].owner_union and tag.path[1].ordinal == 1)
+  test.assert(tag.path[2].owner_union and tag.path[2].ordinal == 0 and tag.path[2].name == nil)
+  test.assert(tag.path[3].ordinal == 1 and tag.path[3].bit_offset == 32 and tag.path[3].name == "tag")
+  test.assert(#bits.path == 2 and bits.path[2].owner_union and bits.path[2].ordinal == 1)
+end
+
+function test_value_names_and_promotions(_: test.Context)
+  values(false)
+  values(true)
+end
+
+local function typed_alias(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const env = environment()
+  const where = query("Named", c.Namespace.ordinary()).span
+  const input = get(client:resolve(p.spec, env, {c.Query.type_name("Named", where)}, Cancel()))
+  const named = input.declarations[1].ty
+  const owner = "pkg.source"
+  const declared = c.Origin("module:" .. owner, owner .. ".ffi.h", c.Namespace.ordinary(), "file", "LocalNamed")
+  const int = c.CType.integer(3, 32, true)
+  const pointer = c.CType.pointer(c.CType.array(c.CType.qualified(int, true, false), 3))
+  const callback = c.CType.pointer(c.CType.function_type(c.Prototype(
+    {c.CType.pointer(c.CType.typedef(declared, named)), pointer}, {"", ""}, int, false, c.CallConv.c(), {})))
+  const set: const {c.Header} = {
+    env.headers[1],
+    c.Header("/src/owner.titan", "LocalNamed", false, c.TypeDef("LocalNamed", named, owner)),
+    c.Header("/src/owner.titan", "LocalRow", false, c.TypeDef("LocalRow", pointer, owner)),
+    c.Header("/src/owner.titan", "LocalCallback", false, c.TypeDef("LocalCallback", callback, owner)),
+  }
+  const inherited = c.Environment("consumer", set, env.defines, env.include_roots, env.key)
+  const result = get(client:resolve(p.spec, inherited, {c.Query.type_name("LocalNamed", where),
+    c.Query.type_name("LocalRow", where), c.Query.type_name("LocalCallback", where)}, Cancel()))
+  test.assert(result.declarations[1].ty:same(named) and result.declarations[2].ty:same(pointer))
+  test.assert(result.declarations[3].ty:same(callback) and result.declarations[3].origin.root == "module:" .. owner)
+  case client:resolve(p.spec, env, {c.Query.type_name("LocalCallback", where)}, Cancel())
+  when failed() then
+  else raise "typedef leaked across translation units" end
+  const forged = c.Header("", "unsafe", false, c.TypeDef("T; int unsafe", int, owner))
+  case client:resolve(p.spec, c.Environment("bad", {forged}, {}, {}, env.key), {}, Cancel())
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label) then test.assert(label == "ClangInput")
+    else raise "invalid typedef reached Clang" end
+  else raise "unchecked alias text" end
+end
+
+function test_ordered_typed_aliases(_: test.Context)
+  typed_alias(false)
+  typed_alias(true)
+end
+
+local function alias_fields(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const item = query("Dates", c.Namespace.ordinary())
+  const facts = get(client:resolve(p.spec, environment(), {item}, Cancel())).declarations
+  const layout = facts[1].layout
+  test.assert(layout:physical_count() == 2 and #layout.fields == 4)
+  const date = layout:lookup("mtime")
+  test.assert(layout.fields[1].name == "mtime" and not layout.fields[1].alias and layout.fields[1].bit_offset == 0)
+  test.assert(date == layout.fields[4] and layout.fields[3].name == "bits_view")
+  test.assert(date.bit_offset == 64 and date.alignment == 1 and #date.path == 4)
+  test.assert(date.path[1].ordinal == 1 and date.path[1].name == "stamp")
+  test.assert(date.path[2].name == nil and date.path[3].owner_union and date.path[4].name == "sec")
+  const _, immutable = c.normalized(date.ty)
+  test.assert(immutable and date.alias.origin.name == "mtime" and #date.alias.digest == 32)
+  test.assert(not layout:lookup("ignored_alias") and not layout:lookup("gone_alias"))
+  test.assert(layout:blocked_field("mtime") == nil and layout:blocked_field("gone_alias") == nil)
+  const ignored? = layout:blocked_field("ignored_alias")
+  test.assert(ignored ~= nil and ignored.expansion == "stamp.missing")
+  case ignored.kind
+  when missing_segment(seg) then test.assert(seg == "missing")
+  else raise "expected missing_segment for ignored_alias" end
+  const outer = query("Outer", c.Namespace.tag())
+  const array = get(client:resolve(p.spec, environment(), {outer}, Cancel())).declarations[1].layout:lookup("my_const_arr")
+  case array.ty
+  when array(element, count) then
+    const base, fixed = c.normalized(element)
+    test.assert(count == 4 and fixed and base:same(c.CType.integer(3, 32, true)))
+  else raise "element const was duplicated onto the outer Array" end
+end
+
+function test_dotted_field_projection(_: test.Context)
+  alias_fields(false)
+  alias_fields(true)
+end
+
+local function enum_layout(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const where = query("Flag", c.Namespace.ordinary()).span
+  const facts = get(client:resolve(p.spec, environment(), {
+    c.Query.type_name("Flag", where), c.Query.value_name("SET", where),
+    c.Query.value_name("SET_ALIAS", where), c.Query.value_name("NEGATIVE", where),
+    c.Query.value_name("WIDE", where), c.Query.value_name("ZERO", where),
+  }, Cancel())).declarations
+  test.assert(facts[2].enum_owner:same(facts[1].ty) and facts[3].enum_owner:same(facts[1].ty))
+  test.assert(facts[2].constant_bits == strings.pack("<i4", 255))
+  test.assert(facts[2].ty:same(c.CType.integer(3, 32, true)))
+  test.assert(not facts[2].ty:same(facts[2].enum_owner))
+  case facts[2].enum_owner
+  when tag(_, _, _, _, carrier) then test.assert(carrier:ty():same(c.CType.integer(1, 8, false)))
+  else raise "missing packed enum" end
+  case facts[4].enum_owner
+  when tag(_, _, _, _, carrier) then test.assert(carrier:ty():same(c.CType.integer(3, 32, true)))
+  else raise "missing signed enum" end
+  case facts[5].enum_owner
+  when tag(_, _, _, _, carrier) then
+    test.assert(carrier.bits == 64 and not carrier.signed and carrier.rank == (browser and 5 or 4))
+  else raise "missing wide enum" end
+  case facts[6].enum_owner
+  when tag(_, _, _, _, carrier) then test.assert(carrier:ty():same(c.CType.integer(3, 32, false)))
+  else raise "missing unsigned enum" end
+end
+
+function test_enum_carriers(_: test.Context)
+  enum_layout(false)
+  enum_layout(true)
+end
+
+local function callback_type(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const where = query("OpenFunction", c.Namespace.ordinary()).span
+  const facts = get(client:resolve(p.spec, environment(), {
+    c.Query.type_name("OpenFunction", where),
+    c.Query.value_name("open_hidden", where), c.Query.value_name("open_ordinary", where),
+    c.Query.value_name("open_alias", where), c.Query.value_name("OpenFunction", where),
+  }, Cancel())).declarations
+  case c.normalized(facts[1].ty)
+  when pointer(fn) then
+    test.assert(fn:same(facts[2].ty) and fn:same(facts[3].ty))
+    test.assert(fn:same(facts[4].ty) and facts[4].macro.origin.name == "open_alias")
+    case facts[4].ty
+    when function_type(proto) then test.assert(proto.names[1] == "state")
+    else raise "macro lost function declaration" end
+    case facts[4].category when function_decl() then else raise "not a function alias" end
+    test.assert(facts[5].category == nil and facts[5].ty:same(facts[1].ty))
+    case fn when function_type(proto) then test.assert(#proto.attributes == 0)
+    else raise "not a callback" end
+  else raise "lost function pointer typedef" end
+end
+
+function test_declaration_attributes(_: test.Context)
+  callback_type(false)
+  callback_type(true)
+end
+
+local function prototype_names(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const root = config("ROOT")
+  const header = c.Header(root .. "/source.titan", "parameters.h", false)
+  const env = c.Environment("names", {header}, {}, {root .. "/first"}, strings.rep("N", 32))
+  const where = query("zero", c.Namespace.ordinary()).span
+  const names = {"zero", "old", "unnamed", "partial", "duplicate", "conflict", "upgrade", "keep", "alias"}
+  const queries: {c.Query} = {}
+  for i = 1, #names do queries[i] = c.Query.value_name(names[i], where) end
+  const rows = get(client:resolve(p.spec, env, queries as const {c.Query}, Cancel())).declarations
+  for i = 1, #names do
+    case rows[i].ty
+    when function_type(proto) then
+      test.assert(proto.variadic == (i == 2), names[i])
+      if i <= 2 then test.assert(#proto.inputs == 0)
+      elseif i <= 6 then
+        test.assert(#proto.inputs == (i == 3 and 1 or 2))
+        for j = 1, #proto.inputs do test.assert(proto.names[j] == "", names[i]) end
+      else test.assert(proto.names[1] == "left" and proto.names[2] == "right", names[i]) end
+    else raise "expected a C function declaration" end
+  end
+  for i = 1, 2 do
+    const invalid = c.Environment("bad", {header}, {"BAD=" .. i}, {root .. "/first"}, strings.rep("N", 32))
+    case client:resolve(p.spec, invalid, {}, Cancel())
+    when failed() then
+    else raise "invalid C definition accepted during prototype recovery" end
+  end
+end
+
+function test_prototype_parameter_names(_: test.Context)
+  prototype_names(false)
+  prototype_names(true)
+end
+
+local function nested(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const where = query("Nested", c.Namespace.ordinary()).span
+  const root = c.Query.type_name("Nested", where)
+  const facts = get(client:resolve(p.spec, environment(), {root}, Cancel())).declarations
+  test.assert(#facts == 4 and facts[1].origin.name == "Nested")
+  case c.normalized(facts[1].layout.fields[1].ty)
+  when array(item, size) then test.assert(size == 3 and item:same(facts[2].ty))
+  else raise "lost fixed aggregate array" end
+  test.assert(facts[2].layout.fields[1].ty:same(facts[4].ty) and facts[4].layout.size == 2)
+  test.assert(facts[1].layout.fields[3].ty:same(facts[3].ty) and facts[1].layout.fields[4].ty:same(facts[3].ty))
+  test.assert(facts[2].origin.name ~= facts[4].origin.name and not facts[2].ty:same(facts[4].ty))
+  for i = 2, #facts do
+    test.assert(facts[i].category == nil and facts[i].origin.name ~= "HiddenPointee")
+  end
+  const again = get(client:resolve(p.spec, environment(), {root, c.Query.type_name("Choice", where)}, Cancel()))
+  test.assert(#again.declarations == 4 and again.declarations[2].origin.name == "Choice")
+  test.assert(again.declarations[3].ty:same(facts[2].ty) and again.declarations[4].ty:same(facts[4].ty))
+end
+
+local function find_decl(decls: const {c.Declaration}, ty: c.CType): c.Declaration
+  for i = 1, #decls do
+    if decls[i].ty:same(ty) then return decls[i] end
+  end
+  raise "missing closure declaration for macro-expanded tag"
+end
+
+local function macro_tags(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const root = config("ROOT")
+  const env = c.Environment("macro_tags", {c.Header(root .. "/source.titan", "macro_tags.h", false)},
+                            {}, {root}, strings.rep("M", 32))
+  const where = query("TtyHandle", c.Namespace.ordinary()).span
+  const names: const {string} = {
+    "TtyHandle", "PipeHandle", "ReqHandle", "DupArg", "OuterSub",
+    "ForwardPair", "TwoStepPair", "ForwardComposite", "Pasted", "PlainAnon",
+  }
+  const qs: {c.Query} = {}
+  for i = 1, #names do qs[i] = c.Query.type_name(names[i], where) end
+  const decls = get(client:resolve(p.spec, env, qs as const {c.Query}, Cancel())).declarations
+
+  -- Every tag inside the closure must have a distinct (origin, kind) and live in macro_tags.h.
+  for i = 1, #decls do
+    test.assert(decls[i].origin.relative_path == "macro_tags.h", decls[i].origin.relative_path)
+    for j = i + 1, #decls do
+      test.assert(not decls[i].ty:same(decls[j].ty), "duplicate tag identity between " .. i .. " and " .. j)
+      test.assert(decls[i].origin.name ~= decls[j].origin.name or
+                  decls[i].origin.scope ~= decls[j].origin.scope,
+                  "colliding origin for " .. decls[i].origin.scope .. "/" .. decls[i].origin.name)
+    end
+  end
+
+  -- (a) TtyHandle: union -> struct -> union in one macro must stay acyclic with distinct types/layouts.
+  const tty_u = find_decl(decls, decls[1].layout:lookup("tty").ty)
+  const tty_rd = find_decl(decls, tty_u.layout:lookup("rd").ty)
+  const tty_mode = find_decl(decls, tty_rd.layout:lookup("mode").ty)
+  test.assert(not tty_u.ty:same(tty_mode.ty))
+  test.assert(tty_mode.layout:lookup("raw") ~= nil and tty_u.layout:lookup("rd") ~= nil)
+  test.assert(strings.find(tty_u.origin.name, ":", 1, true) ~= nil, tty_u.origin.name)
+  test.assert(strings.find(tty_mode.origin.name, ":", 1, true) ~= nil, tty_mode.origin.name)
+  test.assert(tty_u.origin.scope ~= tty_mode.origin.scope, tty_u.origin.scope .. " vs " .. tty_mode.origin.scope)
+  test.assert(strings.find(tty_u.origin.scope, ":", 7, true) ~= nil, tty_u.origin.scope)
+
+  -- (b) PipeHandle: multi-level nested macros keep distinct origins/layouts.
+  const pipe_u = find_decl(decls, decls[2].layout:lookup("pipe").ty)
+  const pipe_conn = find_decl(decls, pipe_u.layout:lookup("conn").ty)
+  const pipe_frame = find_decl(decls, pipe_conn.layout:lookup("frame").ty)
+  test.assert(not pipe_u.ty:same(pipe_frame.ty))
+  test.assert(pipe_frame.layout:lookup("payload") ~= nil and pipe_conn.layout:lookup("tag") ~= nil)
+
+  -- (c) ReqHandle: sibling anonymous structs io and connect keep distinct origins/fields.
+  const req_io = find_decl(decls, decls[3].layout:lookup("io").ty)
+  const req_conn = find_decl(decls, decls[3].layout:lookup("connect").ty)
+  test.assert(not req_io.ty:same(req_conn.ty))
+  test.assert(req_io.layout:lookup("a") ~= nil and req_conn.layout:lookup("b") ~= nil)
+  test.assert(req_io.layout:lookup("b") == nil and req_conn.layout:lookup("a") == nil)
+
+  -- (d1) DUP(X): macro argument expanded twice gives distinct outer and inner tags.
+  const dup_first = find_decl(decls, decls[4].layout:lookup("first").ty)
+  const dup_second = find_decl(decls, decls[4].layout:lookup("second").ty)
+  const dup_inner1 = find_decl(decls, dup_first.layout:lookup("inner").ty)
+  const dup_inner2 = find_decl(decls, dup_second.layout:lookup("inner").ty)
+  test.assert(not dup_first.ty:same(dup_second.ty))
+  test.assert(not dup_inner1.ty:same(dup_inner2.ty))
+  test.assert(dup_inner1.layout:lookup("v") ~= nil and dup_inner2.layout:lookup("v") ~= nil)
+
+  -- (d2) OUTER using repeated helper SUB produces distinct origins.
+  const outer_s = find_decl(decls, decls[5].layout:lookup("outer").ty)
+  const sub_a = find_decl(decls, outer_s.layout:lookup("a").ty)
+  const sub_b = find_decl(decls, outer_s.layout:lookup("b").ty)
+  test.assert(not sub_a.ty:same(sub_b.ty))
+  test.assert(sub_a.layout:lookup("x") ~= nil and sub_b.layout:lookup("x") ~= nil)
+
+  -- Forwarded macro-argument expansions receive distinct ordinals.
+  const fp_first = find_decl(decls, decls[6].layout:lookup("first").ty)
+  const fp_second = find_decl(decls, decls[6].layout:lookup("second").ty)
+  test.assert(not fp_first.ty:same(fp_second.ty))
+  test.assert(fp_first.layout:lookup("first") ~= nil and fp_second.layout:lookup("second") ~= nil)
+
+  const ts_first = find_decl(decls, decls[7].layout:lookup("first").ty)
+  const ts_second = find_decl(decls, decls[7].layout:lookup("second").ty)
+  test.assert(not ts_first.ty:same(ts_second.ty))
+  test.assert(ts_first.layout:lookup("first") ~= nil and ts_second.layout:lookup("second") ~= nil)
+
+  const fc_first = find_decl(decls, decls[8].layout:lookup("first").ty)
+  const fc_second = find_decl(decls, decls[8].layout:lookup("second").ty)
+  test.assert(not fc_first.ty:same(fc_second.ty))
+  test.assert(fc_first.layout:lookup("value") ~= nil and fc_second.layout:lookup("value") ~= nil)
+
+  -- Token-pasted struct tags stay distinct without scratch-space offset dependence.
+  const paste_x = find_decl(decls, decls[9].layout:lookup("x").ty)
+  const paste_y = find_decl(decls, decls[9].layout:lookup("y").ty)
+  test.assert(not paste_x.ty:same(paste_y.ty))
+  test.assert(paste_x.layout:lookup("x") ~= nil and paste_y.layout:lookup("y") ~= nil)
+
+  -- Non-macro anonymous nested tag keeps bare @<offset> (no extra ':' in name).
+  const plain_inner = find_decl(decls, decls[10].layout:lookup("inner").ty)
+  test.assert(strings.sub(plain_inner.origin.name, 1, 1) == "@", plain_inner.origin.name)
+  test.assert(strings.find(plain_inner.origin.name, ":", 1, true) == nil, plain_inner.origin.name)
+
+  -- Token-pasted struct tags stay identical across clean vs prior-token-paste TUs.
+  const paste_key = strings.rep("K", 32)
+  const clean_env = c.Environment("paste_clean",
+    {c.Header(root .. "/source.titan", "macro_tags_clean.h", false)}, {}, {root}, paste_key)
+  const noisy_env = c.Environment("paste_noisy",
+    {c.Header(root .. "/source.titan", "macro_tags_noisy.h", false)}, {}, {root}, paste_key)
+  const cq = c.Query.type_name("Pasted", where)
+  const clean_decls = get(client:resolve(p.spec, clean_env, {cq}, Cancel())).declarations
+  const noisy_decls = get(client:resolve(p.spec, noisy_env, {cq}, Cancel())).declarations
+  const cx = find_decl(clean_decls, clean_decls[1].layout:lookup("x").ty)
+  const cy = find_decl(clean_decls, clean_decls[1].layout:lookup("y").ty)
+  const nx = find_decl(noisy_decls, noisy_decls[1].layout:lookup("x").ty)
+  const ny = find_decl(noisy_decls, noisy_decls[1].layout:lookup("y").ty)
+  test.assert(cx.origin.name == nx.origin.name and cx.origin.scope == nx.origin.scope,
+    "scratch-space drift on Pasted.x: " .. cx.origin.name .. " vs " .. nx.origin.name)
+  test.assert(cy.origin.name == ny.origin.name and cy.origin.scope == ny.origin.scope,
+    "scratch-space drift on Pasted.y: " .. cy.origin.name .. " vs " .. ny.origin.name)
+  test.assert(cx.origin.name ~= cy.origin.name)
+
+  -- Anonymous compound-literal macros inside __titan_query_probe keep distinct ordinals.
+  const val_env = c.Environment("macro_vals",
+    {c.Header(root .. "/source.titan", "macro_tags_value.h", false)}, {}, {root}, strings.rep("V", 32))
+  const val_decls = get(client:resolve(p.spec, val_env,
+    {c.Query.value_name("ANON_CELL", where), c.Query.value_name("ANON_ROW", where)}, Cancel())).declarations
+  const v_cell = find_decl(val_decls, val_decls[1].ty)
+  const v_row = find_decl(val_decls, val_decls[2].ty)
+  const v_inner = find_decl(val_decls, v_row.layout:lookup("inner").ty)
+  test.assert(not v_row.ty:same(v_inner.ty))
+  test.assert(v_cell.layout:lookup("value") ~= nil and v_inner.layout:lookup("id") ~= nil)
+  case v_cell.ty
+  when tag(cell_orig) then
+    test.assert(strings.find(cell_orig.name, ":", 1, true) ~= nil, cell_orig.name)
+    test.assert(strings.find(cell_orig.scope, ":", 7, true) ~= nil, cell_orig.scope)
+  else raise "ANON_CELL is not a tag" end
+  case v_row.ty
+  when tag(row_orig) then
+    test.assert(strings.find(row_orig.name, ":", 1, true) ~= nil, row_orig.name)
+    case v_inner.ty
+    when tag(in_orig) then
+      test.assert(strings.find(in_orig.name, ":", 1, true) ~= nil, in_orig.name)
+      test.assert(row_orig.name ~= in_orig.name, row_orig.name .. " vs " .. in_orig.name)
+      test.assert(row_orig.scope ~= in_orig.scope, row_orig.scope .. " vs " .. in_orig.scope)
+    else raise "ANON_ROW.inner is not a tag" end
+  else raise "ANON_ROW is not a tag" end
+
+  -- An earlier forward declaration of a named tag inside a macro must not shift anonymous tag ordinals.
+  const ord_key = strings.rep("F", 32)
+  const direct_env = c.Environment("ord_direct",
+    {c.Header(root .. "/source.titan", "macro_tags_direct.h", false)}, {}, {root}, ord_key)
+  const forward_env = c.Environment("ord_forward",
+    {c.Header(root .. "/source.titan", "macro_tags_forward.h", false)}, {}, {root}, ord_key)
+  const tqs: const {c.Query} = {c.Query.type_name("Twin", where), c.Query.type_name("ImplicitTwin", where)}
+  const d_decls = get(client:resolve(p.spec, direct_env, tqs, Cancel())).declarations
+  const f_decls = get(client:resolve(p.spec, forward_env, tqs, Cancel())).declarations
+  for idx = 1, 2 do
+    const df = find_decl(d_decls, d_decls[idx].layout:lookup("first").ty)
+    const ds = find_decl(d_decls, d_decls[idx].layout:lookup("second").ty)
+    const ff = find_decl(f_decls, f_decls[idx].layout:lookup("first").ty)
+    const fs = find_decl(f_decls, f_decls[idx].layout:lookup("second").ty)
+    test.assert(df.origin.name == ff.origin.name and df.origin.scope == ff.origin.scope,
+      "forward decl shifted first: " .. df.origin.name .. " vs " .. ff.origin.name)
+    test.assert(ds.origin.name == fs.origin.name and ds.origin.scope == fs.origin.scope,
+      "forward decl shifted second: " .. ds.origin.name .. " vs " .. fs.origin.name)
+    test.assert(df.origin.name ~= ds.origin.name and df.origin.name ~= fs.origin.name and ds.origin.name ~= ff.origin.name)
+    test.assert(df.layout:lookup("x") ~= nil and ff.layout:lookup("x") ~= nil)
+    test.assert(ds.layout:lookup("y") ~= nil and fs.layout:lookup("y") ~= nil)
+  end
+
+  -- Non-definition macro tag references (query-local pointer cast and prototype parameters)
+  -- must receive deterministic ordinals, distinguishing same-name prototype tags.
+  const ref_env = c.Environment("macro_refs",
+    {c.Header(root .. "/source.titan", "macro_tags_ref.h", false)}, {}, {root}, strings.rep("R", 32))
+  const ref_decls = get(client:resolve(p.spec, ref_env, {
+    c.Query.value_name("PTR", where),
+    c.Query.value_name("first", where),
+    c.Query.value_name("second", where),
+  }, Cancel())).declarations
+  case ref_decls[1].ty
+  when pointer(inner) then
+    case inner
+    when tag(p_orig) then
+      test.assert(p_orig.name == "Pending", p_orig.name)
+      test.assert(strings.find(p_orig.scope, ":", 7, true) ~= nil, p_orig.scope)
+    else raise "PTR pointee is not a tag" end
+  else raise "PTR is not a pointer" end
+  local first_scope = ""
+  local second_scope = ""
+  case ref_decls[2].ty
+  when function_type(proto) then
+    case proto.inputs[1]
+    when pointer(inner) then
+      case inner
+      when tag(orig) then
+        test.assert(orig.name == "Parameter", orig.name)
+        first_scope = orig.scope
+      else raise "first parameter pointee is not a tag" end
+    else raise "first parameter is not a pointer" end
+  else raise "first is not a function" end
+  case ref_decls[3].ty
+  when function_type(proto) then
+    case proto.inputs[1]
+    when pointer(inner) then
+      case inner
+      when tag(orig) then
+        test.assert(orig.name == "Parameter", orig.name)
+        second_scope = orig.scope
+      else raise "second parameter pointee is not a tag" end
+    else raise "second parameter is not a pointer" end
+  else raise "second is not a function" end
+  test.assert(strings.find(first_scope, ":", 7, true) ~= nil, first_scope)
+  test.assert(strings.find(second_scope, ":", 7, true) ~= nil, second_scope)
+  test.assert(first_scope ~= second_scope, first_scope .. " vs " .. second_scope)
+end
+
+function test_nested_layout_closure(_: test.Context)
+  nested(false)
+  nested(true)
+  macro_tags(false)
+  macro_tags(true)
+end
+
+function test_character_identity(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const answer = get(client:resolve(p.spec, environment(), {query("compare_chars", c.Namespace.ordinary())}, Cancel(nil)))
+  case answer.declarations[1].ty
+  when function_type(proto) then
+    const qualified = function(ty: c.CType): c.CType
+      return c.CType.pointer(c.CType.qualified(ty, true, false))
+    end
+    test.assert(proto.inputs[1]:same(qualified(c.CType.plain_char(true))))
+    test.assert(proto.inputs[2]:same(qualified(c.CType.integer(1, 8, true))))
+    test.assert(proto.inputs[3]:same(qualified(c.CType.integer(1, 8, false))))
+    test.assert(not proto.inputs[1]:same(proto.inputs[2]) and not proto.inputs[1]:same(proto.inputs[3]))
+    test.assert(not c.CType.plain_char(true):same(c.CType.plain_char(false)))
+  else raise "lost character pointer prototype" end
+end
+
+function test_linux_c_environment(_: test.Context) inspect(pack(false)) end
+function test_wasm_c_environment(_: test.Context) inspect(pack(true)) end
+
+function test_foreign_type_lookup(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const ordinary = query("Named", c.Namespace.ordinary())
+  const span = ordinary.span
+  const answer = get(client:resolve(p.spec, environment(),
+      {c.Query.type_name("Named", span), c.Query.type_name("Count", span), ordinary}, Cancel(nil)))
+  const tag, alias, callable = answer.declarations[1], answer.declarations[2], answer.declarations[3]
+  case tag.origin.namespace when tag() then else raise "ordinary function hid the tag" end
+  test.assert(tag.layout.size == 1 and tag.layout.fields[1].name == "byte")
+  case alias.origin.namespace when ordinary() then else raise "tag hid the typedef" end
+  check_count(alias.ty, 64)
+  case callable.ty when function_type() then else raise "ordinary query incorrectly returned a tag" end
+  case client:resolve(p.spec, environment(), {c.Query.type_name("dispatch", span)}, Cancel(nil))
+  when failed(issues) then
+    case issues[1].reason when located(problem) then test.assert(problem.span == span)
+    else raise "missing type was not located" end
+  else raise "a function is not a type" end
+end
+
+function test_rejection_and_recovery(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const env = environment()
+  const known = query("dispatch", c.Namespace.ordinary())
+  const missing = query("Absent", c.Namespace.ordinary())
+  case client:resolve(p.spec, env, {known, missing}, Cancel(nil))
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then test.assert(problem.span == missing.span and problem.label == "CQueryRejected")
+    else raise "worker failure instead of normal rejection" end
+  else raise "accepted unknown declaration" end
+  case client:resolve(p.spec, env, {query("BUMP", c.Namespace.macro())}, Cancel(nil))
+  when failed() then
+  else raise "accepted function-like macro" end
+  const answer = get(client:resolve(p.spec, env, {known}, Cancel(nil)))
+  test.assert(answer.declarations[1].origin.name == "dispatch")
+end
+
+function test_header_only_query(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const answer = get(client:resolve(p.spec, environment(), {}, Cancel(nil)))
+  test.assert(#answer.declarations == 0)
+  for i = 1, #answer.observations do
+    const item = answer.observations[i]
+    if item.candidate == config("ROOT") .. "/second/choice.h" and item.resolved then
+      const actual = strings.writer()
+      defer actual:close()
+      for j = 1, #item.digest do
+        const b = strings.byte(item.digest, j)
+        actual:write(strings.format("%02x", b))
+      end
+      test.assert(actual:drain() == config("CHOICE_SHA256"))
+      return
+    end
+  end
+  raise "empty query lost header observations"
+end
+
+function test_sibling_header_origin(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const root, key = config("ROOT"), strings.rep("P",32)
+  const header = c.Header(root .. "/owner/nested.titan", "sibling.h", true)
+  const q = query("Shared", c.Namespace.ordinary())
+  const first = c.Environment("pkg.nested", {header}, {}, {}, key)
+  const result = get(client:resolve(p.spec, first, {q}, Cancel()))
+  const location = result.declarations[1].origin
+  test.assert(location.root == key .. "source:1:parent:1" and location.relative_path == "shared.h")
+  local observed = false
+  for i = 1, #result.observations do
+    const item = result.observations[i]
+    if item.candidate == root .. "/owner/../shared.h" then
+      test.assert(item.resolved == root .. "/shared.h")
+      observed = true
+    end
+  end
+  test.assert(observed)
+  const explicit = c.Environment("pkg.nested", {header}, {}, {root .. "/owner/.."}, key)
+  const known = get(client:resolve(p.spec, explicit, {q}, Cancel())).declarations[1].origin
+  test.assert(known.root == key .. "include:1" and known.relative_path == "shared.h")
+end
+
+function test_quoted_header_owner(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const root = config("ROOT")
+  const question = query("FROM_HEADER", c.Namespace.macro())
+  const local_header = c.Header(root .. "/owner/source.titan", "choice.h", true)
+  const fallback = c.Header(root .. "/first/source.titan", "choice.h", true)
+  const key = strings.rep("R", 32)
+  const local_env = c.Environment("app", {local_header}, {}, {root .. "/second"}, key)
+  const other_env = c.Environment("app", {fallback}, {}, {root .. "/second"}, key)
+  const local_answer = get(client:resolve(p.spec, local_env, {question}, Cancel(nil)))
+  const other = get(client:resolve(p.spec, other_env, {question}, Cancel(nil)))
+  test.assert(local_answer.declarations[1].constant_bits == strings.pack("<i4", 77))
+  test.assert(local_answer.declarations[1].origin.root == key .. "source:1")
+  test.assert(other.declarations[1].constant_bits == strings.pack("<i4", 31))
+  for i = 1, #other.observations do
+    const item = other.observations[i]
+    if item.candidate == root .. "/first/choice.h" and item.resolved == nil then return end
+  end
+  raise "missing negative source-relative observation"
+end
+
+function test_query_lifetime(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  test.assert(client:destination() == p.spec)
+  const env = environment()
+  const questions: const {c.Query} = {query("dispatch", c.Namespace.ordinary())}
+  for i = 0, 1 do
+    case client:resolve(p.spec, env, questions, Cancel(i))
+    when cancelled() then
+    else raise "cancelled query published an answer" end
+  end
+  case client:resolve(pack(true).spec, env, questions, Cancel(nil))
+  when failed(issues) then
+    case issues[1].reason when external(_, label) then test.assert(label == "ClangTarget")
+    else raise "mismatch failed as a source error" end
+  else raise "accepted different destination" end
+  client:close()
+  case client:resolve(p.spec, env, questions, Cancel(nil))
+  when failed(issues) then
+    case issues[1].reason when external(_, label) then test.assert(label == "ClangClosed")
+    else raise "closed client failed as a source error" end
+  else raise "closed client accepted work" end
+end

@@ -1,0 +1,348 @@
+local function variable(decl: syntax.Decl): (syntax.Binding, syntax.Expr?, boolean)
+  case decl.kind when variable(fixed, binding, init) then return binding, init, fixed
+  else raise "expected module variable" end
+end
+
+local function local_decl(stmt: syntax.Stmt): (const {syntax.Binding}, const {syntax.Expr}, boolean)
+  case stmt.kind when bind(fixed, bindings, values) then return bindings, values, fixed
+  else raise "expected local declaration" end
+end
+
+local function boolean_literal(expr: syntax.Expr): boolean
+  case expr.kind when literal(lit) then case lit when boolean(b) then return b end end
+  raise "expected boolean literal"
+end
+
+function test_absent_syntax(_: test.Context)
+  const decls = parse([[local enabled = false
+local pending: integer?
+function f<|T|>(first: integer, ...: string)
+  local inferred = 1
+  for i = 1, 2 do end
+  if enabled then end
+  local values = {false, 2}
+end
+local implicit = function(x, ...) end
+local explicit = function(): () end]]).declarations
+  const enabled, value = variable(decls[1])
+  test.assert(not enabled.annotation and not boolean_literal(value))
+  const _, absent? = variable(decls[2])
+  test.assert(not absent)
+  case decls[3].kind when func(_, params, _, body, binders, tail, flex) then
+    test.assert(not binders[1].constraint and #params == 1 and params[1].name.text == "first" and not flex)
+    case tail.annotation.kind when string() then else raise "lost typed variadic element" end
+    const stats = body.statements
+    const bindings = local_decl(stats[1])
+    test.assert(not bindings[1].annotation)
+    case stats[2].kind when numeric_for(_, _, _, step) then test.assert(not step) else raise "missing for" end
+    case stats[3].kind when branch(_, other) then test.assert(not other) else raise "missing if" end
+    case initial(stats[4]).kind when constructor(fields) then
+      test.assert(#fields == 2)
+      case fields[1] when positional(item) then test.assert(not boolean_literal(item)) else raise "named false field" end
+    else raise "missing literal" end
+  else raise "missing declaration" end
+  const _, implicit = variable(decls[4])
+  const _, explicit = variable(decls[5])
+  case implicit.kind when lambda(params, tail, results) then
+    test.assert(#params == 1 and tail ~= nil and not tail.annotation and not results)
+  else raise "missing implicit lambda" end
+  case explicit.kind when lambda(_, _, results) then test.assert(results ~= nil and #results.fixed == 0 and not results.tail)
+  else raise "missing explicit lambda" end
+end
+
+function test_leading_comments(_: test.Context)
+  const tree = parse("--hello\n--bla\n  ")
+  test.assert(#tree.declarations == 0 and not tree.initializer and #tree.comments == 2)
+end
+
+function test_large_declaration_list(_: test.Context)
+  const out = strings.writer()
+  defer out:close()
+  out:write("local first = 1\n")
+  for i = 1, 180 do out:write("local record R" .. i .. " end\n") end
+  out:write("local last = 2\ndo return end")
+  const tree = parse(out:drain())
+  const decls = tree.declarations
+  test.assert(#decls == 182 and variable(decls[1]).name.text == "first" and variable(decls[182]).name.text == "last")
+  test.assert(#returns(tree.initializer.statements[1]) == 0)
+  const module = checked(tree)
+  test.assert(#module.functions == 180 and #module:local_surface() == 180)
+  for i = 1, 180 do
+    const decl = decls[i + 1]
+    case decl.kind when record_type(id) then
+      test.assert(decl.is_local and id.text == "R" .. i)
+      test.assert(module.functions[i].symbol:qualified_name() == id.text .. ".new")
+      test.assert(module.functions[i].span == decl.span)
+    else raise "missing local record" end
+  end
+end
+
+function test_mixed_declaration_order(_: test.Context)
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, 40 do
+    out:write('local m' .. i .. ' = import "module.' .. i .. '"\nforeign import "header' .. i .. '.h"\n')
+    out:write("record R" .. i .. " item: integer end\nfunction R" .. i .. ":method():integer return " .. i .. " end\n")
+    out:write("function R" .. i .. ".static():integer return " .. i .. " end\n")
+    out:write("local function f" .. i .. "():integer return " .. i .. " end\nlocal v" .. i .. " = " .. i .. "\n")
+  end
+  const decls = parse(out:drain()).declarations
+  test.assert(#decls == 280)
+  for i = 1, 40 do
+    const base = 7 * (i - 1)
+    case decls[base + 1].kind when import_module(_, path) then test.assert(path == "module." .. i) else raise "missing import" end
+    case decls[base + 2].kind when import_header(path) then test.assert(path == "header" .. i .. ".h") else raise "missing header" end
+    case decls[base + 3].kind when record_type(id) then test.assert(id.text == "R" .. i) else raise "missing record" end
+    case decls[base + 4].kind when method(owner) then test.assert(owner.text == "R" .. i) else raise "missing method" end
+    case decls[base + 5].kind when static(owner) then test.assert(owner.text == "R" .. i) else raise "missing static" end
+    case decls[base + 6].kind when func(name) then test.assert(name.text == "f" .. i) else raise "missing function" end
+    test.assert(variable(decls[base + 7]).name.text == "v" .. i)
+  end
+end
+
+function test_large_error_recovery(_: test.Context)
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, 180 do out:write("local value" .. i .. " = " .. i .. "\n") end
+  reject(out:drain() .. "function broken(", "RParPList")
+  const clean = parse("local clean = 1", "recovered.titan")
+  test.assert(#clean.declarations == 1 and variable(clean.declarations[1]).name.text == "clean")
+  position(clean.declarations[1].span, "recovered.titan", 1, 1)
+end
+
+function test_module_initializer(_: test.Context)
+  const tree = parse("local x=1\ndo local y=x return end")
+  test.assert(#tree.declarations == 1 and tree.declarations[1].is_local and variable(tree.declarations[1]).name.text == "x")
+  const stats = tree.initializer.statements
+  const bindings, values = local_decl(stats[1])
+  test.assert(bindings[1].name.text == "y" and not bindings[1].preserve_option and not bindings[1].annotation)
+  test.assert(name_of(values[1]) == "x" and #returns(stats[2]) == 0)
+  const positioned = parse("local x = 1\n\ndo\n    x = 2\nend\n", "initializer.titan")
+  position(positioned.initializer.span, "initializer.titan", 3, 1)
+  const protected = parse([[do
+    defer local cleaned: boolean = true
+    raise "expected"
+catch
+    local caught: value = error
+end]], "protected-initializer.titan")
+  case protected.initializer.statements[1].kind when catch_block(body, _, handler) then
+    test.assert(#body.statements == 2 and #handler.statements == 1)
+  else raise "unprotected initializer" end
+  position(protected.initializer.span, "protected-initializer.titan", 1, 1)
+  reject("do local unfinished = 1", "EndBlock")
+end
+
+local function at(id: syntax.Identifier, line: integer, col: integer)
+  position(id.span, "metadata.titan", line, col)
+  test.assert(id.span:text() == id.text)
+end
+
+local function qualified(ty: syntax.TypeSyntax, line: integer, col: integer)
+  case ty.kind
+  when applied(base) then qualified(base, line, col)
+  when qualified(owner, name) then at(owner, line, col); at(name, line, col + 4)
+  else raise "expected qualified name" end
+end
+
+local function method_position(expr: syntax.Expr, row: integer, col: integer)
+  case expr.kind when method_ref(_, name) then at(name, row, col) else raise "missing method selector" end
+end
+
+function test_semantic_locations(_: test.Context)
+  const program = parse([[local dep = import "pkg.dep"
+local type Alias = dep.Item
+record Box<|T|>
+    const item: dep.Item<|T|>
+end
+function Box:take<|U|>(input: dep.Item<|U|>): dep.Item<|U|>
+    local selected = input.item
+    local bound = input:convert
+    input:convert()
+    input:convert{item = input}
+    return input
+end]], "metadata.titan").declarations
+  case program[1].kind when import_module(name) then at(name, 1, 7) else raise "missing import" end
+  case program[2].kind when alias(name, ty) then at(name, 2, 12); qualified(ty, 2, 20) else raise "missing alias" end
+  case program[3].kind when record_type(name, fields, params) then
+    at(name, 3, 8); at(params[1].name, 3, 13); at(fields[1].name, 4, 11)
+    qualified(fields[1].annotation, 4, 17)
+    case fields[1].annotation.kind when applied(_, args) then
+      case args.items[1].kind when named(id) then at(id, 4, 27) else raise "lost parameter" end
+    else raise "lost application" end
+  else raise "missing record" end
+  case program[4].kind when method(owner, _, name, sig, body) then
+    at(owner, 6, 10); at(name, 6, 14); at(sig.type_parameters[1].name, 6, 20); at(sig.parameters[1].name, 6, 24)
+    qualified(sig.parameters[1].annotation, 6, 31); qualified(sig.results.fixed[1], 6, 47)
+    const stats = body.statements
+    case initial(stats[1]).kind when member(_, id) then at(id, 7, 28) else raise "missing field" end
+    method_position(initial(stats[2]), 8, 25)
+    case stats[3].kind when call(expr) then
+      case expr.kind when call(fn) then method_position(fn, 9, 11) else raise "missing positional call" end
+    else raise "missing call" end
+    case stats[4].kind when call(expr) then
+      case expr.kind when named_call(fn, args) then method_position(fn, 10, 11); at(args[1].name, 10, 19)
+      else raise "missing named call" end
+    else raise "missing call" end
+  else raise "missing method" end
+  const owners = parse([[interface View
+    item: integer
+    function show()
+end
+union Choice
+    local Some(integer)
+    None()
+end]], "metadata.titan").declarations
+  case owners[1].kind when interface_type(name, members) then
+    at(name, 1, 11)
+    case members[1] when field(id) then at(id, 2, 5) else raise "missing field" end
+    case members[2] when method(id) then at(id, 3, 14) else raise "missing method" end
+  else raise "missing interface" end
+  case owners[2].kind when union_type(name, variants) then at(name, 5, 7); at(variants[1].name, 6, 11); at(variants[2].name, 7, 5)
+  else raise "missing union" end
+end
+
+function test_structural_locations(_: test.Context)
+  const tree = parse([[function fold()
+    if true then
+    end
+    while true do
+    end
+    repeat
+    until true
+    for i = 1, 2 do
+    end
+    for item in items do
+    end
+    do
+    end
+    case item
+    when Some() then
+    else
+    end
+    local callback = function()
+    end
+end
+do
+end]], "fold.titan")
+  const fn = tree.declarations[1]
+  closing(fn.span, 20, 1)
+  case fn.kind when func(_, _, _, body) then
+    const stats = body.statements
+    test.assert(#stats == 8 and body.span.limit == stats[8].span.limit)
+    closing(stats[1].span, 3, 5); closing(stats[2].span, 5, 5)
+    case stats[1].kind when branch(arms) then test.assert(arms[1].body.span:text() == "") else raise "missing branch" end
+    case stats[3].kind when repeat_loop(_, _, keyword) then
+      position(keyword, "fold.titan", 7, 5); test.assert(keyword:text() == "until")
+    else raise "missing repeat" end
+    closing(stats[4].span, 9, 5); closing(stats[5].span, 11, 5)
+    position(stats[6].span, "fold.titan", 12, 5); closing(stats[6].span, 13, 5)
+    case stats[7].kind when case_of(_, arms) then position(arms[1].name.span, "fold.titan", 15, 10)
+    else raise "missing case" end
+    closing(stats[7].span, 17, 5); closing(initial(stats[8]).span, 19, 5)
+  else raise "missing function" end
+  position(tree.initializer.span, "fold.titan", 21, 1); closing(tree.initializer.span, 22, 1)
+  const raw = parse("foreign function f() repeat until -- test\n 1 end", "raw.titan")
+  case raw.declarations[1].kind when raw_func(_, _, _, block) then
+    case block.statements[1].kind when repeat_loop(_, _, keyword) then position(keyword, "raw.titan", 1, 29)
+    else raise "missing raw repeat" end
+  else raise "missing raw function" end
+end
+
+function test_module_bindings(_: test.Context)
+  const decls = parse([[local x = 17
+y = 18
+local maybe: integer? = 17
+const later: string?
+local const hidden: value]]).declarations
+  const x = variable(decls[1])
+  test.assert(decls[1].is_local and x.name.text == "x" and not x.annotation and not x.preserve_option)
+  const y = variable(decls[2])
+  test.assert(not decls[2].is_local and y.name.text == "y" and not y.annotation)
+  const maybe = variable(decls[3])
+  test.assert(maybe.name.text == "maybe" and type_shape(maybe.annotation) == "?(integer)")
+  for i = 4, 5 do
+    const decl, init?, fixed = variable(decls[i])
+    test.assert(fixed and not init and decls[i].is_local == (i == 5) and decl.name.text == (i == 5 and "hidden" or "later"))
+  end
+  const bad = {"x", "local x", "const x", "local x? = 1"}
+  for i = 1, #bad do reject(bad[i]) end
+end
+
+function test_module_constants(_: test.Context)
+  const decls = parse("const answer: integer = 42\nlocal const cache: string?\nconst inferred = answer").declarations
+  const answer, value, fixed = variable(decls[1])
+  test.assert(not decls[1].is_local and fixed and answer.name.text == "answer")
+  test.assert(type_shape(answer.annotation) == "integer" and integer_value(value) == 42)
+  const cache, none?, hidden = variable(decls[2])
+  test.assert(decls[2].is_local and hidden and cache.name.text == "cache" and not none and type_shape(cache.annotation) == "?(string)")
+  const inferred, read, immutable = variable(decls[3])
+  test.assert(not decls[3].is_local and immutable and inferred.name.text == "inferred" and not inferred.annotation and name_of(read) == "answer")
+end
+
+function test_local_bindings(_: test.Context)
+  const body = statements([[local x=17
+local x?=17
+local x:integer=17
+local x:integer?=17
+local pending:integer?]])
+  for i = 1, 5 do
+    const names, values, fixed = local_decl(body[i])
+    const name = names[1]
+    test.assert(not fixed and #names == 1 and name.name.text == (i == 5 and "pending" or "x"))
+    test.assert(name.preserve_option == (i == 2) and #values == (i == 5 and 0 or 1))
+    if i < 3 then test.assert(not name.annotation)
+    else test.assert(type_shape(name.annotation) == (i == 3 and "integer" or "?(integer)")) end
+  end
+end
+
+function test_local_constants(_: test.Context)
+  const body = statements([[const x, y: integer = first, second
+local const z: string = "ready"]])
+  const bindings, values, fixed = local_decl(body[1])
+  test.assert(fixed and #bindings == 2 and #values == 2 and bindings[1].name.text == "x" and not bindings[1].annotation)
+  test.assert(bindings[2].name.text == "y" and type_shape(bindings[2].annotation) == "integer")
+  test.assert(name_of(values[1]) == "first" and name_of(values[2]) == "second")
+  const z, init, immutable = local_decl(body[2])
+  test.assert(immutable and z[1].name.text == "z" and type_shape(z[1].annotation) == "string")
+  case init[1].kind when literal(item) then case item when string(s) then test.assert(s == "ready") else raise "not a string" end
+  else raise "missing initializer" end
+  reject_statement("const x", "AssignLocal")
+  reject_statement("local const x =", "ExpLocal")
+end
+
+function test_inferred_and_owned_arrays(_: test.Context)
+  const stats = statements([[local storage = foreign Item.new_array(3)
+local borrowed: foreign Item[] = foreign Item.new_array(count)
+local owner: owned Item[] = foreign Item.new_array(3)]])
+  const names = local_decl(stats[1])
+  test.assert(not names[1].annotation)
+  case initial(stats[1]).kind when call(fn) then
+    case fn.kind when member(base) then case base.kind when c_type() then else raise "ordinary qualifier" end
+    else raise "no allocation member" end
+  else raise "missing allocation" end
+  test.assert(type_shape(local_decl(stats[2])[1].annotation) == "carray(C:Item)")
+  test.assert(type_shape(local_decl(stats[3])[1].annotation) == "owned(carray(C:Item))")
+end
+
+function test_qualified_locals(_: test.Context)
+  const stats = statements([[local object: foreign Object = source
+local first: foreign Object, second: foreign Other = a, b]])
+  const first, init = local_decl(stats[1])
+  test.assert(first[1].name.text == "object" and type_shape(first[1].annotation) == "C:Object" and name_of(init[1]) == "source")
+  const pair, values = local_decl(stats[2])
+  test.assert(pair[1].name.text == "first" and pair[2].name.text == "second")
+  test.assert(type_shape(pair[1].annotation) == "C:Object" and type_shape(pair[2].annotation) == "C:Other")
+  test.assert(name_of(values[1]) == "a" and name_of(values[2]) == "b")
+end
+
+function test_fixed_c_extents(_: test.Context)
+  const extents = {"3", "count", "3.0", "-2", "1 + 2"}
+  for i = 1, #extents do reject_statement("local storage: foreign Item[" .. extents[i] .. "] = source", "RBracketCArray") end
+end
+
+function test_foreign_array_syntax(_: test.Context)
+  const sources = {"function f(x:foreign Item[3]) end", "function f():foreign Item[3] end",
+                   "foreign type Items = Item[3]", "record R item:foreign Item[3] end"}
+  for i = 1, #sources do reject(sources[i], "RBracketCArray") end
+  expect_type("foreign Item[]", "carray(C:Item)")
+end

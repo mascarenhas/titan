@@ -1,0 +1,1 @@
+function name(): string return "linux" end

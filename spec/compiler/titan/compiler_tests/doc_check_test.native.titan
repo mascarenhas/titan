@@ -1,0 +1,286 @@
+-- Standalone native verification of scripts/doc_check.lua (zero Busted, zero legacy compiler).
+-- Ports all 11 registrations of spec/doc_check_spec.lua.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+
+local function repo_root(): string
+  const explicit? = os.getenv("TEST_REPO")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  return fs.realpath(".")
+end
+
+local function run_doc_lua(work: string, body: string)
+  const lua_bin = path.join(proc.lua_prefix(), "bin", "lua")
+  const lua_cpath = path.join(proc.lua_prefix(), "lib", "lua", "5.5", "?.so")
+  const repo = repo_root()
+  const script = path.join(work, "check.lua")
+  const preamble = [[
+package.path = ""
+package.cpath = ]] .. strings.format("%q", lua_cpath) .. [[
+
+local REPO = ]] .. strings.format("%q", repo) .. [[
+
+local WORK = ]] .. strings.format("%q", work) .. [[
+
+local doc_check = dofile(REPO .. "/scripts/doc_check.lua")
+local lfs = require "lfs"
+
+local function read_file(p)
+  local f = assert(io.open(p, "rb"))
+  local t = assert(f:read("a"))
+  f:close()
+  return t
+end
+
+local function deep_eq(a, b)
+  if type(a) ~= type(b) then return false end
+  if type(a) ~= "table" then return a == b end
+  for k, v in pairs(a) do if not deep_eq(v, b[k]) then return false end end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+
+local function assert_same(expected, actual, label)
+  if not deep_eq(expected, actual) then
+    error("assert_same failed: " .. tostring(label or ""))
+  end
+end
+
+local function markdown(...)
+  return table.concat({ ... }, "\n") .. "\n"
+end
+
+local function plan(text, options)
+  options = options or {}
+  options.workspace = options.workspace or "/work"
+  return doc_check.plan({ { name = "doc.md", text = text } }, options)
+end
+
+local function rejects(text, needle, options)
+  local result, err = plan(text, options)
+  assert(result == nil, "expected rejection for: " .. needle)
+  assert(type(err) == "string" and err:find(needle, 1, true),
+    "expected '" .. needle .. "' in: " .. tostring(err))
+end
+]]
+  fs.write_file(script, preamble .. "\n" .. body)
+  const env = proc.clean_env({
+    ["PATH"] = "/usr/bin:/bin",
+    ["TMPDIR"] = work,
+  })
+  const res = proc.spawn_capture(lua_bin, {"-E", script}, env, repo)
+  test.assert(res.code == 0 and res.signal_number == 0,
+    "doc_check lua suite failed (code=" .. res.code .. ", sig=" .. res.signal_number ..
+    "):\nstdout:\n" .. res.stdout .. "\nstderr:\n" .. res.stderr)
+end
+
+-- Ports spec/doc_check_spec.lua L31, L49, L59, L78, L100, L121, L130, L211
+function test_doc_check_markers_substitutions_and_real_chapters(_: test.Context)
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  run_doc_lua(work, [==[
+-- L31: reads files, commands, expected text and the checkout block in document order
+do
+  local blocks = assert(doc_check.parse(markdown(
+    "Intro.", "",
+    "<!-- doc-check: file=site/index.html -->", "```html", "<p>hi</p>", "```", "",
+    "<!-- doc-check: run -->", "", "```sh", "make page", "```",
+    "* A list item:", "",
+    "  <!-- doc-check: expect=page -->", "  ```text", "  line one", "", "  line two", "  ```",
+    "<!-- doc-check: setup=checkout -->", "````sh", "git clone x", "```", "````"), "doc.md"))
+  assert(#blocks == 4)
+  assert_same({ kind = "file", path = "site/index.html", document = "doc.md", line = 4,
+    info = "html", body = "<p>hi</p>\n" }, blocks[1], "block 1")
+  assert_same({ kind = "run", document = "doc.md", line = 10, info = "sh", body = "make page\n" }, blocks[2], "block 2")
+  assert_same({ kind = "expect", label = "page", document = "doc.md", line = 16, info = "text",
+    body = "line one\n\nline two\n" }, blocks[3], "block 3")
+  assert_same({ kind = "setup", document = "doc.md", line = 22, info = "sh",
+    body = "git clone x\n```\n" }, blocks[4], "block 4")
+end
+
+-- L49: never runs an unmarked block, nor a marker written inside one
+do
+  local result = assert(plan(markdown(
+    "```sh", "rm -rf unmarked", "```",
+    "````markdown", "<!-- doc-check: run -->", "```sh", "echo inner", "```", "````",
+    "<!-- doc-check: run -->", "```sh", "echo marked", "```")))
+  assert(result.script:find("unmarked", 1, true) == nil)
+  assert(result.script:find("inner", 1, true) == nil)
+  assert(result.script:find("\necho marked\n", 1, true), result.script)
+end
+
+-- L59: selects one section by its heading and keeps the document's line numbers
+do
+  local text = markdown(
+    "## First", "<!-- doc-check: run -->", "```sh", "echo first", "## not a heading", "```",
+    "## Second", "<!-- doc-check: run -->", "```sh", "echo second", "```",
+    "### Inside second", "<!-- doc-check: expect=second -->", "```text", "two", "```",
+    "## Third", "<!-- doc-check: run -->", "```sh", "echo third", "```")
+  local blocks = assert(doc_check.parse(assert(doc_check.section(text, "Second")), "doc.md"))
+  assert(#blocks == 2)
+  assert_same({ kind = "run", document = "doc.md", line = 9, info = "sh", body = "echo second\n" }, blocks[1], "sec 1")
+  assert_same({ kind = "expect", label = "second", document = "doc.md", line = 14, info = "text",
+    body = "two\n" }, blocks[2], "sec 2")
+  local first = assert(doc_check.parse(assert(doc_check.section(text, "First")), "doc.md"))
+  assert(#first == 1)
+  assert(first[1].body == "echo first\n## not a heading\n")
+  local missing, err = doc_check.section(text, "Fourth")
+  assert(missing == nil)
+  assert(err == "no section '## Fourth'", err)
+end
+
+-- L78: rejects unknown, malformed and dangling markers and unsafe paths
+do
+  rejects(markdown("<!-- doc-check: serve -->", "```sh", "x", "```"), "doc.md:1: unknown doc-check marker 'serve'")
+  rejects(markdown("<!-- doc-check: expect= -->", "```text", "x", "```"), "unknown doc-check marker 'expect='")
+  rejects(markdown("<!-- doc-check run -->", "```sh", "x", "```"), "doc.md:1: malformed doc-check marker")
+  rejects(markdown("<!-- doc-check: run -->", "Text.", "```sh", "x", "```"), "is not followed by a fenced block")
+  rejects(markdown("<!-- doc-check: run -->", "```sh", "x"), "unterminated fenced block")
+  rejects(markdown("<!-- doc-check: run -->", "```bash", "x", "```"), "doc-check run needs an sh block, not 'bash'")
+  rejects(markdown("<!-- doc-check: setup=checkout -->", "```", "x", "```"), "needs an sh block, not ''")
+  rejects(markdown("<!-- doc-check: setup=release -->", "```sh", "x", "```"), "unknown doc-check marker")
+  for _, p in ipairs({ "/etc/passwd", "../out.txt", "site/../../x", "./x", "a b", "site/" }) do
+    rejects(markdown("<!-- doc-check: file=" .. p .. " -->", "```", "x", "```"), "file path " .. p)
+  end
+  rejects(markdown("  <!-- doc-check: run -->", "  ```sh", "  x", " y", "  ```"),
+    "doc.md:4: line is indented less than its fence")
+  rejects(markdown("<!-- doc-check: expect=page -->", "```text", "a", "```",
+    "<!-- doc-check: expect=page -->", "```text", "b", "```"), "doc.md:6: expect=page appears twice")
+end
+
+-- L100, L121, L130: substitutions exact spelling, leave files/expects alone, strict option coupling
+do
+  local clone = "git clone --recurse-submodules https://github.com/mascarenhas/titan"
+  local result = assert(plan(markdown(
+    "<!-- doc-check: setup=checkout -->", "```sh", clone, "cd titan",
+    'export PREFIX="$HOME/.local/titan/my-project"', "```",
+    "<!-- doc-check: run -->", "```sh", "cp /path/to/titan/doc/x.titan .",
+    "npm install --save-dev vite", "```"), {
+      checkout = "/ci/checkout", prefix = "/ci/prefix", source = "/ci/source", vite_root = "/ci/vite" }))
+  assert(result.script:find(markdown(
+    "git -c protocol.file.allow=always clone --recurse-submodules '/ci/checkout' titan", "cd titan",
+    'export PREFIX="/ci/prefix"'), 1, true), result.script)
+  assert(result.script:find(markdown("cp /ci/source/doc/x.titan .",
+    "ln -s '/ci/vite/node_modules' node_modules"), 1, true), result.script)
+  assert_same({
+    "doc.md:2: " .. clone ..
+      " -> git -c protocol.file.allow=always clone --recurse-submodules '/ci/checkout' titan",
+    "doc.md:2: $HOME/.local/titan/my-project -> /ci/prefix",
+    "doc.md:8: /path/to/titan -> /ci/source",
+    "doc.md:8: npm install --save-dev vite -> ln -s '/ci/vite/node_modules' node_modules",
+  }, result.substitutions, "substitutions")
+
+  local untouched = assert(plan(markdown(
+    "<!-- doc-check: file=notes.txt -->", "```", "/path/to/titan", "```",
+    "<!-- doc-check: expect=page -->", "```text", "/path/to/titan", "```")))
+  assert(untouched.script:find("\n/path/to/titan\nDOC_CHECK_EOF_1\n", 1, true), untouched.script)
+  assert(untouched.expectations.page == "/path/to/titan\n")
+  assert_same({}, untouched.substitutions, "no substitutions")
+
+  rejects(markdown("<!-- doc-check: run -->", "```sh", "cp /path/to/titan/x .", "```"),
+    "doc.md:2: '/path/to/titan' needs --source")
+  rejects(markdown("<!-- doc-check: run -->", "```sh", "npm install --save-dev vite", "```"),
+    "needs --vite-root")
+  rejects(markdown("<!-- doc-check: run -->", "```sh", "true", "```"),
+    "--prefix given, but no block runs '$HOME/.local/titan/my-project'", { prefix = "/ci/prefix" })
+  rejects(markdown("<!-- doc-check: setup=checkout -->", "```sh", "git clone elsewhere", "```"),
+    "doc.md:2: the checkout block does not run '" .. clone .. "'", { checkout = "/ci/checkout" })
+  rejects(markdown("<!-- doc-check: run -->", "```sh", clone, "```"),
+    "--checkout given, but no block runs", { checkout = "/ci/checkout" })
+end
+
+-- L211: plans real installation.md and browser-target.md chapters
+do
+  local options = doc_check.clean_checkout("/work", "/ci/checkout")
+  options.vite_root = "/ci/vite"
+  local result = assert(doc_check.plan({
+    { name = "doc/language/installation.md", text = read_file(REPO .. "/doc/language/installation.md") },
+    { name = "doc/language/browser-target.md", text = read_file(REPO .. "/doc/language/browser-target.md") },
+  }, options))
+  assert(#result.substitutions == 5, "expected 5 substitutions, got " .. #result.substitutions)
+  assert(result.expectations.page:find("^Hello, browser, from Titan!\n"), result.expectations.page)
+  assert(result.expectations.app:find("\n%(returned, status 0%)\n$"), result.expectations.app)
+  assert(result.expectations["app-errors"]:find("\napp%.titan:%d+: in app%.main\n$"),
+    result.expectations["app-errors"])
+  local last = 0
+  for _, needle in ipairs({ 'export PREFIX="/work/prefix"', "make browser-sdk PREFIX=",
+      "mv titan '/work/titan-moved'", "titanc --target browser -o out hello",
+      "cat > '/work/site/index.html'", "titanc -o out-native --exe http-dev-server http-dev-server",
+      "cat > '/work/site-assets/index.html'", "npx vite build",
+      "cp -R /work/titan-moved/doc/language/browser-app .", "titanc --target browser -o out app" }) do
+    local at = result.script:find(needle, last + 1, true)
+    assert(at, "missing ordered needle: " .. needle)
+    last = at
+  end
+end
+]==])
+end
+
+-- Ports spec/doc_check_spec.lua L157, L172, L182
+function test_doc_check_posix_shell_execution_and_clean_checkout(_: test.Context)
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  run_doc_lua(work, [==[
+-- L157: runs every document's blocks in one shell starting each document in workspace
+do
+  local ws = WORK .. "/ws1"
+  assert(lfs.mkdir(ws))
+  local first = markdown(
+    "<!-- doc-check: file=app/hello.txt -->", "```", "it's $HOME", "", "```",
+    "<!-- doc-check: run -->", "```sh", "cd app", "export GREETING=hi", "```",
+    "<!-- doc-check: run -->", "```sh", 'printf "%s\\n" "$GREETING" > greeting.txt', "```")
+  local second = markdown(
+    "<!-- doc-check: run -->", "```sh", "cat app/hello.txt app/greeting.txt > both.txt", "```")
+  local result = assert(doc_check.plan({ { name = "one.md", text = first }, { name = "two.md", text = second } },
+    { workspace = ws }))
+  assert(doc_check.run(result) == true)
+  assert(read_file(ws .. "/app/hello.txt") == "it's $HOME\n\n")
+  assert(read_file(ws .. "/both.txt") == "it's $HOME\n\nhi\n")
+end
+
+-- L172: stops at the first failing command
+do
+  local ws = WORK .. "/ws2"
+  assert(lfs.mkdir(ws))
+  local result = assert(plan(markdown(
+    "<!-- doc-check: run -->", "```sh", "false", "touch after", "```"), { workspace = ws }))
+  local ok, err = doc_check.run(result)
+  assert(ok == nil)
+  assert(err:find("doc-check script failed", 1, true), err)
+  assert(lfs.attributes(ws .. "/after") == nil)
+end
+
+-- L182: clones a clean checkout, then moves the clone away before the next document
+do
+  local ws = WORK .. "/ws3"
+  local checkout = ws .. "/checkout"
+  local clean = ws .. "/clean"
+  assert(lfs.mkdir(ws))
+  assert(lfs.mkdir(checkout))
+  assert(lfs.mkdir(clean))
+  local f = assert(io.open(checkout .. "/notes.txt", "wb"))
+  assert(f:write("committed\n"))
+  assert(f:close())
+  local git = "git -C '" .. checkout .. "' "
+  assert(os.execute(git .. "init -q && " .. git .. "add notes.txt && " ..
+    git .. "-c user.name=doc-check -c user.email=doc-check@example.invalid commit -q -m notes"))
+  local install = markdown("<!-- doc-check: setup=checkout -->", "```sh",
+    "git clone --recurse-submodules https://github.com/mascarenhas/titan", "cd titan",
+    'test -z "${TITAN_BUILD_PROFILE-}${OPENSSL_MODE-}${TITAN_ROOT-}${PREFIX-}"',
+    'export PREFIX="$HOME/.local/titan/my-project"', 'mkdir -p "$PREFIX"', 'cp notes.txt "$PREFIX/"', "```")
+  local use = markdown("<!-- doc-check: run -->", "```sh", "test ! -e titan",
+    'cat "$PREFIX/notes.txt" /path/to/titan/notes.txt > both.txt', "```")
+  local options, environment = doc_check.clean_checkout(clean, checkout)
+  local result = assert(doc_check.plan({ { name = "install.md", text = install },
+    { name = "use.md", text = use } }, options))
+  assert(doc_check.run(result, environment) == true)
+  assert(read_file(clean .. "/both.txt") == "committed\ncommitted\n")
+  assert(read_file(clean .. "/prefix/notes.txt") == "committed\n")
+  assert(lfs.attributes(clean .. "/titan-moved", "mode") == "directory")
+end
+]==])
+end

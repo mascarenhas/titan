@@ -1,0 +1,2079 @@
+-- S0 declaration_order_spec.lua@20: predeclares records, constructors, functions, and methods
+function test_predeclares_records_constructors_functions_and_methods(_: test.Context)
+  diagnoses([[local origin = Point.new { y = 2, x = 1 }
+local unit: Point = { x = 1, y = 1 }
+
+function Point.scaled(n: integer): Point
+    return Point.new(n * 2, n * 3)
+end
+
+function Point:sum(): integer
+    return self.x + self.y
+end
+
+record Point
+    x: integer
+    y: integer
+end
+
+function answer(): integer
+    return origin:sum() + unit:sum() + Point.scaled(4):sum()
+end
+]], [[]], nil)
+end
+
+-- S0 declaration_order_spec.lua@44: uses the complete forward constructor signature
+function test_uses_the_complete_forward_constructor_signature(_: test.Context)
+  diagnoses([[local bad = Point.new(1)
+
+record Point
+    x: integer
+    y: integer
+end
+]], [[test.titan:1:22: type error: types in argument 2 of call to function 'Point.new' do not match, expected integer but found nil
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@55: lets signatures use an import written later
+function test_lets_signatures_use_an_import_written_later(_: test.Context)
+  diagnoses([[function read(point: dep.Point): integer
+    return point.x
+end
+
+record Holder
+    point: dep.Point
+end
+
+local dep = import "dep"
+]], [[]], {Module("dep", [[record Point x: integer end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@75: keeps imports sequential for module-variable initializers
+function test_keeps_imports_sequential_for_module_variable_initializers(_: test.Context)
+  diagnoses([[local point = dep.Point.new(1)
+local dep = import "dep"
+]], [[test.titan:1:15: type error: variable 'dep' not declared
+]], {Module("dep", [[record Point x: integer end
+]])})
+  diagnoses([[local point: dep.Point? = nil
+local dep = import "dep"
+]], [[test.titan:1:14: type error: module 'dep' referenced by type not found
+]], {Module("dep", [[record Point x: integer end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@101: lets qualified aliases use an import written later
+function test_lets_qualified_aliases_use_an_import_written_later(_: test.Context)
+  diagnoses([[type Point = dep.Point
+function read(point: Point): integer
+    return point.x
+end
+local dep = import "dep"
+]], [[]], {Module("dep", [[record Point x: integer end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@117: keeps module variables sequential inside lambda initializers
+function test_keeps_module_variables_sequential_inside_lambda(_: test.Context)
+  diagnoses([[local earlier = 1
+local read = function(): integer
+    return earlier
+end
+]], [[]], nil)
+  diagnoses([[local read = function(): integer
+    return later
+end
+local later = 1
+]], [[test.titan:2:12: type error: variable 'later' not declared
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@134: still rejects a record member whose owner is absent or not a record
+function test_still_rejects_a_record_member_whose_owner_is_absent_or(_: test.Context)
+  diagnoses([[function Missing:get(): integer
+    return 0
+end
+]], [[test.titan:1:1: type error: record referenced by method declaration 'Missing:get' does not exist
+]], nil)
+  diagnoses([[function NotRecord.make(): integer
+    return 0
+end
+local NotRecord = 1
+]], [[test.titan:1:1: type error: member referenced by record function declaration 'NotRecord.make' is not a record
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@150: rejects a reserved non-module in a qualified type cleanly
+function test_rejects_a_reserved_non_module_in_a_qualified_type_cleanly(_: test.Context)
+  diagnoses([[function read(item: NotModule.Item): integer
+    return 0
+end
+local NotModule = 1
+]], [[test.titan:1:21: type error: module 'NotModule' referenced by type not found
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@159: checks forward record member conflicts
+function test_checks_forward_record_member_conflicts(_: test.Context)
+  diagnoses([[function Box:make()
+end
+record Box
+    make: integer
+end
+]], [[test.titan:1:1: type error: cannot declare method 'Box:make' as field 'make' exists in record 'Box'
+]], nil)
+  diagnoses([[function Box.new(): Box
+    return { n = 1 }
+end
+function Box.new(): Box
+    return { n = 2 }
+end
+record Box
+    n: integer
+end
+]], [[test.titan:4:1: type error: redeclaration of record function 'Box.new'
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@181: reports only the written duplicate record
+function test_reports_only_the_written_duplicate_record(_: test.Context)
+  diagnoses([[record Box
+    x: integer
+end
+record Box
+    y: string
+end
+local box = Box.new(1)
+]], [[test.titan:4:1: type error: duplicate declaration for Box, previous one at test.titan:1:1
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@195: does not let an ignored record block its type alias
+function test_does_not_let_an_ignored_record_block_its_type_alias(_: test.Context)
+  diagnoses([[function Box(): integer
+    return 1
+end
+type Box = integer
+record Box end
+]], [[test.titan:5:1: type error: duplicate declaration for Box, previous one at test.titan:1:1
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@207: predeclares records but not later module variables
+function test_predeclares_records_but_not_later_module_variables(_: test.Context)
+  diagnoses([[local box = Box.new(seed)
+record Box
+    n: integer
+end
+local seed = 1
+]], [[test.titan:1:21: type error: variable 'seed' not declared
+]], nil)
+  diagnoses([[local current = current
+]], [[test.titan:1:17: type error: variable 'current' not declared
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@222: validates forward module-variable record annotations
+function test_validates_forward_module_variable_record_annotations(_: test.Context)
+  diagnoses([[local current: Runtime? = nil
+local record Runtime generation: integer end
+]], [[]], nil)
+  diagnoses([[local current: Missing? = nil
+]], [[test.titan:1:16: type error: invalid type 'test.Missing' in type declaration
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@267: accepts imported values, calls, aliases, methods, and bound methods
+function test_accepts_imported_values_calls_aliases_methods_and_bound(_: test.Context)
+  diagnoses([[local dep = import "dep"
+type Alias = dep.Alias
+const seed = dep.seed
+local direct = dep.twice(dep.seed)
+const called = (dep.twice(3))
+const spread = dep.twice(...{3})
+local callable = dep.twice
+local box = dep.make()
+const custom = Alias(5)
+const member = dep.make().number
+local method = dep.make():read()
+const bound = dep.make():read
+local array = {dep.seed, dep.twice(3)}
+const indexed: integer = ({dep.twice(4)})[1]
+local map: {integer: integer} = {[dep.twice(1)] = dep.seed}
+const cast = dep.twice(2) as float
+local test = dep.make() is dep.Box
+]], [[]], {Module("dep", [[const seed = 4
+record Box number: integer end
+type Alias = Box
+function Box.new(number: integer): Box
+    return {number = number}
+end
+function Box:read(): integer return self.number end
+function make(): Box return Box.new(seed) end
+function twice(number: integer): integer return number * 2 end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@304: preserves whole lambdas through implicit coercions and parentheses
+function test_preserves_whole_lambdas_through_implicit_coercions_and(_: test.Context)
+  diagnoses([[local seed = 4
+local read = (function(): integer return seed end)
+const optional: (function(): integer)? =
+    function(): integer return seed end
+local erased: value = function(): integer return seed end
+local adjusted: function(integer, integer): integer =
+    function(number: integer): integer return number + seed end
+]], [[]], nil)
+end
+
+-- S0 declaration_order_spec.lua@317: preserves generated record and union construction through aliases
+function test_preserves_generated_record_and_union_construction_through(_: test.Context)
+  diagnoses([[type Alias = Box
+const box = Alias {number = 4}
+local nested: {Box} = {Box(1), Alias.new(2)}
+record Box number: integer end
+union Result
+    Some(number: integer)
+    None()
+end
+type Choice = Result
+const present = Choice.Some(3)
+local absent = Result.None()
+]], [[]], nil)
+end
+
+-- S0 declaration_order_spec.lua@334: stores own bound methods and Interface implementations without invoking them
+function test_stores_own_bound_methods_and_interface_implementations(_: test.Context)
+  diagnoses([[local seed: integer?
+record Box number: integer end
+type Alias = Box
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+const bare = Alias(8)
+const stored_union = Choice.Some()
+interface Reader function read(): integer end
+const bound = Alias(1):read
+const implicit: Reader = Box(2)
+const explicit = Box(3) as Reader
+const abstract_bound = (Box(4) as Reader):read
+local methods = {Alias(5):read}
+local readers: {Reader} = {Box(6)}
+const erased = (Box(7):read) as value
+]], [[]], nil)
+end
+
+-- S0 declaration_order_spec.lua@369: accepts a stored lambda in an Array
+function test_accepts_a_stored_lambda_in_an_array(_: test.Context)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = {function(): integer return seed end}
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = {["callback"] = function(): integer return seed end}
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = (function(): integer return seed end) as value
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = true and function(): integer return seed end
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = Holder(function(): integer return seed end)
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = Holder {callback = function(): integer return seed end}
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = Choice.Some(function(): integer return seed end)
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = {...{function(): integer return seed end}}
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = Holder(...{function(): integer return seed end})
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local stored = foreign int.new_array(#{function(): integer return seed end})
+]], [[]], nil)
+end
+
+-- S0 declaration_order_spec.lua@423: rejects an own custom constructor through Box(1)
+function test_rejects_an_own_custom_constructor_through_box_1(_: test.Context)
+  diagnoses([[record Box number: integer end
+type Alias = Box
+function Box.new(number: integer): Box
+    return {number = number}
+end
+local bad = Box(1)
+]], [[test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  diagnoses([[record Box number: integer end
+type Alias = Box
+function Box.new(number: integer): Box
+    return {number = number}
+end
+local bad = Box.new(1)
+]], [[test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  diagnoses([[record Box number: integer end
+type Alias = Box
+function Box.new(number: integer): Box
+    return {number = number}
+end
+local bad = Alias(1)
+]], [[test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  diagnoses([[record Box number: integer end
+type Alias = Box
+function Box.new(number: integer): Box
+    return {number = number}
+end
+local bad = Alias.new {number = 1}
+]], [[test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@457: rejects a call-exposed lambda in a call argument
+function test_rejects_a_call_exposed_lambda_in_a_call_argument(_: test.Context)
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.apply(function(): integer return 1 end)
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero(function(): integer return 1 end)
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero(...{function(): integer return 1 end})
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.apply {callback = function(): integer return 1 end}
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero({function(): integer return 1 end})
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero({["callback"] = function(): integer return 1 end})
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero((function(): integer return 1 end) as value)
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero(true and function(): integer return 1 end)
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero(Holder(function(): integer return 1 end))
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero(Holder {callback = function(): integer return 1 end})
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero(Choice.Some(function(): integer return 1 end))
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero(Holder(...{function(): integer return 1 end}))
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = dep.zero(foreign int.new_array(#{function(): integer return 1 end}))
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = (function(): integer return 1 end)()
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = ((function(): integer return 1 end) as function(): integer)()
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = (true and function(): integer return 1 end)()
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = ({function(): integer return 1 end})[1]()
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = Holder(function(): integer return 1 end).callback()
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+record Holder callback: function(): integer end
+union Choice Some(function(): integer) end
+local bad = ({...{function(): integer return 1 end}})[1]()
+]], [[test.titan:4:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[function apply(callback: function(): integer): integer
+    return callback()
+end
+function zero(): integer return 0 end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@477: checks own references in imported-call arguments and discarded extras
+function test_checks_own_references_in_imported_call_arguments_and(_: test.Context)
+  diagnoses([[local dep = import "dep"
+local seed = 1
+local values = {1}
+function own(): integer return seed end
+local bad = dep.take(seed)
+]], [[test.titan:5:22: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Box number: integer end
+function take(number: integer): integer return number end
+function zero(): integer return 0 end
+function make(): Box return Box(1) end
+function Box:take(number: integer): integer return number end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed = 1
+local values = {1}
+function own(): integer return seed end
+local bad = dep.take {number = seed}
+]], [[test.titan:5:32: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Box number: integer end
+function take(number: integer): integer return number end
+function zero(): integer return 0 end
+function make(): Box return Box(1) end
+function Box:take(number: integer): integer return number end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed = 1
+local values = {1}
+function own(): integer return seed end
+local bad = dep.zero(seed)
+]], [[test.titan:5:22: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Box number: integer end
+function take(number: integer): integer return number end
+function zero(): integer return 0 end
+function make(): Box return Box(1) end
+function Box:take(number: integer): integer return number end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed = 1
+local values = {1}
+function own(): integer return seed end
+local bad = dep.take(1, own)
+]], [[test.titan:5:25: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Box number: integer end
+function take(number: integer): integer return number end
+function zero(): integer return 0 end
+function make(): Box return Box(1) end
+function Box:take(number: integer): integer return number end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed = 1
+local values = {1}
+function own(): integer return seed end
+local bad = dep.make():take(seed)
+]], [[test.titan:5:29: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Box number: integer end
+function take(number: integer): integer return number end
+function zero(): integer return 0 end
+function make(): Box return Box(1) end
+function Box:take(number: integer): integer return number end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed = 1
+local values = {1}
+function own(): integer return seed end
+local bad = dep.take(1, ...values)
+]], [[test.titan:5:28: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Box number: integer end
+function take(number: integer): integer return number end
+function zero(): integer return 0 end
+function make(): Box return Box(1) end
+function Box:take(number: integer): integer return number end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@507: rejects own implementations exposed through Interface call arguments
+function test_rejects_own_implementations_exposed_through_interface(_: test.Context)
+  diagnoses([[local dep = import "dep"
+record Box number: integer end
+function Box:read(): integer return self.number end
+local bad = dep.read(Box(1))
+]], [[test.titan:4:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+record Holder const reader: Reader end
+function read(reader: Reader): integer return reader:read() end
+function read_holder(holder: Holder): integer
+    return holder.reader:read()
+end
+function read_many(...: Reader): integer return ...[1]:read() end
+]])})
+  diagnoses([[local dep = import "dep"
+record Box number: integer end
+function Box:read(): integer return self.number end
+local bad = dep.read {reader = Box(1)}
+]], [[test.titan:4:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+record Holder const reader: Reader end
+function read(reader: Reader): integer return reader:read() end
+function read_holder(holder: Holder): integer
+    return holder.reader:read()
+end
+function read_many(...: Reader): integer return ...[1]:read() end
+]])})
+  diagnoses([[local dep = import "dep"
+record Box number: integer end
+function Box:read(): integer return self.number end
+local bad = dep.read_holder({reader = Box(1)})
+]], [[test.titan:4:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+record Holder const reader: Reader end
+function read(reader: Reader): integer return reader:read() end
+function read_holder(holder: Holder): integer
+    return holder.reader:read()
+end
+function read_many(...: Reader): integer return ...[1]:read() end
+]])})
+  diagnoses([[local dep = import "dep"
+record Box number: integer end
+function Box:read(): integer return self.number end
+local bad = dep.read_many(Box(1))
+]], [[test.titan:4:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+record Holder const reader: Reader end
+function read(reader: Reader): integer return reader:read() end
+function read_holder(holder: Holder): integer
+    return holder.reader:read()
+end
+function read_many(...: Reader): integer return ...[1]:read() end
+]])})
+  diagnoses([[local dep = import "dep"
+record Box number: integer end
+function Box:read(): integer return self.number end
+local bad = dep.read_many(...{Box(1)})
+]], [[test.titan:4:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+record Holder const reader: Reader end
+function read(reader: Reader): integer return reader:read() end
+function read_holder(holder: Holder): integer
+    return holder.reader:read()
+end
+function read_many(...: Reader): integer return ...[1]:read() end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@560: rejects a call-exposed own implementation in dep.ignore(Box(1))
+function test_rejects_a_call_exposed_own_implementation_in_dep_ignore(_: test.Context)
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore(Box(1))
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore({Box(1)})
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore(Box(1) as value)
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore(Choice.Some())
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore(Box(1):read)
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore({Box(1):read})
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore((true and Box(1):read) as value)
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore(Holder(Box(1):read))
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore(Holder {callback = Box(1):read})
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore(Holder(...{Box(1):read}))
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore((Box(1) as Reader):read)
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = dep.ignore(ReaderHolder(Box(1)))
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = (Box(1):read)()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = ((Box(1):read) as function(): integer)()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = (true and Box(1):read)()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = ({Box(1):read})[1]()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = Holder(Box(1):read).callback()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = (Box(1) as Reader):read()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = ((Box(1) as Reader):read)()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = (Box(1) as dep.Reader):read()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+  diagnoses([[local dep = import "dep"
+local seed: integer?
+interface Reader function read(): integer end
+record Box number: integer end
+function Box:read(): integer return seed end
+union Choice Some() end
+function Choice:read(): integer return seed end
+record Holder callback: function(): integer end
+record ReaderHolder reader: Reader end
+local bad = ((Box(1) as dep.Reader):read)()
+]], [[test.titan:10:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[interface Reader function read(): integer end
+function ignore(item: value): integer return 0 end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@584: keeps imported concrete methods safe through an own Interface
+function test_keeps_imported_concrete_methods_safe_through_an_own(_: test.Context)
+  diagnoses([[local dep = import "dep"
+interface Reader function read(): integer end
+const reader: Reader = dep.Box(7)
+const bound = (dep.Box(8) as Reader):read
+const dispatched = (dep.Box(9) as Reader):read()
+const called = ((dep.Box(10) as Reader):read)()
+]], [[]], {Module("dep", [[record Box number: integer end
+function Box:read(): integer return self.number end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@602: does not treat an Interface satisfaction test as method capture
+function test_does_not_treat_an_interface_satisfaction_test_as_method(_: test.Context)
+  diagnoses([[local dep = import "dep"
+local seed = 1
+record Box number: integer end
+function Box:read(): integer return seed end
+const satisfies = Box(1) is dep.Reader
+]], [[]], {Module("dep", [[interface Reader function read(): integer end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@616: preserves source-only visibility in imported initializer expressions
+function test_preserves_source_only_visibility_in_imported_initializer(_: test.Context)
+  diagnoses([[local dep = import "dep.titan"
+const visible = dep.read() + dep.secret
+]], [[]], {Module("dep", [[local const secret = 7
+local function read(): integer return secret end
+]])})
+  diagnoses([[local dep = import "dep"
+const hidden = dep.read() + dep.secret
+]], [[test.titan:2:20: type error: member 'read' not found inside module 'dep'
+test.titan:2:33: type error: member 'secret' not found inside module 'dep'
+]], {Module("dep", [[local const secret = 7
+local function read(): integer return secret end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@641: accepts chains, diamond DAGs, M.name, keyword members, and constructors
+function test_accepts_chains_diamond_dags_m_name_keyword_members_and(_: test.Context)
+  diagnoses([[record Box
+    n: integer
+end
+union Choice
+    item(integer)
+end
+const base = 10
+local const half = base // 2
+const end = 2
+const via_m = M.base + M.half + M.end * 2
+const diamond = base + half + via_m
+const arr: const {integer} = { base, half, diamond }
+const map: {string: integer} = { ["k"] = M.end }
+const imap: {integer: integer} = { [1] = M.end }
+const looked_up: integer = map["k"]
+const same_map = map == map
+const map_len = #imap
+const boxed: M.Box = M.Box(diamond)
+const unboxed = boxed.n
+const tagged = Choice.item(unboxed)
+]], [[]], nil)
+end
+
+-- S0 declaration_order_spec.lua@666: preserves M when declared as a type alias or import
+function test_preserves_m_when_declared_as_a_type_alias_or_import(_: test.Context)
+  diagnoses([[record Box
+    n: integer
+end
+type M = Box
+const a = M.new(1)
+const b = M(2)
+]], [[]], nil)
+  diagnoses([[local M = import "dep"
+const value = M.answer
+]], [[]], {Module("dep", [[const answer = 7
+]])})
+  diagnoses([[const early = 1
+const bad = M.early
+local M = import "dep"
+]], [[test.titan:2:13: type error: variable 'M' not declared
+]], {Module("dep", [[const answer = 7
+]])})
+end
+
+-- S0 declaration_order_spec.lua@697: rejects self, forward, initializer-less const, mutable, and bare M references
+function test_rejects_self_forward_initializer_less_const_mutable_and(_: test.Context)
+  diagnoses([[const self_ref = self_ref
+]], [[test.titan:1:18: type error: variable 'self_ref' not declared
+]], nil)
+  diagnoses([[const self_ref = M.self_ref
+]], [[test.titan:1:20: type error: variable 'self_ref' not declared
+]], nil)
+  diagnoses([[const first = later
+const later = 1
+]], [[test.titan:1:15: type error: variable 'later' not declared
+]], nil)
+  diagnoses([[const first = M.later
+const later = 1
+]], [[test.titan:1:17: type error: variable 'later' not declared
+]], nil)
+  diagnoses([[const deferred: integer?
+const bad = deferred
+]], [[test.titan:2:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  diagnoses([[const deferred: integer?
+const bad = M.deferred
+]], [[test.titan:2:15: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  diagnoses([[local mutable = 1
+const bad = mutable
+]], [[test.titan:2:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  diagnoses([[local mutable = 1
+const bad = M.mutable
+]], [[test.titan:2:15: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  diagnoses([[const fixed = 2
+local bad = M.fixed
+]], [[test.titan:2:15: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  diagnoses([[const bad = M
+]], [[test.titan:1:13: type error: variable 'M' not declared
+]], nil)
+end
+
+-- S0 declaration_order_spec.lua@737: propagates call-exposure provenance across const chains in O(1)
+function test_propagates_call_exposure_provenance_across_const_chains(_: test.Context)
+  diagnoses([[record Box
+    n: integer
+end
+function Box:read(): integer return self.n end
+function later(): integer return 1 end
+const fn1 = function(): integer return later() end
+const fn2 = fn1
+const arr = { fn2 }
+const bound1 = Box(1):read
+const bound2 = bound1
+const opt_box: Box? = Box(2)
+const opt_box2 = opt_box
+const scalar_num = Box(3).n
+]], [[]], nil)
+  diagnoses([[local dep = import "dep"
+record Box n: integer end
+function Box:read(): integer return self.n end
+const b = Box(5)
+const n = b.n
+const ok = dep.keep(n)
+]], [[]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   function later(): integer return 1 end
+   const fn1 = function(): integer return later() end
+   const fn2 = fn1
+   const arr = { fn2 }
+   const cb_map: {string: function(): integer} = { ["f"] = fn2 }
+   const cb_imap: {integer: function(): integer} = { [1] = fn2 }
+const bad = fn2()
+]], [[test.titan:8:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   function later(): integer return 1 end
+   const fn1 = function(): integer return later() end
+   const fn2 = fn1
+   const arr = { fn2 }
+   const cb_map: {string: function(): integer} = { ["f"] = fn2 }
+   const cb_imap: {integer: function(): integer} = { [1] = fn2 }
+const bad = dep.apply(fn2)
+]], [[test.titan:8:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   function later(): integer return 1 end
+   const fn1 = function(): integer return later() end
+   const fn2 = fn1
+   const arr = { fn2 }
+   const cb_map: {string: function(): integer} = { ["f"] = fn2 }
+   const cb_imap: {integer: function(): integer} = { [1] = fn2 }
+const bad = dep.touch(arr)
+]], [[test.titan:8:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   function later(): integer return 1 end
+   const fn1 = function(): integer return later() end
+   const fn2 = fn1
+   const arr = { fn2 }
+   const cb_map: {string: function(): integer} = { ["f"] = fn2 }
+   const cb_imap: {integer: function(): integer} = { [1] = fn2 }
+const bad = #cb_imap
+]], [[test.titan:8:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   function later(): integer return 1 end
+   const fn1 = function(): integer return later() end
+   const fn2 = fn1
+   const arr = { fn2 }
+   const cb_map: {string: function(): integer} = { ["f"] = fn2 }
+   const cb_imap: {integer: function(): integer} = { [1] = fn2 }
+const bad = cb_map["f"]
+]], [[test.titan:8:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   function later(): integer return 1 end
+   const fn1 = function(): integer return later() end
+   const fn2 = fn1
+   const arr = { fn2 }
+   const cb_map: {string: function(): integer} = { ["f"] = fn2 }
+   const cb_imap: {integer: function(): integer} = { [1] = fn2 }
+const bad = cb_map == cb_map
+]], [[test.titan:8:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   function later(): integer return 1 end
+   const fn1 = function(): integer return later() end
+   const fn2 = fn1
+   const arr = { fn2 }
+   const cb_map: {string: function(): integer} = { ["f"] = fn2 }
+   const cb_imap: {integer: function(): integer} = { [1] = fn2 }
+const bad = {...cb_imap}
+]], [[test.titan:8:13: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   record Box n: integer end
+   function Box:read(): integer return self.n end
+   const bound1 = Box(1):read
+   const bound2 = bound1
+   const box1 = Box(2)
+   const box2 = box1
+   const opt_box: Box? = box1
+   const opt_box2 = opt_box
+   const box_map: {string: Box} = { ["b"] = box2 }
+const bad = dep.touch(bound2)
+]], [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   record Box n: integer end
+   function Box:read(): integer return self.n end
+   const bound1 = Box(1):read
+   const bound2 = bound1
+   const box1 = Box(2)
+   const box2 = box1
+   const opt_box: Box? = box1
+   const opt_box2 = opt_box
+   const box_map: {string: Box} = { ["b"] = box2 }
+const bad = dep.touch(box2)
+]], [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   record Box n: integer end
+   function Box:read(): integer return self.n end
+   const bound1 = Box(1):read
+   const bound2 = bound1
+   const box1 = Box(2)
+   const box2 = box1
+   const opt_box: Box? = box1
+   const opt_box2 = opt_box
+   const box_map: {string: Box} = { ["b"] = box2 }
+const bad = dep.touch(opt_box2)
+]], [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[   local dep = import "dep"
+   record Box n: integer end
+   function Box:read(): integer return self.n end
+   const bound1 = Box(1):read
+   const bound2 = bound1
+   const box1 = Box(2)
+   const box2 = box1
+   const opt_box: Box? = box1
+   const opt_box2 = opt_box
+   const box_map: {string: Box} = { ["b"] = box2 }
+const bad = box_map["b"]
+]], [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[local dep = import "dep"
+function later(): integer return 1 end
+const fn1 = function(): integer return later() end
+const fn2 = fn1
+const holder = dep.Holder(fn2)
+]], [[]], {Module("dep", [[record Holder
+    cb: function(): integer
+end
+function apply(f: function(): integer): integer return f() end
+function touch(v: value): integer return 1 end
+function keep(n: integer): integer return n end
+]])})
+  diagnoses([[local dep = import "dep"
+record Box n: integer end
+function Box:read(): integer return self.n end
+const empty: Box? = nil
+const kept = dep.ValueHolder(empty)
+const touched = dep.touch(empty)
+]], [[]], {Module("dep", [[record ValueHolder item: value end
+function touch(v: value): integer return 1 end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@936: rejects implicit exposure through a lambda Map key
+function test_rejects_implicit_exposure_through_a_lambda_map_key(_: test.Context)
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry[function(): integer return seed end]
+]], [[test.titan:7:16: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry[Box(1):read]
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.maybe_registry[Box(1):read]
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry[Box(1)]
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry[Box(1) as Reader]
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry[{["callback"] = function(): integer return seed end}]
+]], [[test.titan:7:16: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry[dep.Holder(function(): integer return seed end)]
+]], [[test.titan:7:16: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry[(...{function(): integer return seed end})]
+]], [[test.titan:7:16: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry == ({["k"] = Box(1):read} as {value: value})
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry ~= ({["k"] = Box(1):read} as {value: value})
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = ({["k"] = Box(1):read} as {value: value}) == dep.registry
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.registry == (({["k"] = Box(1):read} as {value: value}) as value)
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = (({["k"] = Box(1):read} as {value: value}) as value) == dep.registry
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.dynamic == ({["k"] = Box(1):read} as {value: value})
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.Scalar(dep.registry[Box(1):read] as integer)
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.Scalar(1, dep.registry[Box(1):read])
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.Holder {callback = dep.registry[Box(1):read]}
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = {dep.registry[Box(1):read]}
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = #((dep.flag and ({[1] = Box(1):read} as {integer: value})) or dep.integers)
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = {...((dep.flag and ({[1] = Box(1):read} as {integer: value})) or dep.integers)}
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.Scalar(...((dep.flag and ({[1] = Box(1):read} as {integer: value})) or dep.integers))
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = {...((dep.flag and ({[1] = Box(1):read} as {integer: value})) or dep.integers)[1, 1]}
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = #((dep.flag and (({[1] = Box(1):read} as {integer: value}) as ({integer: value})?)) or dep.maybe_integers)
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = {...((dep.flag and (({[1] = Box(1):read} as {integer: value}) as ({integer: value})?)) or dep.maybe_integers)}
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.Scalar(...((dep.flag and (({[1] = Box(1):read} as {integer: value}) as ({integer: value})?)) or dep.maybe_integers))
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = {...((dep.flag and (({[1] = Box(1):read} as {integer: value}) as ({integer: value})?)) or dep.maybe_integers)[1, 1]}
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = {...dep.integers[1, dep.registry[Box(1):read] as integer]}
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = (dep.callable as function(value): integer)(Box(1):read)
+]], [[test.titan:7:16: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.consume(1, function(): integer return seed end)
+]], [[test.titan:7:16: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.consume(1, ...{function(): integer return seed end})
+]], [[test.titan:7:16: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+  diagnoses([[        local dep = import "implicit_provider"
+        local seed: integer?
+        record Box number: integer end
+        function Box:read(): integer return seed end
+        interface Reader function read(): integer end
+
+local result = dep.consume(1, ...{[1] = function(): integer return seed end})
+]], [[test.titan:7:16: type error: module variable initializer cannot expose an anonymous function to a call
+]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@970: preserves the baseline non-dispatch floor for fresh Map equality
+function test_preserves_the_baseline_non_dispatch_floor_for_fresh_map(_: test.Context)
+  diagnoses([[local seed: integer?
+local result = ({["k"] = function(): integer return seed end} as {value: value}) == ({["k"] = function(): integer return seed end} as {value: value})
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = ({["k"] = function(): integer return seed end} as {value: value}) ~= ({["k"] = function(): integer return seed end} as {value: value})
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = ({["k"] = function(): integer return seed end} as {value: value}) == (({["k"] = function(): integer return seed end} as {value: value}) as value)
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = (({["k"] = function(): integer return seed end} as {value: value}) as ({value: value})?) == (({["k"] = function(): integer return seed end} as {value: value}) as ({value: value})?)
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = (({["k"] = function(): integer return seed end} as {value: value}) as ({value: value})?) == ({["k"] = function(): integer return seed end} as {value: value})
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = (true and ({["k"] = function(): integer return seed end} as {value: value})) == ({["k"] = function(): integer return seed end} as {value: value})
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = (nil or ({["k"] = function(): integer return seed end} as {value: value})) == ({["k"] = function(): integer return seed end} as {value: value})
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = #({[1] = function(): integer return seed end} as {integer: value})
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = #((({[1] = function(): integer return seed end} as {integer: value}) as value) as {integer: value})
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = #(nil or ({[1] = function(): integer return seed end} as {integer: value}))
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = #{function(): integer return seed end}
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = (({["k"] = function(): integer return seed end} as {value: value}) as value) == (({["k"] = function(): integer return seed end} as {value: value}) as value)
+]], [[]], nil)
+  diagnoses([[local seed: integer?
+local result = ({["k"] = function(): integer return seed end} as {value: value}) == (((({["k"] = function(): integer return seed end} as {value: value}) as value) as function(): integer) as value)
+]], [[]], nil)
+end
+
+-- S0 declaration_order_spec.lua@975: keeps imported raw value equality and callback-free metamethod operands legal
+function test_keeps_imported_raw_value_equality_and_callback_free(_: test.Context)
+  diagnoses([[local dep = import "implicit_provider"
+local seed: integer?
+record Box number: integer end
+function Box:read(): integer return seed end
+interface Reader function read(): integer end
+local index: integer = dep.registry["answer"]
+local length = #dep.integers
+local optional_index: integer = dep.maybe_registry["answer"]
+local optional_length = #dep.maybe_integers
+local optional_spread = {...dep.maybe_integers}
+local called = (dep.callable as function(integer): integer)(41)
+local raw = dep.dynamic ==
+    ({["k"] = Box(1):read} as value)
+local optional_raw = dep.maybe_registry ==
+    ({["k"] = Box(1):read} as {value: value})
+local options_raw = dep.maybe_registry ==
+    (({["k"] = Box(1):read} as {value: value}) as ({value: value})?)
+local fresh = ({["k"] = Box(1):read} as {value: value})[
+    function(): integer return seed end]
+]], [[]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+end
+
+-- S0 declaration_order_spec.lua@999: does not invent Lua operators for unsupported checked operand types
+function test_does_not_invent_lua_operators_for_unsupported_checked(_: test.Context)
+  diagnoses([[local result = {["k"] = 1} < {["k"] = 2}
+]], [[test.titan:1:16: type error: trying to use relational expression with two { string : integer } values
+]], nil)
+  diagnoses([[local result = {["k"] = 1} + {["k"] = 2}
+]], [[test.titan:1:16: type error: left hand side of arithmetic expression is a { string : integer } instead of a number
+]], nil)
+  diagnoses([[local result = {["k"] = 1} .. {["k"] = 2}
+]], [[test.titan:1:16: type error: cannot concatenate with { string : integer } value
+]], nil)
+end
+
+
+-- Whether the module claims literal construction authority over an
+-- imported record.
+local function literal_authority(module: checker.CheckedModule, name: string): boolean
+  for i = 1, #module.requirements do
+    case module.requirements[i]
+    when record_shape(id, _, authority) then if id.module == "dep" and id.name == name then return authority end
+    end
+  end
+  return false
+end
+
+-- S0 declaration_order_spec.lua@737: a carried lambda stored by an imported
+-- generated constructor claims its literal authority; a nil-only Option of a
+-- method-bearing record carries no callable.
+function test_stamps_constructor_authority_through_const_chains(_: test.Context)
+  const dep: const {Module} = {Module("dep", [[record Holder
+    cb: function(): integer
+end
+record ValueHolder item: value end
+function touch(v: value): integer return 1 end
+]])}
+  test.assert(literal_authority(program([[local dep = import "dep"
+function later(): integer return 1 end
+const fn1 = function(): integer return later() end
+const fn2 = fn1
+const holder = dep.Holder(fn2)
+]], dep), "Holder"))
+  test.assert(not literal_authority(program([[local dep = import "dep"
+record Box n: integer end
+function Box:read(): integer return self.n end
+const empty: Box? = nil
+const kept = dep.ValueHolder(empty)
+const touched = dep.touch(empty)
+]], dep), "ValueHolder"))
+end

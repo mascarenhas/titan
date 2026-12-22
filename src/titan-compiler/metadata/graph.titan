@@ -1,0 +1,346 @@
+-- The decoder never follows an unverified integer as a pointer. Each type
+-- sees only the complete prefix of the table. This excludes structural and
+-- alias cycles without recursing on wire input, while nominal references
+-- terminate at predeclared owner shells.
+local union Resolved
+  titan(types.Type)
+  foreign(cmodel.CType)
+end
+
+local record Node
+  const item: Resolved
+  const children: const {integer}
+  const height: integer
+  const text_bytes: integer
+  used: boolean
+  visited: integer
+end
+
+local record Graph
+  const job: Reader
+  const cancel: diagnostic.Cancel
+  const target: targets.TargetSpec
+  const char_fact: targets.Scalar?
+  const text: {string}
+  const used_text: {integer: boolean}
+  const owners: {types.Owner}
+  const arities: {integer}
+  const used_owners: {integer: boolean}
+  const nodes: {Node}
+  const pending: {integer}
+  children: {integer}
+  height: integer
+  text_bytes: integer
+  pool_bytes: integer
+  edges: integer
+  epoch: integer
+end
+
+local function graph(job: Reader, cancel: diagnostic.Cancel, target: targets.TargetSpec): Graph
+  return Graph(job, cancel, target, target.runtime_layout:scalar("char"),
+               {}, {}, {}, {}, {}, {}, {}, {}, 1, 0, 0, 0, 0)
+end
+
+local function Graph:charge(count: integer)
+  if count > max_edges - self.edges then invalid("metadata edge limit exceeded") end
+  if (self.edges & 1023) + count >= 1024 then checkpoint(self.cancel) end
+  self.edges = self.edges + count
+  self.job:charge(count, count * 64)
+end
+
+local function Graph:add_text(text: string)
+  if #text > max_pool - self.pool_bytes then invalid("metadata string pool exceeds byte limit") end
+  self.pool_bytes = self.pool_bytes + #text
+  if #self.text > 0 and not byte_less(self.text[#self.text], text) then invalid("unordered or duplicate string") end
+  self.text[#self.text + 1] = text
+end
+
+local function Graph:string(id: integer): string
+  if id < 1 or id > #self.text then invalid("invalid metadata string reference") end
+  self:charge(1)
+  const text = self.text[id]
+  self.job:charge(#text, #text)
+  self.used_text[id] = true
+  self.text_bytes = self.text_bytes + #text
+  return text
+end
+
+local function Graph:strings(ids: const {integer}): const {string}
+  const result: {string} = {}
+  for i = 1, #ids do result[i] = self:string(ids[i]) end
+  return result as const {string}
+end
+
+local function Graph:add_owner(row: OwnerRow)
+  const module, name = self:string(row.module), self:string(row.name)
+  identifier(module, true)
+  identifier(name, false)
+  if row.arity < 0 or row.arity > max_arity then invalid("invalid nominal arity") end
+  if #self.owners > 0 then
+    const prior = self.owners[#self.owners]
+    if not (byte_less(prior.module, module) or (prior.module == module and byte_less(prior.name, name))) then
+      invalid("unordered or duplicate owner")
+    end
+  end
+  self.owners[#self.owners + 1] = types.Owner(module, name, row.kind)
+  self.arities[#self.arities + 1] = row.arity
+end
+
+local function Graph:owner(id: integer): types.Owner
+  if id < 1 or id > #self.owners then invalid("invalid metadata owner reference") end
+  self:charge(1)
+  self.used_owners[id] = true
+  const owner = self.owners[id]
+  const bytes = #owner.module + #owner.name
+  self.job:charge(bytes, bytes)
+  self.text_bytes = self.text_bytes + bytes
+  return owner
+end
+
+local function Graph:ref(id: integer): Resolved
+  if id < 1 or id > #self.nodes then invalid("invalid or recursive metadata type reference") end
+  self:charge(1)
+  const node = self.nodes[id]
+  self.children[#self.children + 1] = id
+  if self.height <= node.height then self.height = node.height + 1 end
+  node.used = true
+  return node.item
+end
+
+local function Graph:ty(id: integer): types.Type
+  case self:ref(id)
+  when titan(ty) then return ty
+  when foreign() then raise Problem.invalid("C row used as Titan type")
+  end
+end
+
+local function Graph:optional(id: integer?): types.Type?
+  if id == nil then return nil end
+  return self:ty(id)
+end
+
+local function Graph:list(ids: const {integer}): const {types.Type}
+  const result: {types.Type} = {}
+  for i = 1, #ids do result[i] = self:ty(ids[i]) end
+  return result as const {types.Type}
+end
+
+local function Graph:signature(id: integer): types.Signature
+  case self:ty(id)
+  when callable(sig) then return sig
+  else raise Problem.invalid("expected a signature reference") end
+end
+
+local function Graph:c_type(id: integer): cmodel.CType
+  case self:ref(id)
+  when foreign(ty) then return ty
+  when titan() then raise Problem.invalid("Titan row used as C type")
+  end
+end
+
+local function Graph:origin(row: OriginRow): cmodel.Origin
+  const root_name = self:string(row.root)
+  const path = self:string(row.relative_path)
+  check_origin_path(root_name, path)
+  return cmodel.Origin(root_name, path, row.namespace, self:string(row.scope), self:string(row.name))
+end
+
+local function Graph:c_shape(row: CTypeRow): cmodel.CType
+  case row
+  when void_type() then return cmodel.CType.void_type()
+  when c_bool() then return cmodel.CType.c_bool()
+  when plain_char(signed) then
+    check_char(self.char_fact, signed)
+    return cmodel.CType.plain_char(signed)
+  when integer(rank, bits, signed) then
+    if rank < 0 or rank > 0xffffffff or bits <= 0 or bits > 0xffffffff then invalid("invalid C integer shape") end
+    return cmodel.CType.integer(rank, bits, signed)
+  when floating(format) then return cmodel.CType.floating(format)
+  when pointer(pointee) then return cmodel.CType.pointer(self:c_type(pointee))
+  when qualified(base, immutable, volatile) then return cmodel.CType.qualified(self:c_type(base), immutable, volatile)
+  when array(element, count) then
+    if count and count < 0 then invalid("invalid C array bound") end
+    return cmodel.CType.array(self:c_type(element), count)
+  when tag(row_origin, kind, complete, builtin, carrier) then
+    const origin = self:origin(row_origin)
+    check_builtin(self.target.abi_key, origin, kind, complete, builtin)
+    check_enum(self.target, kind, complete, carrier)
+    return cmodel.CType.tag(origin, kind, complete, builtin, carrier)
+  when typedef(origin, base) then return cmodel.CType.typedef(self:origin(origin), self:c_type(base))
+  when function_type(proto) then
+    if #proto.names ~= 0 and #proto.names ~= #proto.inputs then invalid("C parameter name count mismatch") end
+    const inputs: {cmodel.CType} = {}
+    for i = 1, #proto.inputs do inputs[i] = self:c_type(proto.inputs[i]) end
+    return cmodel.CType.function_type(cmodel.Prototype(inputs as const {cmodel.CType}, self:strings(proto.names),
+                                                      self:c_type(proto.result), proto.variadic, proto.convention,
+                                                      self:strings(proto.attributes)))
+  end
+end
+
+local function Graph:binder(row: BinderRow): types.Binder
+  if row.arity < 1 or row.arity > max_arity then invalid("invalid binder arity") end
+  local owner: types.Owner? = nil
+  if row.owner then
+    owner = self:owner(row.owner)
+    case row.kind
+    when nominal() then
+      if self.arities[row.owner] ~= row.arity then invalid("binder and nominal arity disagree") end
+    end
+  end
+  return types.Binder(self:string(row.module), owner, row.kind, self:string(row.name), row.arity)
+end
+
+local function Graph:scheme(row: SchemeRow?): types.Scheme?
+  if not row then return nil end
+  if #row.parameters ~= row.binder.arity then invalid("scheme arity mismatch") end
+  const binder = self:binder(row.binder)
+  const parameters: {types.Parameter} = {}
+  for i = 1, #row.parameters do
+    const param = row.parameters[i]
+    parameters[i] = types.Parameter(self:string(param.name), self:optional(param.constraint))
+  end
+  return types.Scheme(binder, parameters as const {types.Parameter})
+end
+
+local function Graph:shape(row: TypeRow): Resolved
+  case row
+  when nil_type() then return Resolved.titan(types.Type.nil_type())
+  when boolean() then return Resolved.titan(types.Type.boolean())
+  when integer() then return Resolved.titan(types.Type.integer())
+  when float() then return Resolved.titan(types.Type.float())
+  when string() then return Resolved.titan(types.Type.string())
+  when value() then return Resolved.titan(types.Type.value())
+  when option(base) then return Resolved.titan(types.Type.option(self:ty(base)))
+  when array(qualifier, element) then return Resolved.titan(types.Type.array(qualifier, self:ty(element)))
+  when map(key, element) then return Resolved.titan(types.Type.map(self:ty(key), self:ty(element)))
+  when callable(inputs, vararg, results, flex) then
+    const sig = types.Signature(self:list(inputs), self:optional(vararg), self:list(results), self:optional(flex))
+    return Resolved.titan(types.Type.callable(sig))
+  when nominal(id, arguments) then
+    const owner = self:owner(id)
+    if #arguments ~= self.arities[id] then invalid("nominal arity mismatch") end
+    return Resolved.titan(types.Type.nominal(owner, self:list(arguments)))
+  when erased_nominal(id) then
+    const owner = self:owner(id)
+    if self.arities[id] == 0 then invalid("erasure of a non-generic owner") end
+    return Resolved.titan(types.Type.nominal(owner, {}))
+  when parameter(binder, ordinal, name) then
+    if ordinal < 0 or ordinal >= binder.arity then invalid("invalid parameter ordinal") end
+    local display: string? = nil
+    if name then display = self:string(name) end
+    return Resolved.titan(types.Type.parameter(self:binder(binder), ordinal, display))
+  when owned(id) then return Resolved.titan(types.Type.owned(self:c_type(id)))
+  when foreign(id) then return Resolved.titan(types.Type.foreign(self:c_type(id)))
+  when c(ct) then return Resolved.foreign(self:c_shape(ct))
+  end
+end
+
+local function Graph:add_type(row: TypeRow)
+  self.children, self.height, self.text_bytes = {}, 1, 0
+  const item = self:shape(row)
+  if self.height > max_height then invalid("metadata type depth exceeded") end
+  self.nodes[#self.nodes + 1] = Node(item, self.children as const {integer}, self.height, self.text_bytes, false, 0)
+end
+
+-- Recomputing an ABI key visits a shared subgraph once per declaration.
+-- Charge that work before entering the key builder, not once per file and
+-- not once per possible path (which could expand a shared DAG exponentially).
+local function Graph:prepay_key(first: integer)
+  const pending = self.pending
+  self.epoch = self.epoch + 1
+  local count = 0
+  for i = first, #self.children do count = count + 1; pending[count] = self.children[i] end
+  local steps = 0
+  while count > 0 do
+    const node = self.nodes[pending[count]]
+    count = count - 1
+    if node.visited ~= self.epoch then
+      node.visited = self.epoch
+      const length = #node.children
+      self.job:charge(1 + length + node.text_bytes, 512 + 32 * length + 4 * node.text_bytes)
+      for i = 1, length do count = count + 1; pending[count] = node.children[i] end
+    end
+    steps = steps + 1
+    if steps % 1024 == 0 then checkpoint(self.cancel) end
+  end
+end
+
+local function Graph:call(row: CallableRow): types.Callable
+  const first = #self.children + 1
+  local owner: types.Owner? = nil
+  if row.owner then owner = self:owner(row.owner) end
+  const symbol = types.Callable(self:string(row.module), owner, self:string(row.name), self:strings(row.names),
+                               self:optional(row.receiver), self:signature(row.declared), self:signature(row.erased),
+                               self:scheme(row.scheme))
+  -- A union can have many constructors sharing one deep signature. Each is
+  -- validated in its own scope and projects a separate callable key.
+  self:prepay_key(first)
+  return symbol
+end
+
+local function Graph:fields(rows: const {FieldRow}): const {types.Field}
+  const fields: {types.Field} = {}
+  for i = 1, #rows do
+    const field = rows[i]
+    fields[i] = types.Field(self:string(field.name), self:ty(field.ty), field.is_const, field.logical_index)
+  end
+  return fields as const {types.Field}
+end
+
+local function Graph:declaration(row: Declaration): types.Export
+  case row
+  when func(symbol) then return types.Export.func(self:call(symbol))
+  when raw(module, name, prototype) then
+    case self:c_type(prototype)
+    when function_type(proto) then return types.Export.raw(types.RawEntry(self:string(module), self:string(name), proto))
+    else raise Problem.invalid("expected a C prototype for a raw declaration") end
+  when variable(name, ty, immutable) then return types.Export.variable(self:string(name), self:ty(ty), immutable)
+  when record_type(owner, members, literal, constructor, scheme) then
+    local ctor: types.Callable? = nil
+    if constructor then ctor = self:call(constructor) end
+    return types.Export.record_type(self:owner(owner), self:fields(members), literal, ctor, self:scheme(scheme))
+  when union_type(owner, variants, total, scheme) then
+    const entries: {types.Variant} = {}
+    for i = 1, #variants do
+      const variant = variants[i]
+      entries[i] = types.Variant(self:string(variant.name), variant.tag, self:fields(variant.parts),
+                                 self:call(variant.constructor))
+    end
+    return types.Export.union_type(self:owner(owner), entries as const {types.Variant}, total, self:scheme(scheme))
+  when interface_type(owner, fields, methods, scheme) then
+    const symbols: {types.Callable} = {}
+    for i = 1, #methods do symbols[i] = self:call(methods[i]) end
+    return types.Export.interface_type(self:owner(owner), self:fields(fields), symbols as const {types.Callable},
+                                       self:scheme(scheme))
+  when alias(name, target) then return types.Export.alias(self:string(name), self:ty(target))
+  end
+end
+
+local function Graph:entry(row: Declaration, public: boolean): types.Export
+  self.children, self.text_bytes = {}, 0
+  const entry = self:declaration(row)
+  if public then self:prepay_key(1)
+  else
+    -- Paired private projections can also require a complete shape key.
+    case entry
+    when record_type() then self:prepay_key(1)
+    when union_type() then self:prepay_key(1)
+    end
+  end
+  return entry
+end
+
+local function Graph:check_used()
+  for i = 1, #self.text do
+    if i % 1024 == 1 then checkpoint(self.cancel) end
+    if not self.used_text[i] then invalid("unused metadata string") end
+  end
+  for i = 1, #self.owners do
+    if i % 1024 == 1 then checkpoint(self.cancel) end
+    if not self.used_owners[i] then invalid("unused metadata owner") end
+  end
+  for i = 1, #self.nodes do
+    if i % 1024 == 1 then checkpoint(self.cancel) end
+    if not self.nodes[i].used then invalid("unreachable metadata type") end
+  end
+end

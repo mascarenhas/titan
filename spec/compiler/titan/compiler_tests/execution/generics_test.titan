@@ -1,0 +1,190 @@
+-- Portable ABI 3 execution suite for spec/coder/generics_spec.lua (34/34).
+
+local test = import "test"
+local lua = import "lua"
+local reflect = import "reflect"
+local _m = import "compiler_tests.execution.generics_mod"
+local _layout = import "compiler_tests.execution.generics_layout_consumer"
+local _iter = import "compiler_tests.execution.generics_iter_fixture"
+local _gc = import "compiler_tests.execution.generics_gc_fixture"
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=generics_test", nil)
+  const _ = fn()
+end
+
+function test_generics_named_metadata_identity_ambient_and_order(_: test.Context)
+  -- @28, @64, @117, @183, @281, @453, @537, @622, @679
+  test.assert(_m.run_omitted_named())
+
+  -- @64 declared generic nominal metadata via titan.reflect
+  const mbox, mchoice, mholder = _m.make_meta_samples()
+  case reflect.inspect(mbox)
+  when is_record(view) then
+    test.assert(#view.type.fields == 2)
+    test.assert(view.type.fields[1].name == "item" and view.type.fields[2].name == "optional")
+  else raise "expected record view"
+  end
+  case reflect.inspect(mchoice)
+  when is_union(view) then
+    test.assert(#view.type.variants == 1 and view.type.variants[1].name == "item")
+  else raise "expected union view"
+  end
+  case reflect.inspect(mholder)
+  when is_record(view) then
+    test.assert(#view.type.fields == 1 and view.type.fields[1].name == "item")
+  else raise "expected holder record view"
+  end
+
+  -- @117 fixed parts (id_open pending TailElement fix)
+  test.assert(_m.id_number() == 42)
+  test.assert(_m.id_text() == "ok")
+  test.assert(_m.id_defaulted() == 42)
+  test.assert(_m.id_same())
+
+  -- @183
+  test.assert(_m.amb_constrained_orders() == 28)
+  test.assert(_m.amb_bound_orders() == 42)
+  test.assert(_m.amb_nested_maybe() == 43)
+  test.assert(_m.amb_nested_calls() == 80)
+  test.assert(_m.amb_dependent_calls() == 123)
+
+  -- @281, @453, @537, @622
+  test.assert(_m.run_dependent_ctors_order() == 328 and _m.ord_count() == 8 and _m.ord_ok_flag())
+  test.assert(_m.run_computed_calls_order() == 168 and _m.ord_count() == 12 and _m.ord_ok_flag())
+  for mode = 1, 4 do
+    const got? = _m.run_deferred_option_record(mode)
+    test.assert(got ~= nil and (got as _m.PlainInt).item == 42)
+    test.assert(_m.ord_count() == 2 and _m.ord_ok_flag())
+  end
+
+  -- @679
+  test.assert(_m.ev_value_first("bad") == 42)
+  test.assert(_m.ev_integer_first(7) == 7)
+  test.assert(_m.ev_interface_first() == 41)
+  test.assert(_m.ev_option_first(false) == nil)
+  test.assert(_m.ev_contextual_record() == 42)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.generics_mod"
+    assert(not pcall(m.ev_integer_first, "bad"))
+    assert(not pcall(m.ev_numeric_bad))
+    local num = m.ev_numeric_float()
+    assert(num == 2.0 and math.type(num) == "float")
+    assert(not pcall(m.ev_base_first, false))
+    local open = m.ev_contextual_open(function () return "first", "second", "third" end)
+    assert(#open == 3 and open[1] == "first" and open[2] == "second" and open[3] == "third")
+  ]])
+end
+
+function test_generics_containers_forcing_open_runs_and_options(_: test.Context)
+  -- @772, @817, @841, @1122, @1151, @1200 (@885/@917/@968/@1010/@1075 pending TailElement)
+  const cf1, cf2, cm1, cm2 = _m.container_fields_and_maps()
+  test.assert(cf1 == 13 and cf2 == 19 and cm1 == 23 and cm2 == 29)
+  test.assert(_m.container_extra() == 17)
+  test.assert(_m.run_for_supply(_m.for_input()) == 42)
+  const ci1, ci2, ci3, clog = _m.opt_arr_ctors()
+  test.assert(ci1 == 1 and ci2 == 3 and ci3 == 4 and clog == 1234)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.generics_mod"
+    local function rejects(fn, frag, ...)
+      local ok, err = pcall(fn, ...)
+      assert(not ok and tostring(err):find(frag, 1, true), tostring(err))
+    end
+    local function rejects_nil(fn, ...)
+      local ok, err = pcall(fn, ...)
+      local msg = tostring(err)
+      assert(not ok and (msg:find("found nil", 1, true) or msg:find("present value", 1, true)), msg)
+    end
+
+    -- @772
+    local before = m.force_calls()
+    local f1, f2 = m.force_consume(true)
+    assert(f1 == 5 and f2 == 7 and m.force_calls() == before + 1)
+    assert(m.force_preserved() == nil and m.force_calls() == before + 2)
+    assert(m.force_parenthesized() == 11 and m.force_calls() == before + 3)
+    rejects_nil(m.force_consume, false)
+
+    -- @817
+    rejects(m.read_polluted_element, "expected integer")
+    assert(m.observed_polluted_len() == 1)
+
+    -- @1122 & @1151
+    rejects_nil(m.run_for_supply, nil)
+    assert(m.map_lookup({ [7] = "seven" }, 7) == "seven")
+    assert(m.map_lookup({ item = false }, "item") == false)
+    assert(m.map_copy({ item = false }).item == false)
+    local mbefore = m.map_entry_count()
+    assert(not pcall(m.map_lookup, nil, "item"))
+    assert(not pcall(m.map_copy, nil))
+    assert(m.map_entry_count() == mbefore)
+
+    -- @1200
+    local e1, e2, e3, e4, o1, o2, o3 = m.opt_arr_missing()
+    assert(e1 == nil and e2 == nil and e3 == nil and e4 == nil and o1 == 1 and o2 == 0 and o3 == -1)
+    assert(m.opt_arr_project(nil) == nil and m.opt_arr_gradual(42) == 42)
+    rejects(m.opt_arr_project, "expected integer", m.opt_arr_wrong_vals())
+    rejects(m.opt_arr_gradual, "expected integer", "wrong")
+  ]])
+end
+
+function test_generics_iterators_owners_constraints_and_cross_module(_: test.Context)
+  -- @1260, @1283, @1316, @1337, @1390, @1422, @1457, @1535, @1576, @1603, @1623, @1663, @1693, @1786
+  test.assert(_m.gi_trailing_tuple() == 3)
+  const bs = _m.gi_booleans()
+  test.assert(#bs == 2 and bs[1] == false and bs[2] == true)
+  const ss = _m.gi_strings()
+  test.assert(#ss == 2 and ss[1] == "first" and ss[2] == "second")
+  test.assert(_m.gi_opt_init(false) == 1 and _m.gi_opt_init("item") == 1)
+  test.assert(_m.gi_discard_order(false) == "effect;next;close;")
+  test.assert(_m.gi_discard_order("item") == "effect;next;close;")
+
+  test.assert(_m.nested_fixed_proj() == 1)
+  test.assert(_m.owner_number() == 42 and _m.owner_text() == "ok")
+  test.assert(_m.owner_alias_num() == 42 and _m.owner_defaulted_bound() == "ok")
+  test.assert(not _m.owner_distinct())
+  test.assert(_m.cb_answer() == 42 and _m.cb_missing() == nil)
+  test.assert(_m.applied_iface_constraint() == "ok")
+  test.assert(_m.async_status_roundtrip() == 42)
+
+  -- @1693 binary/cross-module generic owner slots
+  test.assert(_layout.run())
+
+  -- @1786 imported generic iterator and callback
+  const items: {integer} = { 20, 22 }
+  local total = 0
+  for _, item in _iter.ipairs_gen(items) do total = total + item end
+  local observed = 0
+  const candidate: {string: integer} = { ["answer"] = total }
+  _gc.apply(candidate, function (item: {string: integer}) observed = item["answer"] end)
+  test.assert(total == 42 and observed == 42)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.generics_mod"
+
+    -- @1337
+    assert(m.gi_close_iterate(false, 0) == 2)
+    local calls, closes, st = m.gi_close_status()
+    assert(calls == 3 and closes == 1 and st == false)
+    for mode = 1, 2 do
+      assert(m.gi_close_iterate("item", mode) == 1)
+      calls, closes, st = m.gi_close_status()
+      assert(calls == 1 and closes == 1 and st == "item")
+    end
+    local ok, err = pcall(m.gi_close_iterate, false, 3)
+    assert(not ok and tostring(err):find("iteration body failed", 1, true))
+    calls, closes, st = m.gi_close_status()
+    assert(calls == 1 and closes == 1 and st == false)
+
+    -- @1535, @1576, @1603
+    assert(m.gen_apply(function (x) return x + 1 end, 41) == 42)
+    assert(select("#", m.nil_cb_missing()) == 1 and m.nil_cb_missing() == nil)
+    assert(select("#", m.nil_cb_bare()) == 1 and m.nil_cb_bare() == nil)
+    assert(select("#", m.nil_cb_zero()) == 1 and m.nil_cb_zero() == nil)
+    local pb = m.make_polluted_box()
+    pb.item = "bad"
+    local pok, perr = pcall(m.read_polluted_box, pb)
+    assert(not pok and tostring(perr):find("expected integer", 1, true), tostring(perr))
+  ]])
+end

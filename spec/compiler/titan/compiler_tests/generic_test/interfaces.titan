@@ -1,0 +1,187 @@
+local function alias_target(item: types.Export): types.Type
+  case item when alias(_, target_type) then return target_type else raise "expected an alias" end
+end
+
+local function forwarded(item: types.Export, scheme: types.Scheme)
+  case alias_target(item)
+  when nominal(owner, args) then
+    test.assert(owner:same(scheme.binder.owner) and #args == scheme.binder.arity)
+    for i = 1, #args do param(args[i], scheme, i - 1) end
+  else raise "expected a forwarding owner" end
+end
+
+function test_forwarding_alias(_: test.Context)
+  const module = program([[record Pair<|T,U|> first:T second:U end
+type Either = Pair
+local type PrivateEither = Either
+function make(): Either<|string,integer|> return Either<|string,integer|>.new("ok",1) end
+function make_private(): PrivateEither<|boolean,string|> return PrivateEither<|boolean,string|>.new(true,"yes") end]])
+  const public = module:declared_interface()
+  const scheme = entry(public, "Pair"):scheme()
+  forwarded(entry(public, "Either"), scheme)
+  case module:source_view()
+  when source(_, private) then
+    test.assert(#private == 1 and private[1]:name() == "PrivateEither")
+    forwarded(private[1], scheme)
+  else raise "missing private alias" end
+  expect(returned(find_fn(module, "make")).ty, "test.Pair<|string, integer|>")
+  expect(returned(find_fn(module, "make_private")).ty, "test.Pair<|boolean, string|>")
+end
+
+function test_bare_owner(_: test.Context)
+  const fn = find_fn(program([[record Cell<|T|> item:T end
+function read(cell:Cell):value return cell.item end]]), "read")
+  expect(fn.symbol.declared.inputs[1], "test.Cell<|value|>")
+  expect(fn.symbol.erased.inputs[1], "test.Cell")
+  expect(returned(fn).ty, "value")
+end
+
+function test_serialized_scopes(_: test.Context)
+  const api = decoded(program([[interface Show<|A|> function map<|T|>(item:T):T end
+union Result<|T|> ok(T) none() end
+record Box<|T|> item:T end
+function Box.make<|U|>(item:U):U return item end
+function Box:get<|V|>(fallback:V):T return self.item end
+function identity<|T:Show<|integer|>|>(item:T):T return item end
+function ordinary():integer return 1 end]]))
+  const names: {string} = {}
+  for i = 1, #api.exports do
+    case api.exports[i]
+    when func(fn) then if not fn.owner then names[#names + 1] = fn.name end
+    end
+  end
+  test.assert(#names == 2 and names[1] == "identity" and names[2] == "ordinary")
+  const scheme = entry(api, "Box"):scheme()
+  param(callable(api, "Box.get").declared.results[1], scheme, 0)
+  const make = callable(api, "Box.make")
+  param(make.declared.inputs[1], make.scheme, 0)
+  expect(callable(api, "identity").scheme.parameters[1].constraint, "test.Show<|integer|>")
+  case entry(api, "Show") when interface_type(_, _, methods) then
+    param(methods[1].declared.results[1], methods[1].scheme, 0)
+  else raise "lost interface scheme" end
+  case entry(api, "Result") when union_type(_, variants, _, outer) then
+    param(variants[1].parts[1].ty, outer, 0)
+  else raise "lost union scheme" end
+end
+
+function test_forward_carriers(_: test.Context)
+  const module = program([[interface J function render():string end
+interface I<|A|> function use(item:A):string end
+function forward<|T:I<|U|>,U:J|>(left:T,right:U):T return left end]])
+  const views = {module:declared_interface(), decoded(module)}
+  for i = 1, 2 do
+    const fn = callable(views[i], "forward")
+    const scheme = fn.scheme
+    const second = scheme.parameters[2].constraint
+    expect(second, "test.J")
+    const resolved = types.instantiate(scheme, {fn.declared.inputs[1], second}):rewrite(scheme.parameters[1].constraint)
+    expect(resolved, "test.I<|test.J|>")
+    expect(fn.erased.inputs[1], "test.I")
+    expect(fn.erased.inputs[2], "test.J")
+  end
+end
+
+function test_imported_inference(_: test.Context)
+  const library = program([[record Box<|T|> item:T end
+function id<|T|>(item:T):T return item end]], "library")
+  const apis = {library:source_view(), checker.Imported.public(decoded(library))}
+  for i = 1, #apis do
+    const consumer = program([[local library = import "library"
+function use(): library.Box<|integer|>
+  local number: integer = library.id(1)
+  local text_id: function (string): string = library.id
+  local text: string = text_id("ok")
+  if text == "" then number = 0 end
+  return library.Box.new(number)
+end]], "consumer", {apis[i]})
+    const fn = find_fn(consumer, "use")
+    expect(returned(fn).ty, "library.Box<|integer|>")
+    const _, text_id = binding(fn.body.statements[2])
+    expect(application(text_id).function_args[1], "string")
+  end
+end
+
+local const aliases = [[interface Show function render():string end
+record Rendered end
+function Rendered:render():string return "ok" end
+record Pair<|T,U|> first:T second:U end
+record Box<|T:Show|> item:T end
+type Either = Pair
+type IntPair = Pair<|integer,integer|>
+type Crate = Box
+]]
+
+function test_decoded_aliases(_: test.Context)
+  const local_types = program(aliases .. [[local type Hidden = Either
+type Public = Hidden
+function bare(pair:Either):value return pair.first end
+function make():IntPair return IntPair.new(1,2) end
+function pack(item:Rendered):Crate<|Rendered|> return Crate<|Rendered|>.new(item) end]])
+  const api = decoded(local_types)
+  const bare = callable(api, "bare")
+  expect(bare.declared.inputs[1], "test.Pair<|value, value|>")
+  expect(bare.erased.inputs[1], "test.Pair")
+  expect(application(returned(find_fn(local_types, "make"))).erased.results[1], "test.Pair")
+  forwarded(entry(api, "Public"), entry(api, "Pair"):scheme())
+  for i = 1, #api.exports do test.assert(api.exports[i]:name() ~= "Hidden") end
+  const library = checker.Imported.public(decoded(program(aliases .. "type Chain = Either", "library")))
+  const client = program([[local l = import "library"
+function use(item:l.Rendered):(l.Chain<|string,integer|>,l.IntPair,l.Crate<|l.Rendered|>)
+  return l.Chain<|string,integer|>.new("ok",1),l.IntPair.new(1,2),l.Crate<|l.Rendered|>.new(item)
+end]], "consumer", {library})
+  const results = find_fn(client, "use").symbol.declared.results
+  expect(results[1], "library.Pair<|string, integer|>")
+  expect(results[2], "library.Pair<|integer, integer|>")
+  expect(results[3], "library.Box<|library.Rendered|>")
+  rejects("local l=import 'library' function bad(x:l.IntPair<|string,integer|>) end",
+          "not a generic type constructor", {library})
+  rejects("local l=import 'library' function bad(x:l.Crate<|string|>) end",
+          "does not satisfy constraint 'library.Show'", {library})
+end
+
+function test_late_member_constraints(_: test.Context)
+  const prefix = [[interface Show function render():string end
+record Box<|T:Show|> item:T end
+]]
+  const late = program(prefix .. [[record R end
+record Holder early: Box<|R|> end
+function consume(item:Box<|R|>):string return item.item:render() end
+function R.wrap(item:Box<|R|>):Box<|R|> return item end
+function R:copy(item:Box<|R|>):Box<|R|> return item end
+function R:render():string return "r" end]])
+  const method = callable(decoded(late), "R.copy")
+  expect(method.declared.inputs[1], "test.Box<|test.R|>")
+  rejects(prefix .. "record Missing end function consume(item:Box<|Missing|>) end",
+          "does not satisfy constraint 'test.Show'")
+  rejects(prefix .. [[record PrivateOnly end
+local function PrivateOnly:render():string return "hidden" end
+function exported(item:Box<|PrivateOnly|>) end]], "public module interface is not recoverable")
+end
+
+function test_rigid_constraint_identity(_: test.Context)
+  const prefix = [[interface J function j():integer end
+interface I<|A|> function i(item:A):integer end
+]]
+  const generic = program(prefix .. [[record G<|A,B:I<|A|>|> first:A second:B end
+record R<|A:J|> marker:A end
+function R:m<|B:I<|A|>|>(item:B):B return item end
+function inner<|V:J,W:I<|V|>|>(item:W):W return item end
+function outer<|U:J,T:I<|U|>|>(first:U,item:T):(T,T,T)
+  local pair:G<|U,T|> = G<|U,T|>.new(first,item)
+  return pair.second,inner<|U,T|>(item),inner(item)
+end
+function nested<|X:J,T:I<|X|>|>(receiver:R<|X|>,item:T):(T,T)
+  return receiver:m<|T|>(item),receiver:m(item)
+end]])
+  const outer = callable(decoded(generic), "outer")
+  for i = 1, 3 do param(outer.declared.results[i], outer.scheme, 1) end
+  rejects(prefix .. [[function inner<|W:I<|J|>|>(item:W):W return item end
+function bad<|X:J,T:I<|X|>|>(item:T):T return inner<|T|>(item) end]],
+          "does not satisfy constraint 'test.I<|test.J|>'")
+  rejects([[interface Renderable function render():string end
+record PrivateRenderable marker:integer end
+local function PrivateRenderable:render():string return "ok" end
+record RenderedBox<|T:Renderable|> item:T end
+local function private_use(item:PublicBox) end
+type PublicBox = RenderedBox<|PrivateRenderable|>]], "public module interface is not recoverable")
+end

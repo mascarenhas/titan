@@ -1,0 +1,267 @@
+-- C tag names and contextual C words: the 0.6 c_ffi_tag_names_spec.lua checks over the fixture
+-- headers in checker_ffi/c_ffi_tag_names/.
+function test_tag_name_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 c_ffi_tag_names_spec.lua@35: publishes complete struct and union tags as direct type aliases
+  out:module([[foreign import "c_ffi_tag_names/10.h"
+local function total(item: foreign Item, cell: foreign Cell): float
+  return item.value + cell.count + cell.number
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@72: gives a syntactic same-name typedef precedence
+  out:module([[foreign import "c_ffi_tag_names/21.h"
+
+-- The typedef, not the struct tag, is the ordinary name Item.
+function f(x: foreign Item): integer
+  return x as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_tag_names/22.h"
+
+-- The typedef, not the struct tag, is the ordinary name Item.
+function f(x: foreign Item): integer
+  return x as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_tag_names/23.h"
+
+-- The typedef, not the struct tag, is the ordinary name Item.
+function f(x: foreign Item): integer
+  return x as integer
+end
+]],
+    [[test.titan:4:23: unsupported C type: _Complex double
+]])
+  -- S0 c_ffi_tag_names_spec.lua@89: publishes differently named forwards and file-scope pointer refs
+  out:module([[foreign import "c_ffi_tag_names/24.h"
+
+local function forward(p: foreign *Forward): foreign *ForwardRef
+    return p
+end
+
+local function pointer(): foreign *PointerOnly
+    return ffi.pointer_value
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@117: excludes anonymous, enum, and prototype-only tags
+  out:module([[foreign import "c_ffi_tag_names/1.h"
+local function use(): integer
+  return ffi.consume(nil) + ffi.CHOICE_A + ffi.anonymous_value.value
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_tag_names/1.h"
+local function choice(c: foreign Choice) end
+]],
+    [[test.titan:2:34: type error: foreign type 'Choice' is not declared
+]])
+  out:module([[foreign import "c_ffi_tag_names/1.h"
+local function prototype(p: foreign *PrototypeOnly) end
+]],
+    [[test.titan:2:38: unknown C declaration: PrototypeOnly
+]])
+  -- S0 c_ffi_tag_names_spec.lua@134: keeps ordinary values ahead of the separate tag namespace
+  out:module([[foreign import "c_ffi_tag_names/2.h"
+
+local function call_stat(): integer
+    return ffi.stat() as integer
+end
+
+local function read_field(): integer
+    local result: foreign stat = ffi.make_stat()
+    return result.new as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@163: keeps an external function ahead of the separate tag namespace
+  out:module([[foreign import "c_ffi_tag_names/3.h"
+
+local function call_external_stat(): integer
+    return ffi.external_stat() as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@184: resolves explicit foreign pseudo-members despite ordinary collisions
+  out:module([[foreign import "c_ffi_tag_names/4.h"
+
+local function bad()
+    local result = foreign stat.new()
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@200: distinguishes collided scalar names from real aggregate fields
+  out:module([[foreign import "c_ffi_tag_names/5.h"
+
+local function real_fields(): integer
+    return ffi.object_name.new as integer
+        + ffi.object_name.new_array as integer
+        + ffi.object_name.alignof as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_tag_names/5.h"
+local function bad()
+    local result = ffi.int_name.new()
+end
+]],
+    [[test.titan:3:33: type error: field 'new' not found in C type 'foreign int'
+]])
+  out:module([[foreign import "c_ffi_tag_names/5.h"
+local function bad()
+    local result = ffi.int_name.new_array(1)
+end
+]],
+    [[test.titan:3:33: type error: field 'new_array' not found in C type 'foreign int'
+]])
+  out:module([[foreign import "c_ffi_tag_names/5.h"
+local function bad()
+    local result = ffi.enum_name.sizeof
+end
+]],
+    [[test.titan:3:34: type error: field 'sizeof' not found in C type 'foreign int'
+]])
+  out:module([[foreign import "c_ffi_tag_names/5.h"
+local function bad()
+    local result = ffi.macro_name.alignof
+end
+]],
+    [[test.titan:3:35: type error: field 'alignof' not found in C type 'foreign int'
+]])
+  -- S0 c_ffi_tag_names_spec.lua@247: allows pointer-only use of an incomplete named tag
+  out:module([[foreign import "c_ffi_tag_names/6.h"
+
+local function identity(
+    pointer: foreign *Forward): foreign *Forward
+    return pointer
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@332: rejects incomplete tag use in a parameter sink
+  out:module([[foreign import "c_ffi_tag_names/7.h"
+local function bad(item: foreign Forward)
+end
+]],
+    [[test.titan:2:26: type error: incomplete C type 'Forward'
+]])
+  out:module([[foreign import "c_ffi_tag_names/7.h"
+local function bad(): foreign Forward
+    return ffi.impossible()
+end
+]],
+    [[test.titan:2:23: type error: incomplete C type 'Forward'
+]])
+  out:module([[foreign import "c_ffi_tag_names/7.h"
+local function bad()
+    local item: foreign Forward = ffi.impossible()
+end
+]],
+    [[test.titan:3:17: type error: declaration of local variable 'item' requires complete C struct type 'foreign Forward', but its definition is incomplete or not yet visible
+test.titan:3:39: type error: incomplete C type 'Forward'
+]])
+  out:module([[foreign import "c_ffi_tag_names/7.h"
+local function bad(pointer: foreign *Forward)
+    local item = pointer as foreign Forward
+end
+]],
+    [[test.titan:3:29: type error: incomplete C type 'Forward'
+]])
+  out:module([[foreign import "c_ffi_tag_names/7.h"
+local function bad(pointer: foreign *Forward): integer
+    return pointer.count as integer
+end
+]],
+    [[test.titan:3:20: type error: field 'count' not found in C type 'foreign Forward' because its definition is incomplete or not yet visible
+]])
+  out:module([[foreign import "c_ffi_tag_names/7.h"
+local item_size = foreign Forward.sizeof
+]],
+    [[test.titan:2:19: type error: C pseudo-member '.sizeof' requires complete C struct type 'foreign Forward', but its definition is incomplete or not yet visible
+]])
+  out:module([[foreign import "c_ffi_tag_names/7.h"
+local item_alignment = foreign Forward.alignof
+]],
+    [[test.titan:2:24: type error: C pseudo-member '.alignof' requires complete C struct type 'foreign Forward', but its definition is incomplete or not yet visible
+]])
+  out:module([[foreign import "c_ffi_tag_names/7.h"
+local function bad()
+    local item = foreign Forward.new()
+end
+]],
+    [[test.titan:3:26: type error: cannot allocate incomplete C struct type 'foreign Forward' in this FFI version because its definition is incomplete or not yet visible
+]])
+  -- S0 c_ffi_tag_names_spec.lua@349: uses later C completion in an earlier module variable
+  out:module([[foreign import "c_ffi_tag_names/8.h"
+local item: foreign Shared = ffi.make_shared()
+foreign import "c_ffi_tag_names/9.h"
+]],
+    [[test.titan:2:13: type error: module variable 'item' in module 'test' cannot have type 'foreign Shared' because it has no TValue representation
+]])
+  -- S0 c_ffi_tag_names_spec.lua@373: uses later C completion in an earlier .sizeof
+  out:module([[foreign import "c_ffi_tag_names/11.h"
+local metric = foreign Shared.sizeof
+foreign import "c_ffi_tag_names/9.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_tag_names/11.h"
+local metric = foreign Shared.alignof
+foreign import "c_ffi_tag_names/9.h"
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@394: completes a prior imported tag in place
+  out:module([[foreign import "c_ffi_tag_names/11.h"
+foreign import "c_ffi_tag_names/12.h"
+
+local function read(): integer
+    local item: foreign Shared = ffi.make_shared()
+    return item.count as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@423: binds prototype references to visible file-scope tags
+  out:module([[foreign import "c_ffi_tag_names/13.h"
+foreign import "c_ffi_tag_names/14.h"
+foreign import "c_ffi_tag_names/15.h"
+local function use(same: foreign *SameHeader, prior: foreign *PriorImport): integer
+  return ffi.consume_same(same, same) + ffi.consume_prior(prior, prior)
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@470: keeps repeated prototype-local tags distinct from later file tags
+  out:module([[foreign import "c_ffi_tag_names/16.h"
+foreign import "c_ffi_tag_names/17.h"
+local function use(): integer
+  return ffi.consume_later(nil, nil)
+end
+]],
+    [[]])
+  -- S0 c_ffi_tag_names_spec.lua@499: rejects a wrong-kind prototype reference across imports
+  out:module([[foreign import "c_ffi_tag_names/11.h"
+foreign import "c_ffi_tag_names/18.h"
+]],
+    [[<FIXTURES>/c_ffi_tag_names/18.h:1:21: use of 'Shared' with tag type that does not match previous declaration
+]])
+  -- S0 c_ffi_tag_names_spec.lua@520: does not leak aggregate-member callback prototype tags
+  out:module([[foreign import "c_ffi_tag_names/19.h"
+local function use(callbacks: foreign Callbacks)
+  callbacks.one(nil)
+  callbacks.two(nil)
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_tag_names/19.h"
+local function leaked(p: foreign *Local) end
+]],
+    [[test.titan:2:35: unknown C declaration: Local
+]])
+  -- S0 c_ffi_tag_names_spec.lua@539: retains sizeof and alignof for a complete FAM struct
+  out:module([[foreign import "c_ffi_tag_names/20.h"
+local packet_size = foreign Packet.sizeof
+local packet_alignment = foreign Packet.alignof
+]],
+    [[]])
+  if out.text ~= "" then raise out.text end
+end

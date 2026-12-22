@@ -1,0 +1,623 @@
+local function Builder:nil_value(span: source.Span): tir.Def
+  return self:define(tir.Op.constant(types.Constant.nil_value()), nil_type, span)
+end
+
+local function conversion_type(input: tir.Def, plan: types.Conversion): types.Type
+  case plan
+  when identity() then return input.ty
+  when present() then return input.ty:required()
+  when strict(ty) then return ty
+  when dynamic(ty) then return ty
+  when test() then return boolean_type
+  when int_to_float() then return float_type
+  when wrap(ty) then return ty
+  when foreign(ct) then return types.Type.foreign(ct)
+  when to_tvalue(ct) then return types.Type.foreign(ct)
+  when to_udata(ct) then return types.Type.foreign(ct)
+  when from_tvalue(ty) then return ty
+  when from_udata(ty) then return ty
+  end
+end
+
+local function gc_identity(ty: types.Type): boolean
+  case ty
+  when nominal() then return true
+  when array() then return true
+  when map() then return true
+  when callable() then return true
+  else return false
+  end
+end
+
+local function adjustment_borrows(plan: types.Adjustment): boolean
+  case plan
+  when borrow() then return true
+  when optional(_, _, inner) then return adjustment_borrows(inner)
+  else return false
+  end
+end
+
+local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: source.Span, implicit: boolean?): tir.Def
+  case plan
+  when identity() then return input
+  when foreign(target) then
+    case self.role
+    when raw() then
+      case input.ty
+      when foreign() then
+        const output = self:define(tir.Op.c_cast(input, target), types.Type.foreign(target), span)
+        self:inherit_owners(output, input)
+        return output
+      end
+    end
+  end
+  const output = self:define(tir.Op.convert(input, plan, implicit), conversion_type(input, plan), span)
+  self:inherit_owners(output, input)
+  return output
+end
+
+local function Builder:select_slots(slots: const {checker.Slot}, values: {tir.Def}, projected: (const {tir.Def})?,
+                                     span: source.Span): const {tir.Def}
+  const args: {tir.Def} = {}
+  for i = 1, #slots do
+    case slots[i]
+    when take(actual, position) then
+      if position == 1 then args[i] = values[actual] else args[i] = projected[position] end
+    when omitted(conversion) then args[i] = self:adjust(self:nil_value(span), conversion, span)
+    end
+  end
+  return args as const {tir.Def}
+end
+
+local function is_bare_dots(expr: checker.Expression): boolean
+  case expr.kind
+  when expand(input) then
+    case input.kind
+    when spread(origin, _, first, last) then
+      if not first and not last then
+        case origin when dots() then return true end
+      end
+    end
+  end
+  return false
+end
+
+local function Builder:project(actuals: const {checker.Actual}, slots: const {checker.Slot}, span: source.Span,
+                                varargs: checker.Varargs?, element: types.Type?,
+                                construction: checker.Construction?,
+                                preset: tir.Home?,
+                                defer_dots: boolean?): (const {tir.Def}, tir.Home?, tir.Append?)
+  const values: {tir.Def} = {}
+  local projected: (const {tir.Def})?, rest: tir.Append?
+  local cursor: tir.Def?
+  for i = 1, #actuals do
+    const actual = actuals[i]
+    const fresh? = construction and self:preflight(actual.expr, construction, cursor)
+    if fresh then
+      cursor, values[i] = fresh, fresh
+    elseif i == #actuals then
+      projected, rest = self:flatten(actual.expr, nil, i, nil, true)
+      if projected[1] then values[i] = self:adjust(projected[1], actual.conversion, actual.expr.span, true) end
+    else
+      const value? = self:expression(actual.expr)
+      if value then values[i] = self:adjust(value, actual.conversion, actual.expr.span, true) end
+    end
+  end
+  const args = self:select_slots(slots, values, projected, span)
+  if not varargs then return args, nil, nil end
+  const scalars = self:select_slots(varargs.fixed, values, projected, span)
+  const storage = preset or self:backing(element, rest and 200 or #scalars, span)
+  self:touch_backing(storage)
+  if defer_dots and rest and #actuals > 0 and is_bare_dots(actuals[#actuals].expr) then
+    case rest.run.source
+    when dots() then
+      self:emit(tir.Op.pack(storage, scalars, nil), {}, span)
+      return args, storage, rest
+    end
+  end
+  self:emit(tir.Op.pack(storage, scalars, rest), {}, span)
+  return args, storage, nil
+end
+
+local function Builder:arguments(plan: checker.CallPlan, span: source.Span,
+                                  element: types.Type?, preset: tir.Home?,
+                                  defer_dots: boolean?): (const {tir.Def}, tir.Home?, tir.Append?)
+  return self:project(plan.actuals, plan.slots, span, plan.varargs, element, nil, preset, defer_dots)
+end
+
+local function Builder:map_literal(ty: types.Type, entries: const {checker.MapEntry}, span: source.Span): tir.Def
+  if #entries > 0 then
+    case entries[#entries].item.kind
+    when expand() then
+      const items: {checker.Expression} = {}
+      for i = 1, #entries do items[i] = entries[i].item end
+      return self:collect(ty, items as const {checker.Expression}, span)
+    end
+  end
+  case ty
+  when map(key, item) then
+    const table = self:define(tir.Op.alloc_map(key, item), ty, span)
+    for i = 1, #entries do
+      const pair = entries[i]
+      const k, v? = self:expression(pair.key), (self:expression(pair.item))
+      if v then
+        self:emit(tir.Op.map_init(table, k, v), {}, pair.item.span)
+        self:retain_owners(v, span)
+      end
+    end
+    return table
+  else raise "checked Map literal lost its declared shape"
+  end
+end
+
+local function mutable_out_binding(expr: checker.Expression): checker.Binding?
+  local current = expr
+  local is_const = points_to_const(current.ty)
+  while true do
+    case current.kind
+    when convert(inner, plan) then
+      case plan
+      when foreign() then
+        if points_to_const(inner.ty) then is_const = true end
+        current = inner
+      else return nil end
+    when address(binding) then
+      if is_const or points_to_const(current.ty) then return nil end
+      return binding
+    else return nil end
+  end
+end
+
+local function Builder:sync_out_roots(plan: checker.CallPlan, span: source.Span)
+  if not self.has_stable_root then return end
+  case plan.callee
+  when foreign() then self:sync_stable_roots(span); return
+  when raw() then self:sync_stable_roots(span); return
+  end
+  for i = 1, #plan.actuals do
+    const binding? = mutable_out_binding(plan.actuals[i].expr)
+    if binding then
+      const loc?, root? = self.locations[binding], self.lexical_roots[binding]
+      if loc and root then self:store(root, self:load(loc, span), span) end
+    end
+  end
+end
+
+local function Builder:call_operation(plan: checker.CallPlan, span: source.Span, output: tir.Flex?): tir.Op
+  case plan.callee
+  when direct(symbol) then
+    local receiver: tir.Def?
+    if plan.receiver then receiver = self:expression(plan.receiver) end
+    const shape = plan.application and plan.application.applied or symbol.declared
+    const args, input? = self:arguments(plan, span, shape.vararg)
+    return tir.Op.direct(symbol, receiver, args, plan.application, input, output)
+  when indirect(expr, signature) then
+    const callee = self:expression(expr)
+    const args, input?, raw_tail? = self:arguments(plan, span, signature.vararg, nil, true)
+    return tir.Op.indirect(callee, signature, args, plan.results.lua_request, input, output, raw_tail)
+  when foreign(adapter, expr) then
+    local pointer: tir.Def?
+    if expr then pointer = self:expression(expr) end
+    const args = self:arguments(plan, span)
+    return tir.Op.foreign(self.unit:forward(adapter), pointer, args)
+  when raw(symbol) then
+    const entry = self.unit:raw(symbol)
+    const args = self:arguments(plan, span)
+    -- A copied body reaches its owner's public entry through the entry's
+    -- address, as a direct call from this module would.
+    if not symbol.is_local and symbol.module ~= self.unit.name then
+      const proto = symbol:prototype()
+      const pointer = self:define(tir.Op.raw_address(entry),
+                                  types.Type.foreign(cmodel.CType.pointer(cmodel.CType.function_type(proto))), span)
+      return tir.Op.foreign(self.unit:forward(cmodel.Adapter.forward("", nil, proto, {})), pointer, args)
+    end
+    return tir.Op.raw_call(entry, args)
+  when immediate() then raise "immediate call escaped scoped lowering"
+  end
+end
+
+local function Builder:keep_alive_pinned(expr: checker.Expression): boolean
+  case expr.kind
+  when convert(inner) then return self:keep_alive_pinned(inner)
+  when read(place) then
+    case place
+    when binding(binding) then
+      if self.assigned[binding] then return false end
+      if self.lexical_roots[binding] then return true end
+      return self.locations[binding] == nil
+    end
+  end
+  return false
+end
+
+local function Builder:produce(plan: checker.CallPlan, span: source.Span, inherit: tir.Home?,
+                                prefix: integer?): (const {tir.Def}, tir.Run?)
+  if plan.construction then
+    const values = self:project(plan.actuals, plan.slots, span, nil, nil, plan.construction)
+    for i = 1, #values do self:retain_owners(values[i], span) end
+    const ty = plan.results.fixed[1]
+    case plan.construction
+    when record_type(owner) then return {self:define(tir.Op.alloc_record(owner, values), ty, span)}, nil
+    when variant(owner, tag) then return {self:define(tir.Op.alloc_variant(owner, tag, values), ty, span)}, nil
+    end
+  end
+  const fixed = plan.results.fixed
+  const request = plan.results.lua_request
+  const output? = self:result_buffer(plan.results.tail, #fixed, request, span, inherit, prefix)
+  local outputs: const {tir.Def}
+  case plan.callee
+  when direct(symbol) then
+    if symbol.module == "titan.gc" and symbol.name == "keep_alive" and not symbol.owner and not plan.varargs then
+      local kept_actual, kept_pos = 0, 0
+      if #plan.slots >= 1 then
+        case plan.slots[1]
+        when take(actual_index, position) then kept_actual, kept_pos = actual_index, position
+        end
+      end
+      local kept: tir.Def?
+      local src: checker.Expression?
+      for i = 1, #plan.actuals do
+        const actual = plan.actuals[i]
+        local item: tir.Def?
+        if i == #plan.actuals then
+          local ka_slot: integer? = nil
+          if i == kept_actual then ka_slot = kept_pos end
+          const flat = self:flatten(actual.expr, nil, i, nil, true, ka_slot)
+          if i == kept_actual and kept_pos > 1 then kept = flat[kept_pos] end
+          item = flat[1]
+        else
+          item = self:expression(actual.expr)
+        end
+        if item then
+          if i == kept_actual and kept_pos == 1 then
+            src = actual.expr
+            if skip_keep_alive_conversion(item.ty, actual.conversion) then
+              kept = item
+            else
+              kept = self:adjust(item, actual.conversion, actual.expr.span, true)
+            end
+          else
+            self:adjust(item, actual.conversion, actual.expr.span, true)
+          end
+        end
+      end
+      if kept then
+        self:emit(tir.Op.keep_alive(kept), {}, span)
+        local is_raw = false
+        case self.role when raw() then is_raw = true end
+        if not is_raw and abi.traced(kept.ty) and (not src or not self:keep_alive_pinned(src)) then
+          const slot = self:home(kept.ty, tir.HomeKind.root_slot(), span)
+          self:store(slot, kept, span)
+          self.anchors = Anchor(slot, self.anchors)
+        end
+      end
+      return {}, nil
+    end
+  end
+  case plan.callee
+  when immediate(closure) then
+    const sig = closure.signature
+    const outer_inline? = self.immediate and self.immediate.frame
+    const outer_root? = self.root_frame
+    local input: tir.Home?
+    if sig.vararg and plan.varargs then
+      input = self:backing(sig.vararg, plan.varargs.open_actual and 200 or #plan.varargs.fixed, span)
+    end
+    const frame = tir.InlineFrame(outer_inline, closure.span, span, sig, input, output, outer_root)
+    const parent = self.current
+    self.root_frame = frame
+    const arg_entry = self:block(span, Incoming.path(parent))
+    parent.exit = tir.Term.jump(tir.Edge(arg_entry.block, {}))
+    self.current = arg_entry
+    const args = self:arguments(plan, span, sig.vararg, input)
+    const wanted = tir.visible_results(sig, request)
+    outputs = self:inline_call(closure, args, span, frame, outer_root, wanted)
+  else
+    const op = self:call_operation(plan, span, output)
+    const results: {tir.Def} = {}
+    local count = #fixed
+    local finite_indirect = false
+    case op
+    when direct(symbol, _, _, app) then
+      count = tir.visible_results(app and app.applied or symbol.declared, request)
+    when indirect(_, sig) then
+      if sig.flex and request >= 0 then
+        count = request
+        finite_indirect = true
+      else
+        count = tir.visible_results(sig, request)
+      end
+    end
+    for i = 1, count do
+      const ty = i <= #fixed and fixed[i] or (plan.results.tail as types.Type):optional()
+      results[i] = tir.Def(ty, nil, span)
+    end
+    outputs = results as const {tir.Def}
+    self:emit(op, outputs, span)
+    if self.borrows then
+      -- A C callee only borrows for the call; a Titan callee can store the
+      -- value, as a record constructor does.
+      case op
+      when foreign() then op:each_input(function(def: tir.Def) self:keep_owner(def, span) end)
+      when raw_call() then op:each_input(function(def: tir.Def) self:keep_owner(def, span) end)
+      else op:each_input(function(def: tir.Def) self:retain_owners(def, span) end)
+      end
+    end
+    self:sync_out_roots(plan, span)
+    if not finite_indirect and output and output.want ~= 0 then
+      return outputs, self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
+    end
+    return outputs, nil
+  end
+  self:sync_out_roots(plan, span)
+  if output and output.want ~= 0 then
+    return outputs, self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
+  end
+  return outputs, nil
+end
+
+local function Builder:call(plan: checker.CallPlan, span: source.Span): const {tir.Def}
+  const fixed, run? = self:produce(plan, span, nil, nil)
+  if not run then return fixed end
+  const all: {tir.Def} = {}
+  for i = 1, #fixed do all[i] = fixed[i] end
+  for i = #fixed + 1, plan.results.lua_request do all[i] = self:projection(run, i - #fixed, true, span) end
+  return all as const {tir.Def}
+end
+
+-- The second return preserves other fixed projections if an inserted
+-- conversion wraps the first result of an ungrouped final call.
+local function Builder:expression(expr: checker.Expression, anchor: checker.Binding?): (tir.Def?, (const {tir.Def})?)
+  const ty, span = expr.ty, expr.span
+  const token = expr.operator_span or span
+  case expr.kind
+  when constant(item) then
+    case ty when foreign() then return self:define(tir.Op.c_constant(item), ty, span), nil end
+    return self:define(tir.Op.constant(item), ty, span), nil
+  when read(place) then
+    const value = self:read(place, ty, span)
+    if anchor and self.borrows then
+      const owners? = self.borrows[value]
+      if owners then self:anchor_owners(owners, anchor, span) end
+    end
+    return value, nil
+  when lua_state() then return self:define(tir.Op.lua_state(), ty, span), nil
+  when module_ref() then return self:define(tir.Op.module_self(), ty, span), nil
+  when c_truth(input) then return self:define(tir.Op.c_truth((self:expression(input))), boolean_type, span), nil
+  when record_field(object, owner, field) then
+    return self:define(tir.Op.record_field(self:expression(object), owner, field), ty, span), nil
+  when c_address(place) then return self:field_address(place, ty, span, anchor), nil
+  when c_reference(input) then
+    case ty
+    when foreign(pointer) then
+      const scalar = self:expression(input)
+      const ref = self:define(tir.Op.c_reference(scalar, pointer), ty, span)
+      case self.role
+      when raw() then
+      else
+        -- The reference points at a copy of the value, so it borrows what the
+        -- value borrows, not the value itself.
+        self:inherit_owners(ref, scalar)
+        if abi.traced(scalar.ty) then self:companion(ref, scalar) end
+      end
+      return ref, nil
+    else raise "C rvalue reference requires a const pointer" end
+  when lambda(closure) then return self:lambda(closure, ty, span), nil
+  when dots_count() then return self:define(tir.Op.dots_count(self:input_tail()), integer_type, span), nil
+  when dots_index(key) then
+    const position = self:expression(key)
+    const run = self:range(tir.RunSource.dots(self:input_tail()), self.vararg, nil, nil, span)
+    return self:define(tir.Op.run_read(run, position, false), ty, span), nil
+  when expand(input, slots, open) then
+    const outputs = self:expand(expr, input, slots, open, nil, 1, nil)
+    return outputs[1], outputs
+  when spread(origin, element, lower, upper) then
+    self:spread(origin, element, lower, upper, span)
+    return nil, nil
+  when nil_after(input) then self:expression(input); return self:nil_value(span), nil
+  when tail_value() then raise "flexible scalar escaped its return boundary"
+  when add(left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    if ty:same(float_type) then return self:define(tir.Op.arithmetic(tir.Arithmetic.add(), a, b), ty, token), nil end
+    return self:define(tir.Op.add_wrap(a, b), ty, token), nil
+  when sub(left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    if ty:same(float_type) then return self:define(tir.Op.arithmetic(tir.Arithmetic.sub(), a, b), ty, token), nil end
+    return self:define(tir.Op.sub_wrap(a, b), ty, token), nil
+  when mul(left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    if ty:same(float_type) then return self:define(tir.Op.arithmetic(tir.Arithmetic.mul(), a, b), ty, token), nil end
+    return self:define(tir.Op.mul_wrap(a, b), ty, token), nil
+  when binary(operator, left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    case ty
+    when foreign(ct) then
+      const result = self:define(tir.Op.c_binary(arithmetic(operator), a, b), ty, token)
+      -- Pointer arithmetic stays inside the operand's object.
+      case cmodel.normalized(ct)
+      when pointer() then
+        self:inherit_owners(result, a)
+        self:inherit_owners(result, b)
+      end
+      return result, nil
+    end
+    return self:define(tir.Op.arithmetic(arithmetic(operator), a, b), ty, token), nil
+  when compare(operator, left, right, mode) then
+    -- A direct fixed C array comparison uses the actual address, not a
+    -- fresh by-value snapshot for each appearance of the same variable.
+    const a, b = self:c_base(left), self:c_base(right)
+    const relation = predicate(operator)
+    local op: tir.Op?
+    case mode
+    when foreign() then
+      -- The scalar C operator has no presence bit. Keep both Option
+      -- operands intact so equality can distinguish nil from present zero.
+      if a.ty == a.ty:required() and b.ty == b.ty:required() then op = tir.Op.c_compare(relation, a, b) end
+    end
+    const result = self:define(op or tir.Op.compare(relation, a, b, mode), ty, token)
+    self:keep_owner(a, token); self:keep_owner(b, token)
+    return result, nil
+  when unary(operator, input) then
+    const operand = self:expression(input)
+    case ty when foreign() then return self:define(tir.Op.c_unary(unary(operator), operand), ty, token), nil end
+    return self:define(tir.Op.unary(unary(operator), operand), ty, token), nil
+  when logical(left, right, is_and, short_nil) then
+    return self:logical(left, right, is_and, short_nil, ty, token), nil
+  when length(input) then return self:define(tir.Op.length((self:expression(input))), ty, token), nil
+  when array(items) then
+    if #items > 0 then
+      case items[#items].kind when expand() then return self:collect(ty, items, token), nil end
+    end
+    local count = #items
+    if count > 0 then
+      case items[count].kind
+      when call(plan) then
+        if #plan.results.fixed == 0 and not plan.results.tail then count = count - 1 end
+      end
+    end
+    const array = self:define(tir.Op.alloc_array(ty, count), ty, token)
+    for i = 1, count do
+      const input = self:expression(items[i])
+      self:emit(tir.Op.array_init(array, i, input), {}, items[i].span)
+      self:retain_owners(input, span)
+    end
+    if count < #items then self:expression(items[#items]) end
+    return array, nil
+  when adjust(inner, plan) then
+    const borrows = adjustment_borrows(plan)
+    local inner_anchor? = anchor
+    if borrows then inner_anchor = nil end
+    const input, run? = self:expression(inner, inner_anchor)
+    const borrowed? = self:borrow_adjustment(input, ty, plan, anchor, span)
+    if borrowed then return borrowed, run end
+    case plan
+    when array_freeze() then plan = types.Adjustment.array_freeze(self.unit.checked:consumes_array(plan))
+    end
+    const output = self:define(tir.Op.adjust(input, ty, plan), ty, span)
+    self:inherit_owners(output, input)
+    return output, run
+  when type_test(inner, target, plan) then
+    return self:define(tir.Op.type_test(self:expression(inner), target, plan), boolean_type, span), nil
+  when borrow(owner, target) then return self:borrow(owner, target, anchor, span), nil
+  when allocate_c(payload, count, storage) then
+    local n: tir.Def?
+    if count then n = self:expression(count) end
+    return self:define(tir.Op.allocate_c(payload, n, storage), ty, span), nil
+  when own_c(inner, count) then
+    const input = self:copy_source(inner, count, span)
+    const result = self:define(tir.Op.own_c(input, count), ty, span)
+    -- The heap copy holds whatever the source borrows.
+    self:retain_owners(input, span)
+    return result, nil
+  when c_bytes(inner, count, test_only) then
+    const input = self:c_base(inner)
+    local length: tir.Def?
+    if count then length = self:expression(count) end
+    const result = self:define(tir.Op.c_bytes(input, length, test_only), ty, span)
+    self:keep_owner(input, span)
+    return result, nil
+  when construct_variant(owner, variant, parts) then
+    const args = self:values(parts, #parts)
+    for i = 1, #args do self:retain_owners(args[i], span) end
+    return self:define(tir.Op.alloc_variant(owner, variant, args), ty, span), nil
+  when instantiate(input, app) then
+    return self:define(tir.Op.instantiate(self:expression(input), app), ty, span), nil
+  when bound_method(receiver, method) then
+    return self:define(tir.Op.bound_method(self:expression(receiver), method), ty, span), nil
+  when from_foreign(input, result) then
+    return self:define(tir.Op.from_foreign(self:expression(input), result), ty, span), nil
+  when address(binding) then
+    local home = self.locations[binding]
+    case home.kind
+    when cell() then
+      -- `const T *` on a captured scalar points to a frozen call argument;
+      -- a C output parameter can never borrow a moving capture box.
+      if not points_to_const(ty) then raise "mutable address of a captured cell" end
+      const snapshot = self:load(home, span)
+      home = self:home(binding.ty, tir.HomeKind.stable_local(), span)
+      self:store(home, snapshot, span)
+    end
+    self:use_home(home)
+    return self:define(tir.Op.address(home), ty, span), nil
+  when function_address(symbol) then return self:define(tir.Op.raw_address(self.unit:raw(symbol)), ty, span), nil
+  when c_literal(layout, fields) then
+    const items: {tir.CInit} = {}
+    for i = 1, #fields do
+      items[i] = tir.CInit(fields[i].field, (self:expression(fields[i].item)))
+    end
+    const literal = self:define(tir.Op.c_literal(layout, items as const {tir.CInit}), ty, span)
+    for i = 1, #items do self:inherit_owners(literal, items[i].input) end
+    return literal, nil
+  when less(left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    return self:define(tir.Op.less_signed(a, b), ty, token), nil
+  when number_text(input) then return self:define(tir.Op.number_text((self:expression(input))), ty, span), nil
+  when string_length(input) then return self:define(tir.Op.string_length((self:expression(input))), ty, token), nil
+  when concat(parts) then
+    const strings = self:values(parts, #parts)
+    return self:define(tir.Op.concat(strings), ty, span), nil
+  when map(entries) then return self:map_literal(ty, entries, span), nil
+  when record_literal(owner, actuals, slots) then
+    const fields = self:project(actuals, slots, span, nil, nil, checker.Construction.record_type(owner))
+    for i = 1, #fields do self:retain_owners(fields[i], span) end
+    return self:define(tir.Op.alloc_record(owner, fields), ty, span), nil
+  when convert(inner, plan) then
+    -- A C arithmetic operand can decay a fixed array implicitly. Comparing
+    -- two reads of the same array must compare its real storage twice.
+    case plan
+    when foreign(target) then
+      case inner.ty
+      when foreign(base) then
+        case cmodel.normalized(base)
+        when array() then
+          case cmodel.normalized(target) when pointer() then
+            const input = self:c_base(inner)
+            const converted = self:adjust(input, plan, span)
+            const owners? = anchor and self.borrows and self.borrows[converted]
+            if anchor and owners then self:anchor_owners(owners, anchor, span) end
+            return converted, nil
+          end
+        end
+      end
+    end
+    local gc_void = false
+    case plan
+    when foreign() then gc_void = gc_identity(inner.ty)
+    end
+    local inner_anchor? = anchor
+    if gc_void then inner_anchor = nil end
+    const input, run? = self:expression(inner, inner_anchor)
+    const output = self:adjust(input, plan, span)
+    if gc_void then
+      if anchor then self:anchor(input, anchor, span)
+      else self:companion(output, input) end
+    end
+    return output, run
+  when call(plan) then
+    const outputs = self:call(plan, span)
+    return outputs[1], outputs
+  when construct(owner, fields) then
+    const args = self:values(fields, #fields)
+    for i = 1, #args do self:retain_owners(args[i], span) end
+    return self:define(tir.Op.alloc_record(owner, args), ty, span), nil
+  end
+end
+
+local function Builder:values(expressions: const {checker.Expression}, wanted: integer,
+                              bindings: (const {checker.Binding})?): const {tir.Def}
+  const values: {tir.Def} = {}
+  for i = 1, #expressions do
+    if i == #expressions then
+      const run = self:flatten(expressions[i], bindings, i, nil)
+      for j = 1, #run do
+        if i + j - 1 > wanted then break end
+        values[i + j - 1] = run[j]
+      end
+    else
+      const binding? = bindings and bindings[i]
+      const first? = self:expression(expressions[i], binding and binding.borrow)
+      if i <= wanted then values[i] = first end
+    end
+  end
+  return values as const {tir.Def}
+end

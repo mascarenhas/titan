@@ -1,0 +1,20 @@
+-- S0 c_ffi_owned_types_spec.lua@415: source-written owned C type code generation covers a temporary record identity cast before a later argument call
+foreign import "cffi_owned_6.h"
+
+local record Owner
+    local const marker: integer
+end
+
+local function make_owner(): Owner
+    return Owner(57)
+end
+
+local function later_argument(): integer
+    return 11
+end
+
+function exercise(): integer
+    return ffi.ffi_present_record(
+        make_owner() as foreign ffi_void_pointer,
+        later_argument()) as integer
+end

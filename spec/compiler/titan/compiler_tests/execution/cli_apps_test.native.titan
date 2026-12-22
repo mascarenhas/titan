@@ -1,0 +1,249 @@
+--- Native CLI application and foreign-header path execution tests migrated
+-- from spec/coder/coder_spec.lua (#apps L4296, L4307, L4335, L4358;
+-- Unicode/quoted/symlink/$line/$HEADERNAME foreign headers L2536, L2587,
+-- L2624, L2723, L2729).
+local test = import "test"
+local fs = import "fs"
+local lua = import "lua"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local _core_mod = import "compiler_tests.execution.core_mod"
+
+local function titanc_bin(): string
+  const explicit? = os.getenv("TITAN_EXEC_TITANC")
+  if explicit and #explicit > 0 then return explicit end
+  return "titanc"
+end
+
+local function drain_stream(stream: os.InputStream?): string
+  if not stream then return "" end
+  const out = strings.writer()
+  defer out:close()
+  while true do
+    const chunk? = stream:read()
+    if not chunk then break end
+    out:write(chunk)
+  end
+  return out:drain()
+end
+
+local function run_cmd(exe: string, args: {string}, expect_code: integer): string
+  const proc = os.spawn(exe, args, os.with_merged_output)
+  const out = drain_stream(proc.stdout)
+  const status = proc:wait()
+  test.assert(status.signal == nil and status.code == expect_code,
+              exe .. " expected exit " .. expect_code .. ", got " .. status.code .. ": " .. out)
+  return out
+end
+
+local function remove_tree(dir: string)
+  const info? = fs.lstat(dir)
+  if not info then return end
+  if info.kind == "directory" then
+    const entries = fs.list(dir)
+    for i = 1, #entries do remove_tree(path.join(dir, entries[i])) end
+    fs.rmdir(dir)
+  else
+    fs.unlink(dir)
+  end
+end
+
+local function make_temp_dir(ctx: test.Context): string
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  ctx:cleanup(function() remove_tree(dir) end)
+  return dir
+end
+
+local function build_and_run_app(dir: string, src_dir: string, mod: string,
+                                 extra_flags: (const {string})?, expect_code: integer)
+  const out_dir = path.join(dir, "out")
+  const exe = path.join(dir, "app_bin")
+  const args: {string} = {"-t", src_dir, "--static", "-o", out_dir, "--exe", exe}
+  if extra_flags then
+    for i = 1, #extra_flags do args[#args + 1] = extra_flags[i] end
+  end
+  args[#args + 1] = mod
+  run_cmd(titanc_bin(), args, 0)
+  run_cmd(exe, {}, expect_code)
+end
+
+function test_apps_standalone_modules_and_hyphenated_names(ctx: test.Context)
+  -- L4296: compiles and runs a titan application with map lookup.
+  const d1 = make_temp_dir(ctx)
+  const s1 = path.join(d1, "src")
+  fs.mkdir(s1)
+  fs.write_file(path.join(s1, "app_map.titan"), [[
+local function fn(m: {string: integer}): integer
+  return m["foo"]
+end
+function main(_: {string}): integer
+  const m = {["foo"] = 0}
+  return fn(m)
+end
+]])
+  build_and_run_app(d1, s1, "app_map", nil, 0)
+
+  -- L4307: correctly uses module function in application.
+  const d2 = make_temp_dir(ctx)
+  const s2 = path.join(d2, "src")
+  fs.mkdir(s2)
+  fs.write_file(path.join(s2, "foo.titan"), [[
+function a(): integer return 42 end
+]])
+  fs.write_file(path.join(s2, "bar.titan"), [[
+local foo = import "foo"
+function bar(): integer return foo.a() end
+function main(_: {string}): integer
+  if bar() == 42 then return 0 else return 1 end
+end
+]])
+  build_and_run_app(d2, s2, "bar", nil, 0)
+
+  -- L4335: correctly uses module local variables in application.
+  const d3 = make_temp_dir(ctx)
+  const s3 = path.join(d3, "src")
+  fs.mkdir(s3)
+  fs.write_file(path.join(s3, "foo.titan"), [[
+local xs: {integer} = {}
+function resetxs() xs = {} end
+function countxs(): integer return #xs end
+]])
+  fs.write_file(path.join(s3, "bar.titan"), [[
+local foo = import "foo"
+function main(_: {string}): integer
+  foo.resetxs()
+  return foo.countxs() + 42
+end
+]])
+  build_and_run_app(d3, s3, "bar", nil, 42)
+
+  -- L4358: builds and runs an application whose modules have hyphenated names.
+  const d4 = make_temp_dir(ctx)
+  const s4 = path.join(d4, "src")
+  fs.mkdir(s4)
+  fs.write_file(path.join(s4, "dep-lib.titan"), [[
+function answer(): integer return 42 end
+]])
+  fs.write_file(path.join(s4, "main-cli.titan"), [[
+local dep = import "dep-lib"
+function main(_: {string}): integer return dep.answer() end
+]])
+  build_and_run_app(d4, s4, "main-cli", nil, 42)
+end
+
+function test_unicode_path_foreign_function_and_header_names(ctx: test.Context)
+  -- L2536: compiles and runs a foreign-function module under a literal Unicode,
+  -- space, emoji, $line, and backslash path.
+  const base = make_temp_dir(ctx)
+  const weird = path.join(base, "space 文 😀 $line\\literal")
+  fs.mkdir(weird)
+  fs.write_file(path.join(weird, "header_path.titan"), [[
+foreign function plus_one(input: int): int
+  return input + 1
+end
+function main(_: {string}): integer
+  return plus_one(41) as integer
+end
+]])
+  build_and_run_app(base, weird, "header_path", nil, 42)
+
+  -- L2587: quoted local foreign header resolved relative to module directory.
+  const d_local = make_temp_dir(ctx)
+  const s_local = path.join(d_local, "src")
+  fs.mkdir(s_local)
+  fs.write_file(path.join(s_local, "local_api.h"),
+      "static inline int titan_ffi_local_probe(void) { return 42; }\n")
+  fs.write_file(path.join(s_local, "local_use.titan"), [[
+foreign import "local_api.h"
+function main(_: {string}): integer
+  return ffi.titan_ffi_local_probe() as integer
+end
+]])
+  build_and_run_app(d_local, s_local, "local_use", nil, 42)
+
+  -- L2624: keeps a symlinked foreign header's quoted-include origin (root/nested.h,
+  -- NOT vendor/nested.h) when api.h is a symlink pointing to vendor/api.h.
+  const d_sym = make_temp_dir(ctx)
+  const inc_root = path.join(d_sym, "inc")
+  const vendor = path.join(inc_root, "vendor")
+  const s_sym = path.join(d_sym, "src")
+  fs.mkdir(inc_root)
+  fs.mkdir(vendor)
+  fs.mkdir(s_sym)
+  fs.write_file(path.join(inc_root, "nested.h"),
+      "struct titan_symlink_origin { int selected; };\n")
+  fs.write_file(path.join(vendor, "nested.h"),
+      "struct titan_symlink_origin { int wrong; };\n")
+  fs.write_file(path.join(vendor, "api.h"),
+      "#include \"nested.h\"\n" ..
+      "static inline int titan_symlink_origin_get(void) {\n" ..
+      "  struct titan_symlink_origin v = { 42 };\n" ..
+      "  return v.selected;\n" ..
+      "}\n")
+  const sym_header = path.join(inc_root, "api.h")
+  run_cmd("ln", {"-s", "vendor/api.h", sym_header}, 0)
+  const sym_stat? = fs.lstat(sym_header)
+  test.assert(sym_stat ~= nil and (sym_stat as fs.Stat).kind == "symlink")
+  fs.write_file(path.join(s_sym, "sym_use.titan"), [[
+foreign import "api.h"
+function main(_: {string}): integer
+  return ffi.titan_symlink_origin_get() as integer
+end
+]])
+  build_and_run_app(d_sym, s_sym, "sym_use", {"-I", inc_root}, 42)
+
+  -- L2723 & L2729: preserves $line and $HEADERNAME in foreign header names.
+  const d_dollar = make_temp_dir(ctx)
+  const inc_dollar = path.join(d_dollar, "inc")
+  const s_dollar = path.join(d_dollar, "src")
+  fs.mkdir(inc_dollar)
+  fs.mkdir(s_dollar)
+  fs.write_file(path.join(inc_dollar, "probe-$line.h"),
+      "#define TITAN_DOLLAR_LINE_HEADER 71\n")
+  fs.write_file(path.join(inc_dollar, "probe-$HEADERNAME.h"),
+      "#define TITAN_DOLLAR_HEADERNAME_HEADER 73\n")
+  fs.write_file(path.join(s_dollar, "dollar_hdr.titan"), [[
+foreign import "probe-$line.h"
+foreign import "probe-$HEADERNAME.h"
+function main(_: {string}): integer
+  return ffi.TITAN_DOLLAR_LINE_HEADER + ffi.TITAN_DOLLAR_HEADERNAME_HEADER - 100
+end
+]])
+  build_and_run_app(d_dollar, s_dollar, "dollar_hdr", {"-I", inc_dollar}, 44)
+end
+
+-- B2 (L3886): unconditionally require the native 'titan' support module and
+-- assert titan.backtrace() returns a clean, non-empty trace with no error
+-- message, "stack traceback:" header, or leading tabs.
+function test_native_backtrace_is_clean(_: test.Context)
+  local root = run_cmd(titanc_bin(), {"--print-root"}, 0)
+  while #root > 0 do
+    const last = strings.sub(root, #root, #root)
+    if last == "\n" or last == "\r" then root = strings.sub(root, 1, #root - 1) else break end
+  end
+  const support_cpath = path.join(root, "lib/lua/5.5/?.so")
+  const chunk = lua.load([[
+    local support_cpath = ...
+    local ok_req, titan = pcall(require, 'titan')
+    if not ok_req then
+      package.cpath = support_cpath .. ";" .. package.cpath
+      titan = require 'titan'
+    end
+    assert(type(titan) == "table" and type(titan.backtrace) == "function",
+           "expected native 'titan' support module with titan.backtrace()")
+    local core = require 'compiler_tests.execution.core_mod'
+    local ok, err = pcall(core.wrong_value_return)
+    assert(not ok and type(err) == "string" and #err > 0)
+    local bt = titan.backtrace()
+    assert(type(bt) == "string" and #bt > 0, "expected non-empty titan.backtrace()")
+    assert(not bt:find(err, 1, true), "backtrace should not include error message: " .. bt)
+    assert(not bt:find("stack traceback:", 1, true), "backtrace should not include header: " .. bt)
+    assert(not bt:find("\t", 1, true), "backtrace should not include tabs: " .. bt)
+  ]], "=native_backtrace_test", nil)
+  chunk(support_cpath)
+  -- Touch _core_mod import so the module is linked into the test executable.
+  test.assert(_core_mod.current_errfunc() >= 0)
+end

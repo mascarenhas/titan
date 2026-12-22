@@ -1,0 +1,99 @@
+local const packet_source = [[union Packet<|T|>
+  moved(x:T,text:string)
+  empty()
+end
+type IntPacket=Packet<|integer|>
+function create():Packet<|integer|> return Packet<|integer|>.moved {x=1,text="ready"} end
+function generic_create<|T|>(item:T):Packet<|T|> return Packet<|T|>.moved(item,"ready") end
+function alias_create():Packet<|integer|> return IntPacket.moved(1,"ready") end
+function project<|T|>(packet:Packet<|integer|>,fallback:T):integer
+  case packet
+  when moved{x} then return x
+  when empty() then return 0
+  end
+end]]
+
+function test_cached_source_signature(_: test.Context)
+  const provider = program([[record Box<|T|> item:T end
+local function boxed():Box<|string|> return Box<|string|>.new("ok") end]], "provider")
+  const source_api = provider:source_view()
+  const imported = {source_api}
+  const first = program([[local p=import "provider.titan"
+function use():p.Box<|string|> return p.boxed() end]], "first", imported as const {checker.Imported})
+  const second = program([[local p=import "provider"
+function use():integer return 42 end]], "second", imported as const {checker.Imported})
+  expect(find_fn(first, "use").symbol.declared.results[1], "provider.Box<|string|>")
+  expect(find_fn(second, "use").symbol.declared.results[1], "integer")
+  case source_api when source(_, entries) then
+    for i = 1, #entries do
+      case entries[i] when func(fn) then
+        if fn.name == "boxed" then
+          expect(fn.declared.results[1], "provider.Box<|string|>")
+          expect(fn.erased.results[1], "provider.Box")
+          return
+        end
+      end
+    end
+  end
+  raise "source-only generic signature was lost"
+end
+
+function test_application_bindings(_: test.Context)
+  const module = program(packet_source)
+  const owner = entry(module:declared_interface(), "Packet")
+  local moved: types.Variant
+  case owner when union_type(_, variants, _, scope) then
+    test.assert(#scope.parameters == 1 and variants[1].name == "moved")
+    moved = variants[1]
+    param(moved.parts[1].ty, scope, 0)
+  else raise "lost Packet" end
+  const names = {"create", "alias_create", "generic_create"}
+  for i = 1, #names do
+    const fn = find_fn(module, names[i])
+    const selected = application(returned(fn))
+    test.assert(selected.declaration == moved.constructor)
+    test.assert(selected.declaration.names[1] == "x" and selected.declaration.names[2] == "text")
+    if i == 3 then
+      param(selected.applied.inputs[1], fn.symbol.scheme, 0)
+      expect(selected.applied.results[1], "test.Packet<|T|>")
+    else
+      expect(selected.applied.inputs[1], "integer")
+      expect(selected.applied.results[1], "test.Packet<|integer|>")
+    end
+    test.assert(selected.applied.results[1]:same(fn.symbol.declared.results[1]))
+    expect(selected.erased.results[1], "test.Packet")
+  end
+  const project = find_fn(module, "project")
+  test.assert(#project.symbol.scheme.parameters == 1)
+  case project.body.statements[1].kind when case_of(_, arms) then
+    const arg = arms[1].bindings[1].binding
+    test.assert(arg.name == "x")
+    expect(arg.ty, "integer")
+    case arms[1].body.statements[1].kind when return_values(values) then
+      case values[1].kind when read(place) then
+        case place when binding(id) then test.assert(arg == id); return end
+      end
+    end
+  end
+  raise "case result is not the source binding"
+end
+
+local function invalid_packet(): string
+  const first, last = strings.find(packet_source, "x=1", 1, true)
+  return strings.sub(packet_source, 1, first - 1) .. 'x="wrong"' .. strings.sub(packet_source, last + 1)
+end
+
+function test_analysis_recheck(_: test.Context)
+  const original = program(packet_source)
+  const bytes = ok(metadata.encode_public(original:declared_interface(), original.target))
+  const invalid = invalid_packet()
+  const rejected, repeated = check(invalid), check(invalid)
+  test.assert(not rejected.checked and not repeated.checked and #rejected.facts == 0 and #repeated.facts == 0)
+  test.assert(#rejected.issues == 1 and #repeated.issues == 1)
+  const first, second = located(rejected.issues[1]), located(repeated.issues[1])
+  test.assert(first.label == "TypeMismatch" and first:format() == second:format())
+  test.assert(strings.find(first.message, "expected integer but found string", 1, true) ~= nil)
+  const fresh = program(packet_source)
+  test.assert(fresh:declared_interface() ~= original:declared_interface())
+  test.assert(ok(metadata.encode_public(fresh:declared_interface(), fresh.target)) == bytes)
+end

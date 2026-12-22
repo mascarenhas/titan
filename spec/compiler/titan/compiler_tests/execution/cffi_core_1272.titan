@@ -1,0 +1,11 @@
+-- S0 c_ffi_spec.lua@1272: C FFI code generation uses a physical field after a later imported macro undefinition
+foreign import "cffi_core_25.h"
+foreign import "cffi_core_26.h"
+local reader = function(): integer
+    return ffi.ffi_undef_value.projected as integer
+end
+foreign import "cffi_core_27.h"
+
+function read_physical(): integer
+    return reader()
+end

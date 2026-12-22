@@ -1,0 +1,848 @@
+-- Browser Coder Migration Batch 4B (Item-40-unblocked live runtime gates):
+-- browser_fixtures L39 (runtime_trace), browser_entry_gate L62 & L103,
+-- browser_scheduler L88, L134 & L185, browser_bridge L74 & L168,
+-- browser_budgets L114, and browser_thread L19 on real ABI 3 browser images
+-- (Node 26 + Chromium 156).
+local async = import "async"
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+
+local function run_checked(program: string, args: {string}, env: {string: string},
+                           cwd: string?): proc.RunResult
+  const r = proc.spawn_capture(program, args, env, cwd)
+  test.assert(r.code == 0 and r.signal_number == 0,
+              program .. " failed (" .. r.code .. "):\n" .. r.stdout .. r.stderr)
+  return r
+end
+
+local function lua_bin(): string
+  return path.join(proc.lua_prefix(), "bin", "lua")
+end
+
+local function parse_uint(s: string): integer
+  local n = 0
+  for i = 1, #s do
+    const b = strings.byte(s, i)
+    test.assert(b >= 48 and b <= 57, "not a decimal integer: " .. s)
+    n = n * 10 + (b - 48)
+  end
+  return n
+end
+
+local function wasi_sdk(): string
+  const w? = os.getenv("WASI_SDK_PATH")
+  test.assert(w ~= nil and #w > 0, "set WASI_SDK_PATH for browser migration suites")
+  return w
+end
+
+local function wasm_opt_bin(): string
+  const w? = os.getenv("WASM_OPT")
+  test.assert(w ~= nil and #w > 0, "set WASM_OPT for browser migration suites")
+  return w
+end
+
+local function chrome_bin(): string
+  const c? = os.getenv("TITAN_CHROME")
+  test.assert(c ~= nil and #c > 0, "set TITAN_CHROME for dual-engine browser migration suites")
+  return c
+end
+
+local function lld_bin(): string
+  const l? = os.getenv("TITAN_LD_LLD")
+  if l and #l > 0 then return l end
+  return "ld.lld"
+end
+
+local function abi3_browser_env(extra: ({string: string})?): {string: string}
+  const ap = proc.abi3_prefix()
+  const clang = proc.clang_bin()
+  const lld = lld_bin()
+  const w = wasi_sdk()
+  const base_path = path.join(ap, "bin") .. ":" .. path.dirname(clang) .. ":" ..
+                    path.dirname(lld) .. ":" .. path.join(w, "bin") .. ":/usr/bin:/bin"
+  const env = proc.clean_env({
+    ["PATH"] = base_path,
+    ["TITAN_ROOT"] = ap,
+    ["TITAN_CLANG"] = clang,
+    ["TITAN_LD_LLD"] = lld,
+    ["TITAN_LLD"] = lld,
+    ["TITAN_LLVM_AR"] = path.join(path.dirname(clang), "llvm-ar"),
+    ["TITAN_AR"] = path.join(path.dirname(clang), "llvm-ar"),
+    ["WASI_SDK_PATH"] = w,
+    ["WASM_OPT"] = wasm_opt_bin(),
+    ["TITAN_NODE"] = proc.node_bin(),
+    ["TITAN_CHROME"] = chrome_bin(),
+  })
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+local function check_imports(lua_exe: string, wasm_or_mjs: string, classes: const {string},
+                             required_name: string?)
+  proc.check_browser_imports(lua_exe, wasm_or_mjs, classes, required_name, false)
+end
+
+local function spawn_runner(runner: string, engine: string, root: string, args: {string},
+                            timeout_ms: string?, env_extra: ({string: string})?): proc.RunResult
+  const argv: {string} = {
+    "--engine", engine, "--timeout", timeout_ms or "120000", "--grace", "1500", "--root", root,
+  }
+  if engine == "chromium" then
+    argv[#argv + 1] = "--chrome"
+    argv[#argv + 1] = chrome_bin()
+  end
+  for i = 1, #args do argv[#argv + 1] = args[i] end
+  return proc.spawn_capture(runner, argv, abi3_browser_env(env_extra))
+end
+
+local function run_runner(runner: string, engine: string, root: string, args: {string},
+                          timeout_ms: string?, env_extra: ({string: string})?): proc.RunResult
+  const r = spawn_runner(runner, engine, root, args, timeout_ms, env_extra)
+  test.assert(r.code == 0 and r.signal_number == 0,
+              "titan-browser-run (" .. engine .. ") failed (" .. r.code .. "):\n" .. r.stdout .. r.stderr)
+  return r
+end
+
+local function read_wasm_memory_limits(wasm_path: string): (integer, integer, integer?)
+  const bytes = fs.read_file(wasm_path)
+  test.assert(strings.sub(bytes, 1, 8) == "\0asm\1\0\0\0", "not a Wasm module")
+  local pos = 9
+  const leb = function(): integer
+    local res, shift = 0, 0
+    while true do
+      const b = strings.byte(bytes, pos)
+      pos = pos + 1
+      res = res | ((b & 127) << shift)
+      if b < 128 then return res end
+      shift = shift + 7
+    end
+  end
+  while pos <= #bytes do
+    const id = strings.byte(bytes, pos)
+    pos = pos + 1
+    const sz = leb()
+    const after = pos + sz
+    if id == 5 then
+      test.assert(leb() == 1, "expected 1 Wasm memory")
+      const flags = leb()
+      const min_pages = leb()
+      if (flags & 1) == 1 then return flags, min_pages, leb() end
+      return flags, min_pages, nil
+    end
+    pos = after
+  end
+  raise "no memory section in " .. wasm_path
+end
+
+local function limit_failure(status: integer, log: string, mode: string)
+  test.assert(status ~= 72, "budget probe timed out (" .. mode .. "):\n" .. log)
+  if status == 75 then
+    test.assert(strings.find(log, "Maximum call stack size exceeded") ~= nil, log)
+    return
+  end
+  test.assert(status == 70 or status == 71, "unexpected budget status " .. status .. " (" .. mode .. "):\n" .. log)
+  const low = strings.lower(log)
+  if strings.find(mode, "shadow") ~= nil then
+    test.assert(strings.find(low, "stack overflow") ~= nil or
+                (status == 71 and strings.find(low, "unreachable") ~= nil),
+                "unchecked shadow-stack failure:\n" .. log)
+    return
+  end
+  test.assert(strings.find(low, "stack overflow") ~= nil or
+              strings.find(low, "unreachable") ~= nil or
+              strings.find(low, "out of bounds") ~= nil, log)
+end
+
+-- ===========================================================================
+-- 1. browser_fixtures_spec L39 (runtime_trace 4/4) &
+--    browser_entry_gate_spec L62 (9 items + both real waits + guard-regression)
+--    & L103 (entry_lifetimes 6 entries, 2 allocationCleanup, 0 earlySinks).
+-- ===========================================================================
+function test_browser_fixtures_runtime_trace_and_entry_gate_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const imgs = path.join(dir, "images")
+  proc.mkdir_p(imgs)
+  fs.write_file(path.join(dir, "fixture-imports.mjs"), fs.read_file("spec/fixtures/browser_runtime/fixture-imports.mjs"))
+  fs.write_file(path.join(dir, "entry-gate.mjs"), fs.read_file("spec/fixtures/browser_runtime/entry-gate.mjs"))
+  fs.write_file(path.join(dir, "entry-lifetimes.mjs"), fs.read_file("spec/fixtures/browser_runtime/entry-lifetimes.mjs"))
+  fs.write_file(path.join(dir, "guard-regression.mjs"), fs.read_file("spec/fixtures/browser_loader/guard-regression.mjs"))
+
+  -- browser_fixtures_spec L39: runtime_trace (4 tests incl. package.preload['titan'] pin clear)
+  const tr_out = path.join(dir, "trace-out")
+  proc.mkdir_p(tr_out)
+  const tr_mjs = path.join(tr_out, "trace.mjs")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "--no-uv-bootstrap", "--test",
+    "-t", "spec/fixtures/browser_runtime;spec/stdlib/titan", "-I", fs.realpath("spec/fixtures/browser_trace"), "-o", tr_out,
+    "--c-source", "spec/fixtures/browser_runtime/trace.c",
+    "--exe", tr_mjs, "runtime_trace",
+  }, abi3_browser_env())
+  check_imports(lua_exe, tr_mjs, {"entry"}, nil)
+
+  -- browser_entry_gate_spec L62: entry_gate + final_fiber with gate.c exports
+  const gate_flags = "--ldflag=-Wl,--export=titan_browser_gate_guarded,--export=titan_browser_gate_observe"
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "--no-uv-bootstrap", "--test",
+    "-t", "spec/fixtures/browser_runtime", "-o", path.join(dir, "gate-obj"),
+    "--c-source", "spec/fixtures/browser_runtime/gate.c", gate_flags,
+    "--exe", path.join(imgs, "gate.mjs"), "entry_gate",
+  }, abi3_browser_env())
+  check_imports(lua_exe, path.join(imgs, "gate.mjs"), {"entry", "fixture:gate", "fixture:controls"}, nil)
+
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "--no-uv-bootstrap",
+    "-t", "spec/fixtures/browser_runtime", "-o", path.join(dir, "fiber-obj"),
+    "--c-source", "spec/fixtures/browser_runtime/gate.c", gate_flags,
+    "--exe", path.join(imgs, "final-fiber.mjs"), "final_fiber",
+  }, abi3_browser_env())
+  check_imports(lua_exe, path.join(imgs, "final-fiber.mjs"), {"entry", "fixture:gate", "fixture:controls"}, nil)
+
+  -- browser_entry_gate_spec L103: entry_lifetimes with entry_lifetimes.c
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "--no-uv-bootstrap",
+    "-t", "spec/fixtures/browser_runtime", "-o", path.join(dir, "life-obj"),
+    "--c-source", "spec/fixtures/browser_runtime/entry_lifetimes.c", gate_flags,
+    "--exe", path.join(imgs, "entry-lifetimes.mjs"), "entry_lifetimes",
+  }, abi3_browser_env())
+  check_imports(lua_exe, path.join(imgs, "entry-lifetimes.mjs"), {"entry", "fixture:controls"}, nil)
+
+  const imp_mod = path.join(dir, "fixture-imports.mjs")
+  for _, engine in iter.ipairs({"node", "chromium"}) do
+    -- runtime_trace 4/4
+    const tr = run_runner(runner, engine, tr_out, {tr_mjs}, "30000")
+    test.assert(strings.find(tr.stdout, "[==========] 4 tests ran.") ~= nil and
+                strings.find(tr.stdout, "[  PASSED  ] 4 tests.") ~= nil,
+                "runtime_trace failed (" .. engine .. "):\n" .. tr.stdout .. tr.stderr)
+
+    -- entry-gate.mjs + guard-regression.mjs
+    const g = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(dir, "entry-gate.mjs"),
+      "--", "images/gate.mjs", "images/final-fiber.mjs",
+    }, "120000")
+    const gout = g.stdout .. g.stderr
+    test.assert(strings.find(gout, '"verdict":"PASS"') ~= nil and
+                strings.find(gout, '"items":9') ~= nil and
+                strings.find(gout, '"waits":') ~= nil,
+                "entry-gate failed (" .. engine .. "):\n" .. gout)
+    run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(dir, "guard-regression.mjs"),
+      "--", "images/gate.mjs",
+    }, "30000")
+
+    -- entry-lifetimes.mjs
+    const lf = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(dir, "entry-lifetimes.mjs"),
+      "--", "images/entry-lifetimes.mjs",
+    }, "30000")
+    const lout = lf.stdout .. lf.stderr
+    test.assert(strings.find(lout, '"entries":6') ~= nil and
+                strings.find(lout, '"allocationCleanup":2') ~= nil and
+                strings.find(lout, '"earlySinks":0') ~= nil,
+                "entry-lifetimes failed (" .. engine .. "):\n" .. lout)
+  end
+end
+
+-- ===========================================================================
+-- 2. browser_scheduler_spec L88 (mini-driver, admission, abort, exit codes),
+--    L134 (async.browser_tests 22/22, streams, runner-kinds),
+--    L185 (os.browser_tests TZ=Asia/Kolkata 82 cases, os-process.test.mjs,
+--    and --processes CLI with root-containment checks).
+-- ===========================================================================
+function test_browser_scheduler_mini_driver_async_and_os_streams_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const src = path.join(dir, "src")
+  const out = path.join(dir, "out")
+  proc.mkdir_p(src)
+  proc.mkdir_p(out)
+  proc.mkdir_p(path.join(dir, "spec", "browser"))
+  proc.mkdir_p(path.join(dir, "spec", "fixtures", "browser_scheduler"))
+
+  const sched_src = "spec/fixtures/browser_scheduler"
+  for _, name in iter.ipairs({
+    "support.mjs", "mini-driver.mjs", "mini-driver-abort.mjs", "admission.mjs",
+    "scheduler.mjs", "streams.mjs", "runner-kinds.mjs",
+    "os-streams.mjs", "os-process-bin.mjs", "os-process-custom-worker.mjs",
+  }) do
+    fs.write_file(path.join(src, name), fs.read_file(path.join(sched_src, name)))
+  end
+  for _, name in iter.ipairs({"support.mjs", "os-process-bin.mjs", "os-process-custom-worker.mjs"}) do
+    fs.write_file(path.join(dir, "spec", "fixtures", "browser_scheduler", name),
+                  fs.read_file(path.join(sched_src, name)))
+  end
+  fs.write_file(path.join(dir, "spec", "browser", "os-process.test.mjs"),
+                fs.read_file("spec/browser/os-process.test.mjs"))
+  const imp_mod = path.join(src, "fixture-imports.mjs")
+  fs.write_file(imp_mod, fs.read_file("spec/fixtures/browser_runtime/fixture-imports.mjs"))
+
+  -- Build mini_driver (L88), async.browser_tests + stream_kinds (L134), os.browser_tests + cli_proc (L185)
+  const md_dir = path.join(out, "mini-driver")
+  const sch_dir = path.join(out, "scheduler")
+  const sk_dir = path.join(out, "stream-kinds")
+  const os_dir = path.join(out, "os-streams")
+  const cli_dir = path.join(out, "os-process-cli")
+  for _, d in iter.ipairs({md_dir, sch_dir, sk_dir, os_dir, cli_dir}) do proc.mkdir_p(d) end
+
+  fs.write_file(path.join(src, "cli_proc.titan"), [[
+local io = import "io"
+local os = import "os"
+local strings = import "string"
+
+function main(args: {string}): integer
+  const name = args[1] or "echo"
+  const p = os.spawn(name, {"echo"})
+  const pin? = p.stdin
+  const pout? = p.stdout
+  const perr? = p.stderr
+  if pin == nil or pout == nil or perr == nil then raise "missing streams" end
+  defer pin:close()
+  defer pout:close()
+  defer perr:close()
+  if name == "echo" then pin:write("cli-manifest-ok") end
+  pin:close()
+  const w = strings.writer()
+  defer w:close()
+  for chunk in pout:read do w:write(chunk) end
+  const st = p:wait()
+  io.print(w:drain() .. ":" .. st.code)
+  return st.code
+end
+]])
+
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "--no-uv-bootstrap",
+    "-t", sched_src, "-o", md_dir, "--c-source", path.join(sched_src, "mini_driver.c"),
+    "--exe", path.join(md_dir, "mini-driver.mjs"), "mini_driver",
+  }, abi3_browser_env())
+  check_imports(lua_exe, path.join(md_dir, "mini-driver.mjs"), {"entry", "fixture:scheduler"},
+                "titan_browser_relinquish")
+
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "--no-uv-bootstrap", "--test",
+    "-t", "spec/stdlib/titan", "-o", sch_dir, "--c-source", path.join(sched_src, "scheduler_child.c"),
+    "--exe", path.join(sch_dir, "scheduler.mjs"), "async.browser_tests",
+  }, abi3_browser_env())
+  check_imports(lua_exe, path.join(sch_dir, "scheduler.mjs"), {"entry", "fixture:scheduler", "vfs", "process"}, nil)
+
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental",
+    "-t", sched_src, "-o", sk_dir, "--exe", path.join(sk_dir, "stream-kinds.mjs"), "stream_kinds",
+  }, abi3_browser_env())
+  check_imports(lua_exe, path.join(sk_dir, "stream-kinds.mjs"), {"entry"}, nil)
+
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental",
+    "-t", "spec/stdlib/titan", "-o", os_dir, "--exe", path.join(os_dir, "os-streams.mjs"), "os.browser_tests",
+  }, abi3_browser_env())
+  check_imports(lua_exe, path.join(os_dir, "os-streams.mjs"), {"entry", "vfs", "process"}, nil)
+
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental",
+    "-t", src, "-o", cli_dir, "--exe", path.join(cli_dir, "os-process-cli.mjs"), "cli_proc",
+  }, abi3_browser_env())
+  check_imports(lua_exe, path.join(cli_dir, "os-process-cli.mjs"), {"entry", "process"}, nil)
+
+  -- Manifests for --processes CLI checks (L185)
+  fs.write_file(path.join(src, "manifest.mjs"),
+                'export default { echo: "./os-process-bin.mjs", missing: "./does-not-exist.mjs" };\n')
+  fs.write_file(path.join(src, "escape-manifest.mjs"), 'export default { escape: "/etc/hosts" };\n')
+  fs.write_file(path.join(src, "rel-escape-manifest.mjs"), 'export default { escape: "../../escape.mjs" };\n')
+  run_checked("/bin/ln", {"-s", "/etc", path.join(src, "link-dir")}, proc.clean_env())
+  run_checked("/bin/ln", {"-s", "/etc/titan-nonexistent", path.join(src, "link-dangling")}, proc.clean_env())
+  fs.write_file(path.join(src, "symlink-dir-escape.mjs"), 'export default { escape: "./link-dir/missing.mjs" };\n')
+  fs.write_file(path.join(src, "symlink-dangling-escape.mjs"), 'export default { escape: "./link-dangling" };\n')
+
+  for _, engine in iter.ipairs({"node", "chromium"}) do
+    -- L88: mini-driver, admission, abort (status 71), exit codes
+    const md = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(src, "mini-driver.mjs"),
+      "--", "out/mini-driver/mini-driver.mjs",
+    }, "120000")
+    const mdout = md.stdout .. md.stderr
+    test.assert(strings.find(mdout, '"verdict":"PASS"') ~= nil and
+                strings.find(mdout, '"lastPinCloseWake":{"resumed":0,"idle":1}') ~= nil and
+                strings.find(mdout, '"disposal":{"parked":[2],"cleanup":[2,2],"orphaned":[2,1],"shutdown":[2,2]}') ~= nil,
+                "mini-driver failed (" .. engine .. "):\n" .. mdout)
+
+    const adm = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(src, "admission.mjs"),
+      "--", "out/mini-driver/mini-driver.mjs",
+    }, "120000")
+    const admout = adm.stdout .. adm.stderr
+    test.assert(strings.find(admout, '"verdict":"PASS"') ~= nil and
+                strings.find(admout, '"callbacks":{"drive: from a parked wait":"ran",') ~= nil,
+                "admission failed (" .. engine .. "):\n" .. admout)
+
+    const ab = spawn_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(src, "mini-driver-abort.mjs"),
+      "--", "out/mini-driver/mini-driver.mjs",
+    }, "120000")
+    const about = ab.stdout .. ab.stderr
+    test.assert(ab.code == 71 and
+                strings.find(about, "mini-driver-abort-complete") ~= nil and
+                strings.find(about, "unreachable") ~= nil,
+                "mini-driver-abort failed (" .. engine .. ", code=" .. ab.code .. "):\n" .. about)
+
+    const exits: const {const {string}} = {{"exit", "3"}, {"return", "7"}, {"exit-fail", "1"}}
+    for i = 1, #exits do
+      const rx = spawn_runner(runner, engine, dir, {
+        "--imports", imp_mod, path.join(md_dir, "mini-driver.mjs"), "--", exits[i][1],
+      }, "60000")
+      test.assert(rx.code == parse_uint(exits[i][2]),
+                  "mini-driver exit " .. exits[i][1] .. " got " .. rx.code .. "\n" .. rx.stdout .. rx.stderr)
+    end
+
+    -- L134: async.browser_tests 22 distinct passing cases + inventory evidence, streams.mjs, chromium undeclared kinds
+    const sch = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(src, "scheduler.mjs"),
+      "--", "out/scheduler/scheduler.mjs",
+    }, "120000")
+    const shout = sch.stdout .. sch.stderr
+    proc.require_browser_evidence(lua_exe, shout, "async.browser_tests", 22)
+    test.assert(strings.find(shout, '"verdict":"PASS"') ~= nil and
+                strings.find(shout, '"gate":22') ~= nil and
+                strings.find(shout, '"crowd":2000') ~= nil,
+                "scheduler failed (" .. engine .. "):\n" .. shout)
+
+    const str = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(src, "streams.mjs"),
+      "--", "out/scheduler/scheduler.mjs",
+    }, "120000")
+    const strout = str.stdout .. str.stderr
+    test.assert(strings.find(strout, 'STREAMS {"verdict":"PASS"') ~= nil and
+                strings.find(strout, '"endHooks":5') ~= nil and
+                strings.find(strout, '"disposal":3') ~= nil and
+                strings.find(strout, '"stdin":8') ~= nil and
+                strings.find(strout, '"declarations":22') ~= nil,
+                "streams failed (" .. engine .. "):\n" .. strout)
+
+    if engine == "chromium" then
+      const uk = run_runner(runner, engine, dir, {
+        "--imports", imp_mod, path.join(sk_dir, "stream-kinds.mjs"), "--", "stdin", "stdout", "stderr",
+      }, "60000")
+      test.assert(strings.find(uk.stdout, "stdin=unknown") ~= nil and
+                  strings.find(uk.stdout, "stdout=unknown") ~= nil and
+                  strings.find(uk.stdout, "stderr=unknown") ~= nil, uk.stdout)
+    end
+
+    -- L185: os-streams (TZ=Asia/Kolkata) + canonical 13 OS inventory refs, os-process.test.mjs, --processes CLI
+    const osr = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(src, "os-streams.mjs"),
+      "--", "out/os-streams/os-streams.mjs",
+    }, "120000", {["TZ"] = "Asia/Kolkata"})
+    const osout = osr.stdout .. osr.stderr
+    proc.require_browser_evidence(lua_exe, osout, "os.browser_tests", nil)
+    test.assert(strings.find(osout, 'OS-STREAMS {"verdict":"PASS","cases":82,"dialogs":0') ~= nil and
+                strings.find(osout, '"calendar-zone-titan-and-stock"') ~= nil,
+                "os-streams failed (" .. engine .. "):\n" .. osout)
+
+    const pr = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(dir, "spec", "browser", "os-process.test.mjs"),
+      "--", "out/os-streams/os-streams.mjs",
+    }, "120000")
+    test.assert(strings.find(pr.stdout .. pr.stderr, 'OS-PROCESS {"verdict":"PASS"') ~= nil,
+                "os-process failed (" .. engine .. "):\n" .. pr.stdout .. pr.stderr)
+
+    const cli_ok = run_runner(runner, engine, dir, {
+      "--processes", path.join(src, "manifest.mjs"), path.join(cli_dir, "os-process-cli.mjs"), "--", "echo",
+    }, "60000")
+    test.assert(strings.find(cli_ok.stdout, "cli-manifest-ok:0") ~= nil, cli_ok.stdout)
+
+    const cli_miss = spawn_runner(runner, engine, dir, {
+      "--processes", path.join(src, "manifest.mjs"), path.join(cli_dir, "os-process-cli.mjs"), "--", "missing",
+    }, "60000")
+    test.assert(cli_miss.code == 1 and strings.find(cli_miss.stdout .. cli_miss.stderr, ":1") ~= nil,
+                "cli missing failed: " .. cli_miss.code .. "\n" .. cli_miss.stdout .. cli_miss.stderr)
+
+    const bad_list: {string} = engine == "node" and
+      {"escape-manifest.mjs", "rel-escape-manifest.mjs", "symlink-dir-escape.mjs", "symlink-dangling-escape.mjs"} or
+      {"escape-manifest.mjs", "rel-escape-manifest.mjs"}
+    for i = 1, #bad_list do
+      const bad = spawn_runner(runner, engine, dir, {
+        "--processes", path.join(src, bad_list[i]), path.join(cli_dir, "os-process-cli.mjs"),
+      }, "30000")
+      test.assert(bad.code ~= 0 and strings.find(bad.stdout .. bad.stderr, "process path escapes --root") ~= nil,
+                  "expected --root escape refusal for " .. bad_list[i] .. ":\n" .. bad.stdout .. bad.stderr)
+    end
+  end
+
+  -- L134 runner-kinds.mjs
+  const rk = run_checked(proc.node_bin(), {
+    path.join(src, "runner-kinds.mjs"), path.join(bsdk, "titan-browser-run.mjs"),
+    dir, path.join(sk_dir, "stream-kinds.mjs"),
+  }, abi3_browser_env())
+  test.assert(strings.find(rk.stdout .. rk.stderr, 'RUNNER-KINDS {"verdict":"PASS","cases":3}') ~= nil,
+              rk.stdout .. rk.stderr)
+end
+
+-- ===========================================================================
+-- 3. browser_bridge_spec L74 (core bridge, queue/retirement, negatives,
+--    Chromium counter & responsive) & L168 (Wave 1 primitives, WebGL2/sinks,
+--    dom_events directBlobBorrow, shared_heap putImageData refusal).
+-- ===========================================================================
+function test_browser_bridge_core_and_primitives_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const src = path.join(dir, "src")
+  const imgs = path.join(dir, "out", "images")
+  proc.mkdir_p(src)
+  proc.mkdir_p(imgs)
+
+  const br_src = "spec/fixtures/browser_bridge"
+  for _, name in iter.ipairs({
+    "bindings.mjs", "integration.mjs", "unhandled.mjs", "unhandled-result.mjs",
+    "poison-retirement.mjs", "counter.mjs", "responsive.mjs",
+    "primitives.mjs", "dom_events.mjs", "shared_heap.mjs",
+  }) do
+    fs.write_file(path.join(src, name), fs.read_file(path.join(br_src, name)))
+  end
+  fs.write_file(path.join(src, "titan-browser.mjs"), fs.read_file(path.join(bsdk, "titan-browser.mjs")))
+  const imp_mod = path.join(src, "fixture-imports.mjs")
+  fs.write_file(imp_mod, fs.read_file("spec/fixtures/browser_runtime/fixture-imports.mjs"))
+
+  const wrap_flag = "--ldflag=-Wl,--wrap=titan_browser_host_identity_live,--wrap=titan_browser_host_state_closed,--wrap=malloc"
+  const ind_c = path.join(br_src, "independent_states.c")
+
+  const build_br = function(name: string, tree: string, modname: string, is_test: boolean, with_c: boolean,
+                            classes: const {string}): string
+    const odir = path.join(dir, "obj-" .. name)
+    proc.mkdir_p(odir)
+    const mjs = path.join(imgs, name .. ".mjs")
+    const argv: {string} = {
+      "-q", "--target", "browser", "--incremental", "--no-uv-bootstrap",
+      "-t", tree, "-o", odir, "--exe", mjs,
+    }
+    if with_c then
+      argv[#argv + 1] = "-I"
+      argv[#argv + 1] = fs.realpath("spec/fixtures/browser_runtime")
+      argv[#argv + 1] = "--c-source"
+      argv[#argv + 1] = ind_c
+      argv[#argv + 1] = wrap_flag
+    end
+    if is_test then argv[#argv + 1] = "--test" end
+    argv[#argv + 1] = modname
+    run_checked(titanc, argv, abi3_browser_env())
+    check_imports(lua_exe, mjs, classes, nil)
+    return "out/images/" .. name .. ".mjs"
+  end
+
+  const native_img = build_br("bridge", "spec/stdlib/titan", "browser.tests", true, true, {"entry", "fixture:controls"})
+  const fail_img = build_br("initializer-failure", br_src, "initializer_failure", false, false, {"entry"})
+  const pub_img = build_br("public-states", "spec/stdlib/titan", "browser.public_state_tests", true, true,
+                           {"entry", "fixture:controls", "vfs", "process"})
+  const counter_img = build_br("counter", br_src, "counter", false, false, {"entry", "fixture:click"})
+  const resp_img = build_br("responsive", br_src, "responsive", false, false, {"entry"})
+  const prim_img = build_br("primitives", "spec/stdlib/titan", "browser.primitives_tests", true, true,
+                            {"entry", "fixture:controls"})
+  const dom_img = build_br("dom-events", br_src, "dom_events", false, false, {"entry"})
+
+  const negs: const {const {string}} = {
+    {"unhandled.mjs", "74", "bridge unhandled opaque promise"},
+    {"unhandled-result.mjs", "74", "bridge unhandled reverse result"},
+    {"poison-retirement.mjs", "70", "poison-retirement-complete"},
+  }
+
+  for _, engine in iter.ipairs({"node", "chromium"}) do
+    -- L74 core bridge integration + 3 negative controls
+    const br = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(src, "integration.mjs"),
+      "--", native_img, fail_img, pub_img,
+    }, "120000")
+    const bout = br.stdout .. br.stderr
+    test.assert(strings.find(bout, '"verdict":"PASS"') ~= nil and
+                strings.find(bout, '"maximumInflight":1') ~= nil and
+                strings.find(bout, '"finalizerDrains":2') ~= nil,
+                "bridge integration failed (" .. engine .. "):\n" .. bout)
+
+    for i = 1, #negs do
+      const nr = spawn_runner(runner, engine, dir, {
+        "--imports", imp_mod, "--js-test", path.join(src, negs[i][1]), "--", native_img,
+      }, "60000")
+      const nout = nr.stdout .. nr.stderr
+      test.assert(nr.code == parse_uint(negs[i][2]) and strings.find(nout, negs[i][3]) ~= nil,
+                  "bridge negative " .. negs[i][1] .. " (" .. engine .. ", code=" .. nr.code .. "):\n" .. nout)
+    end
+
+    -- L168 primitives
+    const pr = run_runner(runner, engine, dir, {
+      "--imports", imp_mod, "--js-test", path.join(src, "primitives.mjs"), "--", prim_img,
+    }, "120000")
+    const pout = pr.stdout .. pr.stderr
+    test.assert(strings.find(pout, 'PRIMITIVES {"verdict":"PASS"') ~= nil,
+                "primitives failed (" .. engine .. "):\n" .. pout)
+    if engine == "node" then
+      test.assert(strings.find(pout, '"vmFallbackVerified":true') ~= nil, pout)
+    else
+      test.assert(strings.find(pout, '"webglChecked":true') ~= nil and
+                  strings.find(pout, '"webgl2":true') ~= nil and
+                  strings.find(pout, '"webgl2F32Tex":true') ~= nil and
+                  strings.find(pout, '"sinksChecked":true') ~= nil, pout)
+
+      -- L74 Chromium page tests: counter + responsive
+      const ctr = run_runner(runner, engine, dir, {
+        "--imports", imp_mod, "--js-test", path.join(src, "counter.mjs"), "--", counter_img,
+      }, "60000")
+      test.assert(strings.find(ctr.stdout .. ctr.stderr, 'COUNTER {"verdict":"PASS"') ~= nil,
+                  ctr.stdout .. ctr.stderr)
+      const rsp = run_runner(runner, engine, dir, {
+        "--imports", imp_mod, "--js-test", path.join(src, "responsive.mjs"), "--", resp_img,
+      }, "60000")
+      test.assert(strings.find(rsp.stdout .. rsp.stderr, 'RESPONSIVE {"verdict":"PASS"') ~= nil,
+                  rsp.stdout .. rsp.stderr)
+
+      -- L168 Chromium dom_events + shared_heap
+      const dm = run_runner(runner, engine, dir, {
+        "--imports", imp_mod, "--js-test", path.join(src, "dom_events.mjs"), "--", dom_img,
+      }, "60000")
+      const dmout = dm.stdout .. dm.stderr
+      test.assert(strings.find(dmout, 'DOM-EVENTS {"verdict":"PASS"') ~= nil and
+                  strings.find(dmout, '"directBlobBorrowTrue":true') ~= nil and
+                  strings.find(dmout, '"directBlobBorrowTrueWasmBacked":true') ~= nil and
+                  strings.find(dmout, '"directBlobBorrowFalse":true') ~= nil and
+                  strings.find(dmout, '"directBlobBorrowFalseOwnedCopy":true') ~= nil, dmout)
+
+      const sh = run_runner(runner, engine, dir, {
+        "--imports", imp_mod, "--cross-origin-isolated", "--js-test", path.join(src, "shared_heap.mjs"),
+      }, "60000")
+      test.assert(strings.find(sh.stdout .. sh.stderr, 'SHARED-HEAP {"verdict":"PASS"') ~= nil,
+                  sh.stdout .. sh.stderr)
+    end
+  end
+end
+
+-- ===========================================================================
+-- 4. browser_budgets_spec L114: measures all 7 delivered budget limit rows,
+--    lua-limit, create-failure, 2 GiB exhaust, and D2 cookie boundary/overwrite
+--    on Node 26 + Chromium 156.
+-- ===========================================================================
+function test_browser_budgets_delivered_limits_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const imp_mod = path.join(dir, "fixture-imports.mjs")
+  fs.write_file(imp_mod, fs.read_file("spec/fixtures/browser_runtime/fixture-imports.mjs"))
+  const obj = path.join(dir, "objects-budget")
+  proc.mkdir_p(obj)
+  const b_mjs = path.join(dir, "budget.mjs")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "--no-uv-bootstrap",
+    "-t", "spec/fixtures/browser_runtime;spec/stdlib/titan", "-o", obj,
+    "--c-source", "spec/fixtures/browser_runtime/budget.c",
+    "--c-source", "spec/fixtures/browser_runtime/budget_pad.c",
+    "--ldflag=-Wl,--wrap=mco_create",
+    "--exe", b_mjs, "budget_probe",
+  }, abi3_browser_env())
+  check_imports(lua_exe, b_mjs, {"entry", "fixture:budget"}, nil)
+
+  const flags, _, max_pages? = read_wasm_memory_limits(path.join(dir, "budget.wasm"))
+  test.assert(flags == 1 and max_pages == 32768, "expected 32768 max pages (2 GiB)")
+
+  const rows: const {const {string}} = {
+    {"main-titan", "1", "65536"},
+    {"main-shadow", "16", "4194304"},
+    {"coroutine-titan", "1", "65536"},
+    {"coroutine-shadow", "16", "1048576"},
+    {"outer-wait", "1", "65536"},
+    {"coroutine-wait", "1", "65536"},
+    {"nested-entry", "1", "65536"},
+  }
+
+  for _, engine in iter.ipairs({"node", "chromium"}) do
+    const probe = function(mode: string, val: integer): (boolean, string, integer)
+      const t_ms = mode == "exhaust" and "120000" or "20000"
+      const r = spawn_runner(runner, engine, dir, {
+        "--imports", imp_mod, b_mjs, "--", mode, "" .. val,
+      }, t_ms)
+      const log = r.stdout .. r.stderr
+      const ok = r.code == 0 and r.signal_number == 0
+      if ok then
+        test.assert(strings.find(log, "[==========] 1 test ran.") ~= nil and
+                    strings.find(log, "[  PASSED  ] 1 test.") ~= nil and
+                    strings.find(log, "coroutine_bytes=262144") ~= nil and
+                    strings.find(log, "BUDGET END mode=" .. mode) ~= nil, log)
+      end
+      return ok, log, r.code
+    end
+
+    local measured_rows = 0
+    for i = 1, #rows do
+      const mode = rows[i][1]
+      const unit = parse_uint(rows[i][2])
+      const ceiling = parse_uint(rows[i][3])
+      local low, high = unit, ceiling
+      const ok_lo, log_lo, _ = probe(mode, low)
+      test.assert(ok_lo, "budget low failed (" .. engine .. " " .. mode .. "):\n" .. log_lo)
+      const ok_hi, fail_log, fail_status = probe(mode, high)
+      test.assert(not ok_hi, "budget ceiling never failed (" .. engine .. " " .. mode .. ")")
+      limit_failure(fail_status, fail_log, mode)
+      local last_log, last_status = fail_log, fail_status
+      while high - low > unit do
+        const mid = ((low + high) // (2 * unit)) * unit
+        const ok_m, m_log, m_status = probe(mode, mid)
+        if ok_m then low = mid
+        else high, last_log, last_status = mid, m_log, m_status end
+      end
+      limit_failure(last_status, last_log, mode)
+      test.assert(low >= unit and high == low + unit, "unconverged budget bounds for " .. mode)
+      measured_rows = measured_rows + 1
+      os.stdout:write("BUDGET LIMIT engine=" .. engine .. " mode=" .. mode ..
+                      " pass=" .. low .. " fail=" .. high .. " status=" .. last_status .. "\n")
+    end
+
+    const ok_lua, log_lua, _ = probe("lua-limit", 0)
+    test.assert(ok_lua and strings.find(log_lua, "allocator=Lua ordinary_error=C stack overflow") ~= nil, log_lua)
+
+    const ok_cr, log_cr, _ = probe("create-failure", 0)
+    test.assert(ok_cr and strings.find(log_cr, "deterministic_mco_failure=1 fresh_after_failure=1") ~= nil, log_cr)
+
+    const ok_ex, log_ex, _ = probe("exhaust", 0)
+    test.assert(ok_ex and strings.find(log_ex, "existing_canary=42 fresh_after_gc=43") ~= nil, log_ex)
+    const ex_m? = strings.match(log_ex, "initial_heap=(\\d+) exhausted_heap=(\\d+) released_heap=(\\d+) maximum=2147483648 ")
+    test.assert(ex_m ~= nil, log_ex)
+    const s1?, s2?, s3? = ex_m:group(1), ex_m:group(2), ex_m:group(3)
+    test.assert(s1 ~= nil and s2 ~= nil and s3 ~= nil)
+    const initial, exhausted, released = parse_uint(s1), parse_uint(s2), parse_uint(s3)
+    test.assert(initial % 65536 == 0 and initial > 1048576 + 15728640, log_ex)
+    test.assert(exhausted % 65536 == 0 and exhausted <= 2147483648 and
+                2147483648 - exhausted < 262144 and released == exhausted, log_ex)
+
+    const ok_cb, log_cb, _ = probe("cookie-boundary", 0)
+    test.assert(ok_cb and strings.find(log_cb, "BUDGET COOKIE main_low=0 main_cookie=absent coroutine_cookie=intact") ~= nil,
+                log_cb)
+
+    const ok_co, log_co, st_co = probe("cookie-overwrite", 0)
+    test.assert(not ok_co and st_co == 70 and
+                strings.find(log_co, "Stack overflow! Stack cookie has been overwritten at 0x") ~= nil,
+                "cookie-overwrite (" .. engine .. ", st=" .. st_co .. "):\n" .. log_co)
+    test.assert(measured_rows == 7)
+    os.stdout:write("BUDGET SUMMARY engine=" .. engine .. " rows=" .. measured_rows .. " cookie_checks=2\n")
+  end
+end
+
+-- ===========================================================================
+-- 5. browser_thread_spec L19: COOP/COEP thread.tests (105/105), import gating,
+--    and cross-engine F1/F2/WaitHub/CSP/malloc_fault scenarios on Node + Chromium.
+-- ===========================================================================
+function test_browser_thread_suite_and_cross_engine_scenarios(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const imgs = path.join(dir, "images")
+  const objs = path.join(dir, "objects")
+  proc.mkdir_p(imgs)
+  proc.mkdir_p(objs)
+  const fix = "spec/fixtures/browser_thread"
+
+  const build_thr = function(name: string, extra: const {string})
+    const od = path.join(objs, name)
+    proc.mkdir_p(od)
+    const argv: {string} = {
+      "-q", "--target", "browser", "--incremental", "-o", od,
+      "--exe", path.join(imgs, name .. ".mjs"),
+    }
+    for i = 1, #extra do argv[#argv + 1] = extra[i] end
+    run_checked(titanc, argv, abi3_browser_env())
+  end
+
+  -- Build all 6 browser thread images cleanly in 2 bounded waves of 3, draining
+  -- every launched peer task before surfacing any error so defer remove_tree
+  -- never races a live build.
+  const run_wave = function(tasks: {async.Task<|boolean, string|>})
+    local first_err: string? = nil
+    for i = 1, #tasks do
+      case async.join(tasks[i])
+      when succeeded(_) then
+      when failed(err) then if not first_err then first_err = err.error end
+      when cancelled() then if not first_err then first_err = "thread build cancelled" end
+      end
+    end
+    if first_err then raise first_err end
+  end
+  run_wave({
+    async.run<|boolean, string|>(function(): boolean
+      build_thr("thread_tests", {"--test", "--no-uv-bootstrap", "-t", "spec/stdlib/titan", "thread.tests"})
+      return true
+    end),
+    async.run<|boolean, string|>(function(): boolean
+      build_thr("scenarios", {"-t", fix, "scenarios"})
+      return true
+    end),
+    async.run<|boolean, string|>(function(): boolean
+      build_thr("control", {"-t", fix, "control"})
+      return true
+    end),
+  })
+  run_wave({
+    async.run<|boolean, string|>(function(): boolean
+      build_thr("custom_app", {"-t", fix, "-I", fix, "custom_app"})
+      return true
+    end),
+    async.run<|boolean, string|>(function(): boolean
+      build_thr("csp_app", {"-t", fix, "csp_app"})
+      return true
+    end),
+    async.run<|boolean, string|>(function(): boolean
+      build_thr("malloc_fault", {
+        "-t", fix, "-I", fix, "--c-source", path.join(fix, "malloc_fault.c"),
+        "--ldflag=-Wl,--wrap=malloc", "malloc_fault",
+      })
+      return true
+    end),
+  })
+
+  check_imports(lua_exe, path.join(imgs, "control.mjs"), {"entry"}, nil)
+  check_imports(lua_exe, path.join(imgs, "thread_tests.mjs"), {"entry", "vfs", "sqlite3", "process", "thread"}, nil)
+  check_imports(lua_exe, path.join(imgs, "scenarios.mjs"), {"entry", "vfs", "sqlite3", "thread"}, nil)
+  check_imports(lua_exe, path.join(imgs, "malloc_fault.mjs"), {"entry", "thread"}, nil)
+
+  for _, engine in iter.ipairs({"node", "chromium"}) do
+    const tr = run_runner(runner, engine, imgs, {
+      "--cross-origin-isolated", path.join(imgs, "thread_tests.mjs"),
+    }, "300000")
+    const out = tr.stdout .. tr.stderr
+    proc.require_browser_evidence(lua_exe, out, "thread.tests", nil)
+    test.assert(strings.find(out, "[==========]") ~= nil and strings.find(out, "[  FAILED  ]") == nil,
+                "thread_tests failed (" .. engine .. "):\n" .. out)
+  end
+
+  run_checked(proc.node_bin(), {"--test", "spec/browser/thread.test.mjs"}, abi3_browser_env({
+    ["TITAN_THREAD_OUTPUT"] = dir,
+    ["TITAN_REQUIRE_BROWSER_TOOLCHAIN"] = "1",
+  }))
+end

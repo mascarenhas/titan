@@ -1,0 +1,194 @@
+--- Native backtrace parity tests closing the remaining 11 spec/coder/backtrace_spec.lua
+-- registrations (L78, L190, L328, L363, L511, and L547 x6).
+local test = import "test"
+local fs = import "fs"
+local lua = import "lua"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local proc = import "compiler_tests.process_support"
+local _m = import "compiler_tests.execution.backtrace_parity_mod"
+
+local const MOD = "compiler_tests.execution.backtrace_parity_mod"
+
+local function is_windows(): boolean
+  return path.separator == "\\"
+end
+
+local function titanc_bin(): string
+  const explicit? = os.getenv("TITAN_EXEC_TITANC")
+  if explicit and #explicit > 0 then return explicit end
+  return "titanc"
+end
+
+local function support_cpath(): string
+  const res = proc.spawn_capture(titanc_bin(), {"--print-root"}, nil, nil)
+  test.assert(res.code == 0 and res.signal_number == 0, "titanc --print-root failed: " .. res.stderr)
+  local root = res.stdout
+  while #root > 0 do
+    const last = strings.sub(root, #root, #root)
+    if last == "\n" or last == "\r" then root = strings.sub(root, 1, #root - 1) else break end
+  end
+  return path.join(root, "lib", "lua", "5.5", is_windows() and "?.dll" or "?.so")
+end
+
+local function normalize_newlines(text: string): string
+  const out = strings.writer()
+  defer out:close()
+  local i = 1
+  while i <= #text do
+    const ch = strings.sub(text, i, i)
+    if ch ~= "\r" then out:write(ch) end
+    i = i + 1
+  end
+  return out:drain()
+end
+
+function test_backtrace_foreign_unified_method_and_anonymous_names(_: test.Context)
+  const cpath = support_cpath()
+  const chunk = lua.load([[
+    local saved = package.cpath
+    package.cpath = ]] .. strings.format("%q", cpath) .. [[ .. ";" .. package.cpath
+    local ok_t, titan = pcall(require, "titan")
+    package.cpath = saved
+    assert(ok_t, "failed to load titan support DSO: " .. tostring(titan))
+    local m = require("]] .. MOD .. [[")
+
+    -- L78: public and private foreign Titan bodies
+    for _, row in ipairs({
+      { m.public_foreign_case, "public", "]] .. MOD .. [[.public_failure" },
+      { m.private_foreign_case, "private", "]] .. MOD .. [[.private_failure" },
+    }) do
+      local ok, err = pcall(row[1])
+      assert(not ok and tostring(err):find(row[2] .. " foreign body", 1, true), tostring(err))
+      local trace = titan.backtrace()
+      assert(trace:find("in " .. row[3], 1, true), trace)
+      assert(not trace:find("_titan", 1, true), trace)
+      assert(not trace:find("titanentry", 1, true), trace)
+      assert(not trace:find("titan_impl_", 1, true), trace)
+    end
+
+    -- L190: unified Lua<->Titan chain with all 3 apply_chain frames preserved
+    local function lua_inner(n) return m.apply_chain(m.boom_chain, n) end
+    local function lua_outer(n) return m.apply_chain(lua_inner, n) end
+    assert(not pcall(m.apply_chain, lua_outer, 1))
+    local bt = titan.backtrace()
+    assert(not bt:find("stack traceback:", 1, true), bt)
+    assert(not bt:find("C traceback:", 1, true), bt)
+    assert(not bt:find("\t", 1, true), bt)
+    assert(not bt:find("titanentry", 1, true), bt)
+    assert(not bt:find("_titan", 1, true), bt)
+    assert(bt:find("in ]] .. MOD .. [[.boom_chain", 1, true), bt)
+    local _, napply = bt:gsub("in compiler_tests%.execution%.backtrace_parity_mod%.apply_chain\n", "")
+    assert(napply == 3, "expected 3 apply_chain frames, got " .. napply .. "\n" .. bt)
+    local pos_boom = bt:find("in ]] .. MOD .. [[.boom_chain", 1, true)
+    local a1 = bt:find("in ]] .. MOD .. [[.apply_chain", 1, true)
+    local pos_in = bt:find('in function <[string "backtrace_parity_test"]:', a1, true)
+    local a2 = pos_in and bt:find("in ]] .. MOD .. [[.apply_chain", pos_in, true)
+    local pos_out = a2 and bt:find('in function <[string "backtrace_parity_test"]:', a2, true)
+    local a3 = pos_out and bt:find("in ]] .. MOD .. [[.apply_chain", pos_out, true)
+    assert(pos_boom and a1 and pos_in and a2 and pos_out and a3 and pos_boom < a1 and a1 < pos_in and pos_in < a2 and a2 < pos_out and pos_out < a3, bt)
+    assert(bt:find("backtrace_parity_mod.titan:22: in ]] .. MOD .. [[.apply_chain", 1, true),
+           "apply_chain frame is not attributed to call line 22\n" .. bt)
+    assert(not bt:find("backtrace_parity_mod%.titan:1%d+: in ") and not bt:find("backtrace_parity_mod%.titan:3%d+: in "),
+           "apply_chain frame drifted outside its body\n" .. bt)
+    assert(bt:find("in main chunk", 1, true), "missing main chunk\n" .. bt)
+    assert(not bt:find("lua%-5%.5%.0/src/") and not bt:find("lua%-5%.5%.1/src/"), "leaked interp frame\n" .. bt)
+    assert(not bt:find("titan%-runtime/"), "leaked runtime frame\n" .. bt)
+
+    -- L328: method frame formatted as Module.Point:bad (colon, 1 logical frame, no separators)
+    local p = m.Point(7)
+    assert(not pcall(m.run_point_bad, p))
+    local mbt = titan.backtrace()
+    assert(mbt:find("in ]] .. MOD .. [[.Point:bad", 1, true), mbt)
+    assert(mbt:find("in ]] .. MOD .. [[.run_point_bad", 1, true), mbt)
+    assert(not mbt:find("titanentry", 1, true), mbt)
+    assert(not mbt:find("_titan", 1, true), mbt)
+    assert(not mbt:find("\226\132\179", 1, true), mbt)
+    assert(not mbt:find("\226\132\177", 1, true), mbt)
+    local _, nbad = mbt:gsub("in compiler_tests%.execution%.backtrace_parity_mod%.Point:bad", "")
+    assert(nbad == 1, "expected 1 method frame, got " .. nbad .. "\n" .. mbt)
+
+    -- L363: anonymous function shown with exec-line and def-line
+    assert(not pcall(m.run_anon_error))
+    local abt = titan.backtrace()
+    assert(abt:find("backtrace_parity_mod.titan:48: in anonymous function at ", 1, true), abt)
+    assert(abt:find("backtrace_parity_mod.titan:46", 1, true), abt)
+    assert(abt:find("in ]] .. MOD .. [[.run_anon_error", 1, true), abt)
+    assert(not abt:find("titanentry", 1, true), abt)
+    assert(not abt:find("lambda_", 1, true), abt)
+  ]], "backtrace_parity_test")
+  const _ = chunk()
+end
+
+function test_backtrace_standalone_main_error_handler_and_raised_types(_: test.Context)
+  const root = proc.temp_dir()
+  const src_dir = path.join(root, "src")
+  const out_dir = path.join(root, "out")
+  proc.mkdir_p(src_dir)
+  proc.mkdir_p(out_dir)
+  defer proc.remove_tree(root)
+
+  const win = is_windows()
+  const compile_and_run_app = function(name: string, src: string): proc.RunResult
+    const mod_file = path.join(src_dir, name .. ".titan")
+    const exe_file = path.join(out_dir, win and (name .. ".exe") or name)
+    fs.write_file(mod_file, src)
+    const args: {string} = {"--exe", exe_file}
+    if not win then args[#args + 1] = "--static" end
+    args[#args + 1] = "-o"
+    args[#args + 1] = out_dir
+    args[#args + 1] = "-t"
+    args[#args + 1] = src_dir
+    args[#args + 1] = name
+    const build = proc.spawn_capture(titanc_bin(), args, nil, nil)
+    test.assert(build.code == 0 and build.signal_number == 0,
+                "compile " .. name .. " failed: " .. build.stdout .. build.stderr)
+    return proc.spawn_capture(exe_file, {}, nil, nil)
+  end
+
+  -- L511: deep -> mid -> main exact diagnostic, exact 3-frame trace, empty stdout, no trailing [C]: in ?
+  const r1 = compile_and_run_app("bt_main", [[
+function deep(): integer
+  const x: value = {}
+  return x
+end
+function mid(): integer
+  return deep()
+end
+function main(_: {string}): integer
+  return mid()
+end
+]])
+  test.assert(r1.code == 1 and r1.signal_number == 0, "expected exit 1, got " .. r1.code)
+  test.assert(r1.stdout == "", "expected empty stdout, got: " .. r1.stdout)
+  const want1 = "bt_main: " .. path.join(src_dir, "bt_main.titan") ..
+                ":3:10: type error, expected integer tag but found userdata\n" ..
+                "stack traceback:\n" ..
+                "\tbt_main.titan:3: in bt_main.deep\n" ..
+                "\tbt_main.titan:6: in bt_main.mid\n" ..
+                "\tbt_main.titan:9: in bt_main.main\n"
+  test.assert(normalize_newlines(r1.stderr) == want1, "unexpected stderr:\n" .. r1.stderr .. "\nwant:\n" .. want1)
+
+  -- L547 x6: raised integer, integral float, -0.0, fractional float, boolean, nil (exact full stderr + empty stdout)
+  const exprs: {string} = {"42", "2.0", "-0.0", "2.5", "false", "nil"}
+  const msgs: {string} = {
+    "42",
+    "2.0",
+    "-0.0",
+    "2.5",
+    "(error object is a boolean value)",
+    "<no error object>",
+  }
+  for i = 1, #exprs do
+    const mod_name = "bt_raise_" .. i
+    const r = compile_and_run_app(mod_name,
+      "function main(_: {string}): integer\n  raise " .. exprs[i] .. "\nend\n")
+    test.assert(r.code == 1 and r.signal_number == 0, mod_name .. " expected exit 1, got " .. r.code)
+    test.assert(r.stdout == "", mod_name .. " expected empty stdout, got: " .. r.stdout)
+    const want = mod_name .. ": " .. msgs[i] .. "\nstack traceback:\n\t" ..
+                 mod_name .. ".titan:2: in " .. mod_name .. ".main\n"
+    test.assert(normalize_newlines(r.stderr) == want,
+                mod_name .. " unexpected stderr:\n" .. r.stderr .. "\nwant:\n" .. want)
+  end
+end

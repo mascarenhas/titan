@@ -1,6 +1,6 @@
 # WebAssembly and the Browser Target
 
-`titanc --target browser` compiles Titan programs, tests, and libraries to WebAssembly with `wasi-sdk` and Binaryen so they run in web pages, bundled web apps, and Node 26+. A compiled program consists of an ES module (`.mjs`), its WebAssembly binary (`.wasm`), and its trace table (`.wasm.trace`), plus a source map (`.wasm.map`) for browser developer tools; programs that use the browser filesystem or SQLite also emit companion runtime files (`.worker.mjs` and, for SQLite, `.sqlite3.wasm`). Pages run the program through Titan's embedded JavaScript [loader](#the-loader-api); command-line tests run the same files through [`titan-browser-run`](#testing-from-the-command-line) under Node or headless Chrome.
+`titanc --target browser` compiles Titan programs, tests, and libraries directly to WebAssembly object files through LLVM 23.1, links them with `wasi-sdk` 34 (`wasm-ld`), and optimizes them with Binaryen `version_133` so they run in web pages, bundled web apps, and Node 26+. The compiler itself also compiles to a portable WebAssembly image (`compiler.mjs` / `compiler.wasm`), used to bootstrap both `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock`. A compiled program consists of an ES module (`.mjs`), its WebAssembly binary (`.wasm`), and its gzip-compressed trace table (`.wasm.trace.gz`), plus a source map (`.wasm.map`) for browser developer tools; programs that use the browser filesystem or SQLite also emit companion runtime files (`.worker.mjs` and, for SQLite, `.sqlite3.wasm`). Pages run the program through Titan's embedded JavaScript [loader](#the-loader-api); command-line tests run the same files through [`titan-browser-run`](#testing-from-the-command-line) under Node or headless Chrome.
 
 ## A first web page
 
@@ -32,12 +32,12 @@ Build it for the browser into its own output directory:
 titanc --target browser -o out hello
 ```
 
-This emits `out/hello.mjs`, `out/hello.wasm`, `out/hello.wasm.trace`, and `out/hello.wasm.map`. The generated ES module embeds Titan's loader, so those first three files are the complete deployable image. Copy them into `site/`:
+This emits `out/hello.mjs`, `out/hello.wasm`, `out/hello.wasm.trace.gz`, and `out/hello.wasm.map`. The generated ES module embeds Titan's loader, so those first three files are the complete deployable image. Copy them into `site/`:
 
 <!-- doc-check: run -->
 ```sh
 mkdir -p site
-cp out/hello.mjs out/hello.wasm out/hello.wasm.trace site/
+cp out/hello.mjs out/hello.wasm out/hello.wasm.trace.gz site/
 ```
 
 Write the host page `site/index.html`:
@@ -73,7 +73,7 @@ Write the host page `site/index.html`:
 </html>
 ```
 
-`create(options)` constructs an isolated program instance whose `stdout` and `stderr` sinks receive copied `Uint8Array` chunks. `requireTrace: true` fails initialization if `hello.wasm.trace` is missing or mismatched rather than silently dropping Titan stack frames. `run(["browser"])` initializes the image and calls `main` with `args[1] == "browser"`. Always `await instance.dispose()` in `finally` to close Lua, run finalizers, flush output, and free the image.
+`create(options)` constructs an isolated program instance whose `stdout` and `stderr` sinks receive copied `Uint8Array` chunks. `requireTrace: true` waits for `hello.wasm.trace.gz` and fails initialization if it is missing, malformed, or mismatched rather than loading the trace table in the background. `run(["browser"])` initializes the image and calls `main` with `args[1] == "browser"`. Always `await instance.dispose()` in `finally` to close Lua, run finalizers, flush output, and free the image.
 
 ### Serving the page
 
@@ -102,17 +102,17 @@ Titan counts 3
 (returned, status 0)
 ```
 
-Any static HTTP server works provided it serves `.mjs` as JavaScript (such as `text/javascript`) and `.wasm` as `application/wasm` (for streaming compilation). `http-dev-server` listens on `127.0.0.1`, sends `Cache-Control: no-store`, and serves `.wasm.trace` as `application/octet-stream`; use a production web server for public deployments.
+Any static HTTP server works provided it serves `.mjs` as JavaScript (such as `text/javascript`), `.wasm` as `application/wasm` (for streaming compilation), and `.wasm.trace.gz` as `application/octet-stream` (no `Content-Encoding` header is required, though `Content-Encoding: gzip` with a matching gzip stream also works). `http-dev-server` listens on `127.0.0.1`, sends `Cache-Control: no-store`, and serves `.wasm.trace.gz` as `application/octet-stream`; use a production web server for public deployments.
 
 ### Asset location
 
-By default `hello.mjs` loads `hello.wasm` and `hello.wasm.trace` relative to its own `import.meta.url`. To serve them from another folder or CDN, pass a `locateFile(name, directory)` callback to `create`:
+By default `hello.mjs` loads `hello.wasm` and `hello.wasm.trace.gz` relative to its own `import.meta.url`. To serve them from another folder or CDN, pass a `locateFile(name, directory)` callback to `create`:
 
 <!-- doc-check: run -->
 ```sh
 mkdir -p site-assets/assets
 cp out/hello.mjs site-assets/
-cp out/hello.wasm out/hello.wasm.trace site-assets/assets/
+cp out/hello.wasm out/hello.wasm.trace.gz site-assets/assets/
 ```
 
 <!-- doc-check: file=site-assets/index.html -->
@@ -151,16 +151,16 @@ cp out/hello.wasm out/hello.wasm.trace site-assets/assets/
 </html>
 ```
 
-`directory` is the URL of the folder holding the `.mjs`. A module evaluated from an opaque URL, such as a `blob:` or `data:` URL that a page builds from fetched bytes, has no folder: there `create` (and `compile`) requires a `locateFile`, which then receives an empty `directory`, except that supplying both `wasmModule` and `traceBytes` to `create` avoids default URL resolution for the main `<stem>.wasm` and `<stem>.wasm.trace` assets (images that also link storage or SQLite companions still require `locateFile` to resolve those companions).
+`directory` is the URL of the folder holding the `.mjs`. A module evaluated from an opaque URL, such as a `blob:` or `data:` URL that a page builds from fetched bytes, has no folder: there `create` (and `compile`) requires a `locateFile`, which then receives an empty `directory`, except that supplying both `wasmModule` and `traceBytes` to `create` avoids default URL resolution for the main `<stem>.wasm` and `<stem>.wasm.trace.gz` assets (images that also link storage or SQLite companions still require `locateFile` to resolve those companions).
 
 ### Using a bundler
 
-Generated images reference `hello.wasm` and `hello.wasm.trace` through standard `new URL(..., import.meta.url)` expressions recognized by bundlers such as [Vite](https://vite.dev/):
+Generated images reference `hello.wasm` and `hello.wasm.trace.gz` through standard `new URL(..., import.meta.url)` expressions recognized by bundlers such as [Vite](https://vite.dev/):
 
 <!-- doc-check: run -->
 ```sh
 mkdir -p vite-app
-cp site/index.html out/hello.mjs out/hello.wasm out/hello.wasm.trace vite-app/
+cp site/index.html out/hello.mjs out/hello.wasm out/hello.wasm.trace.gz vite-app/
 (cd vite-app && npm install --save-dev vite)
 ```
 
@@ -185,7 +185,7 @@ Build into `vite-app/dist/`:
 
 ### Deploying
 
-Serve `hello.mjs`, `hello.wasm`, and `hello.wasm.trace` from the **same build** together (plus `hello.wasm.map` if you want browser DevTools source mapping). Mixing `.mjs` and `.wasm` from different links fails immediately with `TITAN_BROWSER_PROTOCOL`. Cross-origin assets require `Access-Control-Allow-Origin`, and pages using a Content Security Policy need `script-src 'wasm-unsafe-eval'`.
+Serve `hello.mjs`, `hello.wasm`, and `hello.wasm.trace.gz` from the **same build** together (plus `hello.wasm.map` if you want browser DevTools source mapping). `.wasm.trace.gz` holds the gzip-compressed binary TTRC trace table, not a compressed source map. Serve it as `application/octet-stream` without `Content-Encoding`, or with `Content-Encoding: gzip` if the server supplies a matching gzip stream—the loader checks gzip magic bytes so it does not double-inflate a body the browser already decoded. Mixing `.mjs` and `.wasm` from different links fails immediately with `TITAN_BROWSER_PROTOCOL`. Cross-origin assets require `Access-Control-Allow-Origin`, and pages using a Content Security Policy need `script-src 'wasm-unsafe-eval'`.
 
 ## A complete application
 
@@ -206,8 +206,8 @@ cp -R /path/to/titan/doc/language/browser-app .
 cd browser-app
 titanc --target browser -o out app
 mkdir -p site
-cp index.html greeting.txt out/app.mjs out/app.wasm out/app.wasm.trace out/app.worker.mjs site/
-cp "$PREFIX/lib/titan-browser/0.6/titan-protobuf.mjs" site/
+cp index.html greeting.txt out/app.mjs out/app.wasm out/app.wasm.trace.gz out/app.worker.mjs site/
+cp "$PREFIX/lib/titan-browser/0.7/titan-protobuf.mjs" site/
 ```
 
 Because `app.titan` imports `lua`, `titanc` links the browser filesystem runtime and emits `out/app.worker.mjs` beside `out/app.mjs`. The page fetches `app.worker.mjs` lazily only when durable mounts or SQLite are used, but staging it with the other outputs keeps the deployment complete.
@@ -246,13 +246,14 @@ app.titan:156: in app.main
 ## Prerequisites
 
 - **Host OS:** Linux, macOS, or Windows (MSYS2 CLANG64 shell; native PowerShell/`cmd` is unsupported).
-- **`wasi-sdk` 34 (any `34.x` release, LLVM 23.1):** Download and unpack a `wasi-sdk-34` release (for example `wasi-sdk-34.0`), then set `WASI_SDK_PATH` (or put `<wasi-sdk>/bin` on `PATH`):
+- **`wasi-sdk` 34 (any `34.x` release, LLVM 23.1):** Download and unpack a `wasi-sdk-34` release (for example `wasi-sdk-34.0`), then set `WASI_SDK_PATH` (or put `<wasi-sdk>/bin` on `PATH` after your normal LLVM):
 
 ```sh
 export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
 ```
 
-  Titan locates `clang`, `llvm-ar`, `llvm-ranlib`, and `wasm-ld` via `$WASI_SDK_PATH/bin/` when `WASI_SDK_PATH` is set, or via `clang` on `PATH` (resolving its sibling `llvm-ar`, `llvm-ranlib`, and `wasm-ld`, and `<root>/VERSION`). `CC`, `AR`, and `RANLIB` are ignored for browser builds.
+  The browser target-pack build verifies `wasi-sdk` 34 (`<root>/VERSION`). When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`, `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` on `--target browser`). When both `WASI_SDK_PATH` and `TITAN_CLANG` are unset, `titanc --target browser` locates `wasi-sdk` 34 on `PATH` by its sibling `../VERSION` (keeping host LLVM first for native builds). `CC`, `AR`, and `RANLIB` are ignored for browser builds.
+
 - **Binaryen `version_133` (exact):** Download and unpack Binaryen `version_133`, then set `BINARYEN_ROOT` (or `WASM_OPT`, or put `wasm-opt` on `PATH`):
 
 ```sh
@@ -260,7 +261,7 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 ```
 
   Titan checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then `PATH`, and verifies `wasm-opt --version` reports `133`.
-- **Node 26+ with WebAssembly JSPI:** Used by `titanc` to validate browser archives and by `titan-browser-run`. Set `TITAN_NODE` or put Node 26+ on `PATH`.
+- **Node 26+ with WebAssembly JSPI:** Used for bootstrapping `titan-browser-0.7.0-1.src.rock` and by `titan-browser-run`. `titanc` itself does not invoke Node, and hosted browser applications do not need Node at runtime. Set `TITAN_NODE` or put Node 26+ on `PATH`.
 - **JSPI-capable browser:** Chrome/Chromium 137+, Firefox 153+, or Safari 27+ (the loader checks `WebAssembly.promising` and `WebAssembly.Suspending`). For `titan-browser-run --engine chromium`, set `TITAN_CHROME` or put Chrome/Chromium on `PATH`.
 - **Browser Lua and Browser SDK:** Installed into your Titan `PREFIX` via LuaRocks:
 
@@ -270,31 +271,32 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
-  `titan-browser` depends on the matching `titan` release (`titan == 0.6.7`) and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). From a Titan source checkout, you can run `make lua-browser PREFIX="$PREFIX"` and `make browser-sdk PREFIX="$PREFIX"` directly (or `make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk` on MSYS2 CLANG64). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
+  `titan-browser` (`titan-browser-0.7.0-1.src.rock`) depends on the matching `titan` release (`titan == 0.7.0-1`) plus `lpeglabel >= 1.6.2` and `argparse >= 0.7.0` (for `titan-dts-gen`), and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
 
 ### Wasm-EH longjmp contract
 
-Browser Lua, Titan's runtime, generated C, and authored C helpers all compile and link with standard WebAssembly `exnref` exceptions (`-mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false`) and `-lsetjmp`, and final images run Binaryen `wasm-opt --stack-check`. Protected calls preserve `catch`, `defer`, and coroutine cleanup across JSPI suspensions. Lua's C-call limit is 100; WebAssembly engine traps and engine stack overflow remain fatal rather than catchable Titan errors.
+Browser Lua, Titan's runtime, LLVM-compiled Titan modules, and authored C helpers all compile and link with standard WebAssembly `exnref` exceptions (`-mexception-handling`) and `-lsetjmp`, and final images run Binaryen `wasm-opt --stack-check`. Protected calls preserve `catch`, `defer`, and coroutine cleanup across JSPI suspensions. Lua's C-call limit is 100; WebAssembly engine traps and engine stack overflow remain fatal rather than catchable Titan errors.
 
 ### Installing the browser SDK
 
-`luarocks install titan-browser` runs the `lua-browser` and `browser-sdk` targets in sequence. `lua-browser` installs `liblua.a`, Lua headers, and the build record `liblua-config.txt` under `<PREFIX>/lib/browser/`. `browser-sdk` installs the browser runtime, loader, runner, and standard library under `<PREFIX>/lib/titan-browser/0.6/`:
+`luarocks install titan-browser` installs `bin/titan-dts-gen` (and its Lua modules) and publishes the browser SDK pack under `<PREFIX>/lib/titan-browser/0.7/`:
+
 | File | Purpose |
 | --- | --- |
-| `libtitan.a`, `libtitan-lpeglabel.a` | Browser runtime and LPegLabel archives |
+| `target.tpk`, `sdk-files`, `build-profile` | Sealed browser target-pack manifest (`TPK\1`) with embedded ABI facts, runtime archives, headers, and SHA-256 digests; installed-file receipt; and profile (`production`/`validation`) |
 | `titan.a` | The 24-module [browser standard library](#the-browser-standard-library) archive |
+| `titan-compiler.a` | The 27-module self-hosted Titan compiler library archive for WebAssembly |
 | `titan-browser.mjs`, `titan-wasm-factory.mjs` | Embedded loader and zero-dependency WebAssembly factory (inlined into each `<stem>.mjs`, not copied separately to pages) |
 | `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-browser-process.mjs`, `titan-browser-thread.mjs` | Embedded browser filesystem, SQLite transport, virtual-process, and thread runtime modules (inlined into `<stem>.mjs` only when linked) |
 | `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm` | Storage worker and standalone SQLite service Wasm reactor (copied beside `<stem>.mjs` as `<stem>.worker.mjs` and `<stem>.sqlite3.wasm` only when linked) |
 | `titan-protobuf.mjs` | Standalone JavaScript peer for typed `protobuf` record exchange |
 | `titan-browser-run`, `titan-browser-run.mjs`, `titan-browser-page.mjs`, `titan-browser-node-worker.mjs` | Command-line runner for Node and Chromium |
-| `build-profile`, `absent-modules`, `analysis-target`, `sdk-digests` | SDK profile (`production`/`validation`), absent-module diagnostics, editor target profile, and digests |
 
-Every browser link verifies that the active `TITAN_BUILD_PROFILE` matches the SDK's `build-profile` and that `liblua-config.txt` matches `wasi-sdk` 34 and the installed headers/archive.
+Every browser link verifies the sealed SHA-256 asset digests in `<PREFIX>/lib/titan-browser/0.7/target.tpk` and verifies that `wasm-opt --version` reports Binaryen `133`.
 
 ### Editor type checking
 
-Editors such as `vscode-titan` type-check browser projects (`target = "browser"` in `titan-config.lua`) using `titan.a`, `analysis-target`, and `absent-modules` from `<PREFIX>/lib/titan-browser/0.6/`—no `wasi-sdk` or Binaryen installation is needed unless a source module requires real C header probes (`foreign import`).
+Editors such as `vscode-titan` type-check browser projects (`target = "browser"` in `titan-config.lua`) using `target.tpk` and `titan.a` from `<PREFIX>/lib/titan-browser/0.7/`—no `wasi-sdk` or Binaryen installation is needed unless a source module requires real C header probes (`foreign import`).
 
 ## One target per output directory
 
@@ -311,23 +313,24 @@ Browser builds follow `TITAN_BUILD_PROFILE` (`production` by default, or `valida
 
 | Profile | Compile & Link | Stack traces |
 | --- | --- | --- |
-| `production` | `-O3` plus Binaryen `wasm-opt -O3 --stack-check` | Exact `.titan` files/lines for surviving frames; inlined functions merge into their caller |
-| `validation` | `-O1 -fno-inline -fno-optimize-sibling-calls` plus `wasm-opt -O1 --stack-check` | Every frame preserved |
+| `production` | LLVM `default<O2>` (and `-O2` for `--c-source`) plus Binaryen `wasm-opt -O2 --stack-check` | Exact `.titan` files/lines for surviving frames; inlined functions merge into their caller |
+| `validation` | LLVM `default<O0>` (and `-O0 -g` for `--c-source`) plus Binaryen `wasm-opt --stack-check` | Every frame preserved |
 
-Both profiles emit DWARF line tables (`-gdwarf-4 -gline-tables-only`), which `titanc` extracts into `<stem>.wasm.map` and `<stem>.wasm.trace` after `wasm-opt` before stripping `.debug_*` sections from the published `.wasm`. Under `production`, `titanc --target browser --test` disables inlining and function merging on discovered test modules (and skips Binaryen's `inlining-optimizing` and `duplicate-function-elimination` passes) so test failure locations remain exact.
+Both profiles emit DWARF 4 line tables. After `wasm-opt`, `titanc` derives `<stem>.wasm.map` and the gzip-compressed binary TTRC table `<stem>.wasm.trace.gz` from the DWARF line data; the published `.wasm` omits `.debug_*` sections. Under `production`, `titanc --target browser --test` skips Binaryen's `inlining-optimizing` and `duplicate-function-elimination` passes so test failure locations remain exact.
 
 ## Building programs, tests, libraries, and C helpers
 
 ```sh
-titanc --target browser -o out --exe out/app.mjs app             # program (.mjs/.wasm/.wasm.trace/.wasm.map)
+titanc --target browser -o out --exe out/app.mjs app             # program (.mjs/.wasm/.wasm.trace.gz/.wasm.map)
 titanc --target browser --test -o out --exe out/tests.mjs m_test # browser test image
 titanc --target browser -o out-lib geom.shapes geom.area         # browser library archive (geom.a)
 titanc --target browser -o out-obj -c app.widgets                # object-only compilation
 ```
 
 - **Programs:** Explicit `--exe` paths must end in `.mjs`. `main` uses the standard signature `function main(args: {string}): integer`, with `args[1]` as the first user argument. `titanc` automatically links the browser storage runtime whenever a program statically imports `titan.fs`, `titan.sqlite3`, or `titan.lua`, or references `os.cwd` or `os.chdir`, publishing `<stem>.worker.mjs` (and `<stem>.sqlite3.wasm` when `titan.sqlite3` is linked) alongside the four base outputs. Programs that do not use those modules carry zero VFS overhead and emit no companion files. All published outputs are written atomically.
-- **Library archives:** Non-`main` builds emit only a static archive `<prefix>.a` (no `.so` or Lua loaders). A browser library archive contains only its own authored modules and explicit `-X` / `--c-source` payloads: both installed source-only modules and compiled browser archive dependencies (including the SDK's `titan.a` and other installed browser providers) stay external rather than being copied into the archive. Before publishing, `titanc` validates the archive structurally and runs a quick export and startup check under Node 26+ (linking any external compiled archive dependencies for the probe). When a browser program or `--test` image imports prebuilt browser libraries, `titanc` resolves both their transitive compiled browser archive dependencies and any recorded installed-source dependencies once through ordinary browser lookup—selecting an eligible WebAssembly `.a` archive (standalone or canonical prefix bundle) or compiling `.browser.titan`/shared `.titan` source once into the image (never native host binaries or dynamic loading)—and binds those libraries without rebuilding them; see [Source-only modules](modules.md#source-only-modules).
-- **Browser dependency path:** Imports resolve in order from (1) `<PREFIX>/lib/titan-browser/0.6/`, (2) `TITAN_PATH_0_6` / `TITAN_PATH` (browser archives only; native ELF/Mach-O/COFF archives are rejected), and (3) source from authored `--tree` roots followed by the read-only installed source fallback `<PREFIX>/lib/titan/0.6/` (searched for `.titan` source only, selecting `.browser.titan` and shared `.titan` variants; native compiled providers there are never eligible). Clear native `TITAN_PATH_0_6` and native `TITAN_EXTRA_*` flags (`-fPIC`, `-flto`, `-march=...`, `-O*`, `-g*`, `--no-line-directives`) when compiling for the browser; browser builds define `TITAN_TARGET_BROWSER=1` and `TITAN_COROUTINE_STACK_SIZE=262144`.
+- **Library archives:** Non-`main` builds emit only a static archive `<prefix>.a` (no `.so` or Lua loaders). A browser library archive contains only its own authored modules and explicit `-X` / `--c-source` payloads: both installed source-only modules and compiled browser archive dependencies (including the SDK's `titan.a` and other installed browser providers) stay external rather than being copied into the archive. Before publishing, `titanc` validates the archive structurally against the target pack and ABI 3 provider metadata. When a browser program or `--test` image imports prebuilt browser libraries, `titanc` resolves both their transitive compiled browser archive dependencies and any recorded installed-source dependencies once through ordinary browser lookup—selecting an eligible WebAssembly `.a` archive (standalone or canonical prefix bundle) or compiling `.browser.titan`/shared `.titan` source once into the image (never native host binaries or dynamic loading)—and binds those libraries without rebuilding them; see [Source-only modules](modules.md#source-only-modules).
+- **Browser dependency path:** Imports resolve in order from (1) `--binary-root` directories and `TITAN_PATH_0_7` / `TITAN_PATH` (browser archives only; native ELF/Mach-O/COFF archives are rejected), (2) `<PREFIX>/lib/titan-browser/0.7/` (`TITAN_BROWSER_SDK` overrides), and (3) source from authored `--tree` roots followed by the read-only installed source fallback `<PREFIX>/lib/titan/0.7/` (searched for `.titan` source only, selecting `.browser.titan` and shared `.titan` variants; native compiled providers there are never eligible). Browser builds define `TITAN_TARGET_BROWSER=1` and `TITAN_COROUTINE_STACK_SIZE=262144`.
+- **Browser link flags:** `-L`, `-l`, `--export-lib`, and `--export-framework` are rejected on `--target browser`. Target-owned, code-generation, debug, and optimization `--ldflag` switches are also rejected on browser links: `-fPIC`/`-fpic`/`-fPIE`/`-fpie`/`-pie`, `-shared`/`-dynamiclib`/`-rdynamic`, `-pthread`, `-m32`/`-m64`, `-flto`/`-flto=*`/`-ffat-lto-objects`, `-march=*`/`-mcpu=*`/`-mtune=*`, `-mllvm`/`-mllvm=*`, `-Xclang*`, `-target`/`--target`/`--target=*`, `--sysroot*`, `-mexec-model*`, `--config*`, `@*`, `-fwasm-exceptions`/`-fno-wasm-exceptions`, `-mexception-handling`/`-mno-exception-handling`, `-mlegacy-exception-handling`/`-mno-legacy-exception-handling`, `-O*`, `-g*`, `-finline*`/`-fno-inline*`, `-foptimize-sibling-calls*`/`-fno-optimize-sibling-calls*`, and `-fomit-frame-pointer*`/`-fno-omit-frame-pointer*`. Safe target-compatible linker flags (such as `--ldflag=-Wl,--wrap=...`) are permitted on the native compiler host; the browser-hosted compiler rejects all `--ldflag` arguments.
 
 ### C helpers and host WebAssembly imports
 
@@ -339,7 +342,7 @@ Generated `.mjs` modules are strictly **self-contained** and embed zero external
 
 ## The loader API
 
-Every compiled `.mjs` image exports a default `create(options = {})` function and a named `compile(options = {})` helper that work in browsers, bundlers, and Node 26+:
+Every compiled `.mjs` image exports a lazy default `create(options = {})` function (no Wasm or trace fetch starts until `initialize()` or the first `run()`) and a named `compile(options = {})` helper that work in browsers, bundlers, and Node 26+:
 
 ```javascript
 import create from "./out/app.mjs";
@@ -361,21 +364,21 @@ try {
 
 All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) return promises and begin in a microtask rather than re-entering synchronously:
 
-- **`initialize(): Promise<void>`** — Instantiates Wasm, loads `.wasm.trace`, creates the Lua state, and runs module initializers without running `main`.
+- **`initialize(): Promise<void>`** — Instantiates Wasm, verifies `.mjs` against `.wasm` before running C constructors, starts loading `<stem>.wasm.trace.gz` alongside Wasm, creates the Lua state, and runs module initializers without running `main`. With the default `requireTrace: false`, initialization does not wait for trace download, decompression, or indexing; with `requireTrace: true`, it waits and rejects with `TITAN_BROWSER_TITAN` (status `1`) before Lua initialization if the table is missing, malformed, or mismatched.
 - **`run(args = []): Promise<{kind, status, bytes, trace}>`** — Initializes if needed and runs `main` once. Strings in `args` are UTF-8 encoded; `Uint8Array` arguments are copied raw. `kind` is `"returned"`, `"failed"`, or `"exited"`; `status` is a signed 32-bit integer; `bytes` and `trace` hold copied error and traceback bytes when failed.
 - **`call(callable, ...args)`** (or `callable.call(...args)`) — Invokes a callable exported via `BrowserValue.is_callable` ([`titan.browser`](standard-library-browser.md)). Arguments and the return value marshal by runtime type (`null`, `boolean`, `BigInt` for `integer`, `number` for `float`, `string`, `Uint8Array` for `is_bytes`, `BrowserHandle` for arbitrary JS objects). Byte/string arguments are snapshotted synchronously before returning the promise.
 - **`callTask(callable, args = [], { signal } = {})`** (or `callable.callTask(...)`) — Runs a callable as an `async.Task` ([Task-form calls](#task-form-calls)).
 - **`notify(callable, ...args)`** — Synchronously snapshots arguments and enqueues a notification without entering Wasm; throws `TypeError` or `TitanBrowserError` immediately on invalid arguments or state.
 - **`drain(): Promise<void>`** — Delivers one detached FIFO batch of queued notifications. Handler failures report through `onNotificationError` without skipping remaining notifications.
-- **`dispose(options = {}): Promise<void>`** — Closes admission immediately, cancels active Tasks (if an `async` Runtime is active), retires host requests, runs Lua finalizers, flushes output and durable mounts, stops any storage worker, virtual-process Workers, and thread Workers, and releases the instance permanently. Pass `{ force: true }` to terminate the storage worker, virtual-process Workers, and thread Workers immediately (abandoning any active `titan.thread` shared-memory domain) without waiting for in-flight durable writes or SQLite work (see [Filesystem and durable storage](#filesystem-and-durable-storage)).
+- **`dispose(options = {}): Promise<void>`** — Closes admission immediately, cancels active Tasks (if an `async` Runtime is active), retires host requests, runs Lua finalizers, flushes output and durable mounts, stops any storage worker, virtual-process Workers, and thread Workers, and releases the instance permanently without waiting for an optional background trace download. Pass `{ force: true }` to terminate the storage worker, virtual-process Workers, and thread Workers immediately (abandoning any active `titan.thread` shared-memory domain) without waiting for in-flight durable writes or SQLite work (see [Filesystem and durable storage](#filesystem-and-durable-storage)).
 - **`callable.release()`** — Synchronously and idempotently invalidates a callable wrapper and drops Titan's pin immediately without running user Titan code or finalizers.
-- **`instance.trace`** — Fresh frozen `{ state, reason }` snapshot of the trace table's status, including the last available status after disposal.
+- **`instance.trace`** — Fresh frozen `{ state, reason }` snapshot of the trace table's status (`"created"`, `"loading"`, `"ready"`, or `"degraded"`; `reason` is `null` except on degradation). A disposed instance retains its last snapshot.
 
 For cleanup and write durability, await `instance.dispose()` **before** navigating away. [Page unload](#page-unload) can interrupt even a disposal already in progress.
 
 ### Precompiling an image (`compile`)
 
-When an application creates multiple instances of the same image (for example, isolated sessions or test runs), call the named `compile(options = {})` export once to fetch and compile `<stem>.wasm` (using streaming compilation for `application/wasm`) and optionally load `<stem>.wasm.trace` concurrently without allocating an owner, Lua state, or VFS:
+When an application creates multiple instances of the same image (for example, isolated sessions or test runs), call the named `compile(options = {})` export once to fetch and compile `<stem>.wasm` (using streaming compilation for `application/wasm`) and optionally fetch and inflate `<stem>.wasm.trace.gz` concurrently without allocating an owner, Lua state, or VFS:
 
 ```javascript
 import create, { compile } from "./out/app.mjs";
@@ -385,7 +388,7 @@ const first = create({ ...bundle, stdout: showA });
 const second = create({ ...bundle, stdout: showB });
 ```
 
-`compile` accepts `{ locateFile?, trace?: boolean }` (`trace` defaults to `true`) and returns a `Promise` resolving to a frozen `{ wasmModule, traceBytes }` bundle (`wasmModule` is a `WebAssembly.Module`; `traceBytes` is a plain `Uint8Array` when loaded or `null` when `trace: false` or unavailable). Spreading `{ ...bundle }` into `create(...)` reuses the compiled module and trace bytes directly without refetching or recompiling.
+`compile` accepts `{ locateFile?, trace?: boolean }` (`trace` defaults to `true`) and returns a `Promise` resolving to a frozen `{ wasmModule, traceBytes }` bundle. With `trace: true`, `compile` waits for the reusable bundle and sets `traceBytes` to an inflated plain `Uint8Array`, or `null` when the trace file is absent or unreadable; `trace: false` skips the trace lookup and sets `traceBytes` to `null`. Spreading `{ ...bundle }` into `create(...)` reuses the compiled module and inflated trace bytes directly without refetching, decompressing, or recompiling.
 
 ### Loader options
 
@@ -395,10 +398,10 @@ const second = create({ ...bundle, stdout: showB });
 | `stdin` | Function called per `os.stdin` read, returning a `Uint8Array`, `null`/`undefined`, or a Promise of one. |
 | `stdinKind`, `stdoutKind`, `stderrKind` | Optional declared stream kind strings reported by `os.InputStream:kind()` / `OutputStream:kind()`. |
 | `stdoutEnd`, `stderrEnd` | Optional hooks called when Titan finishes (`shutdown()`) `os.stdout` or `os.stderr`. |
-| `locateFile(name, directory)` | Custom URL resolver for `<stem>.wasm`, `<stem>.wasm.trace`, `<stem>.worker.mjs`, and `<stem>.sqlite3.wasm`; `directory` is the module's folder URL, or `""` for a module evaluated from an opaque (`blob:` or `data:`) URL (omittable on opaque URLs for the main `.wasm`/`.wasm.trace` assets when both `wasmModule` and `traceBytes` are provided; linked storage/SQLite companions still need resolution). |
+| `locateFile(name, directory)` | Custom URL resolver for `<stem>.wasm`, `<stem>.wasm.trace.gz`, `<stem>.worker.mjs`, and `<stem>.sqlite3.wasm`; `directory` is the module's folder URL, or `""` for a module evaluated from an opaque (`blob:` or `data:`) URL (omittable on opaque URLs for the main `.wasm`/`.wasm.trace.gz` assets when both `wasmModule` and `traceBytes` are provided; linked storage/SQLite companions still need resolution). |
 | `wasmModule` | Optional precompiled `WebAssembly.Module` (for example from `compile()`). Validated synchronously; skips fetching and compiling `<stem>.wasm` and never invokes `locateFile` for it. |
-| `traceBytes` | Optional preloaded trace bytes (`Uint8Array`, `ArrayBuffer`, or `null`). `undefined` fetches `<stem>.wasm.trace` as usual; `null` marks the trace unavailable without invoking `locateFile`; a `Uint8Array` or `ArrayBuffer` snapshots its exact byte range synchronously without detaching or aliasing caller memory. |
-| `requireTrace` | If `true` (default `false`), fail initialization if `<stem>.wasm.trace` cannot be loaded or mismatches. |
+| `traceBytes` | Optional preloaded trace bytes (`Uint8Array`, `ArrayBuffer`, or `null`), accepting either raw TTRC bytes or gzip-compressed bytes. `undefined` requests `<stem>.wasm.trace.gz` as usual; explicit `null` disables the lookup without invoking `locateFile`; a `Uint8Array` or `ArrayBuffer` snapshots its exact byte range synchronously without detaching or aliasing caller memory. |
+| `requireTrace` | If `true` (default `false`), wait for `<stem>.wasm.trace.gz` during initialization; if it is missing, malformed, or mismatched, stop before Lua initialization (`initialize()` rejects with `TITAN_BROWSER_TITAN`, status `1`; `run()` when initializing instead resolves with `kind: "failed"`, `status: 1` without running `main`). When `false`, trace loading runs in the background without blocking initialization; a missing, malformed, or mismatched table emits one warning and `instance.trace.state` becomes `"degraded"`. |
 | `bindings` | Object of explicit per-instance JS functions/values for `browser.binding(name)` (names starting with `titan:` are reserved). |
 | `reflection` | Optional version-1 [reflection manifest](standard-library-browser.md#reflection-manifest-schema) object or non-empty array of version-1 manifests authorizing `BrowserHandle` reflection, argument/return policies, and async Promise wrappers (closed by default; manifest-only). |
 | `directBlobBorrow` | Optional boolean (default `false`). When `true` and linear Wasm memory is a non-shared `ArrayBuffer`, `browser.blob_from_*` constructs `Blob` directly from a transient Wasm memory view; otherwise it copies into a fresh `ArrayBuffer` first. `titan-browser-run --engine chromium` defaults `directBlobBorrow` to `true` unless overridden; Node runs keep `false`. |
@@ -574,6 +577,7 @@ Return a safe integer exit code (or `undefined` for `0`; non-safe-integer values
 
 - **Required isolation headers:** Browser pages running a `titan.thread` image must be cross-origin isolated (`crossOriginIsolated === true`) by serving the document with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (and serving the `.mjs`/`.wasm` assets with `Cross-Origin-Resource-Policy: same-origin`). Node 26+ hosts use `node:worker_threads` with growable `SharedArrayBuffer` and `Atomics.waitAsync`. Unisolated browser pages fail fast at initialization with `TitanBrowserError` code `TITAN_BROWSER_CAPABILITY`; there is no `MessagePort` fallback.
 - **Custom WebAssembly imports in Workers:** If a `titan.thread` image also declares custom non-SDK WebAssembly imports (`--c-source` / `TITAN_WASM_IMPORT`), pass `importsModule` (an ES module URL string whose default export provides the `imports` object or factory) to `create(options)` so each spawned Worker can load the same imports.
+- **Trace tables in Workers:** Spawned thread Workers never refetch or decompress `<stem>.wasm.trace.gz`; the owner forwards the decoded trace bytes (or `null`) at Worker boot, or delivers them over the same private channel once available for Workers started while an optional trace load is still pending.
 - **Runtime contract:** See [`titan.thread` on the browser](standard-library-thread.md#on-the-browser) for child Worker environment rules (fresh Worker per spawn, isolated ephemeral VFS/SQLite, `os.stdin` `ENOSYS`, raw `environ` preservation), non-destructive cross-worker handle rejection, and per-thread vs. shared-memory abandonment failure domains.
 
 ### Synchronous C callbacks
@@ -701,7 +705,7 @@ const instance = create({ ...composed, directBlobBorrow: true });
 
 ## Testing from the command line
 
-`titan-browser-run` (installed at `<PREFIX>/lib/titan-browser/0.6/titan-browser-run`) runs any browser `.mjs` program or `--test` image under Node 26+ or headless Chrome/Chromium through the same loader used by web pages:
+`titan-browser-run` (installed at `<PREFIX>/lib/titan-browser/0.7/titan-browser-run`) runs any browser `.mjs` program or `--test` image under Node 26+ or headless Chrome/Chromium through the same loader used by web pages:
 
 ```sh
 titanc --target browser --test -o out --exe out/app_tests.mjs app.calc_test
@@ -716,12 +720,12 @@ Pass program or test-runner arguments after `--`. Key options:
 | `--engine node\|chromium` | Execution engine (default `node`, requiring Node 26+ via `TITAN_NODE` or `PATH`). |
 | `--timeout MS`, `--grace MS` | Wall-clock run timeout (default 30000 ms) and post-completion watch window (default 1500 ms). |
 | `--chrome PATH`, `--cdp pipe\|port` | Headless Chrome/Chromium binary (overrides `TITAN_CHROME`) and DevTools transport. |
-| `--root DIR` | Served directory containing `.mjs`, `.wasm`, and `.wasm.trace` (default: directory of `.mjs`). |
+| `--root DIR` | Served directory containing `.mjs`, `.wasm`, and `.wasm.trace.gz` (default: directory of `.mjs`). |
 | `--imports FILE` | Regular `.mjs` ES module under `--root` whose default export is passed as `create({ imports })` for direct images (and passed to `--js-test` harnesses as `context.imports` so the harness can forward it to `create`) on both Node and Chromium. |
 | `--processes FILE` | Regular `.mjs` ES module under `--root` whose default export is a plain object mapping binary names to virtual-process entries, passed as `create({ processes })` for direct images (and exposed as `context.processes` to `--js-test` harnesses). Module specifiers resolve relative to `FILE` and must stay beneath `--root` (escaping `--root` fails before execution). |
 | `--bindings FILE` | Repeatable. Regular `.mjs` or `.js` ES module under `--root` exporting `createGenerated()` (from `titan-dts-gen`) or a default bindings factory/object (optionally returning `bindingsEnvelope(bindings, reflection)` or exporting named `reflection` / `createReflection`). Modules are merged in order with `{ allowAmbient: true }` and a runner host `{ root, canvas, signal }`, passed as `create({ bindings, reflection })` for direct images, and exposed as `context.bindings` / `context.reflection` to `--js-test` harnesses. |
 | `--import-map FILE` | Regular `.json` file under `--root` containing only a top-level `"imports"` object mapping valid bare package specifiers (no relative, absolute, or URL-scheme specifiers) to relative `.mjs` or `.js` files beneath `--root`. Injected as `<script type="importmap">` in Chromium and registered via Node 26 `node:module` `registerHooks` in Node. |
-| `--allow-degraded-trace` | Allow missing/mismatched `.wasm.trace` (`requireTrace: false`). |
+| `--allow-degraded-trace` | Opt out of the runner's default `requireTrace: true`, allowing background loading and missing, malformed, or mismatched `.wasm.trace.gz` (`requireTrace: false`). |
 | `--cross-origin-isolated` | Serve Chromium pages and assets with `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cross-Origin-Resource-Policy: same-origin` so `titan.thread` images run in cross-origin-isolated mode. |
 | `--probe` | Print JSON describing the discovered Node and Chrome binaries without running an image. |
 
@@ -729,11 +733,17 @@ Exit statuses: `status & 255` for normal completion (0/1/2 for test suites), `2`
 
 ### Traces
 
-At initialization, the loader eagerly fetches `<stem>.wasm.trace` (derived from the source map at link time) and verifies its build identity against `<stem>.wasm`. Nothing is fetched when an error is raised.
+At link time, `titanc` derives a binary TTRC trace table from the DWARF line table and writes it deterministically gzip-compressed as `<stem>.wasm.trace.gz` (no external gzip tool or Node is needed at link time or runtime). Serve `<stem>.wasm.trace.gz`
+ alongside `<stem>.mjs` and `<stem>.wasm` from the same link as `application/octet-stream` (no `Content-Encoding` header needed; `Content-Encoding: gzip` also works with a matching gzip stream). The loader detects the gzip magic bytes (`1f 8b`) before inflating via `DecompressionStream("gzip")` in browsers or `node:zlib` in Node, so it never double-inflates a body the browser already decoded.
 
+`create()` is lazy; `initialize()` or the first `run()` starts the `<stem>.wasm.trace.gz` request alongside `<stem>.wasm`, and nothing is ever fetched on an error path.
+
+- **Background vs. required loading:** With the default `requireTrace: false`, initialization verifies `.mjs` against `.wasm` before running C constructors and does not wait for trace download, decompression, or indexing; a missing, malformed, or mismatched optional table emits one warning and `instance.trace.state` becomes `"degraded"` without failing initialization. With `requireTrace: true`, initialization waits for the trace table and stops before Lua initialization if the table is invalid or unavailable: `initialize()` rejects with `TITAN_BROWSER_TITAN` (status `1`), whereas `run()` when initializing resolves with `kind: "failed"`, `status: 1` and does not run `main`. `titan-browser-run` enables `requireTrace: true` by default (`--allow-degraded-trace` opts out).
+- **Status snapshots and pending captures:** `instance.trace` returns a frozen `{ state, reason }` snapshot with `state` in `"created"`, `"loading"`, `"ready"`, or `"degraded"` (`reason` is `null` unless degraded); disposal retains the last snapshot without waiting for an optional download. While a background load is still pending, the loader still captures raw Wasm PCs. Tracebacks formatted before indexing completes keep Lua frames and append `(native Titan frames unavailable: trace table not loaded)`, and error strings already returned are never rewritten later. Use `requireTrace: true` for full early Titan frames, including module initializer failures.
+- **Workers:** Thread Workers never refetch or decompress `<stem>.wasm.trace.gz`; the owner passes the decoded bytes (or `null`) at boot, or delivers them over the same private channel once available for Workers started during a pending load.
 - **Chrome, Chromium, Firefox, and Node:** Full unified Titan + Lua tracebacks (`file.titan:line: in module.func`), identical to native builds. Under `production`, frames inlined by the optimizer merge into their caller; build with `validation` to keep every frame.
 - **Safari / WebKit:** Function-level fidelity (`file.titan: in module.func`, without line numbers) in the same interleaved order.
-- **Limits and degraded mode:** Browser captures hold up to 512 WebAssembly records (Firefox caps synchronous captures at 128 frames), appending `(...native frames truncated...)` if cut short. Without `requireTrace: true`, a missing or mismatched trace table logs a warning and emits `(native Titan frames unavailable: trace table not loaded)` in traces.
+- **Capture limits:** Browser captures hold up to 512 WebAssembly records (Firefox caps synchronous captures at 128 frames), appending `(...native frames truncated...)` if cut short.
 
 ## The browser standard library
 
@@ -759,7 +769,7 @@ C target differences on WebAssembly (`wasm32`): `size_t` and C `long` are 4 byte
 
 ### Modules that are not available
 
-Three native standard-library modules are absent on the browser target and fail at compile time with `"not available for target 'browser': <reason>"`:
+Three native standard-library modules are absent on the browser target and fail at compile time with `"module 'titan.<name>' not found"`:
 
 | Module | Reason |
 | --- | --- |

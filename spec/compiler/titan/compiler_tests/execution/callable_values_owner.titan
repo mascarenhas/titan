@@ -1,0 +1,23 @@
+-- Nominals that callable_values_mod passes around without ever naming them.
+record Row text: string end
+union Shape
+  circle(r: integer)
+  square(s: integer)
+end
+interface Named name: string end
+record Tag const name: string end
+
+function row(text: string): Row return Row(text) end
+function tag(name: string): Tag return Tag(name) end
+
+function apply(f: function(Row, ...: Shape): Named): string
+  return f(Row("r"), Shape.circle(2), Shape.square(3)).name
+end
+
+function ident<|T|>(x: T): T return x end
+
+function feed(f: function(Row): Row): string return f(Row("fed")).text end
+
+local stored: (function(Row): integer)?
+function keep(f: function(Row): integer) stored = f end
+function kept(): value return stored end

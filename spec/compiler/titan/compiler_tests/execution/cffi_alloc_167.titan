@@ -1,0 +1,22 @@
+-- S0 c_ffi_allocation_constructors_spec.lua@167: constructor-selected C allocation code generation spills automatic object, array, and FAM backing across a caught raise
+foreign import "cffi_alloc_4.h"
+
+local function fail()
+    raise "expected"
+end
+
+function exercise(): integer
+    local pair = foreign ffi_pair.new()
+    local pairs = foreign ffi_pair.new_array(2)
+    local packet = foreign ffi_packet.new(2)
+    pair.value = 3
+    pairs[1].value = 5
+    packet.items[1] = 7
+    do
+        fail()
+    catch
+    end
+    return pair.value as integer
+        + pairs[1].value as integer
+        + packet.items[1] as integer
+end

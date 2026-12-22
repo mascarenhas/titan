@@ -1,0 +1,14 @@
+foreign import "limits.h"
+foreign import "native_opt_ffi.h"
+
+function wide(x: (foreign unsigned long long)?): (foreign unsigned long long)?
+  return x
+end
+
+function precise(x: (foreign long double)?): (foreign long double)?
+  return x
+end
+
+function initial(): foreign long double
+  return ffi.optional_precise()
+end

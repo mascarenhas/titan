@@ -1,0 +1,14 @@
+-- S0 c_ffi_counted_strings_spec.lua@404: counted C pointer-to-string code generation rebases the frame after the copy's collection moves the stack
+foreign import "cffi_counted_1.h"
+local function copy(grow: function (integer): ()): string
+    grow(2000)
+    const pointer: foreign const *char = "abc"
+    return pointer as string(3)
+end
+function top_survives(grow: function (integer): ()): boolean
+    const before = ffi.lua_gettop(L)
+    ffi.moving_arm(L)
+    defer ffi.moving_disarm(L)
+    const text = copy(grow)
+    return ffi.lua_gettop(L) == before and text == "abc"
+end

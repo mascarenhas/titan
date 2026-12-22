@@ -1,0 +1,145 @@
+-- Compact spellings for whole adapter schedules, so each slot method can
+-- pin every action and its conversion in one comparison.
+local function conversion_text(conversion: types.Conversion): string
+  case conversion
+  when identity() then return "identity"
+  when strict(ty) then return "strict(" .. ty:display() .. ")"
+  when wrap(ty) then return "wrap(" .. ty:display() .. ")"
+  else raise "unexpected adapter conversion"
+  end
+end
+
+local function plan_text(plan: types.Adjustment): string
+  case plan
+  when scalar(conversion) then return conversion_text(conversion)
+  when view(ty) then return "view(" .. ty:display() .. ")"
+  when optional(absent, target_optional, inner) then
+    case absent when keep_nil() then test.assert(target_optional) else raise "unexpected optional result" end
+    return "optional(" .. plan_text(inner) .. ")"
+  when callable(adapter) then return "callable(" .. schedule(adapter) .. ")"
+  else raise "unexpected adapter plan"
+  end
+end
+
+local function action_text(action: types.AdapterAction): string
+  case action
+  when slot(position, plan) then return "slot" .. position .. ":" .. plan_text(plan)
+  when fill_nil(position) then return "fill_nil" .. position
+  when ignore(position) then return "ignore" .. position
+  when into_tail(position, plan) then return "into_tail" .. position .. ":" .. plan_text(plan)
+  when from_tail(position, plan, absent) then
+    local presence = "nil"
+    case absent when require_present() then presence = "present" end
+    return "from_tail" .. position .. ":" .. plan_text(plan) .. ":" .. presence
+  when tail(plan) then return "tail:" .. plan_text(plan)
+  when discard_tail() then return "discard_tail"
+  end
+end
+
+local function actions_text(actions: const {types.AdapterAction}): string
+  local text = ""
+  for i = 1, #actions do
+    if i > 1 then text = text .. "," end
+    text = text .. action_text(actions[i])
+  end
+  return text
+end
+
+local function schedule(adapter: types.CallableAdapter): string
+  return actions_text(adapter.inputs) .. "->" .. actions_text(adapter.outputs)
+end
+
+local function slot_schedule(item: types.Witness, name: string): string?
+  const mapping = method(item, name)
+  test.assert(mapping.direct == (mapping.adapter == nil), name)
+  const adapter? = mapping.adapter
+  return adapter and schedule(adapter)
+end
+
+function test_callable_shape_matrix(_: test.Context)
+  const module = program([[interface Matrix
+  function exact(x: integer): integer
+  function ignore(x: integer, extra: string)
+  function fill(x: integer)
+  function tailfill(x: integer, ...: value)
+  function gather(x: integer, y: integer)
+  function passthrough_args(...: value)
+  function discardtail(x: integer, ...: string)
+  function hide()
+  function flex_optional(): integer?
+  function flex_required(): integer
+  function collect(): (integer, ...: integer)
+  function stop()
+  function passthrough(): (...: value)
+  function empty(): (...: integer)
+end
+record Concrete end
+function Concrete:exact(x: integer): integer return x end
+function Concrete:ignore(x: integer) end
+function Concrete:fill(x: integer, missing: integer?) end
+function Concrete:tailfill(x: integer, missing: integer?) end
+function Concrete:gather(x: integer, ...: integer) end
+function Concrete:passthrough_args(...: integer) end
+function Concrete:discardtail(x: integer) end
+function Concrete:hide(): integer return 1 end
+function Concrete:flex_optional(): (...: integer) end
+function Concrete:flex_required(): (...: integer) end
+function Concrete:collect(): (integer, integer) return 1, 2 end
+function Concrete:stop(): (...: integer) end
+function Concrete:passthrough(): (...: integer) end
+function Concrete:empty() end
+function wrap(value_: Concrete): Matrix return value_ end
+function implements(value_: Concrete): boolean return value_ is Matrix end]])
+  test.assert(#module.witnesses == 1)
+  const matrix = witness(module, "test.Concrete", "test.Matrix")
+  test.assert(slot_schedule(matrix, "exact") == nil)
+  const expected = {
+    {"ignore", "slot1:identity,ignore2->"},
+    {"fill", "slot1:identity,fill_nil2->"},
+    {"tailfill", "slot1:identity,from_tail2:strict(integer?):nil,discard_tail->"},
+    {"gather", "slot1:identity,into_tail2:identity->"},
+    {"passthrough_args", "tail:strict(integer)->"},
+    {"discardtail", "slot1:identity,discard_tail->"},
+    {"hide", "->ignore1"},
+    {"flex_optional", "->from_tail1:optional(identity):nil,discard_tail"},
+    {"flex_required", "->from_tail1:identity:present,discard_tail"},
+    {"collect", "->slot1:identity,into_tail2:identity"},
+    {"stop", "->discard_tail"},
+    {"passthrough", "->tail:wrap(value)"},
+    {"empty", "->"},
+  }
+  for i = 1, #expected do
+    const got? = slot_schedule(matrix, expected[i][1])
+    test.assert(got == expected[i][2], expected[i][1] .. ": " .. (got or "direct"))
+  end
+  case returned(module, "implements").kind when type_test(_, _, plan) then
+    test.assert(wraps(plan, "test.Concrete", "test.Matrix"))
+  else raise "implementation test lost its witness" end
+end
+
+function test_structural_adapter_operations(_: test.Context)
+  const module = program([[interface Item function get(): integer end
+interface Views
+  function bridge(item: Item, number: value, array: {integer}, map: {string: integer}, callback: function (integer): integer):
+    (value, integer, {value}, {value: value}, function (integer, integer): integer)
+  function box(array: {integer})
+  function box_optional(array: {integer}?)
+end
+record Concrete end
+function Concrete:get(): integer return 1 end
+function one(x: integer): integer return x end
+function Concrete:bridge(item: value, number: integer, array: {value}, map: {value: value}, callback: function (integer, integer): integer):
+    (integer, value, {integer}, {string: integer}, function (integer): integer)
+  return 1, item, {1}, {["one"] = 1}, one
+end
+function Concrete:box(array: value) end
+function Concrete:box_optional(array: value) end
+function wrap(value_: Concrete): Views return value_ end]])
+  const views = witness(module, "test.Concrete", "test.Views")
+  -- Containers cross by delayed structural views; callables by nested adapters.
+  const operations = "slot1:wrap(value),slot2:strict(integer),slot3:view({ value }),slot4:view({ value : value })," ..
+                     "slot5:callable(slot1:identity,ignore2->slot1:identity)"
+  test.assert(slot_schedule(views, "bridge") == operations .. "->" .. operations)
+  test.assert(slot_schedule(views, "box") == "slot1:wrap(value)->")
+  test.assert(slot_schedule(views, "box_optional") == "slot1:wrap(value)->")
+end

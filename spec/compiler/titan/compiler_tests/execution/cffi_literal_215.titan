@@ -1,0 +1,33 @@
+-- S0 ffi_struct_literal_spec.lua@215: C struct literal code generation keeps borrowed string bytes alive through the call
+foreign import "cffi_literal_1.h"
+            local function fresh(n: integer): string
+                local s = ""
+                for _ = 1, n do s = s .. "ab" end
+                return s
+            end
+
+            local function owned_text(n: integer): owned char[]
+                const bytes: owned char[] = foreign char.new_array(n + 1)
+                for i = 0, n - 1 do bytes[i] = 99 end
+                bytes[n] = 0
+                return bytes
+            end
+
+            -- `collect` runs a full collection between the two fields and
+            -- inside the callee's argument evaluation.
+            function lengths(collect: function()): integer
+                return ffi.sl_text_length(foreign sl_text {
+                    a = fresh(20) .. "x",
+                    b = (function(): string collect(); return fresh(10) end)(),
+                }) as integer
+            end
+
+            -- A temporary owner cannot decay into a field (nothing would
+            -- retain it); a local owner can, and stays rooted.
+            function owned_lengths(collect: function()): integer
+                const bytes = owned_text(7)
+                return ffi.sl_text_length(foreign sl_text {
+                    a = bytes,
+                    b = (function(): string collect(); return fresh(2) end)(),
+                }) as integer
+            end

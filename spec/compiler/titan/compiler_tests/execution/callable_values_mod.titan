@@ -1,0 +1,15 @@
+-- Closures and an instantiated generic whose signatures name the owner's
+-- record, union and interface, though this module never writes those types.
+local owner = import "compiler_tests.execution.callable_values_owner"
+
+function applied(): string
+  return owner.apply(function(_, ...) return owner.tag("named") end)
+end
+
+function fed(): string
+  return owner.feed(owner.ident)
+end
+
+function keep()
+  owner.keep(function(_) return 7 end)
+end

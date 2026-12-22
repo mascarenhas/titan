@@ -1,0 +1,84 @@
+-- S0 defer_spec.lua@26: checks deferred statements in the scope where the defer appears
+function test_checks_deferred_statements_in_the_scope_where_the_defer(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+        function f(): nil
+            local n = 1
+            defer nop(n)
+            n = 2
+        end
+]], [[]], nil)
+end
+
+-- S0 defer_spec.lua@36: does not let a deferred statement see locals declared later
+function test_does_not_let_a_deferred_statement_see_locals_declared(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+        function f(): nil
+            defer nop(later)
+            local later = 1
+        end
+]], [[test.titan:4:23: type error: variable 'later' not declared
+]], nil)
+end
+
+-- S0 defer_spec.lua@45: rejects return from a deferred statement
+function test_rejects_return_from_a_deferred_statement(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+        function f(): integer
+            defer do
+                return 1
+            end
+            return 2
+        end
+]], [[test.titan:5:17: type error: cannot 'return' from inside a finally block
+]], nil)
+end
+
+-- S0 defer_spec.lua@56: allows multiple statements through `defer do ... end`
+function test_allows_multiple_statements_through_defer_do_end(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+        function f(): nil
+            local n = 1
+            defer do
+                nop(n)
+                n = n + 1
+            end
+            n = n + 1
+        end
+]], [[]], nil)
+end
+
+-- S0 defer_spec.lua@69: keeps repeat until conditions in scope of locals declared after defer
+function test_keeps_repeat_until_conditions_in_scope_of_locals_declared(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+        function f(): nil
+            repeat
+                defer nop(1)
+                local done = true
+            until done
+        end
+]], [[]], nil)
+end
+
+-- S0 defer_spec.lua@80: does not let repeat cleanup see locals declared after defer
+function test_does_not_let_repeat_cleanup_see_locals_declared_after(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+        function f(): nil
+            repeat
+                defer do
+                    if done then
+                        nop(1)
+                    end
+                end
+                local done = true
+            until done
+        end
+]], [[test.titan:6:24: type error: variable 'done' not declared
+]], nil)
+end
+

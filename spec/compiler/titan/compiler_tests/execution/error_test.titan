@@ -1,0 +1,193 @@
+--- Dual-host defer and error-handling execution tests migrated from
+-- spec/coder/defer_spec.lua (L14, L34, L55, L76, L99) and
+-- spec/coder/error_handling_spec.lua. Runs identically on native & browser.
+local test = import "test"
+local lua = import "lua"
+local m = import "compiler_tests.execution.error_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local test = require 'compiler_tests.execution.error_mod'\n" .. script,
+                         "=error_test", nil)
+  chunk()
+end
+
+function test_defer_fallthrough_lifo_return_block_and_raise(_: test.Context)
+  test.assert(m.defer_fallthrough() == "body;cleanup;")
+  test.assert(m.defer_lifo() == "body;second;first;")
+  test.assert(m.defer_before_return() == "value" and m.defer_was_seen())
+  test.assert(m.defer_multi_stmt() == "body;a;b;")
+  run_lua([[
+    local ok, err = pcall(test.defer_before_raise)
+    assert(not ok and err == "boom")
+    assert(test.defer_did_run() == true)
+  ]])
+end
+
+function test_raise_values_strings_arrays_scalars_and_computed(_: test.Context)
+  run_lua([[
+    local ok, err = pcall(test.raise_string)
+    assert(not ok and err == "kaboom", tostring(err))
+
+    ok, err = pcall(test.raise_array)
+    assert(not ok and type(err) == "userdata")
+    assert(getmetatable(err) == "Titan array metatable")
+    assert(err[1] == 1 and err[2] == 2 and err[3] == 3)
+
+    ok, err = pcall(test.raise_int)
+    assert(not ok and err == 42, tostring(err))
+    ok, err = pcall(test.raise_false)
+    assert(not ok and err == false, tostring(err))
+
+    ok, err = pcall(test.raise_computed, 42)
+    assert(not ok and err == "code 42", tostring(err))
+  ]])
+end
+
+function test_defer_cleanup_control_flow_and_overrides(_: test.Context)
+  test.assert(m.eh_defer_normal() == 12)
+  test.assert(m.eh_defer_return() == "from-body" and m.eh_ret_was_seen())
+  test.assert(m.eh_defer_break_for() == 303)
+  test.assert(m.eh_defer_catch_return() == "handled" and m.eh_get_count() == 1)
+  test.assert(m.eh_nested_lifo() == "body inner outer ")
+  test.assert(m.eh_chained_return() == "RET")
+  test.assert(m.eh_spill_non_gc_across_defer() == 1105)
+  const mr_i, mr_s = m.eh_multi_return_through_defer()
+  test.assert(mr_i == 42 and mr_s == "hi")
+  test.assert(m.eh_break_from_catch_with_defer() == 100)
+
+  run_lua([[
+    local ok, err = pcall(test.eh_defer_propagating)
+    assert(not ok and err == "boom" and test.eh_prop_did_run() == true)
+
+    ok, err = pcall(test.eh_defer_override_return)
+    assert(not ok and err == "overridden")
+
+    ok, err = pcall(test.eh_defer_override_catch_return)
+    assert(not ok and err == "from-finally")
+
+    ok, err = pcall(test.eh_defer_override_break)
+    assert(not ok and err == "no-break")
+
+    ok, err = pcall(test.eh_defer_override_raise)
+    assert(not ok and err == "second")
+
+    ok, err = pcall(test.eh_catch_own_boundary)
+    assert(not ok and err == "from-catch" and test.eh_get_count() == 1)
+
+    ok, err = pcall(test.eh_reload_catch_local_before_defer)
+    assert(not ok and err == "catch" and test.eh_catch_reload_value() == 7)
+
+    test.eh_reset_cascade()
+    ok, err = pcall(test.eh_cascade)
+    assert(not ok and err == "x" and test.eh_get_cascade() == "inner outer ")
+
+    test.eh_reset_cascade()
+    ok, err = pcall(test.eh_override_inside_finally)
+    assert(not ok and err == "inner" and test.eh_get_cascade() == "catch cleanup ")
+
+    -- GC-valued pending returns stay rooted while deferred cleanup allocates.
+    collectgarbage("generational")
+    local a = ("a"):rep(5000) .. "!"
+    local b = ("b"):rep(6000) .. "?"
+    local s, arr, r, v = test.eh_gc_pending_returns(a, b)
+    collectgarbage("step")
+    assert(s == a and arr[2] == b and r.s == b and v == r)
+  ]])
+end
+
+function test_catch_values_control_flow_spills_and_lua_tbc(_: test.Context)
+  test.assert(m.quotient(2) == 5 and m.quotient(0) == nil)
+  test.assert(m.catch_returns() == 42)
+  test.assert(m.catch_fallthrough() == 8)
+  test.assert(m.catch_error_string() == "the-message")
+  test.assert(m.catch_error_array() == 20)
+  test.assert(m.catch_return_expr_error() == 42)
+  test.assert(m.catch_early_return() == 99)
+  test.assert(m.catch_break_loop() == 10)
+  test.assert(m.catch_spill_non_gc() == 105)
+  test.assert(m.catch_gc_local() == "new")
+  test.assert(m.catch_gc_param("old") == "new")
+  for _ = 1, 20 do
+    test.assert(m.indirect_scalar_recovery() == 777)
+  end
+  test.assert(m.inlined_scalar_recovery_checked() == 7)
+  test.assert(m.inlined_scalar_recovery_explicit() == 7)
+
+  run_lua([[
+    -- Caught traceback string and runtime error catching.
+    local tb = test.catch_traceback()
+    assert(type(tb) == "string")
+    assert(not tb:find("stack traceback:", 1, true), tb)
+    assert(not tb:find("\t", 1, true), tb)
+    assert(tb:find("in compiler_tests.execution.error_mod.eh_deep", 1, true), tb)
+
+    local rtb = test.catch_runtime_error()
+    assert(rtb:find("in compiler_tests.execution.error_mod.catch_runtime_error", 1, true), rtb)
+
+    -- Lua <close> closed before deferred cleanup when catch callback raises.
+    local closed = 0
+    local close_err
+    local mt = {
+      __close = function(_, e)
+        closed = closed + 1
+        close_err = tostring(e)
+      end,
+    }
+    local function lua3() error("catch-lua3-boom", 0) end
+    local function lua2()
+      local x <close> = setmetatable({}, mt)
+      return test.eh_call_lua3(lua3)
+    end
+    local ok, err = pcall(test.eh_catch_tbc_before_defer, lua2)
+    assert(not ok and tostring(err):find("catch-lua3-boom", 1, true), tostring(err))
+    assert(closed == 1 and close_err:find("catch-lua3-boom", 1, true))
+    assert(test.eh_get_count() == 1)
+
+    -- Lua <close> closed while unwinding through Lua callbacks into Titan catch.
+    closed = 0
+    close_err = nil
+    local function lua3b() error("lua3-boom", 0) end
+    local function lua2b()
+      local x <close> = setmetatable({}, mt)
+      return test.eh_call_lua3(lua3b)
+    end
+    assert(test.catch_lua2(lua2b) == 77)
+    assert(closed == 1 and close_err:find("lua3-boom", 1, true))
+
+    -- Lua __close replacement error caught with fresh boundary traceback.
+    local seen_orig = false
+    local mt_replace = {
+      __close = function(_, e)
+        seen_orig = tostring(e):find("original-lua3-error", 1, true) ~= nil
+        error("close-error", 0)
+      end,
+    }
+    local function lua3c() error("original-lua3-error", 0) end
+    local function lua2c()
+      local x <close> = setmetatable({}, mt_replace)
+      return test.eh_call_lua3(lua3c)
+    end
+    local caught, ctb = test.catch_lua2_error(lua2c)
+    assert(seen_orig)
+    assert(caught:find("close-error", 1, true), caught)
+    assert(not ctb:find("close-error", 1, true), ctb)
+    assert(ctb:find("in compiler_tests.execution.error_mod.catch_lua2_error", 1, true), ctb)
+    assert(not ctb:find("in compiler_tests.execution.error_mod.eh_call_lua3", 1, true), ctb)
+
+    -- raise <exp>, <trace> keeps the value rooted while trace expression runs.
+    local finalized = 0
+    local function make()
+      return setmetatable({}, { __gc = function() finalized = finalized + 1 end })
+    end
+    local function collected()
+      collectgarbage("collect")
+      return finalized
+    end
+    assert(test.raise_with_trace_roots_value(make, collected) == 0)
+
+    -- Caught raise <exp>, <trace> delivers exact given trace.
+    local orig = test.trace_capture()
+    assert(orig:find("in compiler_tests.execution.error_mod.eh_deep", 1, true), orig)
+    assert(test.trace_caught() == orig)
+  ]])
+end

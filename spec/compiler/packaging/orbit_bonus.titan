@@ -1,0 +1,3 @@
+function bonus(): integer
+  return 5
+end

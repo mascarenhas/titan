@@ -1,0 +1,54 @@
+-- The same pure compiler reads a final image over either host's stdin.
+local os = import "os"
+local strings = import "string"
+local trace = import "titan-compiler.browsertrace"
+local diagnostic = import "titan-compiler.diagnostic"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local function take<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(errors) then
+    case errors[1].reason
+    when external(_, _, message) then raise message
+    when located(reason) then raise reason:format()
+    end
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function output(wasm: string, map: string, table: string, facts: trace.Capabilities)
+  local flags = 0
+  case facts.storage
+  when none() then
+  when vfs() then flags = 1
+  when sql() then flags = 2
+  end
+  if facts.process then flags = flags | 4 end
+  if facts.threads then flags = flags | 8 end
+  os.stdout:write(strings.pack("<I4I4I4I4", #wasm, #map, #table, flags))
+  os.stdout:write(wasm)
+  os.stdout:write(map)
+  os.stdout:write(table)
+end
+
+function main(args: {string}): integer
+  const input = strings.writer()
+  defer input:close()
+  for part in os.stdin:read do input:write(part) end
+  const key: string, wasm: string, map: string = strings.unpack("<c32s4s4", input:drain())
+  const cancel = Running()
+  if args[1] == "prepare" then
+    const asset = take(trace.prepare_trace(wasm, cancel, "app.wasm"))
+    output(asset.wasm, asset.map, "", asset.capabilities)
+  elseif args[1] == "build" then
+    const asset = take(trace.build(wasm, key, cancel, "app.wasm"))
+    output(asset.wasm, asset.map, asset.trace_gzip, asset.capabilities)
+  else
+    const asset = take(trace.build_trace(wasm, map, key, cancel, "app.wasm"))
+    output(asset.wasm, asset.map, asset.trace_gzip, asset.capabilities)
+  end
+  return 0
+end

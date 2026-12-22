@@ -1,0 +1,18 @@
+local test = import "test"
+local m = import "compiler_tests.execution.case_binders_mod"
+
+function test_embedded_binders_write_through_the_payload(_: test.Context)
+  const x, item = m.write_through()
+  test.assert(x == 5)
+  test.assert(item == 7)
+end
+
+function test_assigning_a_binder_rebinds_its_pointer(_: test.Context)
+  const shape, other = m.rebind()
+  test.assert(shape == 1)
+  test.assert(other == 9)
+end
+
+function test_binders_survive_a_caught_error(_: test.Context)
+  test.assert(m.across_catch() == 7)
+end

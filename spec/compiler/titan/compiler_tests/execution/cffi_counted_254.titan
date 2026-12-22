@@ -1,0 +1,31 @@
+-- S0 c_ffi_counted_strings_spec.lua@254: counted C pointer-to-string code generation retains native writes and length-only reads across catch recovery
+local foreign function fill_length(length: *int): int
+    length[0] = 3
+    return 3
+end
+function recovered(): integer
+    local bytes = foreign char.new_array(4)
+    const pointer: foreign *char = bytes
+    local length = 1 as foreign int
+    do
+        local _ = pointer as string(fill_length(length))
+        raise "after copy"
+    catch
+        return length
+    end
+    return -1
+end
+function failing_count(): integer
+    local bytes = foreign char.new_array(4)
+    const pointer: foreign *char = bytes
+    local length = 1
+    do
+        local _ = pointer as string((function(): integer
+            length = 3
+            raise "count failure"
+        end)())
+    catch
+        return length
+    end
+    return -1
+end

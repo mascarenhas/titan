@@ -1,0 +1,374 @@
+-- Only lexical borrows need independent homes. A direct argument instead
+-- gives the owner a last use beyond all later arguments and the call itself.
+local record Anchor
+  const slot: tir.Home
+  const outer: Anchor?
+  const mirror: tir.Home?
+end
+
+local union CBase
+  home(tir.Home)
+  address(tir.Def)
+end
+
+-- Wire the *previous written fresh expression*, not the previous formal or
+-- field. Its checked cumulative size is input to this actual's overflow
+-- guard. A nested constructor has an independent local cursor in project().
+local function Builder:preflight(expr: checker.Expression, construction: checker.Construction,
+                                  previous: tir.Def?): tir.Def?
+  case expr.kind
+  when allocate_c(payload, count, storage) then
+    case storage when inline_field() then when inline_tail() then else return nil end
+    local n: tir.Def?
+    if count then n = self:expression(count) end
+    case construction
+    when record_type(owner) then
+      return self:define(tir.Op.inline_storage(payload, n, storage, previous, owner), expr.ty, expr.span)
+    when variant(owner, tag) then
+      return self:define(tir.Op.inline_storage(payload, n, storage, previous, owner, tag), expr.ty, expr.span)
+    end
+  end
+  return nil
+end
+
+local function Builder:release(mark: Anchor?, span: source.Span)
+  while self.anchors ~= mark do
+    const item = self.anchors
+    if not self.current.exit then
+      self:use_home(item.slot)
+      self:emit(tir.Op.root_clear(item.slot), {}, span)
+    end
+    self.anchors = item.outer
+  end
+end
+
+-- A C value records every traced owner whose storage it borrows: a C struct
+-- literal borrows through each of its fields.
+local function Builder:companion(view: tir.Def, owner: tir.Def)
+  if not self.borrows then self.borrows = {} end
+  const owners? = self.borrows[view]
+  if not owners then
+    self.borrows[view] = {owner}
+    return
+  end
+  for i = 1, #owners do
+    if owners[i] == owner then return end
+  end
+  owners[#owners + 1] = owner
+end
+
+local function Builder:inherit_owners(view: tir.Def, source: tir.Def)
+  const owners? = self.borrows and self.borrows[source]
+  if owners then
+    for i = 1, #owners do self:companion(view, owners[i]) end
+  end
+end
+
+local function Builder:keep_owner(view: tir.Def, span: source.Span)
+  const owners? = self.borrows and self.borrows[view]
+  if owners then
+    for i = 1, #owners do self:emit(tir.Op.keep_alive(owners[i]), {}, span) end
+  end
+end
+
+-- A C value stored past its statement keeps its owners rooted for the rest
+-- of the frame, as 0.6 kept borrowed temporaries in frame slots. Its scope
+-- is not enough: an assignment can reach a local of an enclosing block.
+local function Builder:retain_owners(value: tir.Def, span: source.Span)
+  const owners? = self.borrows and self.borrows[value]
+  if not owners then return end
+  case self.role when raw() then return end
+  for i = 1, #owners do
+    if abi.traced(owners[i].ty) then
+      self:store(self:home(owners[i].ty, tir.HomeKind.root_slot(), span), owners[i], span)
+    end
+  end
+end
+
+local function Builder:borrow(expr: checker.Expression, target: cmodel.CType, anchor: checker.Binding?,
+                               span: source.Span): tir.Def
+  return self:borrowed_value(self:c_base(expr), target, anchor, span)
+end
+
+local function Builder:anchor(owner: tir.Def, anchor: checker.Binding, span: source.Span)
+  -- Never republish the replaceable variable or re-evaluate the owner.
+  -- It may already have changed by the time the binding tuple commits.
+  const slot = self:home(owner.ty, tir.HomeKind.root_slot(), anchor.span)
+  self.locations[anchor] = slot
+  self:store(slot, owner, span)
+  self.anchors = Anchor(slot, self.anchors)
+end
+
+-- The binding's own slot holds the first owner; the others get slots of the
+-- same scope.
+local function Builder:anchor_owners(owners: {tir.Def}, anchor: checker.Binding, span: source.Span)
+  self:anchor(owners[1], anchor, span)
+  for i = 2, #owners do
+    const slot = self:home(owners[i].ty, tir.HomeKind.root_slot(), anchor.span)
+    self:store(slot, owners[i], span)
+    self.anchors = Anchor(slot, self.anchors)
+  end
+end
+
+local function Builder:borrowed_value(owner: tir.Def, target: cmodel.CType, anchor: checker.Binding?,
+                                       span: source.Span): tir.Def
+  local retained: {tir.Def}? = {owner}
+  case owner.ty
+  when foreign() then retained = self.borrows and self.borrows[owner] end
+  if anchor and retained then self:anchor_owners(retained, anchor, span) end
+  const view = self:define(tir.Op.borrow(owner, target), types.Type.foreign(target), span)
+  if not anchor and retained then
+    for i = 1, #retained do self:companion(view, retained[i]) end
+  end
+  return view
+end
+
+local function Builder:wrap_borrowed(view: tir.Def, ty: types.Type, anchor: checker.Binding?,
+                                     span: source.Span): tir.Def
+  if ty:same(view.ty) then return view end
+  const wrapped = self:adjust(view, types.Conversion.wrap(ty), span)
+  if not anchor then self:inherit_owners(wrapped, view) end
+  return wrapped
+end
+
+local function Builder:optional_borrow(input: tir.Def, ty: types.Type, target: cmodel.CType,
+                                       anchor: checker.Binding?, span: source.Span): tir.Def
+  if input.ty == input.ty:required() then
+    return self:wrap_borrowed(self:borrowed_value(input, target, anchor, span), ty, anchor, span)
+  end
+  if anchor then self:anchor(input, anchor, span) end
+  const flag = self:define(tir.Op.is_nil(input), boolean_type, span)
+  const parent = self.current
+  const absent = self:block(span, Incoming.path(parent))
+  const present = self:block(span, Incoming.path(parent))
+  parent.exit = tir.Term.branch(flag, tir.Edge(absent.block, {}), tir.Edge(present.block, {}))
+  const selected = self:block(span, Incoming.path(parent))
+  const result = tir.Def(ty, nil, span)
+  selected.parameters[1] = result
+  self.current = absent
+  const none = self:adjust(self:nil_value(span), types.Conversion.wrap(ty), span)
+  self.current.exit = tir.Term.jump(tir.Edge(selected.block, {none}))
+  self.current = present
+  const required = self:adjust(input, types.Conversion.present(), span)
+  const view = self:define(tir.Op.borrow(required, target), types.Type.foreign(target), span)
+  const some = self:adjust(view, types.Conversion.wrap(ty), span)
+  self.current.exit = tir.Term.jump(tir.Edge(selected.block, {some}))
+  self.current = selected
+  if not anchor then self:companion(result, input) end
+  return result
+end
+
+local function Builder:borrow_adjustment(input: tir.Def, ty: types.Type, plan: types.Adjustment,
+                                         anchor: checker.Binding?, span: source.Span): tir.Def?
+  case plan
+  when borrow(target) then
+    return self:wrap_borrowed(self:borrowed_value(input, target, anchor, span), ty, anchor, span)
+  when optional(absence, _, inner) then
+    case inner
+    when borrow(target) then
+      case absence
+      when require_present() then
+        return self:wrap_borrowed(self:borrowed_value(self:force(input, span), target, anchor, span), ty, anchor, span)
+      when keep_nil() then return self:optional_borrow(input, ty, target, anchor, span)
+      end
+    end
+  end
+  return nil
+end
+
+-- Follow nested aggregate fields back to the real local storage, or to a
+-- pointer already checked while preparing an intermediate indexed place.
+local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CField}): CBase?
+  case receiver.kind
+  when read(place) then
+    case place
+    when binding(binding) then
+      const slot? = self.locations[binding]
+      if slot then self:use_home(slot); return CBase.home(slot) end
+    when c_value(decl) then
+      if decl.category then
+        case decl.category when lvalue() then return CBase.address(self:c_global_address(decl, receiver.span)) end
+      end
+    when c_field(outer, field) then
+      const pointee? = pointer_type(outer.ty)
+      if pointee then
+        const pointer = self:dereference(self:expression(outer), pointee, outer.span)
+        fields[#fields + 1] = field
+        return CBase.address(pointer)
+      end
+      const base? = self:c_place(outer, fields)
+      if base then fields[#fields + 1] = field; return base end
+    when c_index(outer, index, element, bounds) then
+      const input = self:c_index_base(outer, bounds)
+      const key = self:expression(index)
+      return CBase.address(self:index_address(input, key, element, bounds, index.span))
+    end
+  end
+  return nil
+end
+
+local function pointer_type(ty: types.Type): cmodel.CType?
+  local c: cmodel.CType?
+  case ty when foreign(raw) then c = raw when owned(raw) then c = raw end
+  if c then case cmodel.normalized(c) when pointer(item) then return item end end
+  return nil
+end
+
+local function Builder:embedded(owner: tir.Def, field: types.Field, ty: types.Type, span: source.Span): tir.Def
+  const view = self:define(tir.Op.embedded(owner, field), ty, span)
+  self:companion(view, owner)
+  return view
+end
+
+local function Builder:c_global_address(decl: cmodel.Declaration, span: source.Span): tir.Def
+  const ty = types.Type.foreign(cmodel.CType.pointer(decl.ty))
+  return self:define(tir.Op.c_global_address(decl), ty, span)
+end
+
+local function Builder:dereference(owner: tir.Def, element: cmodel.CType, span: source.Span): tir.Def
+  local zero: tir.Def
+  case self.role
+  when raw() then
+    const facts = self.unit.checked.target.runtime_layout:scalar("int")
+    const ty = types.Type.foreign(cmodel.CType.integer(facts.rank, facts.bits, facts.signed))
+    zero = self:define(tir.Op.c_constant(types.Constant.integer(0)), ty, span)
+  else zero = self:define(tir.Op.constant(types.Constant.integer(0)), integer_type, span) end
+  return self:index_address(owner, zero, element, types.IndexBounds.unchecked(), span)
+end
+
+local function Builder:c_base(expr: checker.Expression): tir.Def
+  case expr.ty
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when array(_, extent) then
+      if extent then
+        const fields: {cmodel.CField} = {}
+        const base? = self:c_place(expr, fields)
+        if base then
+          const path = fields as const {cmodel.CField}
+          case base
+          when home(slot) then return self:define(tir.Op.c_storage(slot, path), expr.ty, expr.span)
+          when address(address) then
+            const view = self:define(tir.Op.c_subarray(address, path), expr.ty, expr.span)
+            self:inherit_owners(view, address)
+            return view
+          end
+        end
+      else
+        case expr.kind
+        when read(place) then
+          case place
+          when c_field(object, field) then
+            if field.is_flexible then
+              const pointee? = pointer_type(object.ty)
+              if pointee then
+                const owner = self:expression(object)
+                const address = self:dereference(owner, pointee, object.span)
+                const view = self:define(tir.Op.c_member(address, field), expr.ty, expr.span)
+                self:inherit_owners(view, address)
+                return view
+              end
+              const base? = self:c_place(object, {})
+              if base then
+                case object.ty
+                when foreign(ct) then
+                  const pointer = self:field_root(base, object.span)
+                  const checked = self:dereference(pointer, ct, object.span)
+                  const view = self:define(tir.Op.c_member(checked, field), expr.ty, expr.span)
+                  self:inherit_owners(view, pointer)
+                  return view
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return (self:expression(expr))
+end
+
+-- A by-value read of an automatic object holds only its fixed part; a
+-- counted flexible member is copied from the local's own storage.
+local function Builder:copy_source(expr: checker.Expression, count: integer?, span: source.Span): tir.Def
+  case expr.ty when foreign(raw) then
+    case cmodel.normalized(raw) when tag() then
+      if count then
+        const base? = self:c_place(expr, {})
+        if base then return self:field_root(base, span) end
+      end
+    end
+  end
+  return self:c_base(expr)
+end
+
+local function Builder:c_index_base(receiver: checker.Expression, bounds: types.IndexBounds): tir.Def
+  case bounds
+  when flexible(_, count) then
+    case self.role
+    when raw() then return self:c_base(receiver)
+    end
+    case receiver.kind
+    when read(place) then
+      case place
+      when c_field(object) then
+        if count == nil then return (self:expression(object)) end
+        const base? = self:c_place(object, {})
+        if base then return self:field_root(base, object.span) end
+      end
+    end
+  end
+  return self:c_base(receiver)
+end
+
+local function Builder:index_address(owner: tir.Def, index: tir.Def, element: cmodel.CType,
+                                      bounds: types.IndexBounds, span: source.Span): tir.Def
+  const ty = types.Type.foreign(cmodel.CType.pointer(element))
+  case self.role
+  when raw() then return self:define(tir.Op.raw_index(owner, index, element), ty, span)
+  end
+  const address = self:define(tir.Op.c_index(owner, index, element, bounds), ty, span)
+  case owner.ty
+  when owned() then self:companion(address, owner)
+  else self:inherit_owners(address, owner)
+  end
+  return address
+end
+
+local function Builder:field_root(base: CBase, span: source.Span): tir.Def
+  case base
+  when home(slot) then
+    case slot.ty
+    when foreign(ct) then
+      return self:define(tir.Op.address(slot), types.Type.foreign(cmodel.CType.pointer(ct)), span)
+    end
+  when address(pointer) then return pointer
+  end
+  raise "member address requires actual C storage"
+end
+
+local function Builder:field_address(place: checker.PlacePlan, ty: types.Type, span: source.Span,
+                                      anchor: checker.Binding?): tir.Def
+  local pointer: tir.Def
+  local path: const {cmodel.CField} = {}
+  case self:place(place, span, true)
+  when c_field(base, members) then pointer, path = self:field_root(base, span), members
+  when c_pointer(owner, pointee, field, at) then
+    pointer, path = self:dereference(owner, pointee, at), {field}
+  when c_index(owner, key, item, bounds, at) then pointer = self:index_address(owner, key, item, bounds, at)
+  else raise "address of a temporary or a non-C place" end
+  case ty
+  when foreign(ct) then
+    const address = self:define(tir.Op.c_field_address(pointer, path, ct), ty, span)
+    const owners? = self.borrows and self.borrows[pointer]
+    if owners then
+      if anchor then self:anchor_owners(owners, anchor, span) else self:inherit_owners(address, pointer) end
+    end
+    return address
+  else raise "checked member address requires an exact pointer" end
+end
+
+local function Builder:store_at(pointer: tir.Def, fields: const {cmodel.CField}, input: tir.Def, span: source.Span)
+  self:emit(tir.Op.c_store(pointer, fields, input), {}, span)
+  self:keep_owner(pointer, span)
+end

@@ -1,10 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
-import {dirname, resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {gzipSync} from 'node:zlib';
 import {createTrace, createWasiImports} from '../../titan-runtime/browser/titan-wasm-factory.mjs';
 
 // Units load the factory into a fresh realm, so a case can replace that
@@ -30,16 +28,146 @@ function map(overrides = {}) {
         x_titan_function_ranges: [[100, 120], [120, 130], [140, 160]],
         x_titan_function_names: [null, 'one_titan', 'dynCall_v', 'two_titan'], ...overrides};
 }
-// The compiler's writer turns an extended map into the published table, so
-// these units read exactly what a link writes (TITAN_LUA selects the Lua).
-const repository = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+// Encode an extended Source Map v3 directly into the published TTRC\1 format
+// matching src/titan-compiler/browsertrace/{table,maps}.titan with zero Lua dependency.
+const utf8 = new TextEncoder();
+const vlqValues = new Map([...alphabet].map((ch, index) => [ch.charCodeAt(0), index]));
+function decodeVlq(text, cursor) {
+    let number = 0, factor = 1;
+    for (let count = 0; count < 7; count++) {
+        if (cursor.pos >= text.length) throw new Error('truncated source-map VLQ');
+        const n = vlqValues.get(text.charCodeAt(cursor.pos++));
+        if (n === undefined) throw new Error('invalid source-map VLQ');
+        number += (n & 31) * factor;
+        if (number > 2 * 0xffffffff + 1) throw new Error('source-map VLQ overflow');
+        if (n < 32) return (number % 2 === 1) ? -Math.floor(number / 2) : Math.floor(number / 2);
+        factor *= 32;
+    }
+    throw new Error('overlong source-map VLQ');
+}
+function encodeTraceTable(data) {
+    const imports = data.x_titan_function_imports;
+    const bodies = data.x_titan_function_ranges.map(([first, limit]) => ({first, limit}));
+    const names = data.x_titan_function_names;
+    const sources = data.sources;
+    const basenames = [], baseIds = new Map();
+    const declaring = new Int16Array(bodies.length).fill(-1);
+    const pcs = [], lines = [], srcIds = [];
+    let body = 0, lastPc = 0, lastLine = 0, curSource = -1;
+    let pending = null, pendingPath = null, pendingLine = 0;
+    const basenameId = path => {
+        if (path === null || !path.endsWith('.titan')) return -1;
+        let first = path.length;
+        while (first > 0 && path.charCodeAt(first - 1) !== 47 && path.charCodeAt(first - 1) !== 92) first--;
+        const name = path.slice(first);
+        if (baseIds.has(name)) return baseIds.get(name);
+        const index = basenames.length;
+        basenames.push(name);
+        baseIds.set(name, index);
+        return index;
+    };
+    const flush = () => {
+        if (pending === null) return;
+        const index = basenameId(pendingPath);
+        if (index >= 0 && declaring[body] < 0) declaring[body] = index;
+        if (index !== curSource || (index >= 0 && pendingLine !== lastLine)) {
+            const line = index < 0 ? lastLine : pendingLine;
+            pcs.push((pending - lastPc) >>> 0);
+            lines.push((line - lastLine) >>> 0);
+            srcIds.push(index);
+            lastPc = pending;
+            lastLine = line;
+            curSource = index;
+        }
+        pending = null;
+    };
+    const visit = (pc, path, line) => {
+        if (pc !== pending) flush();
+        while (body < bodies.length && pc >= bodies[body].limit) {
+            body++;
+            curSource = -1;
+        }
+        if (body >= bodies.length || pc < bodies[body].first) return;
+        pending = pc;
+        pendingPath = path;
+        pendingLine = line;
+    };
+    const mappings = data.mappings || '';
+    const cursor = {pos: 0};
+    const isSep = () => cursor.pos >= mappings.length || mappings.charCodeAt(cursor.pos) === 44 || mappings.charCodeAt(cursor.pos) === 59;
+    let pc = 0, src = 0, line = 0;
+    while (cursor.pos < mappings.length) {
+        if (isSep()) {
+            while (cursor.pos < mappings.length) {
+                if (mappings.charCodeAt(cursor.pos++) !== 59) throw new Error('invalid generated source-map line');
+            }
+            break;
+        }
+        pc += decodeVlq(mappings, cursor);
+        if (isSep()) visit(pc, null, 0);
+        else {
+            src += decodeVlq(mappings, cursor);
+            line += decodeVlq(mappings, cursor);
+            decodeVlq(mappings, cursor); // column
+            if (!isSep()) decodeVlq(mappings, cursor); // name
+            visit(pc, sources[src], line + 1);
+        }
+        if (cursor.pos < mappings.length) {
+            const sep = mappings.charCodeAt(cursor.pos++);
+            if (sep !== 44) {
+                while (cursor.pos < mappings.length) {
+                    if (mappings.charCodeAt(cursor.pos++) !== 59) throw new Error('invalid generated source-map line');
+                }
+            }
+        }
+    }
+    flush();
+    const count = bodies.length;
+    const textChunks = [];
+    const offsets = [];
+    let textSize = 0;
+    for (const base of basenames) {
+        const b = utf8.encode(base);
+        offsets.push(textSize);
+        textChunks.push(b);
+        textSize += b.length;
+    }
+    for (let i = 0; i < imports + count; i++) {
+        offsets.push(textSize);
+        const name = names[i];
+        if (name !== null && name !== undefined) {
+            const b = utf8.encode(name);
+            textChunks.push(b);
+            textSize += b.length;
+        }
+    }
+    offsets.push(textSize);
+    const total = 92 + count * 8 + pcs.length * 4 + lines.length * 4 + offsets.length * 4 +
+        srcIds.length * 2 + count * 2 + textSize;
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    out.set([0x54, 0x54, 0x52, 0x43, 1, 0, 0, 0], 0);
+    out.set(utf8.encode(data.x_titan_image), 8);
+    dv.setUint32(72, imports, true);
+    dv.setUint32(76, count, true);
+    dv.setUint32(80, srcIds.length, true);
+    dv.setUint32(84, basenames.length, true);
+    dv.setUint32(88, textSize, true);
+    let pos = 92, prev = 0;
+    for (const b of bodies) { dv.setUint32(pos, b.first - prev, true); pos += 4; prev = b.limit; }
+    for (const b of bodies) { dv.setUint32(pos, b.limit - b.first, true); pos += 4; }
+    for (const v of pcs) { dv.setUint32(pos, v, true); pos += 4; }
+    for (const v of lines) { dv.setUint32(pos, v, true); pos += 4; }
+    for (const v of offsets) { dv.setUint32(pos, v, true); pos += 4; }
+    for (const v of srcIds) { dv.setInt16(pos, v, true); pos += 2; }
+    for (let i = 0; i < count; i++) { dv.setInt16(pos, declaring[i], true); pos += 2; }
+    for (const chunk of textChunks) { out.set(chunk, pos); pos += chunk.length; }
+    return out;
+}
 const tables = new Map();
 function table(data) {
     const input = JSON.stringify(data);
-    if (!tables.has(input)) tables.set(input, new Uint8Array(execFileSync(process.env.TITAN_LUA ?? 'lua', ['-E', '-e',
-        `package.path = ${JSON.stringify(repository + '/?.lua;')} .. package.path
-        local bytes = assert(require("titan-compiler.browsertrace").trace_table(io.read("a")))
-        io.stdout:write(bytes)`], {input})));
+    if (!tables.has(input)) tables.set(input, encodeTraceTable(data));
     return tables.get(input);
 }
 function adapter({realError = false, bytes = table(map())} = {}) {
@@ -47,6 +175,7 @@ function adapter({realError = false, bytes = table(map())} = {}) {
     const heap = new Uint8Array(16384);
     const views = {HEAPU8: heap, HEAPU32: new Uint32Array(heap.buffer)};
     const context = vm.createContext({TextDecoder, TextEncoder, performance, WebAssembly, views,
+        ReadableStream, DecompressionStream, Response,
         console: {warn(text) { warnings.push(text); }}});
     vm.runInContext(factory, context);
     if (!realError) vm.runInContext(`
@@ -423,14 +552,18 @@ test('real Node Error capture preserves host descriptors and never runs prepare 
     assert.deepEqual(unit.evaluate('Object.getOwnPropertyDescriptor(Error, "stackTraceLimit")'), before);
 });
 
-test('load gates capture until the table resolves, then reports its cost', async () => {
+test('one raw capture can be formatted before and after the delayed table arrives', async () => {
     const unit = adapter();
     unit.api.index = null;
     let deliver;
     const loading = unit.api.load(new Promise(resolve => { deliver = resolve; }), identity, performance.now());
     await Promise.resolve();
     assert.equal(unit.capture(), 1);
-    deliver(valid.slice());
+    assert.deepEqual(unit.records(), [[0x6e, 1, 3]]);
+    assert.equal(unit.symbolize(), 0);
+    assert.equal(unit.text(8000), '?');
+    assert.equal(unit.views.HEAPU32[2050], 0);
+    deliver(gzipSync(valid));
     const result = await loading;
     assert.equal(result.state, 'ready');
     assert.equal(result.reason, null);
@@ -438,8 +571,30 @@ test('load gates capture until the table resolves, then reports its cost', async
     // The table itself, then four rows of offsets and lines, three bodies of starts and ends.
     assert.equal(result.indexBytes, valid.length + 2 * 4 * 4 + 2 * 3 * 4);
     assert.ok(result.loadMilliseconds >= 0);
-    assert.equal(unit.capture(), 0);
+    assert.equal(unit.symbolize(), 1);
+    assert.equal(unit.text(8000), 'one.brow');
+    assert.equal(unit.views.HEAPU32[2050], 8);
+    assert.equal(unit.context.constructed, 1);
     assert.equal(unit.warnings.length, 0);
+});
+
+test('gzip and already-decoded HTTP bodies load on browser and Node paths', async () => {
+    for (const api of [adapter({realError: true}).api, createTrace({})]) {
+        for (const bytes of [gzipSync(valid), valid]) {
+            const result = await api.load(bytes, identity);
+            assert.equal(result.state, 'ready', result.reason);
+            assert.equal(result.traceBytes, valid.length);
+            assert.equal(api.lookup(110, 1, 3).line, 8);
+        }
+    }
+});
+
+test('damaged gzip degrades without publishing a partial table', async () => {
+    const unit = adapter({realError: true});
+    const result = await unit.api.load(gzipSync(valid).subarray(0, -5), identity);
+    assert.equal(result.state, 'degraded');
+    assert.equal(unit.api.index, null);
+    assert.equal(unit.warnings.length, 1);
 });
 
 // Errors come from the factory's realm, as in an image.
@@ -470,7 +625,7 @@ async function unitImage(path, table) {
     const trace = createTrace(views);
     const host = {output() {}, options: {env: []}};
     table.catch(() => { /* trace.load reports it after instantiation. */ });
-    const {instance} = await WebAssembly.instantiate(await readFile(resolve(path)), {
+    const {instance} = await WebAssembly.instantiate(await readFile(path), {
         env: {
             titan_browser_trace_capture: (out, capacity) => trace.capture(out, capacity),
             titan_browser_trace_symbolize: (...args) => trace.symbolize(...args),

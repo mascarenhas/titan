@@ -1,0 +1,103 @@
+function test_nonassociative_cast(_: test.Context)
+  expect_shape("a + b as T", "+(a,as(b,@T))")
+  expect_shape("a * b is T", "*(a,is(b,@T))")
+  expect_shape("a ^ b as T", "as(^(a,b),@T)")
+  expect_shape("not a is T", "is(not(a),@T)")
+  expect_shape("(a as T) as U", "as((as(a,@T)),@U)")
+  reject_expression("a as T as U", "EndFunc")
+end
+
+function test_grouped_call_demand(_: test.Context)
+  -- Every source pair remains visible, but only one result is requested
+  -- directly from f; the checked graph needs no chain of wrappers.
+  expect_shape("(((f())))", "(((f())))")
+  expect_shape("(object).field", "(object).field")
+  const tree = parse([[function f():(integer,integer) return 1,2 end
+function use():integer return (((f()))) end]])
+  case result_of(checked(tree).functions[2]).kind when call(plan) then
+    test.assert(plan.results.lua_request == 1 and #plan.results.fixed == 2)
+    case plan.results.demand when finite(n) then test.assert(n == 1) else raise "unadjusted call" end
+  else raise "extra wrapper around grouped call" end
+end
+
+function test_power_suffixes(_: test.Context)
+  expect_shape("a ^ -b ^ ~c", "^(a,-(^(b,~(c))))")
+  expect_shape("a ^ -b() ^ c[1]", "^(a,-(^(b(),c[1])))")
+  expect_shape("a ^ b as T", "as(^(a,b),@T)")
+end
+
+function test_grouped_concat(_: test.Context)
+  const tree = parse("function f(a:string,b:string,c:string):string return a .. (b .. c) end")
+  const expr = returns(function_body(tree.declarations[1]).statements[1])[1]
+  test.assert(shape(expr) == "..(a,(..(b,c)))")
+  case expr.kind when binary(_, _, right) then
+    const suffix = ungroup(right)
+    case result_of(checked(tree).functions[1]).kind when concat(parts) then
+      test.assert(#parts == 3 and parts[1].span:text() == "a" and parts[2].span:text() == "b" and parts[3].span:text() == "c")
+      test.assert(suffix.span.file == parts[2].span.file and suffix.span.first == parts[2].span.first)
+    else raise "right-hand chain not flattened" end
+  else raise "missing concatenation" end
+end
+
+function test_callable_generic_results(_: test.Context)
+  expect_type("Box<|function(T): Box<|U|>|>", "@Box<fn(@T)->(@Box<@U>)>")
+  expect_type("function(T): function(U): V", "fn(@T)->(fn(@U)->(@V))")
+end
+
+function test_nested_collection_tails(_: test.Context)
+  expect_type("{{T}: {U: {V}}}", "map(array(@T),map(@U,array(@V)))")
+end
+
+function test_grouped_pointer_origin(_: test.Context)
+  const text = "local x: owned (*Item)[] = nil"
+  const ty = variable(parse(text, "owned-loc.titan").declarations[1]).annotation
+  case ty.kind when owned(storage) then
+    case storage.kind when c_array(base) then
+      case base.kind when grouped(pointer) then
+        test.assert(base.span:text() == "(*Item)" and pointer.span:text() == "*Item")
+        position(pointer.span, "owned-loc.titan", 1, strings.find(text, "*"))
+        case pointer.kind when c_pointer(item) then test.assert(type_shape(item) == "C:Item") else raise "missing pointer" end
+      else raise "lost grouping" end
+    else raise "not a C array" end
+  else raise "not an owner" end
+  const tree = parse("function keep(xs:owned (*void)[]):owned (*void)[] return xs end")
+  const fn = checked(tree).functions[1]
+  case fn.parameters[1].ty when owned() then test.assert(result_of(fn).ty:same(fn.parameters[1].ty))
+  else raise "lost grouped storage" end
+end
+
+function test_raw_alias_boundaries(_: test.Context)
+  reject_type("owned *(*", "TypeDecl")
+  reject_type("owned (int[4])", "RBracketCArray")
+  expect_type("owned Handle", "owned(C:Handle)")
+end
+
+function test_shared_prefix(_: test.Context)
+  const stats = statements([[target.items[index], other = make(), rhs
+target:run(callback(arg))]])
+  const left, right = assignment(stats[1])
+  test.assert(expressions(left) == "target.items[index],other" and expressions(right) == "make(),rhs")
+  test.assert(shape(called(stats[2])) == "target:run(callback(arg))")
+end
+
+function test_decision_labels(_: test.Context)
+  reject_expression("a +", "OpExp")
+  reject_expression("a. )", "NameDotExpSuf")
+  reject_expression("a: )", "NameColonExpSuf")
+  reject_expression("a[", "ExpExpSuf")
+  reject_expression("a[1,", "RBracketExpSuf")
+  reject_expression("a<|T,|>()", "TypeArgument")
+  reject_type("Pair<|T", "RAngleTypeArgs")
+  reject_type("{T:}", "TypeType")
+  reject_type("{T", "RCurlyType")
+end
+
+function test_call_tail_failure(_: test.Context)
+  const problem = reject("function p() f() + y end", "EndFunc", "call-tail-error.titan")
+  position(problem.span, "call-tail-error.titan", 1, 18)
+end
+
+function test_other_tail_failure(_: test.Context)
+  const problem = reject("function p() 1 .. y . ^ end", "EndFunc", "suffix-tail-error.titan")
+  position(problem.span, "suffix-tail-error.titan", 1, 16)
+end

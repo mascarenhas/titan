@@ -1,0 +1,208 @@
+-- Keep def-use traversal in one place. Home and region identities are not
+-- SSA definitions; edges and their parallel arguments are visited separately.
+local function visit_all(items: const {Def}, visit: function(Def))
+  for i = 1, #items do visit(items[i]) end
+end
+
+local function visit_source(origin: RunSource, visit: function(Def))
+  case origin
+  when array(base) then visit(base)
+  when map(base) then visit(base)
+  end
+end
+
+local function visit_run(run: Run, visit: function(Def))
+  visit_source(run.source, visit)
+  visit(run.first); visit(run.count)
+end
+
+local function visit_place(place: ScopePlace, visit: function(Def))
+  case place
+  when local_storage() then
+  when owned_storage(owner) then visit(owner)
+  when field(owner) then visit(owner)
+  end
+end
+
+function Op:each_input(visit: function(Def))
+  case self
+  when constant() then
+  when add_wrap(a, b) then visit(a); visit(b)
+  when sub_wrap(a, b) then visit(a); visit(b)
+  when mul_wrap(a, b) then visit(a); visit(b)
+  when less_signed(a, b) then visit(a); visit(b)
+  when arithmetic(_, a, b) then visit(a); visit(b)
+  when compare(_, a, b) then visit(a); visit(b)
+  when unary(_, input) then visit(input)
+  when is_nil(input) then visit(input)
+  when length(owner) then visit(owner)
+  when for_init(first, last, step) then visit(first); visit(last); visit(step)
+  when for_step(index, last, step, remaining) then
+    visit(index); visit(last); visit(step)
+    if remaining then visit(remaining) end
+  when number_text(input) then visit(input)
+  when concat(parts) then visit_all(parts, visit)
+  when string_length(input) then visit(input)
+  when convert(input) then visit(input)
+  when load() then
+  when store(_, input) then visit(input)
+  when address() then
+  when dots_count() then
+  when run_range(origin, _, lower, upper) then
+    visit_source(origin, visit)
+    if lower then visit(lower) end
+    if upper then visit(upper) end
+  when run_read(run, index) then visit_run(run, visit); visit(index)
+  when pack(_, fixed, rest) then visit_all(fixed, visit); if rest then visit_run(rest.run, visit) end
+  when collect(_, fixed, rest) then visit_all(fixed, visit); if rest then visit_run(rest.run, visit) end
+  when flex_begin() then
+  when flex_push(_, input) then visit(input)
+  when flex_append(_, rest) then visit_run(rest.run, visit)
+  when flex_finish() then
+  when tail_params() then
+  when tail_results() then
+  when direct(_, receiver, args) then
+    if receiver then visit(receiver) end
+    visit_all(args, visit)
+  when indirect(callee, _, args, _, _, _, raw_tail) then
+    visit(callee); visit_all(args, visit)
+    if raw_tail then visit_run(raw_tail.run, visit) end
+  when foreign(_, pointer, args) then
+    if pointer then visit(pointer) end
+    visit_all(args, visit)
+  when raw_call(_, args) then visit_all(args, visit)
+  when raw_address() then
+  when from_foreign(input) then visit(input)
+  when c_constant() then
+  when c_cast(input) then visit(input)
+  when c_binary(_, a, b) then visit(a); visit(b)
+  when c_unary(_, input) then visit(input)
+  when c_compare(_, a, b) then visit(a); visit(b)
+  when c_truth(input) then visit(input)
+  when c_global() then
+  when c_global_address() then
+  when c_reference(input) then visit(input)
+  when c_field_address(address) then visit(address)
+  when c_member(address) then visit(address)
+  when lua_state() then
+  when module_self() then
+  when record_field(object) then visit(object)
+  when embedded(owner) then visit(owner)
+  when scope_publish(place) then visit_place(place, visit)
+  when scope_token(place) then visit_place(place, visit)
+  when scope_retract(place, token) then visit_place(place, visit); visit(token)
+  when c_literal(_, fields) then for i = 1, #fields do visit(fields[i].input) end
+  when c_read(receiver) then visit(receiver)
+  when c_write(_, _, input) then visit(input)
+  when alloc_record(_, fields) then visit_all(fields, visit)
+  when alloc_variant(_, _, parts) then visit_all(parts, visit)
+  when case_part(subject) then visit(subject)
+  when bound_method(receiver) then visit(receiver)
+  when closure(_, values) then
+    for i = 1, #values do case values[i] when copy(input) then visit(input) end end
+  when capture() then
+  when cell_capture() then
+  when cell_new(_, initial) then if initial then visit(initial) end
+  when cell_get() then
+  when cell_set(_, input) then visit(input)
+  when instantiate(input) then visit(input)
+  when adjust(input) then visit(input)
+  when type_test(input) then visit(input)
+  when c_bytes(input, count) then visit(input); if count then visit(count) end
+  when borrow(owner) then visit(owner)
+  when allocate_c(_, count) then if count then visit(count) end
+  when own_c(input) then visit(input)
+  when inline_storage(_, count, _, previous) then
+    if count then visit(count) end
+    if previous then visit(previous) end
+  when c_storage() then
+  when c_subarray(address) then visit(address)
+  when c_index(owner, key) then visit(owner); visit(key)
+  when raw_index(owner, key) then visit(owner); visit(key)
+  when c_load(address) then visit(address)
+  when c_store(address, _, input) then visit(address); visit(input)
+  when field_read(owner) then visit(owner)
+  when field_write(owner, _, input) then visit(owner); visit(input)
+  when alloc_array() then
+  when array_init(owner, _, input) then visit(owner); visit(input)
+  when array_get(owner, key) then visit(owner); visit(key)
+  when array_set(owner, key, input) then visit(owner); visit(key); visit(input)
+  when alloc_map() then
+  when map_init(owner, key, input) then visit(owner); visit(key); visit(input)
+  when map_get(owner, key) then visit(owner); visit(key)
+  when map_set(owner, key, input) then visit(owner); visit(key); visit(input)
+  when global_read() then
+  when global_write(_, _, input) then visit(input)
+  when keep_alive(input) then visit(input)
+  when pin_begin(_, input) then visit(input)
+  when pin_end() then
+  when protect() then
+  when save_exit() then
+  when resume_exit() then
+  when close_protected() then
+  when module_ref() then
+  when null_closure() then
+  when result_address() then
+  when native_call(_, _, args) then visit_all(args, visit)
+  when runtime(_, args) then visit_all(args, visit)
+  when root_publish(_, input) then visit(input)
+  when root_clear() then
+  when stack_save() then
+  when stack_rebase(offset) then visit(offset)
+  when gc_poll() then
+  when coverage_hit() then
+  when barrier(owner, input) then visit(owner); visit(input)
+  end
+end
+
+function Term:each_input(visit: function(Def))
+  case self
+  when jump() then
+  when leave() then
+  when dispatch() then
+  when branch(condition) then visit(condition)
+  when select_variant(subject) then visit(subject)
+  when invoke(op) then op:each_input(visit)
+  when ret(results) then visit_all(results, visit)
+  when raise_error(payload, mode) then
+    visit(payload)
+    case mode
+    when capture() then
+    when rethrow(trace) then visit(trace)
+    when pin(trace) then visit(trace)
+    end
+  when adopt(token) then visit(token)
+  when adopt_done() then
+  when propagate(payload, trace) then visit(payload); visit(trace)
+  when unwind() then
+  when unreachable() then
+  end
+end
+
+function Term:each_edge(visit: function(Edge, ExitEdge?))
+  case self
+  when jump(edge) then visit(edge, nil)
+  when leave(_, edge) then visit(edge, nil)
+  when dispatch(_, arms) then
+    for i = 1, #arms do visit(arms[i].target, nil) end
+  when branch(_, yes, no) then visit(yes, nil); visit(no, nil)
+  when select_variant(_, choices, otherwise) then
+    for i = 1, #choices do visit(choices[i].target, nil) end
+    visit(otherwise, nil)
+  when invoke(_, normal, failure, abandon) then
+    visit(normal.continuation, normal)
+    if failure then visit(failure.continuation, failure) end
+    if abandon then visit(abandon, nil) end
+  when raise_error(_, _, exit) then
+    if exit then visit(exit.continuation, exit) end
+  when ret() then
+  when adopt(_, _, _, done, returned, refused) then
+    if done then visit(done, nil) end
+    if returned then visit(returned.continuation, returned) end
+    visit(refused, nil)
+  when adopt_done() then
+  when propagate() then
+  when unwind() then
+  when unreachable() then
+  end
+end

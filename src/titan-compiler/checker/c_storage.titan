@@ -1,0 +1,276 @@
+-- A carrier is evidence for this compilation, not a public portable enum.
+-- The declared ABI graph includes every wrapper and callback signature and
+-- every field of an aggregate it reaches. An aggregate with a flexible array
+-- member has no fixed extent to describe, even behind a pointer. The types the
+-- compiler provides to every module are opaque to the graph.
+local function State:private_c_graph(raw: cmodel.CType, at: source.Span, seen: {cmodel.CRecordLayout: boolean}): boolean
+  case raw
+  when tag(origin, kind) then
+    if provided(origin) then return false end
+    case kind when c_enum() then return true end
+    if origin.name == "" or strings.sub(origin.name, 1, 1) == "@" then return true end
+    const layout? = self:c_layout(raw, at)
+    if not layout or seen[layout] then return false end
+    if has_flexible_member(layout) then return true end
+    seen[layout] = true
+    for i = 1, layout:physical_count() do
+      if self:private_c_graph(layout.fields[i].ty, at, seen) then return true end
+    end
+  when qualified(item) then return self:private_c_graph(item, at, seen)
+  when pointer(item) then return self:private_c_graph(item, at, seen)
+  when typedef(_, base) then return self:private_c_graph(base, at, seen)
+  when array(item) then return self:private_c_graph(item, at, seen)
+  when function_type(proto) then
+    if proto.variadic then return true end
+    for i = 1, #proto.inputs do if self:private_c_graph(proto.inputs[i], at, seen) then return true end end
+    return self:private_c_graph(proto.result, at, seen)
+  end
+  return false
+end
+
+local function State:public_c(at: source.Span, raw: cmodel.CType)
+  if self:private_c_graph(raw, at, {}) then
+    self:problem(at, "PrivateCType", "cannot export C FFI type '" .. types.Type.foreign(raw):display() ..
+                 "' from Titan module '" .. self.module.name ..
+                 "'; this non-portable header-defined type remains local to modules that import its header")
+  end
+end
+
+local function has_flexible_member(layout: cmodel.CRecordLayout): boolean
+  const n = layout:physical_count()
+  return n > 0 and layout.fields[n].is_flexible
+end
+
+-- The first aggregate reached by value that ends in a flexible array member.
+local function State:flexible_part(raw: cmodel.CType, at: source.Span,
+                                   seen: {cmodel.CRecordLayout: boolean}): cmodel.CType?
+  case cmodel.normalized(raw)
+  when array(item) then return self:flexible_part(item, at, seen)
+  when tag(_, kind) then
+    case kind when c_enum() then return nil end
+    const layout? = self:c_layout(raw, at)
+    if not layout or seen[layout] then return nil end
+    if has_flexible_member(layout) then return raw end
+    seen[layout] = true
+    for i = 1, layout:physical_count() do
+      const found? = self:flexible_part(layout.fields[i].ty, at, seen)
+      if found then return found end
+    end
+  end
+  return nil
+end
+
+-- The first Lua reference reached by value. C storage outside a Lua value's
+-- traced slots keeps it without the collector seeing it.
+local function State:gc_reference(raw: cmodel.CType, at: source.Span,
+                                  seen: {cmodel.CRecordLayout: boolean}): cmodel.CType?
+  if lua_tag(raw, "TValue") or udata_pointer(raw) then return raw end
+  case cmodel.normalized(raw)
+  when array(item) then return self:gc_reference(item, at, seen)
+  when tag(_, kind) then
+    case kind when c_enum() then return nil end
+    const layout? = self:c_layout(raw, at)
+    if not layout or seen[layout] then return nil end
+    seen[layout] = true
+    for i = 1, layout:physical_count() do
+      const found? = self:gc_reference(layout.fields[i].ty, at, seen)
+      if found then return found end
+    end
+  end
+  return nil
+end
+
+-- C storage a nominal value embeds by value is complete and fixed, and holds
+-- no Lua reference its payload bytes would hide from the collector. A written
+-- `foreign T[]` is a view or a fused tail; an array typedef without an extent
+-- is neither.
+local function State:embedded_storage(ty: types.Type, at: source.Span, subject: string)
+  const raw? = as_foreign(ty)
+  if not raw then return end
+  case raw when array() then else
+    case cmodel.normalized(raw) when array(_, size) then
+      if not size then
+        self:problem(at, "EmbeddedCStorage", subject .. ": embedded nominal storage requires a complete C array type, but '" ..
+                     types.Type.foreign(cmodel.normalized(raw)):display() .. "' has no known extent")
+        return
+      end
+    end
+  end
+  if not embedded_type(ty) then return end
+  const flexible? = self:flexible_part(raw, at, {})
+  if flexible then
+    self:problem(at, "EmbeddedCStorage", subject .. ": embedded nominal storage cannot contain C type '" ..
+                 types.Type.foreign(flexible):display() .. "' with a flexible array member")
+    return
+  end
+  const reference? = self:gc_reference(raw, at, {})
+  if reference then
+    self:problem(at, "EmbeddedCStorage", subject .. ": embedded nominal storage of type '" .. ty:display() ..
+                 "' transitively contains GC-bearing FFI storage '" .. types.Type.foreign(reference):display() ..
+                 "', which payload bytes do not trace")
+  end
+end
+
+-- Storage outside the Lua heap that would hold a Lua reference the collector
+-- cannot see: an automatic C object or a nominal value's fused tail.
+local function State:untraced(payload: cmodel.CType, at: source.Span, kind: string, place: string): boolean
+  const reference? = self:gc_reference(payload, at, {})
+  if not reference then return false end
+  self:problem(at, "UntracedCStorage", kind .. " '" .. types.Type.foreign(payload):display() ..
+               "' transitively contains GC-bearing FFI storage '" .. types.Type.foreign(reference):display() ..
+               "', which " .. place .. " do not trace")
+  return true
+end
+
+-- A whole C array is never copied by value. A `foreign T[]` without an
+-- extent is a view of storage held elsewhere.
+local function whole_array(ty: types.Type): boolean
+  const raw? = as_foreign(ty)
+  if not raw then return false end
+  case cmodel.normalized(raw) when array(_, size) then return size ~= nil end
+  return false
+end
+
+-- C returns no array by value.
+local function State:array_results(outputs: const {types.Type}, written: const {syntax.TypeSyntax})
+  for i = 1, #outputs do
+    if whole_array(outputs[i]) then
+      self:problem(written[i].span, "CArrayResult",
+                   "a whole C array cannot be returned by value; return a pointer to its storage instead")
+    end
+  end
+end
+
+-- A C array local holds only its own automatic allocation or a string-literal
+-- macro, which is a fresh read-only value at each use rather than an array
+-- object the local would copy.
+local function fresh_array(expr: Expression?): boolean
+  if not expr then return false end
+  case expr.kind
+  when allocate_c(_, _, storage) then
+    case storage when automatic_array() then return true end
+  when read(place) then
+    case place when c_value(decl) then
+      if decl.macro then
+        case cmodel.normalized(decl.ty) when array(item) then return character_buffer(item) end
+      end
+    end
+  end
+  return false
+end
+
+-- C qualifiers on the pointee do not make a pointer field itself const.
+-- Arrays and nested records, in contrast, are part of the enclosing value.
+local function State:can_assign_object(ty: cmodel.CType, at: source.Span,
+                                     seen: {cmodel.CRecordLayout:boolean}): boolean
+  const base, immutable = cmodel.normalized(ty)
+  if immutable then return false end
+  case base
+  when array(item, count) then return count ~= nil and self:can_assign_object(item, at, seen)
+  when tag(_, kind) then
+    case kind when c_enum() then return true end
+    const layout? = self:c_layout(ty, at)
+    if not layout or has_flexible_member(layout) then return false end
+    if seen[layout] then return true end
+    seen[layout] = true
+    for i = 1, layout:physical_count() do
+      if not self:can_assign_object(layout.fields[i].ty, at, seen) then return false end
+    end
+  end
+  return true
+end
+
+-- A local is storage, which neither C void nor a raw C function type has,
+-- whether written directly or reached through an alias.
+local function State:storage_type(id: syntax.Identifier, annotation: syntax.TypeSyntax): types.Type?
+  const ty? = self:resolve(annotation, id)
+  const raw? = ty and as_foreign(ty)
+  if raw then case cmodel.normalized(raw) when function_type() then
+    self:problem(id.span, "LocalCType", "local variable '" .. id.text .. "' cannot have raw C function type")
+    return nil
+  end end
+  return ty
+end
+
+local function State:check_uninitialized(id: syntax.Identifier, ty: types.Type)
+  const raw? = as_foreign(ty)
+  if not raw then return end
+  case cmodel.normalized(raw)
+  when array(_, count) then
+    if count then
+      self:problem(id.span, "CArrayInitializer", "local variable '" .. id.text .. "' of C array type '" .. ty:display() .. "' requires an initializer")
+    else
+      self:problem(id.span, "CArrayExtent", "declaration of local variable '" .. id.text .. "' requires a complete C array type, but '" ..
+                   ty:display() .. "' has no known extent")
+    end
+  when tag() then
+    if not self:can_assign_object(raw, id.span, {}) then
+      self:problem(id.span, "CObjectInitializer", "local variable '" .. id.text .. "' of non-assignable C aggregate type '" ..
+                   ty:display() .. "' requires an initializer")
+    end
+  end
+end
+
+-- The temporary an expression's inline storage belongs to, described for a
+-- diagnostic. Only inline storage inherits a temporary origin. A pointer read
+-- out of a by-value result is itself a copy; following it accesses unrelated
+-- storage.
+local function temporary_origin(input: Expression): string?
+  const raw? = as_foreign(input.ty)
+  if not raw or pointer_view_item(raw) then return nil end
+  case input.kind
+  when c_literal() then return "a C struct literal"
+  when call() then return "a by-value call result"
+  when read(place) then
+    case place
+    when c_value(decl) then
+      case decl.category when lvalue() then return nil end
+      return "C macro constant '" .. decl.origin.name .. "'"
+    when c_field(base) then return temporary_origin(base)
+    when c_index(base) then return temporary_origin(base)
+    end
+  when convert(inner) then return temporary_origin(inner)
+  end
+  return nil
+end
+
+-- How a temporary C object reads in a diagnostic: its root and the path into it.
+local function temporary_spelling(input: Expression): string
+  case input.kind
+  when c_literal() then return input.ty:display() .. " { ... }"
+  when call() then
+    const text = input.span:text()
+    const open? = strings.find(text, "(", 1, true)
+    return (open and strings.sub(text, 1, open - 1) or text) .. "(...)"
+  when read(place) then
+    case place
+    when c_value(decl) then return "ffi." .. decl.origin.name
+    when c_field(base, field) then return temporary_spelling(base) .. "." .. field.name
+    when c_index(base) then return temporary_spelling(base) .. "[...]"
+    end
+  when convert(inner) then return temporary_spelling(inner)
+  end
+  return "expression"
+end
+
+-- A temporary lends its inline storage only as a const pointer to a call that
+-- does not store it, and lives until that call returns.
+local function State:check_temporary(expr: Expression, pointer: cmodel.CType, call_scoped: boolean,
+                                     context: string): boolean
+  const item? = pointer_item(pointer)
+  if not item then return true end
+  const _, readonly = cmodel.normalized(item)
+  if call_scoped and readonly then return true end
+  const raw?, origin? = as_foreign(expr.ty), temporary_origin(expr)
+  if not raw or not origin then return true end
+  local decays = false
+  case cmodel.normalized(raw) when array() then decays = true end
+  if call_scoped and not decays then
+    self:problem(expr.span, "TemporaryCAddress", origin .. " is a temporary; bind it to a local to pass it as a mutable '" ..
+                 types.Type.foreign(pointer):display() .. "'")
+    return false
+  end
+  self:problem(expr.span, "TemporaryCAddress", "'" .. temporary_spelling(expr) .. "' points into a temporary (" .. origin ..
+               ") in " .. context)
+  return false
+end

@@ -1,0 +1,63 @@
+function test_hidden_namespaces(_: test.Context)
+  const provider = program([[record Box local hidden:integer value:integer end
+function Box.visible(n:integer):integer return n end
+local function Box.secret(n:integer):integer return n end
+union Choice shown(integer) local hidden(integer) end]], "provider")
+  const facade = program([[local p=import "provider"
+type Box=p.Box
+type Choice=p.Choice]], "facade", {provider:source_view()})
+  const prefix = "local f=import 'facade' function bad() const result="
+  const failures = {"f.Box.new(1,2)", "f.Box.secret(1)", "f.Choice.hidden(1)"}
+  const messages = {"record function 'provider.Box.new'", "record function 'provider.Box.secret'", "union function 'provider.Choice.hidden'"}
+  const labels = Labels(provider, 0)
+  const target = provider:declared_interface()
+  const ordinary = checker.Imported.public(facade:declared_interface())
+  const good = check(prefix .. "f.Box.visible(1) end", "client", {ordinary}, target, nil, labels)
+  test.assert(good.checked ~= nil and labels.queries == 0)
+  for i = 1, #failures do
+    const result = check(prefix .. failures[i] .. " end", "client", {ordinary}, target, nil, labels)
+    failure(result, i == 1 and "PrivateConstructor" or "UnknownStatic", messages[i] .. " is local to module 'provider'")
+  end
+  const direct = check("local p=import 'provider' function bad() p.Box.secret(1) end", "client",
+                       {provider:source_view()}, nil, nil, labels)
+  failure(direct, "UnknownStatic", "trying to access invalid record function 'secret'")
+  test.assert(provider:private_label("Box", "value") == nil and provider:private_label("Choice", "shown") == nil)
+  test.assert(provider:private_label(nil, "Box") == nil and provider:private_label("Box", "hidden") == "field")
+end
+
+function test_hidden_nominal_access(_: test.Context)
+  const provider = program([[local record Secret payload:integer end
+local union Private hidden(integer) end
+local function make():Secret return Secret(42) end
+local function wrap():Private return Private.hidden(19) end]], "owner")
+  const facade = program([[local p=import "owner.titan"
+local function make():p.Secret return p.make() end
+local function wrap():p.Private return p.wrap() end]], "facade", {provider:source_view()})
+  const labels = Labels(provider, 0)
+  const prefix = "local f=import 'facade.titan' function bad():integer "
+  const record_error = check(prefix .. "return f.make().payload end", "client", {facade:source_view()},
+                              provider:declared_interface(), nil, labels)
+  failure(record_error, "InvalidMember", "record type 'owner.Secret' is local to module 'owner'")
+  const union_error = check(prefix .. "case f.wrap() when hidden(x) then return x end end", "client", {facade:source_view()},
+                             provider:declared_interface(), nil, labels)
+  failure(union_error, "CaseType", "union type 'owner.Private' is local to module 'owner'")
+  const authorized = program("local p=import 'owner.titan' " .. prefix .. "return f.make().payload end", "client",
+                             {provider:source_view(), facade:source_view()})
+  expect(returned(find_fn(authorized, "bad")).ty, "integer")
+end
+
+function test_hidden_interface_slots(_: test.Context)
+  const provider = program([[interface View item:integer end
+interface Read function get():integer end
+record Row local const item:integer end
+local function Row:get():integer return self.item end]], "owner")
+  const labels = Labels(provider, 0)
+  const prefix = "local p=import 'owner' function wrap(r:p.Row):p."
+  const fields = check(prefix .. "View return r end", "client", {provider:source_view()}, nil, nil, labels)
+  failure(fields, "InterfaceMismatch", "field 'item' is local to module 'owner'")
+  const slots = check(prefix .. "Read return r end", "client", {provider:source_view()}, nil, nil, labels)
+  failure(slots, "InterfaceMismatch", "method 'get' is local to module 'owner'")
+  const ordinary = check("local p=import 'owner' function get(r:p.Row):integer return r.item end", "client",
+                         {provider:source_view()}, nil, nil, labels)
+  failure(ordinary, "MissingField", "field 'item' not found in record 'owner.Row'")
+end

@@ -1,0 +1,339 @@
+-- Version 6 of the local service protocol. This transient format does not
+-- describe provider metadata. All lengths and indexes are little-endian u32.
+local record Reader
+  const data: string
+  const roots: const {string}
+  const abi_key: string
+  const headers: const {cmodel.Header}
+  cursor: integer
+end
+
+local function Reader:take(size: integer): integer
+  const at = self.cursor
+  if size > #self.data - at + 1 then raise Failure("ClangProtocol", "truncated C query reply") end
+  self.cursor = at + size
+  return at
+end
+
+local function Reader:byte(): integer
+  const at = self:take(1)
+  const n = strings.byte(self.data, at)
+  return n
+end
+
+local function Reader:flag(): boolean
+  const n = self:byte()
+  if n > 1 then raise Failure("ClangProtocol", "invalid Boolean in C query reply") end
+  return n == 1
+end
+
+local function Reader:word(): integer
+  const at = self:take(4)
+  return strings.unpack("<I4", self.data, at)
+end
+
+local function Reader:wide(): integer
+  const at = self:take(8)
+  const n: integer = strings.unpack("<I8", self.data, at)
+  if n < 0 then raise Failure("ClangProtocol", "C size or offset exceeds integer range") end
+  return n
+end
+
+local function Reader:count(): integer
+  const n = self:word()
+  if n > 65535 or n > #self.data - self.cursor + 1 then
+    raise Failure("ClangProtocol", "invalid C query reply count")
+  end
+  return n
+end
+
+local function Reader:bytes(size: integer): string
+  const at = self:take(size)
+  return strings.sub(self.data, at, at + size - 1)
+end
+
+local function Reader:text(): string
+  return self:bytes(self:word())
+end
+
+local function Reader:namespace(): cmodel.Namespace
+  const n = self:byte()
+  if n == 0 then return cmodel.Namespace.ordinary() end
+  if n == 1 then return cmodel.Namespace.tag() end
+  if n == 2 then return cmodel.Namespace.macro() end
+  raise Failure("ClangProtocol", "unknown C namespace")
+end
+
+local function Reader:origin(): cmodel.Origin
+  const index = self:word()
+  if index > #self.roots then raise Failure("ClangProtocol", "invalid C origin root") end
+  const root = index == 0 and "environment" or self.roots[index]
+  const path, namespace, scope, name = self:text(), self:namespace(), self:text(), self:text()
+  if index == 0 and scope == "file" and namespace_code(namespace) == 0 then
+    for i = 1, #self.headers do
+      const alias? = self.headers[i].typedef_decl
+      if alias and alias.name == name then
+        return cmodel.Origin("module:" .. alias.module, alias.module .. ".ffi.h", namespace, scope, name)
+      end
+    end
+  end
+  if path == "titan/scope.h" and strings.sub(root, 33, 37) == "pack:" then
+    return cmodel.Origin(self.abi_key .. strings.sub(root, 33), path, namespace, scope, name)
+  end
+  return cmodel.Origin(root, path, namespace, scope, name)
+end
+
+local function Reader:convention(): cmodel.CallConv
+  const n = self:byte()
+  if n == 0 then return cmodel.CallConv.c() end
+  if n == 1 then return cmodel.CallConv.stdcall() end
+  if n == 2 then return cmodel.CallConv.fastcall() end
+  if n == 3 then return cmodel.CallConv.vectorcall() end
+  if n == 4 then return cmodel.CallConv.win64() end
+  if n == 5 then return cmodel.CallConv.sysv64() end
+  raise Failure("ClangProtocol", "unknown C calling convention")
+end
+
+local function Reader:prototype(depth: integer): cmodel.Prototype
+  const convention, variadic = self:convention(), self:flag()
+  const result = self:ctype(depth + 1)
+  const names: {string}, inputs: {cmodel.CType} = {}, {}
+  for i = 1, self:count() do
+    names[i] = self:text()
+    inputs[i] = self:ctype(depth + 1)
+  end
+  const attributes: {string} = {}
+  for i = 1, self:count() do attributes[i] = self:text() end
+  return cmodel.Prototype(inputs as const {cmodel.CType}, names as const {string}, result,
+                          variadic, convention, attributes as const {string})
+end
+
+local function Reader:tag(): cmodel.TagKind
+  const n = self:byte()
+  if n == 0 then return cmodel.TagKind.c_struct() end
+  if n == 1 then return cmodel.TagKind.c_union() end
+  if n == 2 then return cmodel.TagKind.c_enum() end
+  raise Failure("ClangProtocol", "unknown C tag kind")
+end
+
+local function Reader:floating(): cmodel.FloatKind
+  const n = self:byte()
+  if n == 0 then return cmodel.FloatKind.f32() end
+  if n == 1 then return cmodel.FloatKind.f64() end
+  if n == 2 then return cmodel.FloatKind.long_double() end
+  raise Failure("ClangProtocol", "unknown C floating-point kind")
+end
+
+local function Reader:enum_carrier(): cmodel.CInteger
+  const kind = self:byte()
+  if kind == 1 then return cmodel.CInteger(0, 8, false) end
+  if kind == 10 then return cmodel.CInteger(1, 8, self:flag()) end
+  if kind == 2 then
+    const rank, bits, signed = self:byte(), self:word(), self:flag()
+    if rank >= 1 and rank <= 6 and (bits == 8 or bits == 16 or bits == 32 or bits == 64 or bits == 128) then
+      return cmodel.CInteger(rank, bits, signed)
+    end
+  end
+  raise Failure("ClangProtocol", "invalid C enum representation")
+end
+
+local function Reader:tag_type(): cmodel.CType
+  const origin, tag, complete = self:origin(), self:tag(), self:flag()
+  local builtin: cmodel.Builtin?
+  if complete and origin.relative_path == "titan/scope.h" and origin.scope == "file" and
+     strings.sub(origin.root, 33, 37) == "pack:" then
+    case tag when c_struct() then
+      if origin.name == "titan_scope" then builtin = cmodel.Builtin.scope_storage()
+      elseif origin.name == "titan_scope_token" then builtin = cmodel.Builtin.scope_token() end
+    end
+  end
+  local carrier: cmodel.CInteger?
+  case tag when c_enum() then if complete then carrier = self:enum_carrier() end end
+  return cmodel.CType.tag(origin, tag, complete, builtin, carrier)
+end
+
+-- TypeTag in src/bridge/query.cpp. Nominal tags terminate recursive types.
+local function Reader:ctype(depth: integer): cmodel.CType
+  if depth > 48 then raise Failure("ClangProtocol", "C type nesting exceeds 48") end
+  const kind = self:byte()
+  if kind == 0 then return cmodel.CType.void_type() end
+  if kind == 1 then return cmodel.CType.c_bool() end
+  if kind == 2 then return cmodel.CType.integer(self:byte(), self:word(), self:flag()) end
+  if kind == 3 then return cmodel.CType.floating(self:floating()) end
+  if kind == 4 then return cmodel.CType.pointer(self:ctype(depth + 1)) end
+  if kind == 5 then
+    const immutable, volatile = self:flag(), self:flag()
+    return cmodel.CType.qualified(self:ctype(depth + 1), immutable, volatile)
+  end
+  if kind == 6 then
+    local count: integer? = nil
+    if self:flag() then count = self:wide() end
+    return cmodel.CType.array(self:ctype(depth + 1), count)
+  end
+  if kind == 7 then return self:tag_type() end
+  if kind == 8 then return cmodel.CType.typedef(self:origin(), self:ctype(depth + 1)) end
+  if kind == 9 then return cmodel.CType.function_type(self:prototype(depth)) end
+  if kind == 10 then return cmodel.CType.plain_char(self:flag()) end
+  raise Failure("ClangProtocol", "unknown C type tag")
+end
+
+local function Reader:blocked_kind(): cmodel.BlockedFieldKind
+  const kind_tag = self:byte()
+  if kind_tag == 0 then return cmodel.BlockedFieldKind.unsupported() end
+  if kind_tag >= 1 and kind_tag <= 3 then
+    const segment = self:text()
+    if segment == "" then raise Failure("ClangProtocol", "invalid blocked C field segment") end
+    const owner = self:ctype(0)
+    if kind_tag == 1 then return cmodel.BlockedFieldKind.missing_segment(segment, owner) end
+    if kind_tag == 2 then return cmodel.BlockedFieldKind.non_aggregate(segment, owner) end
+    return cmodel.BlockedFieldKind.incomplete_owner(segment, owner)
+  end
+  raise Failure("ClangProtocol", "unknown blocked C field kind")
+end
+
+local function Reader:layout(): cmodel.CRecordLayout?
+  if not self:flag() then return nil end
+  const size, alignment = self:wide(), self:word()
+  const fields: {cmodel.CField} = {}
+  local projections = false
+  for i = 1, self:count() do
+    const name, ty, offset = self:text(), self:ctype(0), self:wide()
+    local width: integer? = nil
+    if self:flag() then width = self:word() end
+    const align, flexible, length = self:word(), self:flag(), self:count()
+    if length == 1 or length > 48 then raise Failure("ClangProtocol", "invalid promoted field depth") end
+    const steps: {cmodel.FieldStep} = {}
+    local total = 0
+    for j = 1, length do
+      const ordinal, label, bits = self:word(), self:text(), self:wide()
+      if bits > offset - total or (j == length and label == "") then
+        raise Failure("ClangProtocol", "invalid promoted field step")
+      end
+      total = total + bits
+      local display: string?
+      if label ~= "" then display = label end
+      steps[j] = cmodel.FieldStep(ordinal, display, bits, self:flag())
+    end
+    if length > 0 and total ~= offset then raise Failure("ClangProtocol", "incorrect promoted field offset") end
+    local projected: cmodel.Macro?
+    if self:flag() then
+      const origin = self:origin()
+      if length < 2 or namespace_code(origin.namespace) ~= 2 or origin.name ~= name then
+        raise Failure("ClangProtocol", "invalid projected C field")
+      end
+      projected = cmodel.Macro(origin, self:bytes(32))
+      projections = true
+    elseif projections or (length > 0 and steps[length].name ~= name) then
+      raise Failure("ClangProtocol", "invalid physical C field")
+    end
+    fields[i] = cmodel.CField(name, ty, offset, width, align, flexible, steps as const {cmodel.FieldStep}, projected)
+  end
+  const alias_names: {string: boolean} = {}
+  for i = #fields, 1, -1 do
+    if not fields[i].alias then break end
+    alias_names[fields[i].name] = true
+  end
+  const blocked: {cmodel.BlockedField} = {}
+  for i = 1, self:count() do
+    const name, expansion = self:text(), self:text()
+    if name == "" or alias_names[name] or (i > 1 and not source.byte_less(blocked[i - 1].name, name)) then
+      raise Failure("ClangProtocol", "invalid blocked C field")
+    end
+    blocked[i] = cmodel.BlockedField(name, expansion, self:blocked_kind())
+  end
+  return cmodel.CRecordLayout(size, alignment, fields as const {cmodel.CField}, blocked as const {cmodel.BlockedField})
+end
+
+local function Reader:category(): cmodel.CValue?
+  const selector = self:byte()
+  if selector == 0 then return nil end
+  if selector == 1 then return cmodel.CValue.constant() end
+  if selector == 2 then return cmodel.CValue.lvalue(false) end
+  if selector == 3 then return cmodel.CValue.lvalue(true) end
+  if selector == 4 then return cmodel.CValue.rvalue() end
+  if selector == 5 then return cmodel.CValue.function_decl() end
+  raise Failure("ClangProtocol", "invalid C value category")
+end
+
+local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
+  if self:count() ~= #questions then raise Failure("ClangProtocol", "wrong C declaration count") end
+  const declarations: {cmodel.Declaration} = {}
+  for i = 1, #questions do
+    const origin = self:origin()
+    const q = questions[i]
+    const ty, layout? = self:ctype(0), self:layout()
+    local matches = namespace_code(origin.namespace) == namespace_code(q.namespace)
+    if q.value_only then
+      matches = namespace_code(origin.namespace) ~= 1
+    elseif q.type_only then
+      case ty
+      when typedef() then matches = namespace_code(origin.namespace) == 0
+      when tag() then matches = namespace_code(origin.namespace) == 1
+      else matches = false
+      end
+    end
+    if origin.name ~= q.name or not matches then
+      raise Failure("ClangProtocol", "unexpected C declaration in reply")
+    end
+    local bits: string? = nil
+    if self:flag() then bits = self:text() end
+    const category? = self:category()
+    local macro: cmodel.Macro?
+    case origin.namespace when macro() then macro = cmodel.Macro(origin, self:bytes(32)) end
+    if q.value_only and not category then
+      case ty
+      when typedef() then
+        if namespace_code(origin.namespace) ~= 0 then raise Failure("ClangProtocol", "invalid C typedef origin") end
+      else raise Failure("ClangProtocol", "missing C value witness") end
+    end
+    if q.type_only and category then raise Failure("ClangProtocol", "expected a type, not a value") end
+    local owner: cmodel.CType?
+    if self:flag() then
+      const enum = self:tag_type()
+      case enum
+      when tag(o, _, _, _, carrier) then
+        if not carrier or namespace_code(o.namespace) ~= 1 or not bits then
+          raise Failure("ClangProtocol", "invalid enumerator owner")
+        end
+      end
+      owner = enum
+    end
+    declarations[i] = cmodel.Declaration(origin, ty, layout, bits, category, macro, owner)
+  end
+  const nested = self:count()
+  if nested > 65535 - #questions then raise Failure("ClangProtocol", "too many C declarations") end
+  for i = 1, nested do
+    const ty, layout? = self:tag_type(), self:layout()
+    case ty
+    when tag(origin, kind, complete) then
+      if not layout or not complete or namespace_code(origin.namespace) ~= 1 then
+        raise Failure("ClangProtocol", "incomplete nested C layout")
+      end
+      case kind when c_enum() then raise Failure("ClangProtocol", "enum used as C record layout") end
+      declarations[#questions + i] = cmodel.Declaration(origin, ty, layout, nil)
+    end
+  end
+  const observations: {cmodel.Observation} = {}
+  for i = 1, self:count() do
+    const candidate = self:text()
+    if self:flag() then observations[i] = cmodel.Observation(candidate, self:text(), self:bytes(32))
+    else observations[i] = cmodel.Observation(candidate, nil, nil) end
+  end
+  return cmodel.Answer(declarations as const {cmodel.Declaration}, observations as const {cmodel.Observation})
+end
+
+local function decode(job: Job, reply: string, questions: const {cmodel.Query}): diagnostic.Result<|cmodel.Answer|>
+  const reader = Reader(reply, job.roots, job.abi_key, job.headers, 1)
+  if #reply > limit + 4 or reader:word() ~= #reply - 4 or reader:bytes(40) ~= job.identity then
+    raise Failure("ClangProtocol", "mismatched C query reply")
+  end
+  local result: diagnostic.Result<|cmodel.Answer|>
+  if reader:flag() then
+    const index, message = reader:word(), reader:text()
+    if index > #questions then raise Failure("ClangProtocol", "invalid failed C query index") end
+    if index == 0 then result = failure(diagnostic.Reason.external(nil, "ClangEnvironment", message))
+    else result = rejected(questions[index].span, message) end
+  else result = diagnostic.Result.ok(reader:answer(questions)) end
+  if reader.cursor ~= #reply + 1 then raise Failure("ClangProtocol", "trailing C query reply bytes") end
+  return result
+end

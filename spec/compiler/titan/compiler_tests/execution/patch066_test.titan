@@ -1,0 +1,27 @@
+foreign import "stdint.h"
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.patch066_mod"
+local _p = import "compiler_tests.execution.patch066_prov"
+local _c = import "compiler_tests.execution.patch066_cons"
+
+local const MOD = "compiler_tests.execution.patch066_mod"
+local const PROV = "compiler_tests.execution.patch066_prov"
+local const CONS = "compiler_tests.execution.patch066_cons"
+
+function test_patch_066_errors_discard_params_and_or_empty_table(_: test.Context)
+  test.assert(_m.verify_portable_errors() == "ok")
+  test.assert(_p.run_all() == 82)
+  test.assert(_c.check_import() == 32)
+  test.assert(_m.check_or() == 23)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local p = require("]] .. PROV .. [[")
+    local c = require("]] .. CONS .. [[")
+    assert(m.verify_portable_errors() == "ok")
+    assert(p.run_all() == 82, tostring(p.run_all()))
+    assert(c.check_import() == 32, tostring(c.check_import()))
+    assert(m.check_or() == 23, tostring(m.check_or()))
+  ]], "patch066_test")
+  const _ = chunk()
+end

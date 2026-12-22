@@ -1,0 +1,388 @@
+-- Portable ABI 3 execution module for spec/coder/dense_arrays_spec.lua.
+
+-- @74, @228 fixed & open Array construction counts, trailing-nil backscan, direct dense ops
+function fixed_vals(): {value} return { 1, nil, 3, nil } end
+function opened_vals(f: value): {value}
+  const cb = f as function (): (...: value)
+  return { 1, cb() }
+end
+
+-- @295, @379 module-local writers per element type, genuine Lua writes only
+function ints_one(): {integer} return { 1 } end
+function ints_two(): {integer} return { 2 } end
+function bools_arr(): {boolean} return { false } end
+function words_arr(): {string} return { "word" } end
+function nested_vals(): {{value}}
+  const inner: {value} = { 4 }
+  return { inner }
+end
+function titan_write_int(a: {integer}, i: integer, v: integer) a[i] = v end
+
+-- @498 highest-present length and canonical Lua identity
+stored_vals: {value} = { 10, nil, 30, nil }
+function make_vals(): {value} return { 10, nil, 30, nil } end
+function make_int3(): {integer} return { 1, 2, 3 } end
+function all_nil_vals(): {value} return { nil, nil, nil } end
+function set_val(a: {value}, i: integer, v: value): nil a[i] = v; return nil end
+function at_val(a: {value}, i: integer): value return a[i] end
+function int_at(a: {integer}, i: integer): integer? return a[i] end
+function echo_vals(a: {value}): {value} return a end
+function vals_as_value(a: {value}): value return a end
+function vals_from_value(v: value): {value} return v as {value} end
+function int_map_len(m: {integer: value}): integer return #m end
+
+-- @608 rejects Array proxy where Map is required
+function array_as_val(): value
+  const a: {value} = { 1 }
+  return a
+end
+function map_as_val(): value
+  const m: {integer: value} = { [1] = "one" }
+  return m
+end
+function require_map(v: value): {integer: value} return v as {integer: value} end
+
+-- @648 stock-Lua table library on table-like Array proxies
+function make_table_arr(): {integer} return { 30, 10, 20 } end
+
+-- @665 nested Arrays in Maps, values, records, Lua accessors
+record ArrayHolder
+  items: {integer}
+  maybe: {integer}?
+end
+
+function make_nested_holders(): ({string: {integer}}, ArrayHolder, value)
+  const a: {integer} = { 10, 20 }
+  return { ["a"] = a }, ArrayHolder(a, a), a
+end
+
+-- @748 positional integer Maps as raw tables with open results
+function map_open_results(f: function (): (...: integer)): {integer: integer}
+  return { 10, f() }
+end
+
+-- @834 dispatches Array, Map, and optional descriptors by semantic type
+function array_variadic(...: {integer}): {integer} return ...[1] end
+function map_variadic(...: {integer: integer}): {integer: integer} return ...[1] end
+function option_variadic(...: {integer}?): {integer}? return ...[1] end
+function array_flexible(a: {integer}): (...: {integer}) return a, a end
+function map_flexible(m: {integer: integer}): (...: {integer: integer}) return m, m end
+function option_flexible(a: {integer}?): (...: {integer}?) return a, nil, a end
+function call_array_variadic(f: function (...: {integer}): {integer}, a: {integer}, b: {integer}): {integer}
+  return f(a, b)
+end
+function call_map_variadic(f: function (...: {integer: integer}): {integer: integer},
+                           a: {integer: integer}, b: {integer: integer}): {integer: integer}
+  return f(a, b)
+end
+function call_option_variadic(f: function (...: {integer}?): {integer}?,
+                              a: {integer}?, b: {integer}?): {integer}?
+  return f(a, b)
+end
+function call_array_flexible(f: function ({integer}): (...: {integer}), a: {integer}): ({integer}, {integer})
+  const x, y = f(a)
+  return x, y
+end
+function call_map_flexible(f: function ({integer: integer}): (...: {integer: integer}),
+                           m: {integer: integer}): ({integer: integer}, {integer: integer})
+  const x, y = f(m)
+  return x, y
+end
+function call_option_flexible(f: function ({integer}?): (...: {integer}?), a: {integer}?): (...: {integer}?)
+  return f(a)
+end
+
+-- @1105 keeps collectable elements alive when Array is their sole owner
+record Owned
+  n: integer
+end
+
+local function fresh_str(): string
+  local s = ""
+  for _ = 1, 256 do s = s .. "x" end
+  return s .. "!"
+end
+
+function retained_elements(): (
+  {string}, {{string: integer}}, {Owned}, {{integer}}, {function (): integer}, {value}
+)
+  const s = fresh_str()
+  const m: {string: integer} = { ["answer"] = 42 }
+  const r = Owned(43)
+  const inner: {integer} = { 44 }
+  const f: function (): integer = function (): integer return 45 end
+  const vr = Owned(46)
+  const v: value = vr
+  return { s }, { m }, { r }, { inner }, { f }, { v }
+end
+
+-- @1174 Array-indexed-assignment evaluation and failure order
+seen_1174: integer = 0
+cur_1174: {value} = { 41 }
+oth_1174: {value} = { 51 }
+
+local function base_1174(): {value} seen_1174 = seen_1174 * 10 + 1; return cur_1174 end
+local function idx_1174(): integer seen_1174 = seen_1174 * 10 + 2; return 1 end
+local function rhs_1174(): value seen_1174 = seen_1174 * 10 + 3; return 99 end
+local function mb1(): {value} seen_1174 = seen_1174 * 10 + 1; return cur_1174 end
+local function mi1(): integer seen_1174 = seen_1174 * 10 + 2; return 1 end
+local function mb2(): {value} seen_1174 = seen_1174 * 10 + 3; return oth_1174 end
+local function mi2(good: boolean): integer seen_1174 = seen_1174 * 10 + 4; return good and 1 or 0 end
+local function mr1(v: value): value seen_1174 = seen_1174 * 10 + 5; return v end
+local function mr2(v: value): value seen_1174 = seen_1174 * 10 + 6; return v end
+
+function run_idx_order(): integer
+  seen_1174 = 0
+  base_1174()[idx_1174()] = rhs_1174()
+  return seen_1174
+end
+function bad_idx_order(): nil
+  seen_1174 = 0
+  base_1174()[0] = rhs_1174()
+  return nil
+end
+function run_multi_idx(): integer
+  seen_1174 = 0
+  mb1()[mi1()], mb2()[mi2(true)] = mr1(101), mr2(202)
+  return seen_1174
+end
+function bad_multi_idx(): nil
+  seen_1174 = 0
+  mb1()[mi1()], mb2()[mi2(false)] = mr1(303), mr2(404)
+  return nil
+end
+
+-- @1300 mixed multi-assignment lvalues before RHS, left-to-right stores
+record MultiCell
+  item: integer
+end
+seen_1300: integer = 0
+map_1300: {string: integer} = { ["slot"] = 41 }
+cell_1300: MultiCell = MultiCell(51)
+arr_1300: {integer} = { 61 }
+
+local function m_base(): {string: integer} seen_1300 = seen_1300 * 10 + 1; return map_1300 end
+local function m_key(): string seen_1300 = seen_1300 * 10 + 2; return "slot" end
+local function r_base(): MultiCell seen_1300 = seen_1300 * 10 + 3; return cell_1300 end
+local function a_base(): {integer} seen_1300 = seen_1300 * 10 + 4; return arr_1300 end
+local function a_idx(good: boolean): integer seen_1300 = seen_1300 * 10 + 5; return good and 1 or 0 end
+local function x_rhs(d: integer, v: integer): integer seen_1300 = seen_1300 * 10 + d; return v end
+
+function run_mixed_multi(good: boolean): integer
+  seen_1300 = 0
+  m_base()[m_key()], r_base().item, a_base()[a_idx(good)] = x_rhs(6, 100), x_rhs(7, 200), x_rhs(8, 300)
+  return seen_1300
+end
+
+-- @1538, @1672 const? maybe-const Arrays, explicit casts, linear returns
+function maybe_const_sum(xs: const? {integer}): integer
+  local total = 0
+  for i = 1, #xs do total = total + xs[i] end
+  return total
+end
+function map_and_freeze(xs: const? {integer}): const {integer}
+  const out: {integer} = {}
+  for i = 1, #xs do out[i] = xs[i] * 10 end
+  return out as const {integer}
+end
+function as_const_ints(xs: const? {integer}): const {integer} return xs as const {integer} end
+function as_mut_ints(xs: const? {integer}): {integer} return xs as {integer} end
+function mc_samples(): ({integer}, const {integer}) return { 10, 20, 30 }, { 100, 200, 300 } end
+
+-- @1776 constructs concrete const Arrays in maybe-const contexts
+local const mod_mc_items: const? {integer} = { 1 }
+local record McCell const items: const? {integer} end
+local union McPayload items(const? {integer}) end
+local function mc_view(xs: const? {integer}): const? {integer} return xs end
+local function mc_opt(xs: (const? {integer})?): (const? {integer})? return xs end
+local function mc_collect(...: integer): const? {integer} return { ... } end
+function mc_spread_lit(xs: {integer}): const? {integer} return { ...xs } end
+
+function mc_direct(): (
+  const? {integer}, const? {integer}, (const? {integer})?,
+  const? {integer}, const? {integer}, const? {integer},
+  const? {integer}, const? {integer}, const {integer}, {integer}
+)
+  const empty: const? {integer} = {}
+  const captured: const? {integer} = { 2 }
+  const read = function (): const? {integer} return captured end
+  const create = function (): const? {integer} return { 3 } end
+  const source = { 4, 5 }
+  const written = { 6 } as const? {integer}
+  const fixed: const {integer} = { 7 }
+  return mod_mc_items, empty, mc_opt({ 8 }), read(), create(),
+    mc_view({ 9, 10 }), mc_collect(...source), written, fixed, source
+end
+
+function mc_nested(): (
+  const? {integer}, const? {integer}, const? {integer}, const? {integer}, const? {integer}
+)
+  const outer: {const? {integer}} = { { 11 } }
+  const mapped: {string: const? {integer}} = { ["a"] = { 12 } }
+  const positional = McCell({ 13 })
+  const named: McCell = { items = { 14 } }
+  const payload = McPayload.items({ 15 })
+  case payload
+  when items(items) then return outer[1], mapped["a"], positional.items, named.items, items
+  end
+end
+
+-- @1880 preserves Array identity and nil when widening through Option
+local function opt_str_view(xs: (const? {string})?): (const? {string})? return xs end
+local function req_str_view(xs: const? {string}): const? {string} return xs end
+function widen_mut_str(xs: {string}): ((const? {string})?, (const? {string})?, const? {string})
+  const opt: {string}? = xs
+  return opt_str_view(opt), opt_str_view(xs), req_str_view(opt)
+end
+function widen_const_str(xs: const {string}): ((const? {string})?, (const? {string})?, const? {string})
+  const opt: (const {string})? = xs
+  return opt_str_view(opt), opt_str_view(xs), req_str_view(opt)
+end
+function widen_nil_str(xs: {string}?): (const? {string})? return opt_str_view(xs) end
+function widen_force_str(xs: {string}?): const? {string} return req_str_view(xs) end
+function str_samples(): ({string}, const {string}) return { "mutable" }, { "const" } end
+
+-- @1935, @1984 guarded maybe-const Option views over gradual Array elements
+function grad_mut(): {value} return { 24, "wrong" } end
+function grad_const(): const {value} return { 25, "wrong" } end
+function grad_read_mut(xs: {value}, index: integer): integer
+  const view: const? {integer} = xs
+  return view[index]
+end
+function grad_read_const(xs: const {value}): integer
+  const view: const? {integer} = xs
+  return view[1]
+end
+function grad_widen(xs: {value}?): (const? {integer})? return xs end
+function grad_alias(xs: {value}, updated: value): integer
+  const optional: {value}? = xs
+  const view: (const? {integer})? = optional
+  xs[1] = updated
+  return view[1]
+end
+function grad_read_opt(xs: {value}?, index: integer): integer
+  const view: (const? {integer})? = xs
+  return view[index]
+end
+function grad_wrap(xs: {value}): (const? {integer})? return xs end
+function grad_force(xs: (const {value})?): const? {integer} return xs end
+function grad_same_qual(xs: const? {value}): ((const? {integer})?, const? {integer})
+  const opt: (const? {value})? = xs
+  return xs, opt
+end
+function grad_read_view(xs: (const? {integer})?, index: integer): integer return xs[index] end
+
+-- @2059, @2098 maybe-const Option widening in finite/iterator/Interface slots (@2029 pending checker/expansion.titan:219 vararg widening)
+local function widen_pair(): ({integer}, (const {integer})?) return { 19 }, { 22 } end
+local function iter_mc_step(item: {integer}?, done: boolean?): (boolean?, {integer}?)
+  if done then return nil, nil end
+  return true, item
+end
+function iter_widen_mc(xs: {integer}?): (const? {integer})?
+  local out: (const? {integer})?
+  for _, v: (const? {integer})? in iter_mc_step, xs, false do out = v end
+  return out
+end
+function widen_finite_slots(): (integer, integer, const {integer})
+  const a: (const? {integer})?, b: (const? {integer})? = widen_pair()
+  const xs = { { 23 } }
+  const spread: (const? {integer})? = ...xs
+  const fresh: (const? {integer})? = { 42 }
+  const present: const? {integer} = fresh
+  return a[1] + b[1], spread[1], present as const {integer}
+end
+function widen_const_key_map(): {const? {integer}: integer}
+  return { [{ 7 }] = 33 }
+end
+interface SnapArrIface
+  items: const? {integer}
+  opt: (const? {integer})?
+end
+record SnapArrRec
+  const items: {integer}
+  const opt: {integer}?
+end
+function snap_arr_iface(xs: {integer}, ys: {integer}?): (const? {integer}, (const? {integer})?)
+  const view: SnapArrIface = SnapArrRec(xs, ys)
+  return view.items, view.opt
+end
+
+-- @2140 concrete Arrays at inferred and erased generic edges
+local function gen_count<|T|>(items: const? {T}): integer return #items end
+local function gen_first<|T|>(x: T, _: T): T return x end
+local function gen_id<|T|>(item: T): T return item end
+
+function gen_literals(): (
+  integer, integer, integer, const? {integer}, const? {integer}, const? {integer}, const {integer}
+)
+  const known = { 1, 2, 3 }
+  const fixed: const {integer} = { 11 }
+  const view: const? {integer} = fixed
+  return gen_count({ 1, 2 }), gen_count(known), gen_count{ items = { 3 } },
+    gen_id<|const? {integer}|>({ 4 }), gen_first({}, view), gen_first({ 5 }, view), gen_first({}, fixed)
+end
+
+local function gen_erased<|T|>(xs: {T}?, ys: const {T}): ((const? {T})?, (const? {T})?, const? {T})
+  return xs, ys, xs
+end
+
+function gen_replay(xs: {integer}, ys: const {integer}): ((const? {integer})?, (const? {integer})?, const? {integer})
+  return gen_erased(xs, ys)
+end
+
+-- @2195 tests either concrete Array tag through boxed and strict predicates
+function pred_boxed(xs: value): (boolean, boolean, boolean)
+  return xs is const? {integer}, xs is (const? {integer})?, xs is {integer}
+end
+function pred_strict(xs: (const? {value})?): boolean return xs is (const? {integer})? end
+function pred_native(xs: const? {integer}): (boolean, boolean, integer)
+  local calls = 0
+  const get = function (): const? {integer} calls = calls + 1; return xs end
+  const is_m = get() is {integer}
+  const is_f = get() is const {integer}
+  return is_m, is_f, calls
+end
+
+-- @2256 maybe-const Array guards through callable and Interface adapters
+interface McAdapterView
+  function read(item: value): value
+  function give(item: value): (const? {integer})?
+end
+local record McAdapterCell end
+local function McAdapterCell:read(item: const? {integer}): value return item end
+local function McAdapterCell:give(item: value): value return item end
+local function mc_accept_map(items: {string: const? {integer}}): integer return items["item"][1] end
+local function mc_ident(item: value): value return item end
+local function mc_len_opt(items: (const? {integer})?): integer
+  if items == nil then return 64 end
+  return #items
+end
+
+function mc_adapt_opt_arg(item: value): integer
+  const call: function (value): integer = mc_len_opt
+  return call(item)
+end
+function mc_adapt_args(items: value): integer
+  const call: function (value): integer = mc_accept_map
+  return call(items)
+end
+function mc_adapt_results(item: value): const? {integer}
+  const call: function (value): const? {integer} = mc_ident
+  return call(item)
+end
+function mc_adapt_methods(item: value): (value, (const? {integer})?)
+  const view: McAdapterView = McAdapterCell()
+  return view:read(item), view:give(item)
+end
+function mc_adapt_method_res(item: value): (const? {integer})?
+  const view: McAdapterView = McAdapterCell()
+  return view:give(item)
+end
+
+-- @2334 sibling evidence for generic literal with dependent call
+local function dep_nested<|T|>(index: integer, items: {value}): T return items[index] as T end
+function dep_sibling_replay(): const? {integer}
+  const fixed: const {integer} = { 1 }
+  const witness: const? {integer} = fixed
+  return gen_first({ dep_nested(1, { 51 }) }, witness)
+end

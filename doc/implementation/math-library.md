@@ -39,7 +39,8 @@ avoiding float conversion or subtraction overflow on `mininteger`). `deg` and
 sign bit and then uses signed comparison; this is the ordinary order-preserving
 mapping between unsigned and two's-complement signed 64-bit integers.
 
-An infinite Titan literal initializes `huge`; generated C lowers that literal
+An infinite Titan literal initializes `huge`; LLVM lowers that literal
+
 to the target C infinity constant. The exported integer bounds are
 `const maxinteger: integer = ~0 >> 1` and
 `const mininteger: integer = 1 << 63`. Titan's logical right shift turns the

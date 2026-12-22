@@ -1,0 +1,1751 @@
+-- Run via scripts/check_frontend_ffi.mjs ... --tir. Both compiler hosts use
+-- the same target-bound declaration service and authored headers.
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local analysis = import "titan-compiler.analysis"
+local checker = import "titan-compiler.checker"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local physical = import "titan-compiler.physical"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+local const active = Running()
+local selected: target.TargetPack?
+
+local function setting(key: string): string
+  const text? = os.getenv("TITAN_FFI_" .. key)
+  if not text then raise "missing runner setting: " .. key end
+  return text
+end
+
+local function describe(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label .. ": " .. problem:format()
+  when external(_, label, message) then return label .. ": " .. message
+  end
+end
+
+local function take<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then raise describe(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function pack(): target.TargetPack
+  if selected then return selected end
+  const stream = strings.writer()
+  defer stream:close()
+  for part in os.stdin:read do stream:write(part) end
+  const result = take(target.load(stream:drain(), setting("PACK")))
+  selected = result
+  return result
+end
+
+local function graph(program: string, dep: string?, backend: boolean?): resolver.Graph
+  const root = setting(backend and "BACKEND" or "FIXTURES")
+  const text = {[path.join(root, "app.titan")] = program}
+  if dep then text[path.join(root, "dep.titan")] = dep end
+  const destination = pack()
+  local system: (const {string})?
+  case destination.spec.source_label
+  when linux() then
+    const search: {string} = {}
+    for item in strings.split(setting("SYSTEM"), ";") do search[#search + 1] = item end
+    system = search as const {string}
+  end
+  const chain = target.Toolchain(setting("DRIVER"), setting("WORKER"), "", "", "", setting("RESOURCES"),
+                                 setting("VERSION"), system)
+  const queries = clang.open(destination, chain)
+  defer queries:close()
+  const config = checker.ForeignConfig({}, {}, destination.spec.abi_key)
+  const result = take(resolver.resolve(resolver.memory(text), {root}, destination.spec, analysis.Request({"app"}, {}),
+                                       queries, active, nil, resolver.Options(config, nil, false)))
+  const issues = result:diagnostics()
+  if #issues > 0 then raise describe(issues[1]) end
+  return result
+end
+
+local function verified(item: resolver.SourceModule): tir.TirModule
+  return take(verifier.semantic(take(lower.build(item.checked, active)), active))
+end
+
+local function program(text: string): tir.TirModule
+  return verified(graph('foreign import "adapter.h"\n' .. text, nil, true).ordered[1])
+end
+
+local function forward(fn: tir.Func, name: string): (tir.Op, tir.Block)
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]
+    case block:body().terminator
+    when invoke(op) then
+      case op
+      when foreign(adapter) then
+        case adapter when forward(_, callee) then if callee and callee.name == name then return op, block end end
+      end
+    end
+  end
+  raise "missing C call to " .. name
+end
+
+local function producer(fn: tir.Func, def: tir.Def): tir.Op
+  for i = 1, #fn.blocks do
+    const instructions = fn.blocks[i]:body().instructions
+    for j = 1, #instructions do
+      const inst = instructions[j]
+      if inst.outputs[1] == def then return inst.op end
+    end
+  end
+  raise "missing local producer"
+end
+
+function test_promoted_storage(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+function make()
+  local x = foreign Choice {right=3, before=1, left=2}
+  x.left = x.right
+  ffi.CURRENT_CHOICE.before = x.before
+  local mask = ffi.MASK
+end]]).ordered[1])
+  local global, read, address, store = false, false, false, false
+  local fixed: tir.Def?
+  for i = 1, #ir.functions[1].blocks do
+    const code = ir.functions[1].blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when c_read(_, field) then
+        if field.name == "right" then
+          read = #field.path == 3 and field.path[2].owner_union and not field.path[3].owner_union
+        end
+      when c_global_address(decl) then
+        address = #decl.macro.digest == 32 and decl.origin.name == "CURRENT_CHOICE"
+        fixed = code[j].outputs[1]
+      when c_store(ptr, path) then store = fixed ~= nil and fixed == ptr and #path == 1 and path[1].name == "before"
+      when c_global(decl) then global = decl.origin.name == "MASK" and decl.constant_bits ~= nil
+      end
+    end
+  end
+  test.assert(global and read and address and store)
+end
+
+function test_raw_numeric_loop(_: test.Context)
+  const ir = verified(graph([[foreign type Number=int
+foreign function walk(n:Number):Number
+  local total:Number=0
+  for i:Number=1,n do
+    if i == 3 then break end
+    total=total+i
+  end
+  while total>5 do total=total-1 end
+  repeat total=total+1 until total>1
+  return total
+end]]).ordered[1])
+  test.assert(ir.environment.headers[1].typedef_decl.name == "Number")
+  const fn = ir.functions[1]
+  local entered, step, truth, arithmetic, comparisons = 0, 0, 0, 0, 0
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    case body.terminator when invoke() then raise "raw loop acquired a Lua error boundary" end
+    for j = 1, #body.instructions do
+      const inst = body.instructions[j]
+      case inst.op
+      when for_init(_, _, _, mode) then
+        case mode when c_integer() then entered = entered + 1; test.assert(#inst.outputs == 1)
+        else raise "raw C loop used ordinary for semantics" end
+      when for_step(_, _, _, remaining) then step = step + 1; test.assert(not remaining and #inst.outputs == 2)
+      when c_truth() then truth = truth + 1
+      when c_binary() then arithmetic = arithmetic + 1
+      when c_compare() then
+        comparisons = comparisons + 1
+        case inst.outputs[1].ty when foreign(ct) then test.assert(ct:same(c.CType.integer(3,32,true)))
+        else raise "C comparison returned Titan boolean" end
+      end
+    end
+  end
+  test.assert(entered == 1 and step == 1 and truth == 3 and arithmetic == 3 and comparisons == 3)
+end
+
+function test_inline_storage_in_lexical_order(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+record Bundle
+  const left:foreign int[]
+  const right:foreign double[]
+  marker:integer
+end
+record Row item:foreign Element end
+union Data data(items:foreign int[]) end
+function mark(n:integer):integer return n end
+function pair():Bundle
+  return Bundle.new {right=foreign double.new_array(mark(2)), marker=mark(3), left=foreign int.new_array(mark(1))}
+end
+function single():Data return Data.data(foreign int.new_array(0)) end
+function row():Row return Row {item=foreign Element.new()} end]]).ordered[1])
+  local pair: tir.Func?, single: tir.Func?, row: tir.Func?
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "pair" then pair = fn
+    elseif fn.symbol.name == "single" then single = fn
+    elseif fn.symbol.name == "row" then row = fn end
+  end
+  const right_call, first = invoked(pair.entry)
+  const right, second = invoked(first)
+  const marker, third = invoked(second)
+  const left_call, fourth = invoked(third)
+  const left, final = invoked(fourth)
+  case right_call when direct(fn) then test.assert(fn.name == "mark") else raise "missing first count" end
+  case marker when direct(fn) then test.assert(fn.name == "mark") else raise "missing marker" end
+  case left_call when direct(fn) then test.assert(fn.name == "mark") else raise "missing final count" end
+  case right
+  when inline_storage(_, count, storage, previous, owner, tag) then
+    test.assert(count == first:body().parameters[1] and previous == nil and owner.name == "Bundle" and not tag)
+    case storage when inline_tail(field) then test.assert(field.name == "right") else raise "missing right tail" end
+  else raise "right allocation was materialized eagerly" end
+  case left
+  when inline_storage(_, count, storage, previous) then
+    test.assert(count == fourth:body().parameters[1] and previous == second:body().parameters[1])
+    case storage when inline_tail(field) then test.assert(field.name == "left") else raise "missing left tail" end
+  else raise "lost second independent tail" end
+  case invoked(final)
+  when alloc_record(owner, values) then
+    test.assert(owner.name == "Bundle" and #values == 3)
+    test.assert(values[1] == final:body().parameters[1] and values[2] == second:body().parameters[1])
+    test.assert(values[3] == third:body().parameters[1])
+  else raise "no final combined record" end
+  const zero, union_alloc = invoked(single.entry)
+  case zero
+  when inline_storage(_, count, _, _, _, tag) then
+    test.assert(tag.name == "data" and count.span:text() == "0")
+  else raise "zero-length tail lost independent identity" end
+  case invoked(union_alloc) when alloc_variant(owner) then test.assert(owner.name == "Data")
+  else raise "expected a fused union variant" end
+  const object, write = invoked(row.entry)
+  case object
+  when inline_storage(_, count, storage) then
+    test.assert(count == nil)
+    case storage when inline_field(field) then test.assert(field.name == "item") else raise "not a fixed slot" end
+  else raise "eager aggregate allocation" end
+  case invoked(write) when alloc_record(owner) then test.assert(owner.name == "Row") else raise "missing record" end
+end
+
+function test_original_interior_owners_survive_reassignment(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+record Row native:foreign Element end
+function use(row:Row, items:owned int[], external:foreign *int):integer
+  local address:foreign *int=items[0] as foreign *int
+  local field:foreign *Element=row.native
+  local raw:foreign *int=external[1] as foreign *int
+  items=foreign int.new_array(4)
+  row=Row(foreign Element.new())
+  return (address[0] as integer)+(field.x as integer)+(raw[0] as integer)
+end]]).ordered[1])
+  const fn = ir.functions[2]
+  const args = fn.entry:body().parameters
+  local first, second = false, false
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when store(home, input) then
+        case home.kind when root_slot() then
+          test.assert(input ~= args[3])
+          if input == args[1] then first = true elseif input == args[2] then second = true end
+        end
+      end
+    end
+  end
+  test.assert(first and second)
+end
+
+function test_raw_automatic_extent_and_character_array(_: test.Context)
+  const ir = verified(graph([[foreign import "lua.h"
+foreign function rewrite(v:int):int
+  local buffer=foreign int.new_array(1)
+  buffer[0]=v
+  return buffer[0]
+end
+function macro():string return ffi.LUA_VERSION as string end
+function cast():string
+  local bytes=foreign unsigned char.new_array(4)
+  return (bytes as foreign const *char) as string(4)
+end]]).ordered[1])
+  local extent, macro, identity = false, false, false
+  for i = 1, #ir.functions do
+    for j = 1, #ir.functions[i].blocks do
+      const block = ir.functions[i].blocks[j]:body()
+      for k = 1, #block.instructions do
+        case block.instructions[k].op
+        when allocate_c(_, count, storage) then
+          case storage when automatic_array(n) then
+            if n == 1 then
+              case producer(ir.functions[i], count) when c_constant(c) then
+                case c when integer(v) then extent = v == n end
+              end
+            end
+          end
+        end
+      end
+      case block.terminator
+      when invoke(op) then
+        case op
+        when c_bytes(input, count) then
+          case producer(ir.functions[i], input)
+          when c_subarray(address, fields) then
+            case producer(ir.functions[i], address)
+            when c_global_address(decl) then
+              macro = decl.origin.name == "LUA_VERSION" and decl.macro ~= nil and #fields == 0 and not count
+            end
+          when borrow(source_value) then
+            case producer(ir.functions[i], source_value) when c_storage() then identity = count ~= nil end
+          end
+        end
+      end
+    end
+  end
+  test.assert(extent, "raw array did not use the checked C integer extent")
+  test.assert(macro, "character macro was not copied from its declared storage")
+  test.assert(identity, "counted copy lost the original fixed array")
+end
+
+function test_alias_and_enumerator_authority(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+local function read(p:foreign *Dated):integer
+  return (p.secs as integer) + (ffi.FLAG_ALIAS as integer)
+end]]).ordered[1])
+  const reject = function(alias: boolean, label: string)
+    const changed: {c.Declaration} = {}
+    for i = 1, #ir.c_declarations do
+      const decl = ir.c_declarations[i]
+      local layout?, owner? = decl.layout, decl.enum_owner
+      if alias and layout and layout:lookup("secs") then
+        const members: {c.CField} = {}
+        for j = 1, #layout.fields do
+          const field = layout.fields[j]
+          if field.name == "secs" and field.alias then
+            const other = c.Macro(field.alias.origin, strings.rep("x", 32))
+            members[j] = c.CField(field.name, field.ty, field.bit_offset, field.bit_width,
+                                  field.alignment, field.is_flexible, field.path, other)
+          else members[j] = field end
+        end
+        layout = c.CRecordLayout(layout.size, layout.alignment, members as const {c.CField})
+      elseif not alias and decl.origin.name == "FLAG_ALIAS" then owner = nil end
+      changed[i] = c.Declaration(decl.origin, decl.ty, layout, decl.constant_bits, decl.category, decl.macro, owner)
+    end
+    const bad = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, ir.functions,
+                              ir.environment, ir.adapters, ir.local_entries, ir.imported_layouts, ir.local_layouts,
+                              changed as const {c.Declaration})
+    case verifier.semantic(bad, active)
+    when failed(issues) then
+      case issues[1].reason
+      when located(problem) then test.assert(problem.label == label, describe(issues[1]))
+      else raise describe(issues[1]) end
+    else raise "accepted a projection without its C declaration evidence" end
+  end
+  reject(true, "CField")
+  reject(false, "CDeclaration")
+end
+
+function test_lua_storage_bridges(_: test.Context)
+  const ir = verified(graph([[foreign import "titan/ffi.h"
+local record Box
+  item:value
+end
+local foreign function peek(owner:*Udata):TValue
+  return ffi.titan_record_field(owner, "Box", "item")
+end
+function access(v:value):value
+  local state=L
+  local module=M as foreign *Udata
+  local t:foreign TValue=v
+  return t
+end]]).ordered[1])
+  local owner, lua, boxed, unboxed, field = false, false, false, false, false
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    for j = 1, #fn.blocks do
+      const code = fn.blocks[j]:body().instructions
+      for k = 1, #code do
+        case code[k].op
+        when module_self() then owner = true
+        when lua_state() then lua = true
+        when convert(_, step) then
+          case step when to_tvalue() then boxed = true when from_tvalue() then unboxed = true end
+        when record_field(_, id, member) then field = id.name == "Box" and id.module == "app" and member.name == "item"
+        end
+      end
+    end
+  end
+  test.assert(owner and lua and boxed and unboxed and field)
+end
+
+function test_stable_subobject_address(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+function f(p:foreign *Element)
+  ffi.modify(p.x as foreign *int)
+  local row = foreign Element {x=2}
+  ffi.modify(row.x as foreign *int)
+  ffi.inspect_int(ffi.CURRENT_CELL)
+end]]).ordered[1])
+  const fn = ir.functions[1]
+  local guarded, local_home, global = false, false, false
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]:body()
+    for j = 1, #block.instructions do
+      case block.instructions[j].op
+      when c_field_address(address, fields) then
+        if address == block.parameters[1] then guarded = #fields == 1 and fields[1].name == "x"
+        else
+          case producer(fn, address)
+          when address() then local_home = #fields == 1 and fields[1].name == "x"
+          when c_global_address(decl) then global = #fields == 0 and decl.macro.origin.name == "CURRENT_CELL"
+          else raise "C storage is a temporary" end
+        end
+      end
+    end
+  end
+  test.assert(guarded and local_home and global)
+end
+
+function test_rvalue_field_const_address(_: test.Context)
+  const ir = verified(graph([[foreign import "ffi_values.h"
+function make_sample():foreign Sample return foreign Sample {value=11} end
+function literal():integer return ffi.pointed((foreign Sample {value=7}).value) as integer end
+function result():integer return ffi.pointed(make_sample().value) as integer end]], nil, true).ordered[1])
+  for i = 2, 3 do
+    const fn = ir.functions[i]
+    const call, block = forward(fn, "pointed")
+    local snapshot: tir.Def?
+    case call
+    when foreign(_, _, args) then
+      case producer(fn, args[1])
+      when c_field_address(pointer, fields) then
+        test.assert(#fields == 1 and fields[1].name == "value")
+        case producer(fn, pointer)
+        when address(slot) then
+          const code = block:body().instructions
+          for j = 1, #code do
+            case code[j].op when store(home, value) then if home == slot then snapshot = value end end
+          end
+        end
+      when c_reference(scalar) then
+        case producer(fn, scalar)
+        when c_read(value, field) then test.assert(field.name == "value"); snapshot = value
+        end
+      end
+    end
+    test.assert(snapshot ~= nil)
+    if i == 2 then
+      case producer(fn, snapshot) when c_literal() then else raise "lost literal receiver" end
+    else
+      case fn.entry:body().terminator
+      when invoke(op, normal) then
+        case op when direct(symbol) then test.assert(symbol.name == "make_sample") else raise "expected aggregate call" end
+        test.assert(normal.continuation.target == block and snapshot == block:body().parameters[1])
+      else raise "aggregate result was not evaluated before its field address" end
+    end
+  end
+end
+
+function test_scope_adoption(_: test.Context)
+  const ir = verified(graph([[local foreign function use(token:titan_scope_token, input:int):int
+  local result:int=0
+  in token do
+    result=input
+    result=result+1
+  catch
+    return 0
+  else
+    return -1
+  end
+  return result
+end
+function publish():integer
+  local s=foreign titan_scope.new()
+  in s do return use(s.token,2) as integer end
+end]]).ordered[1])
+  const caller, raw, helper = ir.functions[1], ir.functions[2], ir.functions[3]
+  local paired, entered, declined = false, false, false
+  for i = 1, #caller.blocks do
+    case caller.blocks[i]:body().terminator
+    when invoke(op, normal) then
+      case op
+      when scope_publish(place) then
+        const next = normal.continuation.target:body()
+        case next.terminator
+        when invoke(guard) then
+          case guard
+          when protect(region) then
+            const code = region.cleanup:body().instructions
+            case code[1].op
+            when scope_retract(original, token) then
+              paired = place == original and token == next.parameters[1]
+            else raise "publication missing retraction" end
+          else raise "publisher did not install a protected cleanup" end
+        end
+      end
+    end
+  end
+  for i = 1, #raw.blocks do
+    case raw.blocks[i]:body().terminator
+    when adopt(_, symbol, captures, done, returned, refused) then
+      test.assert(symbol == helper.symbol and #captures == 2 and captures[1] ~= captures[2])
+      test.assert(done ~= nil and #returned.produced == 1 and refused.target ~= done.target)
+      case returned.continuation.target:body().terminator
+      when ret(outputs) then entered = outputs[1] == returned.continuation.target:body().parameters[1]
+      end
+      case refused.target:body().terminator when ret() then declined = true end
+    end
+  end
+  local externals, completion = 0, false
+  case helper.role
+  when adopt(ordinal, bindings) then test.assert(ordinal == 1 and #bindings == 2)
+  else raise "wrong helper role" end
+  for i = 1, #helper.homes do
+    case helper.homes[i].kind when external() then externals = externals + 1 end
+  end
+  for i = 1, #helper.blocks do
+    case helper.blocks[i]:body().terminator when adopt_done() then completion = true end
+  end
+  test.assert(paired and entered and declined and externals == 2 and completion)
+  -- A module variable owns its scope: publication reads the owner from it.
+  const owner = verified(graph([[local s = foreign titan_scope.new()
+function publish(): integer
+  in s do return 1 end
+  return 0
+end]]).ordered[1]).functions[1]
+  local published = false
+  for i = 1, #owner.blocks do
+    const block = owner.blocks[i]:body()
+    case block.terminator when invoke(op) then
+      case op when scope_publish(place) then
+        case place when owned_storage(read) then
+          for j = 1, #block.instructions do
+            if block.instructions[j].outputs[1] == read then
+              case block.instructions[j].op when global_read(_, name) then published = name == "s" end
+            end
+          end
+        end
+      end
+    end
+  end
+  test.assert(published, "module scope publication lost its owner read")
+end
+
+function test_headerless_entry(_: test.Context)
+  const ir = verified(graph([[local foreign function id(x: int): int return x end
+function run(): integer return id(7) as integer end]]).ordered[1])
+  const raw = ir.functions[2]
+  case raw.role
+  when raw(symbol) then
+    test.assert(symbol.name == "id" and raw.symbol.name == c.raw_body("app", "id", "app"))
+    test.assert(#raw.entry:body().parameters == 1 and #ir.environment.headers == 0 and #ir.adapters == 1)
+    case ir.adapters[1]
+    when reverse(name, implementation, proto) then
+      test.assert(name == c.raw_entry("app", "id") and implementation == raw.symbol.name and proto == symbol.prototype)
+    else raise "missing canonical reverse adapter" end
+  else raise "raw body was lowered as a Titan entry" end
+end
+
+local function invoked(block: tir.Block): (tir.Op, tir.Block)
+  case block:body().terminator
+  when invoke(op, normal) then return op, normal.continuation.target
+  else raise "expected an operation with an exceptional edge" end
+end
+
+-- The strings whose bytes a function lends to C.
+local function borrowed(fn: tir.Func): {tir.Def: boolean}
+  const found: {tir.Def: boolean} = {}
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op when borrow(owner) then
+        case owner.ty when string() then found[owner] = true end
+      end
+    end
+  end
+  return found
+end
+
+-- How many owners a C call keeps alive right after it returns.
+local function kept_owners(fn: tir.Func, callee: string): integer
+  const owners = borrowed(fn)
+  const _, block = forward(fn, callee)
+  const _, after = invoked(block)
+  const code = after:body().instructions
+  local count = 0
+  for i = 1, #code do
+    case code[i].op
+    when keep_alive(which) then if owners[which] then count = count + 1 end
+    end
+  end
+  return count
+end
+
+-- How many owners a function roots in slots it never clears.
+local function retained_owners(fn: tir.Func): integer
+  const owners = borrowed(fn)
+  const slots: {tir.Home: boolean} = {}
+  local count = 0
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when store(slot, value) then
+        case slot.kind when root_slot() then
+          if owners[value] then slots[slot], count = true, count + 1 end
+        end
+      end
+    end
+  end
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op when root_clear(slot) then if slots[slot] then raise "a stored owner was released" end end
+    end
+  end
+  return count
+end
+
+-- Item 90: a C struct literal borrows through every field, so a C call keeps
+-- each field's owner alive past it, through nested literals, by-value
+-- arguments and field reads. A value stored past its statement, in a local,
+-- in C storage, or through a Titan callee, roots its owners for the frame.
+function test_borrowed_literal_owners(_: test.Context)
+  const sem = verified(graph([[foreign import "borrowed_literals.h"
+local record Holder t: foreign bl_text end
+local record Fused
+  t: foreign bl_text
+  const tail: foreign int[]
+end
+function direct(x: string, y: string): integer
+  return ffi.bl_text_sum(foreign bl_text { a = x .. "1", b = y .. "2" }) as integer
+end
+function by_value(x: string, y: string): integer
+  return ffi.bl_text_value(foreign bl_text { a = x .. "1", b = y .. "2" }) as integer
+end
+function nested(x: string, y: string, z: string): integer
+  return ffi.bl_outer_sum(foreign bl_outer { inner = foreign bl_text { a = x .. "1", b = y .. "2" }, c = z .. "3" }) as integer
+end
+function field(x: string, y: string): integer
+  return ffi.bl_bytes((foreign bl_text { a = x .. "1", b = y .. "2" }).a) as integer
+end
+function bound(x: string, y: string): integer
+  local t = foreign bl_text { a = x .. "1", b = y .. "2" }
+  return ffi.bl_text_sum(t) as integer
+end
+function assigned(x: string, y: string, flag: boolean): integer
+  local t = foreign bl_text { a = x, b = y }
+  if flag then t = foreign bl_text { a = x .. "1", b = y .. "2" } end
+  return ffi.bl_text_sum(t) as integer
+end
+function stored(x: string): integer
+  const p: owned *bl_text = foreign bl_text.new()
+  p.a = x .. "1"
+  return ffi.bl_text_sum(p) as integer
+end
+function held(x: string, y: string): integer
+  const h = Holder(foreign bl_text { a = x .. "1", b = y .. "2" })
+  return ffi.bl_text_sum(h.t) as integer
+end
+function fused(x: string, y: string): integer
+  const f = Fused(foreign bl_text { a = x .. "1", b = y .. "2" }, foreign int.new_array(4))
+  return ffi.bl_text_sum(f.t) as integer
+end
+function copied(x: string, y: string): integer
+  const p: owned *bl_text = foreign bl_text { a = x .. "1", b = y .. "2" }
+  return ffi.bl_text_sum(p) as integer
+end
+function offset(x: string): integer
+  return ffi.bl_bytes(((x .. "1") as foreign const *char) + 1) as integer
+end
+function chosen(flag: boolean, x: string, y: string): integer
+  const p: foreign const *char = flag and ((x .. "1") as foreign const *char) or ((y .. "2") as foreign const *char)
+  return ffi.bl_bytes(p) as integer
+end
+function iterated(x: string, step: function(foreign const *char, integer?): integer?): integer
+  local n = 0
+  for _ in step, (x .. "1") as foreign const *char, nil do n = n + 1 end
+  return n
+end]]).ordered[1])
+  const fns: {string: tir.Func} = {}
+  for i = 1, #sem.functions do fns[sem.functions[i].symbol.name] = sem.functions[i] end
+  test.assert(kept_owners(fns["direct"], "bl_text_sum") == 2, "a C call lost an owner of its literal")
+  test.assert(kept_owners(fns["by_value"], "bl_text_value") == 2, "a by-value literal lost an owner")
+  test.assert(kept_owners(fns["nested"], "bl_outer_sum") == 3, "a nested literal lost an owner")
+  test.assert(kept_owners(fns["field"], "bl_bytes") == 2, "a field read lost its literal's owners")
+  test.assert(retained_owners(fns["bound"]) == 2, "a local did not root its literal's owners")
+  -- The declaration roots the parameters it borrows; the assignment, its own.
+  test.assert(retained_owners(fns["assigned"]) == 4, "an assignment did not root its literal's owners")
+  test.assert(retained_owners(fns["stored"]) == 1, "a C store did not root its owner")
+  test.assert(retained_owners(fns["held"]) == 2, "a Titan callee did not root its argument's owners")
+  test.assert(retained_owners(fns["fused"]) == 2, "a fused constructor did not root its argument's owners")
+  test.assert(retained_owners(fns["copied"]) == 2, "an owned copy did not root its source's owners")
+  test.assert(kept_owners(fns["offset"], "bl_bytes") == 1, "pointer arithmetic lost its operand's owner")
+  test.assert(retained_owners(fns["chosen"]) == 2, "a logical operand did not root its owner on its branch")
+  test.assert(retained_owners(fns["iterated"]) == 1, "an iteration state did not root its owner")
+  take(verifier.physical(take(physical.lower(sem, active)).ir, active))
+end
+
+function test_uncounted_array_views(_: test.Context)
+  const sem = verified(graph([[foreign import "array_views.h"
+function use(present: boolean): integer
+  local reserved: foreign av_byte[] = ffi.av_startup().bytes
+  if not reserved then return 0 end
+  const fallback: foreign av_byte[] = ffi.av_fallback()
+  const chosen = present and reserved or fallback
+  const either = reserved or fallback
+  const read = function(): integer return either[0] as integer end
+  const v: value = chosen
+  const back = v as foreign av_byte[]
+  const shifted = (back + 1) as foreign *void
+  const untyped = ffi.av_untyped() as foreign av_byte[]
+  return read() + (untyped[0] as integer) + (shifted == nil and 1 or 0) + ((reserved and 1) or 0)
+end]]).ordered[1])
+  const fn = sem.functions[1]
+  test.assert(fn.symbol.name == "use")
+  -- `not`, both `or`s and the `and` each test a view; none folds to true.
+  local tests = 0
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when from_foreign(input) then
+        case input.ty when foreign() then tests = tests + 1 end
+      end
+    end
+  end
+  test.assert(tests == 4, "a view's truth test was folded away")
+  take(verifier.physical(take(physical.lower(sem, active)).ir, active))
+end
+
+function test_borrowed_call_owners(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+foreign import "string.h"
+record Holder box: foreign InlineBox end
+record TailHolder const data: foreign char[] end
+union TailChoice blob(data: foreign char[]) end
+function bytes(text:string,n:integer):integer
+  do
+    const p, q = text as foreign const *unsigned char, n
+    text = "new"
+    ffi.take_bytes(text, text .. "!", text as foreign const *unsigned char)
+    if q > 0 then return p[0] as integer end
+  end
+  return 0
+end
+function embedded_const(h: Holder)
+  ffi.inspect_box(h.box)
+end
+function void_cast_arg(h: Holder): integer
+  return ffi.memcmp(h as foreign *void, h as foreign *void, 0) as integer
+end
+function tail_arg(h: TailHolder): integer
+  return ffi.memcmp(h.data, h.data, 0) as integer
+end
+function tail_case(u: TailChoice): integer
+  local out = 0
+  case u
+  when blob(data) then out = ffi.memcmp(data, data, 0) as integer
+  end
+  return out
+end
+function inline_embedded(h: Holder, mut: function(): integer): integer
+  return (function(p: foreign const *InlineBox, n: integer): integer
+    ffi.inspect_box(p)
+    return n
+  end)(h.box, mut())
+end
+function inline_void(h: Holder, mut: function(): integer): integer
+  return (function(p: foreign *void, n: integer): integer
+    return (ffi.memcmp(p, p, 0) as integer) + n
+  end)(h as foreign *void, mut())
+end
+function inline_tail(h: TailHolder, mut: function(): integer): integer
+  return (function(p: foreign const *char, n: integer): integer
+    return (ffi.memcmp(p, p, 0) as integer) + n
+  end)(h.data, mut())
+end
+function inline_defer(h: Holder, mut: function(): integer): integer
+  return (function(p: foreign const *InlineBox, n: integer): integer
+    defer do ffi.inspect_box(p) end
+    return n
+  end)(h.box, mut())
+end
+function opt_pair(flag: boolean): (integer, string?)
+  if flag then return 1, "hello" end
+  return 0, nil
+end
+function take_opt_pair(n: integer, p: (foreign const *char)?): boolean
+  return n == 1 and p ~= nil
+end
+function opt_string_return(s: string?): (foreign const *char)?
+  return s
+end
+function opt_string_project(flag: boolean): boolean
+  return take_opt_pair(opt_pair(flag))
+end
+function opt_string_local(s: string?): boolean
+  local present = false
+  do
+    local p: (foreign const *char)? = s
+    present = p ~= nil
+  end
+  return present
+end
+function opt_string_required(s: string?): integer
+  return ffi.strlen(s) as integer
+end]]).ordered[1])
+  local fn: tir.Func?, emb_fn: tir.Func?, void_fn: tir.Func?, tail_fn: tir.Func?, case_fn: tir.Func?
+  local inl_emb: tir.Func?, inl_void: tir.Func?, inl_tail: tir.Func?, inl_defer: tir.Func?
+  local opt_ret: tir.Func?, opt_proj: tir.Func?, opt_loc: tir.Func?, opt_req: tir.Func?
+  for i = 1, #ir.functions do
+    const f = ir.functions[i]
+    if f.symbol.name == "bytes" then fn = f
+    elseif f.symbol.name == "embedded_const" then emb_fn = f
+    elseif f.symbol.name == "void_cast_arg" then void_fn = f
+    elseif f.symbol.name == "tail_arg" then tail_fn = f
+    elseif f.symbol.name == "tail_case" then case_fn = f
+    elseif f.symbol.name == "inline_embedded" then inl_emb = f
+    elseif f.symbol.name == "inline_void" then inl_void = f
+    elseif f.symbol.name == "inline_tail" then inl_tail = f
+    elseif f.symbol.name == "inline_defer" then inl_defer = f
+    elseif f.symbol.name == "opt_string_return" then opt_ret = f
+    elseif f.symbol.name == "opt_string_project" then opt_proj = f
+    elseif f.symbol.name == "opt_string_local" then opt_loc = f
+    elseif f.symbol.name == "opt_string_required" then opt_req = f end
+  end
+  test.assert(fn ~= nil and emb_fn ~= nil and void_fn ~= nil and tail_fn ~= nil and case_fn ~= nil)
+  test.assert(inl_emb ~= nil and inl_void ~= nil and inl_tail ~= nil and inl_defer ~= nil)
+  test.assert(opt_ret ~= nil and opt_proj ~= nil and opt_loc ~= nil and opt_req ~= nil)
+  const entry = fn.entry:body()
+  const op, block = forward(fn, "take_bytes")
+  const _, after = invoked(block)
+  local marked: tir.Home?
+  for i = 1, #entry.instructions do
+    case entry.instructions[i].op
+    when store(slot, value) then
+      if value == entry.parameters[1] then
+        case slot.kind when root_slot() then marked = slot end
+      end
+    end
+  end
+  test.assert(marked ~= nil)
+  case op
+  when foreign(_, _, args) then
+    test.assert(#args == 3)
+    for i = 1, #args do
+      case producer(fn, args[i])
+      when borrow(original) then
+        test.assert(original ~= entry.parameters[1])
+        case after:body().instructions[i].op
+        when keep_alive(which) then test.assert(which == original)
+        else raise "direct pointer lost its evaluated owner" end
+      else raise "expected an explicit pointer projection" end
+    end
+  end
+  local released = false
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op when root_clear(slot) then if slot == marked then released = true end end
+    end
+  end
+  test.assert(released)
+  -- Item 52: embedded C field widened to const *InlineBox via Builder:adjust keeps owner alive past foreign call.
+  const emb_op, emb_block = forward(emb_fn, "inspect_box")
+  const _, emb_after = invoked(emb_block)
+  case emb_op
+  when foreign(_, _, args) then
+    test.assert(#args == 1)
+    case emb_after:body().instructions[1].op
+    when keep_alive(which) then test.assert(which == emb_fn.entry:body().parameters[1])
+    else raise "const-widened embedded C argument lost keep_alive on owner" end
+  else raise "missing inspect_box call" end
+  -- Item 50 + 52: GC identity cast to *void (then widened to const *void) keeps owner alive past foreign call.
+  const void_op, void_block = forward(void_fn, "memcmp")
+  const _, void_after = invoked(void_block)
+  case void_op
+  when foreign(_, _, args) then
+    test.assert(#args == 3)
+    case void_after:body().instructions[1].op
+    when keep_alive(which) then test.assert(which == void_fn.entry:body().parameters[1])
+    else raise "GC-to-void* argument lost keep_alive on owner" end
+  else raise "missing memcmp call" end
+  -- Item 52b: fused trailing C array field keeps owning record alive past foreign call.
+  const tail_op, tail_block = forward(tail_fn, "memcmp")
+  const _, tail_after = invoked(tail_block)
+  case tail_op
+  when foreign(_, _, args) then
+    test.assert(#args == 3)
+    case tail_after:body().instructions[1].op
+    when keep_alive(which) then test.assert(which == tail_fn.entry:body().parameters[1])
+    else raise "fused trailing C array argument lost keep_alive on owner" end
+  else raise "missing tail memcmp call" end
+  -- Item 52b: fused trailing C array union part pins subject in arm root_slot and releases on arm exit.
+  local case_anchor: tir.Home?, case_cleared = nil, false
+  for i = 1, #case_fn.blocks do
+    const code = case_fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when store(slot, value) then
+        if value == case_fn.entry:body().parameters[1] then
+          case slot.kind when root_slot() then case_anchor = slot end
+        end
+      when root_clear(slot) then
+        if slot == case_anchor then case_cleared = true end
+      end
+    end
+  end
+  test.assert(case_anchor ~= nil and case_cleared, "union trailing C array case arm must anchor and release subject")
+  -- Item 55: immediate-invocation borrowed arguments keep their owner rooted in a frame-owned root_slot
+  -- across argument evaluation, body, and defer, and release it before exiting the inline frame.
+  const check_inline_anchor = function(target_fn: tir.Func, label: string)
+    const owner = target_fn.entry:body().parameters[1]
+    local anchor: tir.Home?, cleared = nil, false
+    for i = 1, #target_fn.blocks do
+      const body = target_fn.blocks[i]:body()
+      const code = body.instructions
+      for j = 1, #code do
+        case code[j].op
+        when store(slot, value) then
+          if value == owner and body.inline_frame ~= nil then
+            case slot.kind when root_slot() then anchor = slot end
+          end
+        when root_clear(slot) then
+          if slot == anchor and body.inline_frame ~= nil then cleared = true end
+        end
+      end
+    end
+    test.assert(anchor ~= nil and cleared, label .. " must anchor and release borrowed owner inside inline frame")
+  end
+  check_inline_anchor(inl_emb, "inline_embedded")
+  check_inline_anchor(inl_void, "inline_void")
+  check_inline_anchor(inl_tail, "inline_tail")
+  check_inline_anchor(inl_defer, "inline_defer")
+  -- Item 51: optional string borrows lower cleanly via Op.borrow without leaving
+  -- Adjustment.borrow inside Op.adjust, and lexical bindings anchor & clear the owner.
+  const check_opt_borrow = function(target_fn: tir.Func, label: string, needs_anchor: boolean)
+    local saw_borrow, saw_anchor, saw_clear = false, false, false
+    for i = 1, #target_fn.blocks do
+      const code = target_fn.blocks[i]:body().instructions
+      for j = 1, #code do
+        case code[j].op
+        when borrow() then saw_borrow = true
+        when adjust(_, _, plan) then
+          case plan
+          when borrow() then raise label .. " left Adjustment.borrow inside Op.adjust"
+          when optional(_, _, inner) then
+            case inner when borrow() then raise label .. " left optional(borrow) inside Op.adjust" end
+          end
+        when store(slot) then
+          case slot.kind when root_slot() then saw_anchor = true end
+        when root_clear(slot) then
+          case slot.kind when root_slot() then saw_clear = true end
+        end
+      end
+    end
+    test.assert(saw_borrow, label .. " missing Op.borrow")
+    if needs_anchor then test.assert(saw_anchor and saw_clear, label .. " missing root_slot anchor/release") end
+  end
+  check_opt_borrow(opt_ret, "opt_string_return", false)
+  check_opt_borrow(opt_proj, "opt_string_project", false)
+  check_opt_borrow(opt_loc, "opt_string_local", true)
+  -- Item 76: a non-Option sink borrows a present string after its presence check.
+  check_opt_borrow(opt_req, "opt_string_required", false)
+end
+
+function test_automatic_and_counted_storage(_: test.Context)
+  const ir = program([[function checked(n:integer):string
+  const slab:owned unsigned char[] = foreign unsigned char.new_array(n)
+  slab[0] = 65
+  const p:foreign *unsigned char = slab
+  return p as string(n)
+end
+function fixed():integer
+  local fixed=foreign int.new_array(4)
+  fixed[0]=5
+  return fixed[0] as integer
+end
+function array_field():integer
+  local a=foreign Large.new()
+  a.words[0]=3
+  return a.words[0] as integer
+end
+function view()
+  local p:foreign *int=foreign int.new_array(8)
+  local q:foreign *int=foreign int.new_array(0)
+end
+function unsized(n:integer):integer
+  local view:foreign int[]=foreign int.new_array(n)
+  return view[0] as integer
+end
+function identical():boolean
+  local x=foreign int.new_array(3)
+  return x==x
+end]])
+  local counted, fixed, direct, auto, hidden = 0, 0, 0, 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    local original: tir.Home?
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      for k = 1, #body.instructions do
+        case body.instructions[k].op
+        when c_storage(home, path) then
+          if i == 2 then test.assert(#path == 0)
+          elseif i == 3 then test.assert(path[1].name == "words")
+          else test.assert(i == 6 and #path == 0) end
+          if original then test.assert(original == home) else original = home end
+          direct = direct + 1
+        when allocate_c(_, _, storage) then
+          case storage when automatic_view(n) then test.assert(n == 8); auto = auto + 1 end
+        end
+      end
+      case body.terminator
+      when invoke(op) then
+        case op
+        when c_index(owner, _, _, bounds) then
+          case bounds
+          when owned() then
+            case owner.ty when owned() then counted = counted + 1 else raise "counted owner decayed before guard" end
+          when fixed(n) then test.assert(n == 4); fixed = fixed + 1
+          when unchecked() then test.assert(i == 5)
+          end
+        when allocate_c(_, count, storage) then
+          case storage when owned() then test.assert(count ~= nil); hidden = hidden + 1 end
+        end
+      end
+    end
+  end
+  test.assert(counted == 1 and fixed == 4 and direct == 6 and auto == 1 and hidden == 3)
+end
+
+function test_captured_const_address(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+function captures()
+  local n:foreign int=0
+  ffi.inspect_int(n)
+  local fn=function() n=3 end
+  fn()
+  ffi.inspect_int(n)
+end]]).ordered[1])
+  const fn = ir.functions[1]
+  local box: tir.Home?, previous: tir.Home?
+  local snapshots = 0
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]:body()
+    case block.terminator
+    when invoke(op) then
+      case op
+      when cell_new(home) then box = home
+      when foreign(_, _, inputs) then
+        case producer(fn, inputs[1])
+        when address(snapshot) then
+          test.assert(snapshot ~= box and snapshot ~= previous)
+          case snapshot.kind when stable_local() then else raise "address was not a call-local snapshot" end
+          const store = block.instructions[#block.instructions - 1]
+          case store.op
+          when store(home, input) then
+            test.assert(home == snapshot)
+            case producer(fn, input) when cell_get(cell) then test.assert(cell == box) else raise "stale C input" end
+          else raise "expected a frozen scalar" end
+          previous, snapshots = snapshot, snapshots + 1
+        else raise "missing const pointer conversion" end
+      end
+    end
+  end
+  test.assert(snapshots == 2)
+end
+
+function test_projected_call_owners(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+function text(xs:{string}) ffi.take_bytes(...xs) end
+function integers(xs:{integer}):integer return ffi.echo_char(...xs) as integer end
+function pass(...:integer):integer return ffi.echo_char(...) as integer end]]).ordered[1])
+  const fn = ir.functions[1]
+  const call, site = forward(fn, "take_bytes")
+  const _, resume = invoked(site)
+  case call
+  when foreign(_, _, inputs) then
+    test.assert(#inputs == 3)
+    for i = 1, #inputs do
+      case producer(fn, inputs[i])
+      when borrow(owner) then
+        test.assert(owner.ty:same(types.Type.string()))
+        case resume:body().instructions[i].op
+        when keep_alive(retained) then test.assert(retained == owner)
+        else raise "borrowed projection did not keep its own owner" end
+      else raise "lost explicit C borrow" end
+    end
+  end
+  for i = 2, 3 do
+    const emitted = forward(ir.functions[i], "echo_char")
+    case emitted
+    when foreign(adapter, _, inputs) then
+      case adapter when forward(_, _, proto) then
+        test.assert(#inputs == 1 and inputs[1].ty:same(types.Type.foreign(proto.inputs[1])))
+      end
+    else raise "C argument used a Titan tail descriptor" end
+  end
+end
+
+function test_checked_index_order(_: test.Context)
+  const ir = program([[function update(p:foreign *int, rows:foreign *Pair, pos:integer)
+  p[pos] = ffi.next_count()
+  rows[pos].x = ffi.next_count()
+end]])
+  const fn = ir.functions[1]
+  const call, first_check = invoked(fn.entry)
+  case call when foreign() then else raise "final address checked before RHS" end
+  const first, first_store = invoked(first_check)
+  case first when c_index(_, key) then test.assert(key == fn.entry:body().parameters[3]) else raise "missing final guard" end
+  const index, next = invoked(first_store)
+  case index when c_index() then else raise "intermediate address checked after RHS" end
+  const second, last = invoked(next)
+  case second when foreign() then else raise "missing second RHS" end
+  case first_store:body().instructions[1].op
+  when c_store(pointer, fields, value) then
+    test.assert(pointer == first_store:body().parameters[1] and #fields == 0 and value == first_check:body().parameters[1])
+  else raise "missing direct element store" end
+  case last:body().instructions[1].op
+  when c_store(pointer, fields, value) then
+    test.assert(pointer == next:body().parameters[1] and fields[1].name == "x" and value == last:body().parameters[1])
+  else raise "missing nested element store" end
+end
+
+function test_plain_character(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+function round_trip(p: foreign const *char, s: foreign const *signed char, u: foreign const *unsigned char): integer
+  ffi.take_bytes(p, s, u)
+  local item: foreign char = 1
+  return ffi.echo_char(item) as integer
+end]]).ordered[1])
+  const fn = ir.functions[1]
+  case forward(fn, "take_bytes")
+  when foreign(_, _, arguments) then
+    for i = 1, 3 do
+      for j = 1, 3 do test.assert(arguments[i].ty:same(arguments[j].ty) == (i == j)) end
+    end
+  else raise "lost character pointer arguments" end
+  case forward(fn, "echo_char")
+  when foreign(_, _, arguments) then
+    case arguments[1].ty
+    when foreign(ty) then
+      case c.normalized(ty)
+      when plain_char(signed) then test.assert(signed == ir.target.runtime_layout:scalar("char").signed)
+      else raise "plain char collapsed into an explicit-signedness type" end
+    else raise "lost C character value" end
+  else raise "missing character operation" end
+end
+
+function test_no_hidden_state_in_raw_body(_: test.Context)
+  const ir = verified(graph("local foreign function id(x: int): int return x end").ordered[1])
+  const fn = ir.functions[1]
+  const original = fn.entry:body()
+  const span = fn.entry.span
+  const text = tir.Def(types.Type.string(), nil, span)
+  const code = {tir.Inst({text}, tir.Op.constant(types.Constant.string("requires an intern pool")), span)}
+  for i = 1, #original.instructions do code[#code + 1] = original.instructions[i] end
+  const block = tir.Block(span)
+  block:seal(tir.Body(original.parameters, code as const {tir.Inst}, original.terminator))
+  const forged = tir.Func(fn.symbol, fn.role, nil, block, {block}, fn.homes, {})
+  const bad = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, {}, {forged}, ir.environment, ir.adapters,
+                            ir.local_entries, {}, {}, ir.c_declarations)
+  case verifier.semantic(bad, active)
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then test.assert(problem.label == "RawOperation" and problem.span == span)
+    else raise "expected a located raw operation error" end
+  else raise "accepted implicit Lua state in a raw entry" end
+end
+
+function test_numeric_cast_modes(_: test.Context)
+  const ir = verified(graph([[local foreign function raw(n: double): int return n as int end
+function checked(n: foreign double): foreign int return n as foreign int end
+function narrow(n: foreign double): foreign float return n as foreign float end
+function integral(n: foreign long): foreign int return n as foreign int end]]).ordered[1])
+  for i = 1, 2 do
+    case ir.functions[i].entry:body().terminator
+    when invoke(op, _, failure, abandon) then
+      test.assert(failure ~= nil and abandon == nil and tir.effects(op).raises)
+      case op when convert() then else raise "wrong checked cast" end
+    else raise "floating narrowing bypassed its range guard" end
+  end
+  const integer = ir.functions[3].entry:body()
+  case integer.terminator when ret() then else raise "integer conversion incorrectly acquired a guard" end
+  const raw = ir.functions[4].entry:body()
+  local seen = false
+  for i = 1, #raw.instructions do
+    case raw.instructions[i].op when c_cast() then seen = true end
+  end
+  test.assert(seen)
+end
+
+function test_numeric_option_equality(_: test.Context)
+  const ir = verified(graph([[
+function equal(a: (foreign unsigned long long)?, b: (foreign unsigned long long)?): boolean return a == b end
+function different(a: (foreign long double)?, b: (foreign long double)?): boolean return a ~= b end
+function scalar(a: foreign unsigned long long, b: foreign unsigned long long): boolean return a == b end
+function echo(...: (foreign unsigned long long)?): (...: (foreign unsigned long long)?) return ... end
+function copy(a: (foreign unsigned long long)?): (foreign unsigned long long)? return echo(a) end
+]]).ordered[1])
+  for i = 1, 2 do
+    const body = ir.functions[i].entry:body()
+    case body.instructions[1].op
+    when compare(relation, a, b, mode) then
+      test.assert(a == body.parameters[1] and b == body.parameters[2] and a.ty ~= a.ty:required())
+      case mode when foreign() then else raise "numeric option equality lost its C payload" end
+      case relation
+      when eq() then test.assert(i == 1)
+      when ne() then test.assert(i == 2)
+      else raise "numeric option equality changed predicate" end
+    else raise "numeric option equality lost its presence checks" end
+  end
+  const scalar = ir.functions[3]
+  case scalar.entry:body().terminator
+  when ret(values) then
+    case producer(scalar, values[1])
+    when c_compare() then
+    else raise "required C operands lost the scalar operator" end
+  else raise "unexpected scalar comparison guard" end
+  case ir.functions[5].entry:body().terminator
+  when invoke(op) then
+    case op
+    when pack(home, fixed) then test.assert(#fixed == 1 and home.ty:same(fixed[1].ty) and home.ty ~= home.ty:required())
+    else raise "native Option input descriptor was not packed" end
+  else raise "missing checked variadic input" end
+end
+
+function test_canonical_and_copied_entries(_: test.Context)
+  const dep = [[foreign import "counter.h"
+local foreign function increment(): int return ffi.next_val() end
+function by_owner(): integer return increment() as integer end]]
+  const direct = graph([[local d = import 'dep.titan'
+function run(): integer return (d.increment() as integer) * 10 + d.by_owner() end]], dep)
+  const owner, consumer = verified(direct.ordered[1]), verified(direct.ordered[2])
+  test.assert(owner.functions[2].symbol.name == c.raw_body("dep", "increment", "dep"))
+  const copy = consumer.functions[2]
+  test.assert(copy.symbol.name == c.raw_body("dep", "increment", "app"))
+  case forward(copy, "next_val")
+  when foreign(adapter) then
+    case adapter
+    when forward(symbol) then test.assert(symbol == c.bridge_name("app", 1) and #consumer.adapters == 1)
+    else raise "copied helper used an owner adapter" end
+  else raise "foreign call was lost" end
+  const indirect = graph([[local d = import 'dep.titan'
+function run(): integer local p: foreign function (): int = d.increment return p() as integer end]], dep)
+  const other = verified(indirect.ordered[2])
+  test.assert(#other.functions == 1)
+  const code = other.functions[1].entry:body().instructions
+  case code[1].op when raw_address(raw) then test.assert(raw.module == "dep" and raw.name == "increment")
+  else raise "address-taking selected a consumer-local copy" end
+  -- A copied body calls its owner's public entry through the entry's address.
+  const public = graph([[local d = import 'dep.titan'
+function run(): integer return d.twice(21) as integer end]], [[foreign function mul(x: int, y: int): int return x * y end
+local foreign function twice(x: int): int return mul(x, 2) end]])
+  const twice = verified(public.ordered[2]).functions[2]
+  local addressed = false
+  for i = 1, #twice.blocks do
+    case twice.blocks[i]:body().terminator when invoke(op) then
+      case op when foreign(_, pointer) then
+        if pointer then
+          case producer(twice, pointer) when raw_address(raw) then addressed = raw.module == "dep" and raw.name == "mul" end
+        end
+      end
+    end
+  end
+  test.assert(addressed, "a copied body called its owner's public entry as a local copy")
+end
+
+function test_aliased_recovery(_: test.Context)
+  const ir = program([[function jump(): integer
+  local x: foreign int = 0
+  do ffi.write_then_jump(x,x) catch return x as integer end
+  return 1
+end]])
+  const fn = ir.functions[1]
+  const call, block = forward(fn, "write_then_jump")
+  case call
+  when foreign(_, _, args) then
+    case producer(fn, args[1])
+    when address(first) then
+      case producer(fn, args[2]) when address(second) then test.assert(first == second)
+      else raise "second out argument was copied" end
+      const handler = block:body().scope.handler:body()
+      case handler.instructions[3].op when load(home) then test.assert(home == first)
+      else raise "catch did not read the mutated storage" end
+    else raise "first out argument was copied" end
+  else raise "missing aliasing foreign call" end
+end
+
+function test_aggregate_snapshot(_: test.Context)
+  const ir = program([[function mix(): integer
+  local p = foreign Pair {x=3,d=2.5}
+  p.x = 4
+  local q = ffi.combine {plus=true,p=p,n=1}
+  return q.x as integer
+end]])
+  const fn = ir.functions[1]
+  local update: tir.Home?
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when c_write(home, fields) then update = home; test.assert(fields[1].name == "x" and fields[1].bit_offset == 64)
+      end
+    end
+  end
+  case forward(fn, "combine")
+  when foreign(_, _, args) then
+    case producer(fn, args[1]) when load(home) then test.assert(update == home)
+    else raise "named aggregate argument lost its snapshot" end
+  else raise "missing aggregate call" end
+  -- Top-level qualifiers do not change a C aggregate value.
+  verified(graph([[foreign import "qualified_values.h"
+local record Holder
+  const point: foreign qv_view
+end
+local function take_point(p: foreign qv_point): integer return p.y as integer end
+local foreign function point_of(value: qv_view): qv_point
+  local copy = value
+  return copy
+end
+function use(): integer
+  local p: foreign qv_alias = ffi.qv_view_value
+  local holder = Holder.new(p)
+  return take_point(point_of(ffi.qv_view_value)) + holder.point.x as integer
+end]]).ordered[1])
+end
+
+-- A value or a fixed array is copied as it is read.
+function test_owned_copies(_: test.Context)
+  const fn = verified(graph([[foreign import "owned_copies.h"
+function use(): integer
+  local pair = foreign oc_pair.new()
+  local pairs = foreign oc_pair.new_array(2)
+  local a: owned *oc_pair = pair
+  local b: owned oc_pair[] = pairs
+  return #b + a.left as integer
+end]]).ordered[1]).functions[1]
+  -- The copy allocates, so it ends its block with an exceptional edge.
+  const sources: {string} = {}
+  const counts: {integer} = {}
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator when invoke(op) then
+      case op when own_c(input, count) then
+        const n = #sources + 1
+        sources[n], counts[n] = input.ty:display(), count or 0
+      end
+    end
+  end
+  test.assert(#sources == 2)
+  test.assert(sources[1] == "foreign oc_pair" and counts[1] == 0)
+  test.assert(sources[2] == "foreign oc_pair[2]" and counts[2] == 2)
+end
+
+function test_variadic_witness(_: test.Context)
+  const ir = program([[function f(): integer
+  local p = foreign Packed { tag=9, count=52 }
+  return ffi.promoted(123, -11 as foreign Small, 2.5 as foreign Real, p) as integer
+end]])
+  case forward(ir.functions[1], "promoted")
+  when foreign(adapter, _, args) then
+    case adapter
+    when forward(_, _, proto, extras) then
+      test.assert(proto.variadic and #args == 4 and #extras == 3)
+      test.assert(extras[1]:same(c.CType.integer(1, 8, true)) and extras[2]:same(c.CType.floating(c.FloatKind.f32())))
+    else raise "wrong adapter direction" end
+  else raise "variadic C call disappeared" end
+end
+
+function test_mismatched_adapter_and_storage(_: test.Context)
+  const ir = program([[function mix(): integer local p = foreign Pair {x=4} return ffi.combine(p, 1, true).x as integer end]])
+  const copy = function(declarations: const {c.Declaration}, adapters: const {c.Adapter}): string
+    const bad = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, ir.functions,
+                              ir.environment, adapters, ir.local_entries, ir.imported_layouts, ir.local_layouts, declarations)
+    case verifier.semantic(bad, active)
+    when failed(issues) then
+      case issues[1].reason when located(problem) then return problem.label when external(_, code) then return code end
+    else raise "accepted a C operation without its evidence" end
+  end
+  test.assert(copy(ir.c_declarations, {}) == "MissingAdapter")
+  const changed: {c.Declaration} = {}
+  for i = 1, #ir.c_declarations do
+    const decl = ir.c_declarations[i]
+    local layout? = decl.layout
+    if layout then layout = c.CRecordLayout(layout.size + layout.alignment, layout.alignment, layout.fields) end
+    changed[i] = c.Declaration(decl.origin, decl.ty, layout, decl.constant_bits)
+  end
+  test.assert(copy(changed as const {c.Declaration}, ir.adapters) == "InvalidLayout")
+end
+
+function test_closed_catalog(_: test.Context)
+  const text = [[foreign import "invoke.h"
+local foreign function identity(x: int): int return x end
+function f(): integer return ffi.invoke_now(identity, 7) as integer end]]
+  const result = graph(text)
+  const module = verified(result.ordered[1])
+  case forward(module.functions[1], "invoke_now")
+  when foreign(_, _, args) then
+    case producer(module.functions[1], args[1]) when raw_address(raw) then test.assert(raw.name == "identity")
+    else raise "synchronous callback did not take a canonical C address" end
+  else raise "missing callback" end
+  const base = result:snapshot(1)
+  const filename = path.join(setting("FIXTURES"), "app.titan")
+  const observe = function(data: string): boolean
+    const edit = source.SourceFile(filename, filename, data, 1)
+    const point = analysis.Point(filename, 1, strings.find(data, "invoke_now"))
+    const request = analysis.CompletionRequest(base, {analysis.Overlay.replace(edit)}, point)
+    const completion = take(result:complete(request, active))
+    for i = 1, #completion.candidates do if completion.candidates[i].name == "invoke_now" then return true end end
+    return false
+  end
+  test.assert(observe(text))
+  const changed = strings.gsub(text, [[invoke\.h]], function(_: string): string return "counter.h" end)
+  test.assert(not observe(changed))
+end
+
+function test_fam_lowering_and_verifier(_: test.Context)
+  const text = [[foreign import "foreign_functions/14.h"
+function auto_fam(): integer
+  local t = foreign ffi_tail.new(3)
+  t.items[2] = 19
+  return t.items[2] as integer + #t.items
+end
+function owned_fam(n: integer): integer
+  local t: owned *ffi_tail = foreign ffi_tail.new(n)
+  t.items[0] = 7
+  return t.items[0] as integer + #t.items
+end
+local foreign function raw_fam(): int
+  local t = foreign ffi_tail.new(2)
+  local counted = foreign int.new_array(ffi.FFI_COUNT)
+  t.items[1] = 11
+  counted[2] = 5
+  return t.items[1] + counted[2]
+end
+local foreign function raw_masked(): int
+  local masked = foreign int.new_array(ffi.FFI_COUNT | ffi.FFI_COUNT)
+  masked[2] = 6
+  return masked[2]
+end
+function macro_fam(): integer
+  local t = foreign ffi_tail.new(ffi.FFI_COUNT)
+  local row = foreign int.new_array(ffi.FFI_COUNT)
+  t.items[2] = 13
+  row[2] = 4
+  return (t.items[2] as integer) + (row[2] as integer) + #t.items
+end
+function call_raw_fam(): integer return (raw_fam() + raw_masked()) as integer end]]
+  const result = graph(text)
+  const module = verified(result.ordered[1])
+  const by_name = function(name: string): tir.Func
+    for i = 1, #module.functions do
+      if module.functions[i].symbol.name == name then return module.functions[i] end
+    end
+    raise "missing " .. name
+  end
+
+  -- Automatic FAM: stable_local(3), flexible(field, 3), constant #t.items.
+  const af = by_name("auto_fam")
+  local saw_home3, saw_flex3 = false, false
+  for i = 1, #af.homes do
+    case af.homes[i].kind when stable_local(n) then if n == 3 then saw_home3 = true end end
+  end
+  for i = 1, #af.blocks do
+    case af.blocks[i]:body().terminator
+    when invoke(op) then
+      case op
+      when c_index(_, _, _, bounds) then
+        case bounds when flexible(_, n) then if n == 3 then saw_flex3 = true end end
+      end
+    end
+  end
+  test.assert(saw_home3 and saw_flex3)
+
+  -- Owned FAM: flexible(field, nil) and Op.length on owned *ffi_tail.
+  const of = by_name("owned_fam")
+  local saw_flex_owned, saw_len = false, false
+  for i = 1, #of.blocks do
+    const body = of.blocks[i]:body()
+    for j = 1, #body.instructions do
+      case body.instructions[j].op when length() then saw_len = true end
+    end
+    case body.terminator
+    when invoke(op) then
+      case op
+      when c_index(_, _, _, bounds) then
+        case bounds when flexible(_, n) then if n == nil then saw_flex_owned = true end end
+      when length() then saw_len = true
+      end
+    end
+  end
+  test.assert(saw_flex_owned and saw_len)
+
+  -- Raw automatic FAM: stable_local(2).
+  const rf = by_name(c.raw_body("app", "raw_fam", "app"))
+  local saw_raw2 = false
+  for i = 1, #rf.homes do
+    case rf.homes[i].kind when stable_local(n) then if n == 2 then saw_raw2 = true end end
+  end
+  test.assert(saw_raw2)
+
+  -- Forged negative control: mismatching flexible count (4 vs stable_local(3)) must fail verifier with IndexBounds.
+  const forged_blocks: {tir.Block} = {}
+  const remap: {tir.Block: tir.Block} = {}
+  for i = 1, #af.blocks do
+    const b = tir.Block(af.blocks[i].span)
+    forged_blocks[i], remap[af.blocks[i]] = b, b
+  end
+  const map_edge = function(e: tir.Edge): tir.Edge
+    return tir.Edge(remap[e.target], e.arguments)
+  end
+  const map_exit = function(x: tir.ExitEdge?): tir.ExitEdge?
+    if not x then return nil end
+    return tir.ExitEdge(x.produced, map_edge(x.continuation))
+  end
+  for i = 1, #af.blocks do
+    const body = af.blocks[i]:body()
+    local term = body.terminator
+    case term
+    when jump(e) then term = tir.Term.jump(map_edge(e))
+    when branch(cnd, y, n) then term = tir.Term.branch(cnd, map_edge(y), map_edge(n))
+    when invoke(op, normal, failure, abandon, sp) then
+      local next_op = op
+      case op
+      when c_index(base, key, elem, bounds) then
+        case bounds
+        when flexible(field) then next_op = tir.Op.c_index(base, key, elem, types.IndexBounds.flexible(field, 4))
+        end
+      end
+      local mapped_ab: tir.Edge?
+      if abandon then mapped_ab = map_edge(abandon) end
+      term = tir.Term.invoke(next_op, map_exit(normal) as tir.ExitEdge, map_exit(failure), mapped_ab, sp)
+    end
+    forged_blocks[i]:seal(tir.Body(body.parameters, body.instructions, term, body.scope, body.inline_frame, body.root_frame))
+  end
+  const forged_fn = tir.Func(af.symbol, af.role, af.signature, remap[af.entry],
+                             forged_blocks as const {tir.Block}, af.homes, af.regions)
+  const forged_funcs: {tir.Func} = {}
+  for i = 1, #module.functions do
+    forged_funcs[i] = module.functions[i] == af and forged_fn or module.functions[i]
+  end
+  const forged_mod = tir.TirModule(module.name, module.target, module.phase, module.declared,
+                                   module.requirements, forged_funcs as const {tir.Func}, module.environment,
+                                   module.adapters, module.local_entries, module.imported_layouts,
+                                   module.local_layouts, module.c_declarations, module.source_shapes,
+                                   module.witnesses, module.method_sites, module.local_surface)
+  case verifier.semantic(forged_mod, active)
+  when failed(issues) then
+    case issues[1].reason
+    when located(p) then test.assert(p.label == "IndexBounds", p.label)
+    else raise "expected located IndexBounds" end
+  else raise "verifier accepted mismatched flexible count 4 on stable_local(3)" end
+
+  -- Positive macro-count controls: macro_fam has stable_local(3) and automatic_array(3) backed by c_global(FFI_COUNT).
+  const mf = by_name("macro_fam")
+  local saw_macro_fam3 = false
+  for i = 1, #mf.homes do
+    case mf.homes[i].kind when stable_local(n) then if n == 3 then saw_macro_fam3 = true end end
+  end
+  test.assert(saw_macro_fam3)
+
+  -- Forged CExtent negative controls on macro_fam:
+  -- (a) mismatched automatic_array extent (4 vs FFI_COUNT=3),
+  -- (b) negative signed constant_bits (-1) on FFI_COUNT,
+  -- (c) non-constant c_global (constant_bits = nil),
+  -- (d) high-bit u64 overflow (0xFFFFFFFFFFFFFFFF) on unsigned decl,
+  -- (e) narrowing cast losing value (260 -> uint8_t).
+  const check_cextent_rejected = function(target_fn: tir.Func, decls: const {c.Declaration},
+                                          rewrite: function (tir.Inst, {tir.Def: tir.Def}): (tir.Inst, tir.Inst?))
+    const fb: {tir.Block} = {}
+    const rm: {tir.Block: tir.Block} = {}
+    const defs: {tir.Def: tir.Def} = {}
+    for i = 1, #target_fn.blocks do
+      const b = tir.Block(target_fn.blocks[i].span)
+      fb[i], rm[target_fn.blocks[i]] = b, b
+    end
+    const me = function(e: tir.Edge): tir.Edge return tir.Edge(rm[e.target], e.arguments) end
+    const mx = function(x: tir.ExitEdge?): tir.ExitEdge?
+      if not x then return nil end
+      return tir.ExitEdge(x.produced, me(x.continuation))
+    end
+    for i = 1, #target_fn.blocks do
+      const body = target_fn.blocks[i]:body()
+      const insts: {tir.Inst} = {}
+      for j = 1, #body.instructions do
+        const first, second? = rewrite(body.instructions[j], defs)
+        insts[#insts + 1] = first
+        if second then insts[#insts + 1] = second end
+      end
+      local term = body.terminator
+      case term
+      when jump(e) then term = tir.Term.jump(me(e))
+      when branch(cnd, y, n) then term = tir.Term.branch(cnd, me(y), me(n))
+      when invoke(op, normal, failure, abandon, sp) then
+        local mab: tir.Edge?
+        if abandon then mab = me(abandon) end
+        term = tir.Term.invoke(op, mx(normal) as tir.ExitEdge, mx(failure), mab, sp)
+      end
+      fb[i]:seal(tir.Body(body.parameters, insts as const {tir.Inst}, term, body.scope, body.inline_frame, body.root_frame))
+    end
+    const ffn = tir.Func(target_fn.symbol, target_fn.role, target_fn.signature, rm[target_fn.entry],
+                         fb as const {tir.Block}, target_fn.homes, target_fn.regions)
+    const ffs: {tir.Func} = {ffn}
+    for i = 1, #module.functions do
+      if module.functions[i] ~= target_fn then ffs[#ffs + 1] = module.functions[i] end
+    end
+    const fmod = tir.TirModule(module.name, module.target, module.phase, module.declared,
+                               module.requirements, ffs as const {tir.Func}, module.environment,
+                               module.adapters, module.local_entries, module.imported_layouts,
+                               module.local_layouts, decls, module.source_shapes,
+                               module.witnesses, module.method_sites, module.local_surface)
+    case verifier.semantic(fmod, active)
+    when failed(issues) then
+      case issues[1].reason
+      when located(p) then test.assert(p.label == "CExtent", p.label)
+      else raise "expected located CExtent" end
+    else raise "verifier accepted malformed automatic CExtent" end
+  end
+
+  -- Helper replacing FFI_COUNT's Declaration in module.c_declarations & c_global ops
+  const swap_count_decl = function(bits: string?, ty_override: c.CType?): (const {c.Declaration}, c.Declaration?)
+    const out: {c.Declaration} = {}
+    local swapped: c.Declaration?
+    for i = 1, #module.c_declarations do
+      const d = module.c_declarations[i]
+      if d.origin.name == "FFI_COUNT" then
+        const nd = c.Declaration(d.origin, ty_override or d.ty, d.layout, bits, d.category, d.macro, d.enum_owner)
+        out[i], swapped = nd, nd
+      else out[i] = d end
+    end
+    return out as const {c.Declaration}, swapped
+  end
+
+  -- (a) Mismatched count: FFI_COUNT=4 with automatic_fam(3)/automatic_array(3)
+  const four_decls, four_decl? = swap_count_decl("\4\0\0\0", nil)
+  test.assert(four_decl ~= nil)
+  check_cextent_rejected(mf, four_decls, function(inst: tir.Inst, _: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        return tir.Inst(inst.outputs, tir.Op.c_global(four_decl as c.Declaration), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (b) Signed negative constant_bits (-1 in 4-byte int)
+  const neg_decls, neg_decl? = swap_count_decl("\255\255\255\255", nil)
+  test.assert(neg_decl ~= nil)
+  check_cextent_rejected(mf, neg_decls, function(inst: tir.Inst, _: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        return tir.Inst(inst.outputs, tir.Op.c_global(neg_decl as c.Declaration), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (c) Non-constant c_global (constant_bits = nil)
+  const mut_decls, mut_decl? = swap_count_decl(nil, nil)
+  test.assert(mut_decl ~= nil)
+  check_cextent_rejected(mf, mut_decls, function(inst: tir.Inst, _: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        return tir.Inst(inst.outputs, tir.Op.c_global(mut_decl as c.Declaration), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (d) High-bit u64 overflow (0xFFFFFFFFFFFFFFFF in unsigned 64-bit)
+  const u64_ty = c.CType.integer(3, 64, false)
+  const ovf_decls, ovf_decl? = swap_count_decl("\255\255\255\255\255\255\255\255", u64_ty)
+  test.assert(ovf_decl ~= nil)
+  check_cextent_rejected(mf, ovf_decls, function(inst: tir.Inst, defs: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        const nd = tir.Def(types.Type.foreign(u64_ty), nil, inst.span)
+        defs[inst.outputs[1]] = nd
+        return tir.Inst({nd}, tir.Op.c_global(ovf_decl as c.Declaration), inst.span), nil
+      end
+    when allocate_c(payload, count, storage) then
+      if count and defs[count] then
+        return tir.Inst(inst.outputs, tir.Op.allocate_c(payload, defs[count], storage), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (e) Narrowing cast losing value (259 -> uint8_t, where 259 mod 256 == 3) in raw function rf
+  const big_decls, big_decl? = swap_count_decl("\3\1\0\0", nil)
+  test.assert(big_decl ~= nil)
+  const u8_ty = c.CType.integer(1, 8, false)
+  local big_def: tir.Def?
+  check_cextent_rejected(rf, big_decls, function(inst: tir.Inst, defs: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        const raw_out = tir.Def(inst.outputs[1].ty, nil, inst.span)
+        const cast_out = tir.Def(types.Type.foreign(u8_ty), nil, inst.span)
+        big_def = raw_out
+        defs[inst.outputs[1]] = cast_out
+        const first = tir.Inst({raw_out}, tir.Op.c_global(big_decl as c.Declaration), inst.span)
+        const second = tir.Inst({cast_out}, tir.Op.c_cast(raw_out, u8_ty), inst.span)
+        return first, second
+      end
+    when allocate_c(payload, count, storage) then
+      if count and defs[count] then
+        return tir.Inst(inst.outputs, tir.Op.allocate_c(payload, defs[count], storage), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+  test.assert(big_def ~= nil)
+
+  -- (f) Oversized constant_bits on uint8_t declaration (260 in u8)
+  const over_u8_decls, over_u8_decl? = swap_count_decl("\4\1\0\0", u8_ty)
+  test.assert(over_u8_decl ~= nil)
+  check_cextent_rejected(mf, over_u8_decls, function(inst: tir.Inst, defs: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        const nd = tir.Def(types.Type.foreign(u8_ty), nil, inst.span)
+        defs[inst.outputs[1]] = nd
+        return tir.Inst({nd}, tir.Op.c_global(over_u8_decl as c.Declaration), inst.span), nil
+      end
+    when allocate_c(payload, count, storage) then
+      if count and defs[count] then
+        return tir.Inst(inst.outputs, tir.Op.allocate_c(payload, defs[count], storage), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (g) Negative bitwise operand in c_binary(bit_or, -1, -1) on raw_masked
+  const rm_fn = by_name(c.raw_body("app", "raw_masked", "app"))
+  check_cextent_rejected(rm_fn, neg_decls, function(inst: tir.Inst, _: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        return tir.Inst(inst.outputs, tir.Op.c_global(neg_decl as c.Declaration), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+end

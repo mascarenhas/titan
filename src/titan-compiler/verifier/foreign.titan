@@ -1,0 +1,490 @@
+-- Prove calls against the selected C declarations. No target field offset or
+-- C symbol is synthesized by inspecting a display name.
+local function c_value(ty: cmodel.CType): types.Type
+  const base, immutable, volatile = cmodel.normalized(ty)
+  if immutable or volatile then return types.Type.foreign(base) end
+  return types.Type.foreign(ty)
+end
+
+local function function_pointer(proto: cmodel.Prototype): types.Type
+  return types.Type.foreign(cmodel.CType.pointer(cmodel.CType.function_type(proto)))
+end
+
+local function numeric(ty: cmodel.CType): boolean
+  case cmodel.normalized(ty)
+  when c_bool() then return true
+  when integer() then return true
+  when plain_char() then return true
+  when floating() then return true
+  when tag(_, _, _, _, carrier) then return carrier ~= nil
+  else return false end
+end
+
+local function to_c(from: types.Type, to: cmodel.CType): boolean
+  case from
+  when foreign(input) then
+    if numeric(input) and numeric(to) then return true end
+    if cmodel.normalized(input):same(cmodel.normalized(to)) then return true end
+    return pointer_conversion(input, to)
+  end
+  case cmodel.normalized(to)
+  when integer() then return from:same(integer_type)
+  when plain_char() then return from:same(integer_type)
+  when c_bool() then return from:same(boolean_type) or from:same(integer_type)
+  when floating() then return from:same(float_type) or from:same(integer_type)
+  when pointer(item) then
+    if from:same(nil_type) then return true end
+    case cmodel.normalized(item)
+    when void_type() then
+      case from
+      when nominal() then return true
+      when array() then return true
+      when map() then return true
+      when callable() then return true
+      end
+    end
+    return false
+  when array(_, size) then return not size and from:same(nil_type)
+  when tag(_, _, _, _, carrier) then return carrier ~= nil and from:same(integer_type)
+  else return false end
+end
+
+local function from_c(input: types.Type, target: types.Type): boolean
+  case input
+  when foreign(ty) then
+    case cmodel.normalized(ty)
+    when integer() then return target:same(integer_type)
+    when plain_char() then return target:same(integer_type)
+    when floating() then return target:same(float_type)
+    when c_bool() then return target:same(boolean_type) or target:same(integer_type)
+    when pointer() then return target:same(boolean_type)
+    when array(_, count) then return count == nil and target:same(boolean_type)
+    when tag(_, _, _, _, carrier) then return carrier ~= nil and target:same(integer_type)
+    end
+  end
+  return false
+end
+
+local function Graph:from_c(input: tir.Def, target: types.Type, span: source.Span)
+  if self.module.physical then ordinary_carrier(input) end
+  if not from_c(input.ty, target) then raise problem(span, "Conversion", "invalid projection from a C value") end
+end
+
+local function Graph:c_constant(item: types.Constant, output: tir.Def, span: source.Span)
+  if self.module.physical then ordinary_carrier(output) end
+  case output.ty
+  when foreign(ty) then
+    if to_c(literal_type(item), ty) then return end
+    case item
+    when string() then
+      case self.fn.role
+      when raw() then
+        case cmodel.normalized(ty)
+        when pointer(pointee) then
+          const char, immutable = cmodel.normalized(pointee)
+          case char when plain_char() then if immutable then return end end
+        end
+      end
+    end
+  end
+  raise problem(span, "CLiteral", "C literal has an incompatible scalar type")
+end
+
+local function Graph:address(home: tir.Home, output: tir.Def, span: source.Span)
+  self:home(home, false)
+  case output.ty
+  when foreign(ty) then
+    case cmodel.normalized(ty)
+    when pointer(target) then
+      case home.ty
+      when foreign(source) then
+        const a, ac, av = cmodel.normalized(source)
+        const b, bc, bv = cmodel.normalized(target)
+        if (not ac or bc) and (not av or bv) then
+          if a:same(b) then return end
+          case b when void_type() then if not element_of(a) then return end end
+        end
+      end
+    end
+  end
+  raise problem(span, "AddressType", "address does not preserve the complete C storage type")
+end
+
+local function namespace_tag(ns: cmodel.Namespace): string
+  case ns
+  when ordinary() then return "O"
+  when tag() then return "T"
+  when macro() then return "M"
+  end
+end
+
+local function origin_key(o: cmodel.Origin): string
+  return strings.pack("<s4s4s4s4s1", o.root, o.relative_path, o.scope, o.name, namespace_tag(o.namespace))
+end
+
+local function tag_kind_byte(kind: cmodel.TagKind): string
+  case kind
+  when c_struct() then return "S"
+  when c_union() then return "U"
+  when c_enum() then return "E"
+  end
+end
+
+local function Module:check_c_layouts()
+  const declarations = self.ir.c_declarations
+  const tag_sizes: {string: integer} = {}
+  const outer_aligns: {string: integer} = {}
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const candidate? = decl.layout
+    if candidate then
+      case cmodel.normalized(decl.ty)
+      when tag(torig, kind) then
+        const tkey = origin_key(torig) .. tag_kind_byte(kind)
+        const prev_size? = tag_sizes[tkey]
+        if prev_size and prev_size ~= candidate.size then
+          raise problem(nil, "InvalidLayout", "conflicting layouts for the same C aggregate")
+        end
+        tag_sizes[tkey] = candidate.size
+        local okey: string
+        case cmodel.strip_outer_qualifiers(decl.ty)
+        when typedef(aorig) then okey = "A" .. origin_key(aorig)
+        else okey = "G" .. tkey end
+        const prev_align? = outer_aligns[okey]
+        if prev_align and prev_align ~= candidate.alignment then
+          raise problem(nil, "InvalidLayout", "conflicting layouts for the same C aggregate")
+        end
+        outer_aligns[okey] = candidate.alignment
+      end
+    end
+  end
+end
+
+local function Module:c_layout(ty: types.Type, span: source.Span, writing: boolean): cmodel.CRecordLayout
+  case ty
+  when foreign(ct) then
+    const _, immutable = cmodel.normalized(ct)
+    if writing and immutable then raise problem(span, "ConstCField", "write through a const C aggregate") end
+    const found? = cmodel.find_layout(self.ir.c_declarations, ct)
+    if found then return found end
+  end
+  raise problem(span, "MissingLayout", "C aggregate lacks a layout from its translation unit")
+end
+
+local function field_matches(item: cmodel.CField, expected: cmodel.CField): boolean
+  if item == expected then return true end
+  if not same_macro(item.alias, expected.alias) then return false end
+  if item.name ~= expected.name or not item.ty:same(expected.ty) or item.bit_offset ~= expected.bit_offset or
+     item.bit_width ~= expected.bit_width or item.alignment ~= expected.alignment or
+     item.is_flexible ~= expected.is_flexible or #item.path ~= #expected.path then return false end
+  for i = 1, #item.path do
+    const actual, wanted = item.path[i], expected.path[i]
+    if actual.name ~= wanted.name or actual.ordinal ~= wanted.ordinal or actual.bit_offset ~= wanted.bit_offset or
+       actual.owner_union ~= wanted.owner_union then return false end
+  end
+  return true
+end
+
+local function Module:check_field(ty: types.Type, field: cmodel.CField, span: source.Span, writing: boolean)
+  const layout = self:c_layout(ty, span, writing)
+  const selected? = layout:lookup(field.name)
+  if not selected or not field_matches(field, selected) then
+    raise problem(span, "CField", "C member does not match its selected declaration: " .. field.name)
+  end
+  const _, immutable = cmodel.normalized(field.ty)
+  if writing and immutable then raise problem(span, "ConstCField", "write to a const C member") end
+  if field.is_flexible and writing then raise problem(span, "FlexibleMember", "cannot assign a flexible array as an object") end
+end
+
+-- Distinct source spellings may still name the same bytes. In particular,
+-- assigning either an enclosing record or an alternate arm of a promoted
+-- anonymous union conflicts with a previous nested member initialization.
+local function conflicting(a: cmodel.CField, b: cmodel.CField): boolean
+  if #a.path == 0 then return #b.path > 0 and b.path[1].name == a.name end
+  if #b.path == 0 then return a.path[1].name == b.name end
+  local i = 1
+  while i <= #a.path and i <= #b.path do
+    if a.path[i].ordinal ~= b.path[i].ordinal then return a.path[i].owner_union end
+    i = i + 1
+  end
+  return true
+end
+
+local function Graph:c_literal(layout: cmodel.CRecordLayout, items: const {tir.CInit}, output: tir.Def, span: source.Span)
+  const expected = self.module:c_layout(output.ty, span, false)
+  if self.module.physical then ordinary_carrier(output) end
+  if layout.size ~= expected.size or layout.alignment ~= expected.alignment or #layout.fields ~= #expected.fields then
+    raise problem(span, "InvalidLayout", "C literal has the wrong extent")
+  end
+  for i = 1, #expected.fields do
+    if not field_matches(layout.fields[i], expected.fields[i]) or layout.fields[i].is_flexible then
+      raise problem(span, "InvalidLayout", "C literal does not describe a fixed record")
+    end
+  end
+  if #items > 1 then
+    case output.ty
+    when foreign(ct) then
+      case cmodel.normalized(ct)
+      when tag(_, kind) then case kind when c_union() then raise problem(span, "UnionFields", "union initializes multiple members") end end
+    end
+  end
+  const seen: {string: boolean} = {}
+  dense(items, span)
+  for i = 1, #items do
+    const field, input = items[i].field, items[i].input
+    if seen[field.name] then raise problem(span, "DuplicateCField", "C field initialized twice") end
+    self.module:check_field(output.ty, field, span, false)
+    for j = 1, i - 1 do
+      if conflicting(items[j].field, field) then raise problem(span, "UnionFields", "overlapping C member initializers") end
+    end
+    seen[field.name] = true
+    expect(input, c_value(field.ty))
+    if self.module.physical then ordinary_carrier(input) end
+  end
+end
+
+local function same_prototype(a: cmodel.Prototype, b: cmodel.Prototype): boolean
+  return a == b or cmodel.CType.function_type(a):same(cmodel.CType.function_type(b))
+end
+
+local function adapter_name(item: cmodel.Adapter): string
+  case item
+  when forward(symbol) then return symbol
+  when reverse(symbol) then return symbol
+  end
+end
+
+local function Module:adapters()
+  const ir = self.ir
+  dense(ir.c_declarations, nil)
+  dense(ir.adapters, nil)
+  if #ir.adapters > 0 and (not ir.environment or ir.environment.module ~= ir.name or #ir.environment.key ~= 32) then
+    raise problem(nil, "MissingEnvironment", "C adapters require one destination-bound translation unit")
+  end
+  const names: {string: boolean} = {}
+  local ordinal = 0
+  for i = 1, #ir.adapters do
+    const item = ir.adapters[i]
+    const name = adapter_name(item)
+    case item
+    when forward(symbol, callee, proto) then
+      ordinal = ordinal + 1
+      if symbol ~= cmodel.bridge_name(ir.name, ordinal) then raise problem(nil, "AdapterIdentity", "wrong consumer-local C adapter") end
+      if callee then
+        local matched = false
+        for j = 1, #ir.c_declarations do
+          const declaration = ir.c_declarations[j]
+          if declaration.origin.name == callee.name then
+            case cmodel.normalized(declaration.ty)
+            when function_type(signature) then if same_prototype(signature, proto) then matched = true; break end
+            end
+          end
+        end
+        if not matched then raise problem(nil, "AdapterDeclaration", "missing C declaration for " .. callee.name) end
+      end
+    end
+    if names[name] then raise problem(nil, "DuplicateAdapter", "duplicate C adapter symbol: " .. name) end
+    names[name], self.bridges[item] = true, true
+  end
+end
+
+-- Declaration labels participate in module compatibility, not in the
+-- identity of a C function pointer used after an address projection.
+local function same_raw_declaration(a: types.RawEntry, b: types.RawEntry): boolean
+  if a == b then return true end
+  if a.module ~= b.module or a.name ~= b.name or not same_prototype(a.prototype, b.prototype) then return false end
+  const left, right = a.prototype.names, b.prototype.names
+  if #left ~= #right then return false end
+  for i = 1, #left do if left[i] ~= right[i] then return false end end
+  return true
+end
+
+local function Module:register_raw(entry: types.RawEntry)
+  const key = qualify(entry.module, entry.name)
+  const prototype = entry.prototype
+  if self.public_raw[key] or prototype.variadic or #prototype.names ~= #prototype.inputs then
+    raise problem(nil, "RawDeclaration", "invalid or duplicate C declaration for " .. key)
+  end
+  dense(prototype.names, nil)
+  self.public_raw[key] = entry
+end
+
+local function Module:reverse_matches(raw: types.RawEntry, entry: string, proto: cmodel.Prototype,
+                                      public: boolean): boolean
+  const declaration? = self.public_raw[qualify(raw.module, raw.name)]
+  if not same_prototype(proto, raw.prototype) then return false end
+  if declaration then
+    return public and entry == cmodel.public_entry(raw.module, raw.name) and same_raw_declaration(raw, declaration)
+  end
+  return not public and entry == cmodel.raw_entry(raw.module, raw.name)
+end
+
+local function Module:declare_raw(fn: tir.Func, raw: types.RawEntry)
+  const name = cmodel.raw_body(raw.module, raw.name, self.ir.name)
+  if fn.symbol.name ~= name or fn.symbol.owner or fn.symbol.receiver or self.raw[name] then
+    raise problem(fn.entry.span, "RawIdentity", "raw body has a duplicate or incorrect implementation name")
+  end
+  self.raw[name] = raw
+  if raw.module == self.ir.name then
+    for i = 1, #self.ir.adapters do
+      case self.ir.adapters[i]
+      when reverse(entry, body, proto, public) then
+        if body == name and self:reverse_matches(raw, entry, proto, public == true) then return end
+      end
+    end
+    raise problem(fn.entry.span, "RawEntry", "defining module is missing its canonical C entry")
+  elseif self.public_raw[qualify(raw.module, raw.name)] then
+    raise problem(fn.entry.span, "RawBinding", "an imported public C body cannot be copied")
+  end
+end
+
+local function Module:raw_binding(raw: types.RawEntry, span: source.Span, direct: boolean)
+  if direct or raw.module == self.ir.name then
+    const fn? = self.raw[cmodel.raw_body(raw.module, raw.name, self.ir.name)]
+    if fn and same_raw_declaration(fn, raw) then return end
+    if self.ir.coverage_build and not fn and direct and raw.module ~= self.ir.name and
+       not self.public_raw[qualify(raw.module, raw.name)] then
+      for i = 1, #self.ir.declared.imports do
+        const dep = self.ir.declared.imports[i]
+        if dep.name == raw.module and dep.source_required then return end
+      end
+    end
+  else
+    const selected? = self.public_raw[qualify(raw.module, raw.name)]
+    if selected then
+      if same_raw_declaration(selected, raw) then return end
+      raise problem(span, "RawBinding", "selected public C declaration does not match its address")
+    end
+    for i = 1, #self.ir.declared.imports do
+      const dep = self.ir.declared.imports[i]
+      if dep.name == raw.module and dep.source_required then return end
+    end
+  end
+  raise problem(span, "RawBinding", "missing raw body or source collaboration authority")
+end
+
+local function Graph:c_call(proto: cmodel.Prototype, extras: const {cmodel.CType}, args: const {tir.Def},
+                            outputs: const {tir.Def}, span: source.Span)
+  dense(args, span)
+  if #args ~= #proto.inputs + #extras or (#extras > 0 and not proto.variadic) then
+    raise problem(span, "AdapterArguments", "foreign call disagrees with its adapter")
+  end
+  for i = 1, #proto.inputs do expect(args[i], c_value(proto.inputs[i])) end
+  for i = 1, #extras do expect(args[#proto.inputs + i], c_value(extras[i])) end
+  if self.module.physical then for i = 1, #args do ordinary_carrier(args[i]) end end
+  case cmodel.normalized(proto.result)
+  when void_type() then no_result(outputs, span)
+  else self:result(outputs, c_value(proto.result), span) end
+end
+
+-- Even a well-typed ordinary instruction can be invalid in a raw body: no
+-- implicit state, allocation, protected handler or dynamic value lives here.
+local function raw_instruction(inst: tir.Inst)
+  case inst.op
+  when c_constant() then return
+  when c_cast() then return
+  when c_binary() then return
+  when c_unary() then return
+  when c_compare() then return
+  when c_truth() then return
+  when c_global() then return
+  when c_global_address() then return
+  when c_reference() then return
+  when allocate_c(_, _, storage) then
+    case storage
+    when automatic_array() then return
+    when automatic_object() then return
+    when automatic_view() then return
+    when automatic_fam() then return
+    end
+  when borrow(owner) then case owner.ty when foreign() then return end
+  when c_field_address() then return
+  when c_member() then return
+  when record_field() then return
+  when for_init() then return
+  when for_step() then return
+  when c_literal() then return
+  when c_storage() then return
+  when c_subarray() then return
+  when raw_index() then return
+  when c_load() then return
+  when c_store() then return
+  when c_read() then return
+  when c_write() then return
+  when raw_address() then return
+  when address() then return
+  when load() then return
+  when store() then return
+  when coverage_hit() then return
+  when constant(item) then case item when nil_value() then return end
+  when convert(input, plan) then
+    case plan when foreign() then if input.ty:same(nil_type) then return end end
+  when from_foreign(input, target) then
+    -- C boolean/pointer conditions have a pure truth projection.
+    if target:same(boolean_type) and not tir.effects(inst.op).raises then
+      case input.ty when foreign() then return end
+    end
+  end
+  raise problem(inst.span, "RawOperation", "raw body requires a C-only operation")
+end
+
+local function Graph:raw_blocks()
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.body.instructions do raw_instruction(node.body.instructions[j]) end
+    case node.body.terminator
+    when jump() then
+    when branch() then
+    when ret() then
+    when adopt() then
+    when invoke(op, _, failure, abandon, span) then
+      case op
+      when foreign() then
+      when raw_call() then
+      else raise problem(span, "RawOperation", "raw body invokes a stateful operation") end
+      if failure and abandon then
+        const landing = self.nodes[failure.continuation.target].body
+        const dropped = self.nodes[abandon.target].body
+        case landing.terminator
+        when propagate(payload, trace) then
+          if #landing.instructions == 0 and payload == landing.parameters[1] and trace == landing.parameters[2] and
+             #dropped.instructions == 0 then
+            case dropped.terminator
+            when unwind() then
+            else raise problem(span, "RawLanding", "raw call intercepts abandonment") end
+          else raise problem(span, "RawLanding", "raw call intercepts an error") end
+        else raise problem(span, "RawLanding", "raw call intercepts an error") end
+      end
+    when propagate() then
+    when unwind() then
+    else raise problem(node.block.span, "RawOperation", "raw body uses Titan control transfer") end
+  end
+end
+
+local function Graph:raw_entry(raw: types.RawEntry, params: const {tir.Def}, span: source.Span)
+  const fn, proto = self.fn, raw.prototype
+  if #fn.regions ~= 0 or #params ~= #proto.inputs or proto.variadic or fn.symbol.erased.flex or fn.symbol.erased.vararg then
+    raise problem(span, "RawEntry", "a raw implementation has only fixed C arguments and no Lua recovery frames")
+  end
+  self:raw_blocks()
+  arguments(params, fn.symbol.erased.inputs, span)
+  for i = 1, #params do
+    expect(params[i], types.Type.foreign(proto.inputs[i]))
+    if self.module.physical then ordinary_carrier(params[i]) end
+  end
+  for i = 1, #fn.homes do
+    const home = fn.homes[i]
+    case home.ty when foreign() then else raise problem(home.span, "RawHome", "raw entry has non-C storage") end
+  end
+  const results = fn.symbol.erased.results
+  case cmodel.normalized(proto.result)
+  when void_type() then if #results ~= 0 then raise problem(span, "RawResult", "void C body returns a value") end
+  else
+    if #results ~= 1 or not results[1]:same(c_value(proto.result)) then raise problem(span, "RawResult", "C body result type mismatch") end
+  end
+  if self.module.physical then
+    if not fn.signature or not fn.signature:same(abi.raw_signature(proto)) then
+      raise problem(span, "RawSignature", "raw implementation ABI must match the Clang reverse adapter")
+    end
+  elseif fn.signature then raise problem(span, "EntryPhase", "semantic raw body has a physical signature") end
+end

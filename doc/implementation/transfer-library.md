@@ -267,19 +267,17 @@ custom-hook policy; local nominal types are ineligible. Unsupported
 reconstruction conversions fail during projection, before the packet exists.
 
 **Projection.** `project_closure_captures` serves both `from_value` and
-`encode_packet`. `transfer_closure_entry` is an ordinary function: it reads
-the closure's header, brand and module userdata from a `foreign TValue` copy
-with the `lmacro_*` bridges, matches `entry.native`/`entry.strict` against the
-module's manifest (all without `reflect.inspect`), and returns the manifest
-entry and the module's name as values. The source-defined foreign helper
+`encode_packet`. `transfer_closure_entry` asks `titan_transfer_entry` for
+the authenticated entry and `titan_transfer_manifest` for its published
+module name. Neither requires `reflect.inspect` or an untrusted resolver
+call. The source-defined foreign helper
 `transfer_project` then calls the generated callback, which pushes **all**
 immediate captures onto the Lua stack before any hook runs. That rooted range
 freezes the capture frontier while Titan converts each capture once, in
 declaration order, with `TransferValue.from_value`, so a hook in an earlier
 capture cannot mutate a shared box before a later capture is read. A nested
 closure or custom record is already opaque bytes inside its parent. Neither
-root nor nested closure transfer hydrates reflection's `FunctionType` signature
-text.
+root nor nested closure transfer materializes a `FunctionType`.
 
 **Roots.** Validation holds only C pointers: into the closure, into its module
 userdata and into that module's immutable manifest. The closure is the
@@ -304,8 +302,8 @@ protobuf policy and carries its declaring module from `TITAN_MT_MOD`.
 1. Load the packet's module through `transfer_load_module`. No initializer
    pointer travels with the packet.
 2. Resolve the token by pointer equality against that provider's manifest
-   entries (`transfer_resolve`, an ordinary function over the module userdata
-   that `transfer_module_value` validated in its stack slot) before
+   entries (`titan_transfer_resolve`, using the module userdata that
+   `transfer_module_value` validated in its stack slot) before
    dereferencing it. An invalid token or a different physical provider is
    rejected before any capture is decoded.
 3. Check both array lengths against the entry's capture count and every policy
@@ -327,6 +325,77 @@ for the process lifetime, so a transferred closure stays valid after its source
 state closes. Manually loaded native libraries keep the caller-owned code
 lifetime, as for raw C functions and preload snapshots. A packet pins no origin
 Lua object.
+
+### ABI 3 closure authority
+
+Under `TITAN_BUILD_ABI3`, `TitanTransferEntry` (`titan-runtime/transfer.h`)
+carries **seven fields**: the five original fields (`native`, `strict`,
+`capture_count`, `project`, `restore`) plus `coercive` (`lua_CFunction`) and
+`callable_key` (`const TitanStringConst *`, pointing to the immutable counted
+`TAK\1` structural callable key). Each native definition owns one row; sharing
+a body address between entries with different signatures or captures is
+invalid. A provider with no transferable closures still exposes its
+`TitanTransferModule` through `TitanRuntimeModule` and the symbol resolver
+(`__titan_transfer_manifest`).
+
+Generated nominal codecs in ABI 3 likewise bypass metatable function/pointer
+entries: while `TITAN_MT_CODEC` remains defined in `titan/ffi.h`, its
+metatable lookup in `titan_codec_for_metatable` (`titan-runtime/transfer.h`)
+sits in the non-ABI 3 `#else` branch and is bypassed under `TITAN_BUILD_ABI3`,
+where `titan_codec_for_metatable` calls `titan_generated_codec` to resolve the
+provider's `__titan_codecs` (`TitanCodecModule`) table paired with its
+authenticated `TitanReflectionModule` arena. LLVM-emitted codec callbacks call
+the nine wire primitives in `titan-runtime/abi3_codecs.c` (`titan_wire_enter`,
+`titan_wire_leave`, `titan_wire_begin`, `titan_wire_end`, `titan_wire_depth`,
+`titan_wire_put`, `titan_wire_select`, `titan_wire_parse`, and
+`titan_wire_get`).
+
+
+The runtime indexes the entries once, when initializing the module:
+
+1. Build the native-entry index from the defining image, rejecting duplicate
+   addresses and incomplete rows. The index is private to the Lua global
+   state. Its registry table has weak module keys, so it cannot keep a failed
+   initializer alive.
+2. Mark the activation guard to be closed *below* the topmost module root.
+   The guard retains its own stack offset and initializer thread. Only then
+   give the provisional owner access to its entries.
+3. `titan_runtime_publish` picks the canonical winner before closing the
+   guard. On failure or abandonment, ordinary Lua closing unlinks the guard
+   before its nonallocating close method drops the initializer thread.
+   Neither action relies on the module root above it: that slot may now hold
+   an error. A leaked closure cannot outlive its initializer's authority
+   unless its module was elected.
+
+`titan_callable_matches` first checks the brand, actual module, resolver
+and entry pointers. Upvalue 1 must equal the manifest's key **address**
+before any counted bytes are read. The expected key of an importing image
+can have a different address; equality uses the length and all the bytes.
+An authentic nonmatch selects the strict relay, not the permissive Lua
+fallback. `titan_checked_callable` requires an exact match. Genuine Lua
+functions are a separate case. Lua entry unwrapping and strict entry
+validation also authenticate the closure before inspecting its captures.
+
+The header occupies slots 0–3: defining module, key, native entry and brand.
+The strict entry is last. A bound method has six slots, with the receiver
+in slot 4. Its defining image owns all three trampolines. The project and
+restore callbacks verify the elected resolver and the receiver's actual
+metatable against the defining module's zero-based metatable slot. A
+realized adapter has a null coercive pointer in its manifest row: its
+closure inherits the immediate source's Lua entry. Each link adds one
+upvalue and snapshots only its immediate source, never all the copied
+prefix slots again.
+
+`titan_transfer_manifest`, `titan_transfer_entry` and
+`titan_transfer_resolve` require a published owner. The first returns the
+manifest retained by the activation guard, never a function pointer fetched
+from a userdata payload. Resolution compares an incoming token with the elected manifest's
+row addresses **before** reading it. That token is local to the image;
+browser workers still use the ordinal protocol below. The independent
+`scripts/check_runtime_closures.mjs` gate transfers projected captures
+between two Lua states and calls a reconstructed adapter after closing
+the source. It also checks denial of allocation during cleanup, failed and
+losing owners, fresh mutable cells, malformed headers, and forged keys.
 
 ## Scoped resource table and manual resource ownership
 

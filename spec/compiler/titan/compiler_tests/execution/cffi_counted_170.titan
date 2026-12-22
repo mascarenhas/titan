@@ -1,0 +1,30 @@
+-- S0 c_ffi_counted_strings_spec.lua@170: counted C pointer-to-string code generation evaluates pointer then length once on success, empty and rejected paths
+local buffer: owned char[] = foreign char.new_array(1)
+local seen = 0
+local function next_pointer(missing: boolean): foreign *char
+    seen = seen * 10 + 1
+    if missing then return nil end
+    return buffer
+end
+local function next_length(length: integer): integer
+    seen = seen * 10 + 2
+    return length
+end
+function copy(length: integer, missing: boolean): string
+    seen = 0
+    return next_pointer(missing) as string(next_length(length))
+end
+function accepts(length: integer, missing: boolean): boolean
+    seen = 0
+    return next_pointer(missing) is string(next_length(length))
+end
+function observed(): integer
+    return seen
+end
+function freezes_pointer(): string
+    local pointer: foreign *char = buffer
+    return pointer as string((function(): integer
+        pointer = nil
+        return 1
+    end)())
+end

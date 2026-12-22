@@ -1,0 +1,12 @@
+-- S0 c_ffi_pointer_conversions_spec.lua@75: unsafe C object-pointer conversion code generation decays qualified and unrelated arrays without taking array addresses
+foreign import "cffi_pointers_2.h"
+
+function arrays(): integer
+    local local_sources =
+        foreign ffi_source.new_array(2)
+    return ffi.ffi_read_target(ffi.ffi_sources) as integer
+        + ffi.ffi_read_target(local_sources) as integer
+        + ffi.ffi_read_const(ffi.ffi_const_values) as integer
+        + ffi.ffi_read_volatile(
+            ffi.ffi_volatile_values) as integer
+end

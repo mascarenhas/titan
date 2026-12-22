@@ -1,0 +1,13 @@
+-- S0 c_ffi_counted_strings_spec.lua@383: counted C pointer-to-string code generation keeps the result alive after native source disposal and collection
+foreign import "stdlib.h"
+function detached(): string
+    const pointer = ffi.malloc(4)
+    if pointer == nil then raise "fixture allocation failed" end
+    defer ffi.free(pointer)
+    const bytes = pointer as foreign *unsigned char
+    bytes[0] = 65
+    bytes[1] = 0
+    bytes[2] = 66
+    bytes[3] = 255
+    return pointer as string(4)
+end

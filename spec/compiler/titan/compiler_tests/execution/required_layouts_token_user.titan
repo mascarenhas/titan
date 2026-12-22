@@ -1,0 +1,4 @@
+-- Passes a scope token between two functions of an ordinary import.
+local tokens = import "compiler_tests.execution.required_layouts_tokens"
+
+function passed(): integer return tokens.accept(tokens.make()) end

@@ -380,3 +380,46 @@ function test_parent_tcp_stdio_sessions_shutdown_inheritance_and_lifecycle(
     end)
   end)
 end
+
+function test_parent_stdout_restores_blocking_mode_and_preserves_nonblocking(
+    _context: test.Context)
+  if common.is_windows() then
+    test.skip("platform: POSIX O_NONBLOCK flag requires fcntl")
+  end
+  runtime_test.run(function ()
+    const workspace = fs.tmpname()
+    fs.unlink(workspace)
+    fs.mkdir(workspace)
+    runtime_test.cleanup(function () command.remove_tree(workspace) end)
+
+    fs.write_file(workspace .. "/os_stdio_nonblock_child.titan",
+      fs.read_file("spec/fixtures/stdlib/titan/os_stdio_nonblock_child.titan"))
+    fs.write_file(workspace .. "/os_stdio_nonblock_probe.h",
+      fs.read_file("spec/fixtures/stdlib/native/os_stdio_nonblock_probe.h"))
+    fs.write_file(workspace .. "/os_stdio_nonblock_probe.c",
+      fs.read_file("spec/fixtures/stdlib/native/os_stdio_nonblock_probe.c"))
+    fs.write_file(workspace .. "/os_stdio_nonblock_probe_app.titan",
+      fs.read_file("spec/fixtures/stdlib/titan/os_stdio_nonblock_probe_app.titan"))
+    local out_c, why_c, rc_c = command.compile(workspace, "os_stdio_nonblock_child",
+      {"--no-uv-bootstrap", "--c-source", workspace .. "/os_stdio_nonblock_probe.c"})
+    test.assert(why_c == "exit" and rc_c == 0, "could not compile os_stdio_nonblock_child: " .. out_c)
+    local out_p, why_p, rc_p = command.compile(workspace, "os_stdio_nonblock_probe_app",
+      {"--c-source", workspace .. "/os_stdio_nonblock_probe.c"})
+    test.assert(why_p == "exit" and rc_p == 0, "could not compile os_stdio_nonblock_probe_app: " .. out_p)
+
+    const child = command.program(workspace, "os_stdio_nonblock_child")
+    const probe = command.program(workspace, "os_stdio_nonblock_probe_app")
+    local b_out, b_why, b_rc = command.capture({probe, child, "blocking"}, workspace)
+    test.assert(b_why == "exit" and b_rc == 0,
+      "blocking parent pipe lost blocking mode (rc=" .. b_rc .. "): " .. b_out)
+    local n_out, n_why, n_rc = command.capture({probe, child, "nonblocking"}, workspace)
+    test.assert(n_why == "exit" and n_rc == 0,
+      "nonblocking parent pipe lost O_NONBLOCK (rc=" .. n_rc .. "): " .. n_out)
+    local m_out, m_why, m_rc = command.capture({probe, child, "exit-meta"}, workspace)
+    test.assert(m_why == "exit" and m_rc == 0,
+      "exit-time parent stdio kind/is_tty failed or altered O_NONBLOCK (rc=" .. m_rc .. "): " .. m_out)
+    local w_out, w_why, w_rc = command.capture({probe, child, "exit-write"}, workspace)
+    test.assert(w_why == "exit" and w_rc == 0,
+      "exit-time uncached parent stdout write failed or altered O_NONBLOCK (rc=" .. w_rc .. "): " .. w_out)
+  end)
+end

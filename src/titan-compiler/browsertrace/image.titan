@@ -1,0 +1,211 @@
+-- Body ranges are zero-based file offsets in the stripped image. DWARF
+-- addresses are offsets in the CODE payload. Removing a custom section
+-- before CODE therefore changes the base, but never a body-relative PC.
+local record Body
+  const first: integer
+  const limit: integer
+end
+
+local record Image
+  const bytes: string
+  const code: integer
+  const bodies: const {Body}
+  const imports: integer
+  const names: {integer: string}
+  const capabilities: Capabilities
+  const lines: Cursor?
+end
+
+local record Scan
+  const bodies: {Body}
+  const names: {integer: string}
+  const cancel: diagnostic.Cancel
+  types: integer
+  imports: integer
+  functions: integer
+  code: integer?
+  storage: Storage
+  process: boolean
+  threads: boolean
+  has_names: boolean
+  last_name: integer
+end
+
+local function Cursor:count(limit: integer): integer
+  const n = self:word()
+  if n > limit or n > self.limit - self.pos then refuse("invalid Wasm vector count") end
+  return n
+end
+
+local function Cursor:limits()
+  const flags = self:word()
+  if flags > 1 then refuse("unsupported Wasm limits") end
+  const minimum = self:word()
+  if flags == 1 and self:word() < minimum then refuse("invalid Wasm limits") end
+end
+
+local function Cursor:types()
+  for _ = 1, self:count(max_functions) do
+    const code = self:byte()
+    if not ((code >= 0x7b and code <= 0x7f) or code == 0x70 or code == 0x6f or code == 0x69) then
+      refuse("unsupported Wasm value type")
+    end
+  end
+end
+
+local function Scan:feature(name: string)
+  if name == "titan_browser_sql_retire_sync" then self.storage = Storage.sql()
+  elseif name == "titan_browser_vfs_linked" or name == "titan_browser_vfs_retire_sync" then
+    case self.storage when none() then self.storage = Storage.vfs() end
+  elseif name == "titan_browser_process_linked" then self.process = true
+  elseif strings.sub(name, 1, 21) == "titan_browser_thread_" then self.threads = true end
+end
+
+local function check_import(name: string)
+  local first = 1
+  while first <= #name and strings.byte(name, first) == 95 do first = first + 1 end
+  if first > #name or strings.byte(name, first) ~= 100 and strings.byte(name, first) ~= 98 then return end
+  const stem = strings.sub(name, first, first + 8)
+  if strings.sub(stem, 1, 6) == "dlopen" or strings.sub(stem, 1, 5) == "dlsym" or
+     strings.sub(stem, 1, 7) == "dlerror" or stem == "backtrace" then
+    refuse("browser image imports forbidden symbol " .. name)
+  end
+end
+
+local function Scan:read_imports(cur: Cursor)
+  for i = 1, cur:count(max_functions) do
+    if i % 1024 == 1 then checkpoint(self.cancel) end
+    const module, name, kind = cur:name(), cur:name(), cur:byte()
+    check_import(name)
+    if kind == 0 or kind == 4 then
+      if kind == 4 and cur:byte() ~= 0 then refuse("invalid Wasm tag encoding") end
+      if cur:word() >= self.types then refuse("invalid Wasm import type index") end
+      if kind == 0 then
+        if module == "env" then self:feature(name) end
+        self.imports = self.imports + 1
+      end
+    elseif kind == 1 then cur:byte(); cur:limits()
+    elseif kind == 2 then cur:limits()
+    elseif kind == 3 then
+      cur:byte()
+      if cur:byte() > 1 then refuse("invalid Wasm global mutability") end
+    else refuse("invalid Wasm import kind") end
+  end
+end
+
+local function Scan:read_names(cur: Cursor)
+  if self.has_names then refuse("duplicate Wasm name section") end
+  self.has_names = true
+  local seen = false
+  while cur.pos < cur.limit do
+    const subsection = cur:byte()
+    const data = cur:take(cur:word())
+    if subsection == 1 then
+      if seen then refuse("duplicate Wasm function name subsection") end
+      seen = true
+      for i = 1, data:count(max_functions) do
+        if i % 1024 == 1 then checkpoint(self.cancel) end
+        const id = data:word()
+        if self.names[id] then refuse("duplicate Wasm function name index") end
+        self.names[id] = data:name()
+        if id > self.last_name then self.last_name = id end
+      end
+      data:finish()
+    end
+  end
+end
+
+local function Scan:standard(kind: integer, cur: Cursor, offset: integer)
+  if kind == 1 then
+    self.types = cur:count(max_functions)
+    for i = 1, self.types do
+      if i % 1024 == 0 then checkpoint(self.cancel) end
+      if cur:byte() ~= 0x60 then refuse("unsupported Wasm type form") end
+      cur:types()
+      cur:types()
+    end
+  elseif kind == 2 then self:read_imports(cur)
+  elseif kind == 3 then
+    self.functions = cur:count(max_functions)
+    for i = 1, self.functions do
+      if i % 1024 == 0 then checkpoint(self.cancel) end
+      if cur:word() >= self.types then refuse("invalid Wasm function type index") end
+    end
+  elseif kind == 7 then
+    const exported: {string: boolean} = {}
+    for i = 1, cur:count(max_functions) do
+      if i % 1024 == 0 then checkpoint(self.cancel) end
+      const name, category, index = cur:name(), cur:byte(), cur:word()
+      if exported[name] then refuse("duplicate Wasm export name") end
+      if category > 4 or (category == 0 and index >= self.functions + self.imports) then
+        refuse("invalid Wasm export")
+      end
+      exported[name] = true
+    end
+  elseif kind == 10 then
+    self.code = cur.pos - offset
+    if cur:count(max_functions) ~= self.functions then refuse("Wasm function/code counts disagree") end
+    for i = 1, self.functions do
+      if i % 1024 == 0 then checkpoint(self.cancel) end
+      const size = cur:word()
+      if size == 0 then refuse("empty Wasm function body") end
+      const start = cur:step(size) - offset
+      self.bodies[i] = Body(start, start + size)
+    end
+  else return end
+  cur:finish()
+end
+
+local const order: const {integer} = {1,2,3,4,5,7,8,9,10,12,13,11,6}
+
+local function inspect(wasm: string, map_name: string, precomputed: boolean, cancel: diagnostic.Cancel): Image
+  checkpoint(cancel)
+  if #wasm > u32 or strings.sub(wasm, 1, 8) ~= "\0asm\1\0\0\0" then refuse("invalid Wasm image") end
+  if precomputed and #wasm > max_image then refuse("browser image exceeds the byte limit") end
+  const input = Cursor(wasm, 8, #wasm)
+  const out = strings.writer()
+  defer out:close()
+  const scan = Scan({}, {}, cancel, 0, 0, 0, nil, Storage.none(), false, false, false, -1)
+  local kept, removed, previous = 0, 0, 0
+  local lines: Cursor? = nil
+  while input.pos < input.limit do
+    checkpoint(cancel)
+    const start = input.pos
+    const kind = input:byte()
+    const section = input:take(input:word())
+    if kind == 0 then
+      const name = section:name()
+      if name == "name" then scan:read_names(section)
+      elseif name == "linking" or strings.sub(name, 1, 6) == "reloc." then refuse("expected a final Wasm image")
+      elseif strings.sub(name, 1, 7) == ".debug_" or (name == "sourceMappingURL" and not precomputed) then
+        if precomputed then refuse("unstripped DWARF section in pre-mapped image") end
+        if name == ".debug_line" then
+          if lines then refuse("duplicate .debug_line section") end
+          lines = section
+        end
+        if kept < start then out:write(strings.sub(wasm, kept + 1, start)) end
+        removed = removed + input.pos - start
+        kept = input.pos
+      end
+    else
+      if kind > #order or order[kind] <= previous then refuse("invalid Wasm section order") end
+      previous = order[kind]
+      scan:standard(kind, section, removed)
+    end
+  end
+  if not scan.code or #scan.bodies ~= scan.functions then refuse("missing Wasm code section") end
+  if scan.last_name >= scan.functions + scan.imports then refuse("invalid Wasm function name index") end
+  if not precomputed and not lines then refuse("missing .debug_line section") end
+  local bytes = wasm
+  if not precomputed then
+    if kept < #wasm then out:write(strings.sub(wasm, kept + 1)) end
+    const url = "sourceMappingURL"
+    const payload = uleb(#url) .. url .. uleb(#map_name) .. map_name
+    const section = "\0" .. uleb(#payload) .. payload
+    if #wasm - removed > max_image - #section then refuse("browser image exceeds the byte limit") end
+    out:write(section)
+    bytes = out:drain()
+  end
+  return Image(bytes, scan.code, scan.bodies as const {Body}, scan.imports, scan.names,
+               Capabilities(scan.storage, scan.process, scan.threads), lines)
+end

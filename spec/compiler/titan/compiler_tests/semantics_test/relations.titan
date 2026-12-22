@@ -1,0 +1,288 @@
+-- S0 type_relations_soundness_spec.lua@29: separates logical truthiness from strict boolean sinks
+function test_separates_logical_truthiness_from_strict_boolean_sinks(_: test.Context)
+  diagnoses([[function negate(a: value): boolean
+    return not a
+end
+function conjoin(a: value, b: value): boolean
+    return a and b
+end
+function disjoin(a: value, b: value): boolean
+    return a or b
+end
+function boolean_default(a: value)
+    local result = a or false
+end
+function strict(a: value): boolean
+    return a
+end
+function optional<|T|>(a: T?): boolean
+    return not a
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@82: classifies each fixed sink once and keeps one outer Option cast
+function test_classifies_each_fixed_sink_once_and_keeps_one_outer(_: test.Context)
+  diagnoses([[function identity(x: integer)
+    local y: integer = x
+end
+
+function force(x: integer?)
+    local y: float = x
+end
+
+function wrap(x: integer)
+    local y: float? = x
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@150: classifies each deferred constructor open run exactly once
+function test_classifies_each_deferred_constructor_open_run_exactly_once(_: test.Context)
+  diagnoses([[function produce(): (...: integer?)
+    return 1
+end
+
+function inferred(): {integer}
+    return {produce()}
+end
+
+function contextual(): {float}
+    local values: {float} = {produce()}
+    return values
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@212: keeps numeric-for bounds exact after Option forcing
+function test_keeps_numeric_for_bounds_exact_after_option_forcing(_: test.Context)
+  diagnoses([[function bad(v: value)
+    for i: integer = v, 3 do
+    end
+end
+]], [[test.titan:2:22: type error: types in 'for' start expression do not match, expected integer but found value
+]], nil)
+  diagnoses([[function bad()
+    for i: float = 1, 3.0 do
+    end
+end
+]], [[test.titan:2:20: type error: types in 'for' start expression do not match, expected float but found integer
+]], nil)
+  diagnoses([[function good(first: integer?, last: integer?)
+    for i: integer = first, last do
+    end
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@251: does not lift scalar coercions through fixed Function slots
+function test_does_not_lift_scalar_coercions_through_fixed_function(_: test.Context)
+  diagnoses([[function actual(): integer return 1 end
+function probe()
+    local optional_result: function (): integer? = actual
+end
+]], [[test.titan:3:52: type error: types in declaration of local variable optional_result do not match, expected function (): integer? but found function (): integer
+]], nil)
+  diagnoses([[function actual(): float return 1.5 end
+function probe()
+    local narrowed_result: function (): integer = actual
+end
+]], [[test.titan:3:51: type error: types in declaration of local variable narrowed_result do not match, expected function (): integer but found function (): float
+]], nil)
+  diagnoses([[function actual(x: float) end
+function probe()
+    local converted_input: function (integer): () = actual
+end
+]], [[test.titan:3:53: type error: types in declaration of local variable converted_input do not match, expected function (integer): () but found function (float): ()
+]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@287: rejects the Option Function chain at its first invalid edge
+function test_rejects_the_option_function_chain_at_its_first_invalid(_: test.Context)
+  diagnoses([[function none(): nil return nil end
+
+function through(): integer
+    local optional: function (): integer? = none
+    local definite: function (): integer = optional
+    return definite()
+end
+]], [[test.titan:4:45: type error: types in declaration of local variable optional do not match, expected function (): integer? but found function (): nil
+test.titan:5:44: type error: types in declaration of local variable definite do not match, expected function (): integer but found function (): integer?
+]], nil)
+  diagnoses([[function none(): nil return nil end
+
+function through_array(): integer
+    local first: {function (): nil} = {none}
+    local middle: {function (): integer?} = first
+    local final: {function (): integer} = middle
+    return final[1]()
+end
+]], [[test.titan:5:45: type error: types in declaration of local variable middle do not match, expected { function (): integer? } but found { function (): nil }
+test.titan:6:43: type error: types in declaration of local variable final do not match, expected { function (): integer } but found { function (): integer? }
+]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@310: retains only the intended value-bearing gradual bridges
+function test_retains_only_the_intended_value_bearing_gradual_bridges(_: test.Context)
+  diagnoses([[function actual(): value return 1 end
+
+function accepted(): integer
+    local ints: {integer} = {1}
+    local dynamic_array: {value} = ints
+    local ints_again: {integer} = dynamic_array
+
+    local int_map: {string: integer} = { ["x"] = 2 }
+    local dynamic_map: {string: value} = int_map
+    local int_map_again: {string: integer} = dynamic_map
+
+    local dynamic_result: function (): integer = actual
+    return ints_again[1] + int_map_again["x"] +
+        dynamic_result()
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@331: stores strict read guards and symmetric callable comparisons
+function test_stores_strict_read_guards_and_symmetric_callable(_: test.Context)
+  diagnoses([[local function short(x: integer): integer
+    return x
+end
+
+function observations(
+    values: {integer},
+    entries: {string: integer}
+): (integer, integer, boolean, boolean)
+    local narrow: function (integer): integer = short
+    local wide: function (integer, integer): integer = short
+    return values[1], entries["x"],
+        narrow == wide, wide == narrow
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@365: compares an option with nil using each equality and operand order
+function test_compares_an_option_with_nil(_: test.Context)
+  diagnoses([[function fn(candidate: boolean?): boolean
+    return candidate == nil
+end
+]], [[]], nil)
+  diagnoses([[function fn(candidate: boolean?): boolean
+    return nil == candidate
+end
+]], [[]], nil)
+  diagnoses([[function fn(candidate: boolean?): boolean
+    return candidate ~= nil
+end
+]], [[]], nil)
+  diagnoses([[function fn(candidate: boolean?): boolean
+    return nil ~= candidate
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@376: lifts nil directly to the option type used by equality
+function test_lifts_nil_directly_to_the_option_type_used_by_equality(_: test.Context)
+  diagnoses([[function fn(candidate: boolean?): boolean
+    return candidate == nil
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@393: does not make a non-option boolean comparable with nil
+function test_does_not_make_a_non_option_boolean_comparable_with_nil(_: test.Context)
+  diagnoses([[function fn(candidate: boolean): boolean
+    return candidate == nil
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: boolean and nil
+]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@401: admits distinct strict and explicitly dynamic value projections
+function test_admits_distinct_strict_and_explicitly_dynamic_value(_: test.Context)
+  diagnoses([[local function identity(v: value): value
+    return v
+end
+
+function project(v: value): (integer, integer, boolean)
+    local strict: integer = v
+    local written = identity(v) as integer
+    local predicate = identity(v) is integer
+    return strict, written, predicate
+end
+]], [[]], nil)
+end
+
+-- S0 type_relations_soundness_spec.lua@417: records structural open-run adjustment instead of scalar casts
+function test_records_structural_open_run_adjustment_instead_of_scalar(_: test.Context)
+  diagnoses([[function produce(): (...: {value})
+    return {1}
+end
+
+function consume(): {{integer}}
+    return {produce()}
+end
+
+function sink(...: {{integer}})
+end
+
+function forward(...: {{value}})
+    sink(...)
+end
+]], [[]], nil)
+end
+
+
+-- A value reaches a type with no sound runtime guard only through an
+-- explicit cast to a raw C pointer, never by assignment or nested in a type.
+function test_rejects_unguardable_value_targets(_: test.Context)
+  const v = "test.titan:%d:%d: type error: types in declaration of local variable %s do not match, expected %s but found value\n"
+  const c = "test.titan:%d:14: type error: cannot cast 'value' to '%s'\n"
+  diagnoses([[function f(v: value): integer
+  local fn: function(foreign *int): integer = v
+  local ofn: (function(foreign *int): integer)? = v
+  local ps: {foreign *int} = v
+  local mp: {string: foreign *int} = v
+  local op: (foreign *int)? = v
+  local c1 = v as function(foreign *int): integer
+  local c2 = v as {foreign *int}
+  local c3 = v as {string: foreign *int}
+  local c4 = v as (foreign *int)?
+  local t1 = v is function(foreign *int): integer
+  local t2 = v is {foreign *int}
+  local t3 = v is (foreign *int)?
+  local p = v as foreign *int
+  local q = v is foreign *int
+  return 1
+end
+]], strings.format(v, 2, 47, "fn", "function (foreign *int): integer") ..
+    strings.format(v, 3, 51, "ofn", "(function (foreign *int): integer)?") ..
+    strings.format(v, 4, 30, "ps", "{ foreign *int }") ..
+    strings.format(v, 5, 38, "mp", "{ string : foreign *int }") ..
+    strings.format(v, 6, 31, "op", "(foreign *int)?") ..
+    strings.format(c, 7, "function (foreign *int): integer") .. strings.format(c, 8, "{ foreign *int }") ..
+    strings.format(c, 9, "{ string : foreign *int }") .. strings.format(c, 10, "(foreign *int)?") ..
+    strings.format(c, 11, "function (foreign *int): integer") .. strings.format(c, 12, "{ foreign *int }") ..
+    strings.format(c, 13, "(foreign *int)?"), nil)
+end
+
+-- Map equality calls `__eq` only for a Map operand itself; an Option of a Map
+-- compares raw, without a metamethod (S0 compares only Map/Map and
+-- Map/value through `__eq`).
+function test_compares_an_option_of_a_map_raw(_: test.Context)
+  plans([[function compare(m: {string: integer}, n: {string: value}, o: ({string: integer})?, v: value)
+  local direct = m == n
+  local boxed = m == v
+  local option = o == m
+  local options = o == (n as ({string: value})?)
+  local option_value = o == v
+  local reverse = v ~= o
+end
+]], [[function compare
+  bind direct:boolean = compare map(m, n) : boolean
+  bind boxed:boolean = compare map(m, v) : boolean
+  bind option:boolean = compare raw(o, m) : boolean
+  bind options:boolean = compare raw(o, wrap({ string : value }?)(n)) : boolean
+  bind option_value:boolean = compare raw(o, v) : boolean
+  bind reverse:boolean = compare raw(v, o) : boolean
+]])
+end

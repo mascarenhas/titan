@@ -15,20 +15,22 @@ variant, interface field, runtime lookup, ABI marker, cache or record schema, or
 worker protocol change. `TITAN_ABI_VERSION`, `LANGUAGE_SERVER_API_VERSION`,
 `BUILD_WORKER_PROTOCOL`, and every persisted schema version are unchanged.
 
+In Titan 0.7.0, target source selection is owned directly by the self-hosted
+compiler:
+
 | Owner | Responsibility |
 | --- | --- |
-| `titan-compiler/source_selection.lua` | The label list, filename classification, per-target selection rows, label applicability, and the canonical output-stem policy. |
-| `titan-compiler/driver.lua` | The driver API, the context target, CLI vocabulary validation, the family probes and folder sweep, every resolver caller, and output-stem consumers. |
-| `titanc` | `-T`/`--target` and `TITAN_TARGET`, validated before any lookup. |
-| `titan-compiler/testroots.lua` | Variant-aware `--test-dir` candidate naming. |
-| `titan-compiler/ffiheaders.lua`, `titan-compiler/coverage.lua` | Logical FFI header origins, coverage output paths, and the GCC dumpbase. |
+| `src/titan-compiler/target.titan` | `SourceLabel` (`linux`, `darwin`, `windows`, `browser`), `Selection` (`ignored`, `inactive`, `candidate`), `SourceLabel:suffixes(all)`, and `SourceLabel:select(basename)` enforcing lowercase non-stacked labels and priority ordering (destination `3`, `.native` `2`, default `1`). |
+| `src/titan-compiler/resolver/sources.titan` | Family probes, folder sweeps, constituent privacy (`all = true` parent checks), and canonical logical `output_stem` derivation. |
+| `tools/titanc.titan` | `-T`/`--target` and `TITAN_TARGET` validation against `target.tpk` (`TPK\1`). |
+| `src/titan-compiler/resolver/discovery.titan` | Variant-aware `--test-dir` candidate naming. |
 
 ## The policy module
 
-`source_selection.lua` holds the one copy of the grammar. The driver, the FFI
-header owner, coverage, test-root discovery, the Busted Make audits, and the
-language server all consume it through the driver exports below; none keeps a
-second copy.
+`src/titan-compiler/target.titan` holds the one copy of the grammar. The
+driver, the resolver, coverage, test-root discovery, the compiler test audits,
+and the language server all consume it through `target.SourceLabel`; none keeps
+a second copy.
 
 * `LABELS` is `{ "windows", "darwin", "linux", "browser", "native" }`.
 * `classify(basename)` takes a basename without a directory. A name not ending
@@ -50,7 +52,7 @@ second copy.
 
 ## Driver API
 
-The additions are additive exports on `driver.lua`:
+In Titan 0.7.0, target source selection lives in `src/titan-compiler/target.titan` and `src/titan-compiler/resolver/sources.titan`:
 
 | Export | Result |
 | --- | --- |
@@ -191,7 +193,7 @@ scanning, parsing, or FFI collection:
 * `cached_interface_source_descriptor`, for source-required loads that would
   otherwise reparse from a caller's cached interface (see
   [cache admission](#cache-admission-scope));
-* `driver.resolve_source`, used by `testroots.lua` and other library callers;
+* `resolver.sources`, used by `resolver/discovery.titan` (`--test-dir`) and `resolver/graph.titan`;
 * `current_source_descriptor`, which publication uses to re-resolve a module
   before installing a staged object;
 * `driver.resolve_external_modules`, the language server's metadata-only
@@ -207,7 +209,7 @@ coordinator's frozen file list.
 `driver.imported[M].filename` is the selected main. It remains the checker's
 source directory for quoted `foreign import`s; variants are siblings of their
 default, so header resolution does not change. The selected files form one
-dense AST, and `check_foreign_environment` and `ffiheaders.prepare` build the
+`syntax.ModuleSyntax`, and `checker/foreign.titan` builds the
 one ordered C environment from it, so a `foreign import` in an unselected file
 never reaches the environment or the generated `.ffi.h`.
 
@@ -275,9 +277,9 @@ therefore reads the canonical logical path:
   and restored-part names, object invalidation, compile-request object names,
   provider-output preflight, and graph-output reservations consume the same
   helpers;
-* `driver.prepare_source_ffi_header` passes the logical path to
-  `ffiheaders.prepare`, and `ffiheaders.lua` derives the FFI origin identity
-  from `output_stem`;
+* `cmodel.Environment` derives its logical root-map identity from logical
+  include-root roles rather than physical paths (no `.ffi.h` file is written to disk);
+
 * `coverage.source` derives the coverage output from the logical path before
   inserting `.coverage`, and the GCC backend's `-dumpbase` is the logical
   basename with `.c`, so `.gcno` and `.gcda` files follow the logical stem.
@@ -300,8 +302,8 @@ variant does. None of these needed a new mechanism.
 `incremental.source_certificate` already records `layout` and the ordered
 `{ path, sha256 }` list of `source.files`, and `source_verdict` misses with
 `source-set` on any added, removed, or reordered path
-([Own-source content and folder
-membership](incremental-compilation.md#own-source-content-and-folder-membership)).
+([Trusted source record](incremental-compilation.md#trusted-source-record)).
+
 Because selection happens in the resolver, which runs on every invocation, the
 required behavior follows without a format change:
 
@@ -464,31 +466,14 @@ and `client.browser.titan` is browser-only. `STDLIB_HTTP_SOURCES` and
   certifies the module graph. The browser provider instead names logical
   roots in `BROWSER_STDLIB_ROOTS`, so the browser-only
   `titan/browser.browser.titan` appears in no native source list.
-* `spec/support/source_inventory.lua` reads the inventory with
-  `stdlib_source_files()`, and `spec/libuv_build_spec.lua` groups it with
-  `source_families()`, which uses
-  `driver.classify_source_filename`. Source-policy audits (no explicit source
-  imports, foreign-header expectations, the single `lua_setmetatable` owner, no
-  uv FFI outside `titan.uv`) iterate every declared file, variants included.
-  The explicit-import, `lua_setmetatable`, and uv FFI audits use
-  `audited_stdlib_sources()`, which adds the browser-only sources no native
-  list names (today `titan/browser.browser.titan`) from the compiler's
-  browser selection of the standard tree, requires each to belong to a
-  `browser-only` module of the [status
-  inventory](browser-target.md#subset-parity-gate), and requires every such
-  module to contribute at least one source. Native foreign-header
-  predictions do not apply to them; the browser provider's headers and
-  symbols are checked by the [dependency-closure
-  check](browser-target.md#the-dependency-closure-check). Windows hosts,
-  which build no browser target, audit the declared files alone.
-  Output-predicting audits, such as `predicted_foreign_headers`, use
-  `host_selected_sources()`, which applies `driver.target_selection_labels`
-  for the host. The list-versus-disk audits (`undeclared_folder_sources`,
-  `discovered_uv_sources`, `discovered_http_sources`) fail on a folder file,
-  including a variant, that no entry declares.
-  `spec/rockspec_spec.lua` uses the same `audited_stdlib_sources()`, with
-  the Make header, runtime, and LPegLabel lists, to check that the source
-  rock carries every input ([build and installation
+* `spec/compiler/titan/compiler_tests/bundled_deps_test.native.titan`
+  (`test_authored_stdlib_source_invariants`) and
+  `browser_stdlib_audit_test.native.titan` audit the standard-library source
+  tree (no explicit source imports, single `lua_setmetatable` owner, no uv FFI
+  outside `titan.uv`, complete root/inventory coverage, and browser-only
+  `titan/browser/` alignment), while `scripts/pack_source_rocks.mjs` and
+  `scripts/bootstrap_sdk.mjs` (`sourceFiles()`) verify that packed source rocks
+  carry every required input ([build and installation
   responsibilities](build-script-audit.md#checks)).
 * The native recipes that invoke `titanc` (`stdlib`, `stdlib-objects`,
   `titan-stdlib-test-objects`, `titan-stdlib-test-build`, the native fixture
@@ -499,30 +484,19 @@ and `client.browser.titan` is browser-only. `STDLIB_HTTP_SOURCES` and
 
 ## Validation
 
-Busted specs cover the mechanism with one fixture tree holding files for all
-five labels, built on the host target; expected results are computed from the
-host's row, so the specs run unchanged on every platform:
+ABI 3 compiler tests (`spec/compiler/titan/compiler_tests/`) and CLI harnesses
+(`scripts/check_*.mjs`) cover target source selection across all five labels:
 
-* `spec/driver_spec.lua`: the driver API, the resolver matrix (label beats
-  `native` beats default, inapplicable labels, target-only families, unread
-  inactive files under a recording I/O strategy, terminal selected errors,
-  precedence including folder-on-one-target, any-label privacy, reserved
-  spellings), a stubbed `FreeBSD` host, cached-descriptor admission,
-  publication re-resolution, logical split artifacts, and the real standard
-  library's native-only mains (native selection with canonical output paths on
-  every native target, the ordinary missing-module diagnostic for each
-  native-only module on `browser`, and blocked folder contributors on every
-  target);
-* `spec/titanc_parallel_spec.lua`: the CLI vocabulary, flag precedence, empty
-  values, validation order, and `--print-root`;
-* `spec/coder/folder_modules_spec.lua`: composition order, replaced mains,
-  initializers, inactive `foreign import`s, source imports, output stems,
-  locations, and the platform fixture whose program prints its selected label;
-* `spec/coder/incremental_compilation_spec.lua`: `source-set` misses, inactive
-  edits without compile or link, and re-planning;
-* `spec/coder/native_coverage_spec.lua` and `spec/coverage_backend_spec.lua`:
-  coverage objects, reports, and the logical dumpbase;
-* `spec/coder/test_root_discovery_spec.lua`: variant roots, skipped inactive
-  roots, deduplication, and reserved spellings; and
-* `spec/libuv_build_spec.lua`: the inventory audits and the recipes that unset
+* `target_test.titan`, `resolver_test.titan`, `driver_test.titan`, and
+  `driver_migration_test.titan`: target label precedence (`<label>` > `native`
+  > default), inapplicable labels, target-only families, unread inactive files,
+  folder-on-one-target precedence, reserved spellings, and native-only vs.
+  browser stdlib diagnostics;
+* `scripts/check_driver_cli.mjs`, `scripts/check_cli_jobs.mjs`,
+  `scripts/check_incremental_cli.mjs`, `scripts/check_coverage_cli.mjs`, and
+  `scripts/check_test_cli.mjs`: CLI `-T`/`--target`/`TITAN_TARGET` precedence,
+  folder composition, incremental `source-set` misses, coverage objects/reports,
+  and `--test-dir` variant root discovery; and
+* `bundled_deps_test.native.titan` and `browser_stdlib_audit_test.native.titan`:
+  stdlib source invariants, root inventories, and Make recipes that unset
   `TITAN_TARGET`.

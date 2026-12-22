@@ -1,0 +1,33 @@
+-- S0 c_ffi_spec.lua@180: C FFI code generation keeps effects around literal foreign arguments in written order
+foreign import "cffi_core_2.h"
+local trace = 0
+local function mark(value: integer): integer
+    trace = trace * 10 + value
+    return value
+end
+function positional(): integer
+    trace = 0
+    const result = ffi.ffi_literal_order(mark(1), "middle", mark(2))
+    return trace * 100 + result
+end
+function named(): integer
+    trace = 0
+    const result = ffi.ffi_literal_order {
+        last = mark(1), middle = "middle", first = mark(2),
+    }
+    return trace * 100 + result
+end
+local function tail(): {integer}
+    return {mark(2)}
+end
+function adjusted(): integer
+    trace = 0
+    const result = ffi.ffi_literal_order(mark(1), "middle", ...tail())
+    return trace * 100 + result
+end
+function indirect(): integer
+    trace = 0
+    const target: foreign function(int, const *char, int): int = ffi.ffi_literal_order
+    const result = target(mark(1), "middle", ...tail())
+    return trace * 100 + result
+end

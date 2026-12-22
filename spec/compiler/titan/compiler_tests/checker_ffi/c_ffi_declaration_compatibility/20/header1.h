@@ -1,0 +1,10 @@
+typedef void (*ffi_plain)(int *);
+typedef void (*ffi_qualified)(int * const);
+extern ffi_plain ffi_get(void);
+extern void ffi_take(ffi_qualified callback);
+typedef int ffi_unknown_array[];
+typedef int ffi_known_array[7];
+typedef void (*ffi_unknown)(ffi_unknown_array *);
+typedef void (*ffi_known)(ffi_known_array *);
+extern ffi_unknown ffi_get_array(void);
+extern void ffi_take_array(ffi_known callback);

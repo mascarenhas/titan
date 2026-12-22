@@ -1,0 +1,20 @@
+-- S0 ffi_struct_literal_spec.lua@188: C struct literal code generation evaluates fields once, in written order, before the aggregate
+foreign import "cffi_literal_1.h"
+            function order(): integer
+                ffi.sl_reset()
+                local p = foreign sl_point { y = ffi.sl_note(1), x = ffi.sl_note(2) }
+                const log = ffi.sl_logged(0) as integer * 10 + ffi.sl_logged(1) as integer
+                return log * 100 + p.x as integer * 10 + p.y as integer
+            end
+
+            function from_varargs(...: integer): integer
+                return ffi.sl_sum(foreign sl_point {
+                    x = ...[1] as foreign int, y = #... as foreign int,
+                }) as integer
+            end
+
+            function shadowing(x: integer): integer
+                const y = x + 1
+                local p = foreign sl_point { x = y as foreign int, y = x as foreign int }
+                return ffi.sl_sum(p) as integer
+            end

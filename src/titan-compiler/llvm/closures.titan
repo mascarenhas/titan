@@ -1,0 +1,425 @@
+-- The LLVM function type witness is never the callee. The latter comes
+-- only from the runtime-checked closure and its elected module.
+local record CallType
+  const key: integer
+  const witness: Function
+end
+
+local function Image:call_type(sig: types.Signature): CallType
+  const bytes = abi.function_key(sig)
+  const previous? = self.call_types[bytes]
+  if previous then return previous end
+  const key = self:global(self:counted(bytes), ".titan.call.key." .. self.values, self.pointer_bytes)
+  const witness = self:native(".titan.indirect." .. self.functions, abi.callable_signature(sig, nil, self.spec), imported)
+  const shape = CallType(key, witness)
+  self.call_types[bytes] = shape
+  return shape
+end
+
+local function Image:upvalue(index: integer): integer
+  return self:field("CClosure", "upvalue") + index * self.spec.runtime_layout:structure("TValue").size
+end
+
+-- The Lua helper adjusts only numbers and booleans. Nominals, callables
+-- and all other results go through their checked Titan projection below.
+local function lua_result_kind(ty: types.Type): integer
+  case ty:required()
+  when boolean() then return ty:accepts_nil() and -2 or 2
+  when integer() then return 3
+  when float() then return 4
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when integer() then return 3
+    when plain_char() then return 3
+    when tag(_, _, _, _, carrier) then return carrier and 3 or 0
+    when floating() then return 4
+    when c_bool() then return 0
+    else return 0 end
+  else return 0 end
+end
+
+local function indirect_nonboxable(sig: types.Signature, inputs: const {tir.Def}, input_tail: tir.Home?,
+                                   raw_tail: tir.Append?, outputs: const {tir.Def}, output_tail: tir.Flex?): string?
+  const from_sig? = nonboxable_signature(sig)
+  if from_sig then return from_sig end
+  for i = 1, #outputs do
+    if nonboxable(outputs[i].ty) then
+      return "return " .. i .. " has type '" .. outputs[i].ty:display() ..
+             "', which has no Lua/TValue representation"
+    end
+  end
+  if output_tail and nonboxable(output_tail.home.ty) then
+    return "flexible return has type '" .. output_tail.home.ty:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  for i = 1, #inputs do
+    if nonboxable(inputs[i].ty) then
+      return "parameter " .. i .. " has type '" .. inputs[i].ty:display() ..
+             "', which has no Lua/TValue representation"
+    end
+  end
+  if input_tail and nonboxable(input_tail.ty) then
+    return "variadic parameter has type '" .. input_tail.ty:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  if raw_tail and nonboxable(raw_tail.run.element) then
+    return "variadic parameter has type '" .. raw_tail.run.element:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  return nil
+end
+
+local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: const {tir.Def}, outputs: const {tir.Def},
+                              wanted: integer, input_tail: tir.Home?, output_tail: tir.Flex?,
+                              raw_tail: tir.Append?, span: source.Span): integer
+  const image, state, boxed = self.image, self.state, self.values[callee]
+  const shape = image:call_type(sig)
+  const mode = image:helper(abi.Helper.callable_mode(), {state, boxed, shape.key})
+  const witness = shape.witness
+  const open_tail = output_tail ~= nil and output_tail.want < 0
+  const slots: {integer} = {}
+  -- Native calls receive every fixed destination. Lua projects only the
+  -- visible prefix; finite flexible tails project optional slots directly
+  -- so Lua VM demand, nil padding, and holes match S0 semantics.
+  for i = 1, #sig.results do slots[i] = image:result_slot(sig.results[i]) end
+  for i = #sig.results + 1, #outputs do slots[i] = image:result_slot(outputs[i].ty) end
+  local output, want = 0, 0
+  if output_tail then output, want = self:prepare_output(output_tail) end
+  const fast, slow, join = image:block(self.fn), image:block(self.fn), image:block(self.fn)
+  image:branch(image:binary(eq, mode, image:int(1)), fast, slow)
+  image:position(fast)
+  image:location(self.body_scope, span)
+  const data = image:field("TValue", "value_")
+  const closure = image:pointer(boxed, data)
+  const module = image:pointer(closure, image:upvalue(0) + data)
+  const native = image:pointer(closure, image:upvalue(2) + data)
+  const args = {state, module, closure}
+  for i = 1, #inputs do args[#args + 1] = self.values[inputs[i]] end
+  if input_tail then
+    const desc = self:local_address(input_tail)
+    if raw_tail then
+      const suffix = raw_tail
+      const used = image:tail_count(desc)
+      const n = self:extent(self.values[suffix.run.count], suffix.plan.first, used, image:int(-1), 0, span)
+      image:each_index(self.fn, n, function(i: integer)
+        self:write_tail(input_tail, image:binary(add, used, i), self:append_value(suffix, i, span))
+      end)
+      image:set_count(desc, image:binary(add, used, n))
+    end
+    args[#args + 1], args[#args + 2] = desc, image:int(0)
+  end
+  const first = witness.result == void and 1 or 2
+  for i = first, #sig.results do args[#args + 1] = slots[i] end
+  if output_tail then args[#args + 1], args[#args + 2] = output, want end
+  const result = image:call(witness, args as const {integer}, native)
+  if open_tail then self:publish_tail(output_tail.home) end
+  if first == 2 and #outputs > 0 then image:store_result(state, slots[1], outputs[1].ty, result) end
+  if not open_tail and output_tail and #outputs > #sig.results then
+    const count = image:tail_count(output)
+    const item = output_tail.home.ty
+    for j = 1, #outputs - #sig.results do
+      const dst = slots[#sig.results + j]
+      const ty = outputs[#sig.results + j].ty
+      const present, missing, done = image:block(self.fn), image:block(self.fn), image:block(self.fn)
+      image:branch(image:binary(57, image:integer(j - 1), count), present, missing)
+      image:position(present)
+      image:location(self.body_scope, span)
+      local val = image:tail_load(output, item, image:integer(j - 1))
+      if not ty:same(item) then val = image:wrap(state, item, ty, val) end
+      image:store_result(state, dst, ty, val)
+      image:jump(done)
+      image:position(missing)
+      image:location(self.body_scope, span)
+      image:absent_slot(dst, ty)
+      image:jump(done)
+      image:position(done)
+      image:location(self.body_scope, span)
+    end
+  end
+  image:jump(join)
+  image:position(slow)
+  image:location(self.body_scope, span)
+  const blocked? = indirect_nonboxable(sig, inputs, input_tail, raw_tail, outputs, output_tail)
+  if blocked then
+    image:helper(abi.Helper.value_error(), {state, image:c_string(blocked)})
+    image:command(25, "")
+  else
+    const tag = image.spec.runtime_layout:structure("TValue")
+    local snapshots = image:none()
+    local nargs = image:int(#inputs)
+    if #inputs > 0 or input_tail then
+      snapshots = image:storage(tag.size * (#inputs + (input_tail and 200 or 0)), tag.alignment)
+      for i = 1, #inputs do
+        const input = inputs[i]
+        image:box(state, image:offset(snapshots, (i - 1) * tag.size), input.ty, self.values[input])
+      end
+    end
+    if input_tail then
+      const desc, element = self:local_address(input_tail), input_tail.ty
+      const count = image:tail_count(desc)
+      const start = image:offset(snapshots,tag.size * #inputs)
+      image:each_index(self.fn,count,function(i:integer)
+        image:box(state,image:index(start,i,tag.size),element,image:tail_load(desc,element,i))
+      end)
+      nargs = image:binary(add,nargs,image:cast(trunc,count,i32))
+      if raw_tail then
+        const suffix = raw_tail
+        const raw_n = self:extent(self.values[suffix.run.count], suffix.plan.first, count, image:int(-1), 0, span)
+        const raw_start = image:index(start, count, tag.size)
+        image:each_index(self.fn, raw_n, function(i: integer)
+          const pos = image:binary(add, i, image:integer(suffix.plan.first - 1))
+          const val = self:read_selected(suffix.run, pos, suffix.run.element, span)
+          image:box(state, image:index(raw_start, i, tag.size), suffix.run.element, val)
+        end)
+        nargs = image:binary(add, nargs, image:cast(trunc, raw_n, i32))
+      end
+    end
+    const lua_want = open_tail and -1 or wanted
+    const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, nargs, image:int(lua_want), mode})
+    local count = 0
+    if open_tail then count = image:helper(abi.Helper.open_results(), {state,base,image:int(#outputs),want}) end
+    const stride = image.spec.runtime_layout:structure("StackValue").size
+    for i = 1, #outputs do
+      const ty = outputs[i].ty
+      const value = image:snapshot()
+      const offset = image:binary(add, base, image:size((i - 1) * stride))
+      image:external("titan_lua_result", void, {ptr, image.size_type, i32, i32, ptr},
+                     {state, offset, image:int(lua_result_kind(ty)), mode, value})
+      const checked = image:checked(self.fn, state, self.values[self.owner], ty, value, span, self.body_scope, false, true)
+      image:store_result(state, slots[i], ty, checked)
+      -- A projected Interface result may be freshly allocated and must
+      -- stay alive while converting every later visible Lua result.
+      case ty:required()
+      when nominal(owner) then
+        case owner.kind
+        when interface_type() then image:box(state, image:root_at(state,base,i - 1), ty, checked) end
+      end
+    end
+    if open_tail then
+      const home = output_tail.home
+      const item = home.ty
+      const start = image:binary(add,base,image:size(#outputs * stride))
+      image:each_index(self.fn,count,function(i:integer)
+        image:location(self.body_scope,span)
+        local offset = image:binary(37,i,image:integer(stride))
+        if image.size_type == i32 then offset = image:cast(trunc,offset,i32) end
+        const actual = image:snapshot()
+        image:external("titan_lua_result",void,{ptr,image.size_type,i32,i32,ptr},
+                       {state,image:binary(add,start,offset),image:int(lua_result_kind(item)),mode,actual})
+        const checked = image:checked(self.fn,state,self.values[self.owner],item,actual,span,self.body_scope,false,true)
+        self:write_tail(home,i,checked)
+      end)
+      image:set_count(output,count)
+    end
+    image:external("titan_values_close", void, {ptr, image.size_type}, {state, base})
+    image:jump(join)
+  end
+  image:position(join)
+  image:location(self.body_scope, span)
+  for i = 2, #outputs do self.values[outputs[i]] = image:load_result(slots[i], outputs[i].ty) end
+  if #outputs == 0 then return 0 end
+  return image:load_result(slots[1], outputs[1].ty)
+end
+
+local function bound_restore_name(symbol: types.Callable): string
+  return body_name(symbol) .. "_restore_bound"
+end
+
+local function Image:bound_entry(original: Entry, payload: integer): Entry
+  const symbol, stem = original.symbol, original.native.name .. "_bound"
+  const key = self:global(self:counted(abi.function_key(symbol.erased)), stem .. "_key", self.pointer_bytes)
+  const signature = abi.callable_signature(symbol.erased, nil, self.spec)
+  const native = self:native(stem, signature, internal, false, true)
+  const flags = uwtable | noinline | nomerge
+  const entry = Entry(symbol, original.span, native, self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, flags),
+                      self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, flags), key, true)
+  const display = trace_display(symbol.module, symbol, original.span, false)
+  const span = original.span
+  self:start(native)
+  const state, module, fn = self:parameter(native, 0), self:parameter(native, 1), self:parameter(native, 2)
+  const capture = self:offset(fn, self:upvalue(4))
+  const receiver = self:checked(native, state, module, symbol.receiver, capture, span, nil)
+  const args = {state, module, fn, receiver}
+  for i = 4, #signature.parameters do args[i + 1] = self:parameter(native, i - 1) end
+  self:ret(self:call(original.native, args as const {integer}))
+  self:wrapper(entry, display, payload, false)
+  self:wrapper(entry, display, payload, true)
+  return entry
+end
+
+local function Image:raw_transfer(fn: Function, state: integer, ty: types.Type, address: integer,
+                                  value: integer, writing: boolean)
+  const walk = Projection(self, fn, state, writing)
+  const opt? = self:native_option(ty)
+  if opt then
+    const present, done = self:block(fn), self:block(fn)
+    const int_layout = self.spec.runtime_layout:scalar("int")
+    local exists: integer
+    if writing then
+      exists = self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {value}), self:int(1))
+      self:store(address, self:cast(zext, exists, i32), int_layout.alignment)
+    else
+      self:external("titan_value_nil", void, {ptr}, {value})
+      exists = self:binary(ne, self:load(address, i32, int_layout.alignment), self:int(0))
+    end
+    self:branch(exists, present, done)
+    self:position(present)
+    walk:walk(c_type_of(ty:required()), self:offset(address, opt.offset), value)
+    self:jump(done)
+    self:position(done)
+    return
+  end
+  walk:walk(c_type_of(ty), address, value)
+end
+
+local function Image:custom_transfer(captures: (const {tir.Capture})?): boolean
+  if not captures then return false end
+  for i = 1, #captures do
+    const cap = captures[i]
+    if (cap.boxed and self:raw_capture_extent(cap.ty) ~= nil) or is_managed_udata_pointer(cap.ty:required()) then
+      return true
+    end
+  end
+  return false
+end
+
+local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Symbol}): integer
+  const stem = entry.native.name
+  const native, strict, lua = self:address(entry.native), self:address(entry.strict), self:address(entry.lua)
+  const project = self:declare(stem .. "_project", internal, void, {ptr, ptr}, uwtable)
+  const restore = self:declare(stem .. "_restore", internal, void, {ptr, ptr, i32}, uwtable)
+  const custom = self:custom_transfer(entry.captures)
+  local count, cells = flag(entry.bound or false), self:none()
+  if entry.captures and #entry.captures > 0 then
+    count = #entry.captures
+    const mask = strings.writer()
+    defer mask:close()
+    for i = 1, count do
+      const cap = entry.captures[i]
+      mask:write(strings.char(flag(cap.boxed and not self:raw_capture_extent(cap.ty))))
+    end
+    cells = self:global(self:bytes(mask:drain()), stem .. "_cells", 1)
+  end
+  self:start(project)
+  const state, fn = self:parameter(project, 0), self:parameter(project, 1)
+  local slot = 0
+  local project_done = false
+  if entry.bound then
+    slot = self:method_slot(entry.symbol.owner)
+    self:helper(abi.Helper.project_bound(), {state, fn, lua, entry.key, native, strict, self:int(slot), self:address(resolver)})
+  elseif count > 0 and custom then
+    self:helper(abi.Helper.lambda_check(), {state, fn, native, self:int(count)})
+    const out = self:snapshot()
+    for i = 1, count do
+      const cap = entry.captures[i]
+      const ty = cap.ty
+      const up = self:offset(fn, self:upvalue(3 + i))
+      if is_managed_udata_pointer(ty) then
+        self:helper(abi.Helper.value_error(), {state, self:c_string("cannot transfer a captured Lua-managed C pointer")})
+        self:command(25, "")
+        project_done = true
+        break
+      elseif is_managed_udata_pointer(ty:required()) then
+        local item = up
+        if cap.boxed then
+          const cell = self:external("titan_checked_cell", ptr, {ptr, ptr}, {state, up})
+          item = self:offset(cell, self:uv(0))
+        end
+        const bad, empty = self:block(project), self:block(project)
+        self:branch(self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {item}), self:int(1)), bad, empty)
+        self:position(bad)
+        self:helper(abi.Helper.value_error(), {state, self:c_string("cannot transfer a captured Lua-managed C pointer")})
+        self:command(25, "")
+        self:position(empty)
+        self:external("titan_value_push", void, {ptr, ptr}, {state, item})
+      else
+        local raw: CObject?
+        if cap.boxed then raw = self:raw_capture_extent(ty) end
+        if raw then
+          const payload = self:external("titan_checked_raw_cell", ptr, {ptr, ptr, self.size_type},
+                                        {state, up, self:size(raw.size)})
+          self:raw_transfer(project, state, ty, payload, out, false)
+          self:external("titan_value_push", void, {ptr, ptr}, {state, out})
+        else
+          local item = up
+          if cap.boxed then
+            const cell = self:external("titan_checked_cell", ptr, {ptr, ptr}, {state, up})
+            item = self:offset(cell, self:uv(0))
+          end
+          self:external("titan_value_push", void, {ptr, ptr}, {state, item})
+        end
+      end
+    end
+  elseif count > 0 then self:helper(abi.Helper.lambda_project(), {state, fn, native, self:int(count), cells})
+  else self:helper(abi.Helper.project_empty(), {state, fn, lua}) end
+  if not project_done then self:ret() end
+  self:start(restore)
+  const dest, module = self:parameter(restore, 0), self:parameter(restore, 1)
+  local restore_done = false
+  if entry.bound then
+    self:helper(abi.Helper.restore_bound(), {dest, module, self:parameter(restore, 2), lua, entry.key,
+                                           native, strict, self:int(slot), self:address(resolver)})
+    symbols[#symbols + 1] = Symbol(bound_restore_name(entry.symbol), self:address(restore))
+  elseif count > 0 then
+    const first = self:helper(abi.Helper.lambda_arguments(), {dest, self:parameter(restore, 2), self:int(count)})
+    const base = self:binary(add, self:external("lua_gettop", i32, {ptr}, {dest}), self:int(1))
+    const numeric = Numeric(self, restore, dest, nil, false)
+    const item = self:snapshot()
+    for i = 1, count do
+      const ty = entry.captures[i].ty
+      const index = self:binary(add, first, self:int(i - 1))
+      if is_managed_udata_pointer(ty) then
+        self:helper(abi.Helper.value_error(), {dest, self:c_string("cannot transfer a captured Lua-managed C pointer")})
+        self:command(25, "")
+        restore_done = true
+        break
+      elseif is_managed_udata_pointer(ty:required()) then
+        self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(0), item})
+        const bad, empty = self:block(restore), self:block(restore)
+        self:branch(self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {item}), self:int(1)), bad, empty)
+        self:position(bad)
+        self:helper(abi.Helper.value_error(), {dest, self:c_string("cannot transfer a captured Lua-managed C pointer")})
+        self:command(25, "")
+        self:position(empty)
+        self:external("titan_value_push", void, {ptr, ptr}, {dest, item})
+      else
+        local raw: CObject?
+        if entry.captures[i].boxed then raw = self:raw_capture_extent(ty) end
+        if raw then
+          self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(0), item})
+          const payload = self:helper(abi.Helper.raw_cell_push(), {dest, self:size(raw.size)})
+          self:raw_transfer(restore, dest, ty, payload, item, true)
+        else
+          self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(lua_result_kind(ty)), item})
+          const value = numeric:capture_value(module, item, ty, entry.span)
+          if value ~= item then self:box_capture(dest, item, ty, value) end
+          self:external("titan_value_push", void, {ptr, ptr}, {dest, item})
+        end
+      end
+    end
+    if not restore_done then
+      self:helper(abi.Helper.lambda_restore(), {dest, module, base, lua, entry.key, native, strict, self:int(count), cells})
+    end
+  else self:helper(abi.Helper.restore_empty(), {dest, module, lua, entry.key, native, strict}) end
+  if not restore_done then self:ret() end
+  return self:structure({native, strict, self:int(count), self:address(project),
+                         self:address(restore), lua, entry.key})
+end
+
+local function Image:manifest(name: integer, prefix: string, payload: integer, entries: {Entry},
+                              symbols: {Symbol}, resolver: Function): integer
+  const n = #entries
+  for i = 1, n do
+    if entries[i].symbol.receiver then entries[#entries + 1] = self:bound_entry(entries[i], payload) end
+  end
+  const rows: {integer} = {}
+  for i = 1, #entries do rows[i] = self:transfer_row(entries[i], resolver, symbols) end
+  local next = 1
+  while next <= #self.relays do
+    const relay = self.relays[next]
+    rows[#rows + 1] = self:relay_entry(relay, payload)
+    next = next + 1
+  end
+  const table = self:array(rows as const {integer}, prefix .. "transfer_entries")
+  return self:global(self:structure({name, self:int(#rows), table}), prefix .. "manifest", self.pointer_bytes)
+end

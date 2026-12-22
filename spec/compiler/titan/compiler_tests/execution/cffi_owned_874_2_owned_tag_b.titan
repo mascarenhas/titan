@@ -1,0 +1,21 @@
+-- S0 c_ffi_owned_types_spec.lua@874: source-written owned C type code generation inherits C scopes through direct and transitive source imports
+local a = import "compiler_tests.execution.cffi_owned_874_2_owned_tag_middle.titan"
+-- titan-lint: allow(prefer-const-local-field): the 0.6 case's Lua check assigns this field
+local record Holder item: owned *Item end
+local function accept(item: owned *Item): integer
+    return item.number as integer
+end
+function acceptor(): value return accept end
+function holder(): value return Holder(a.make_alias()) end
+function array(): value
+    const items: {owned *Item} = {}
+    return items
+end
+function exercise(): integer
+    const item: owned *Item = a.make_alias()
+    const raw: owned InheritedPointer = a.make_raw()
+    const items: owned InheritedArray = a.make_array()
+    const read: function(owned *Item): integer = a.reader()
+    return item.number + raw.number + items[0].number
+        + items[1].number + read(item)
+end

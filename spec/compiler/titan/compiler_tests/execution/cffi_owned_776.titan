@@ -1,0 +1,10 @@
+-- S0 c_ffi_owned_types_spec.lua@776: source-written owned C type code generation casts typedef-qualified counted character owners by exact length
+foreign import "cffi_owned_10.h"
+local type ConstChars =
+    owned ffi_const_char[]
+
+function qualified_bytes(): string
+    local bytes: ConstChars =
+        foreign ffi_const_char.new_array(3)
+    return bytes as string
+end

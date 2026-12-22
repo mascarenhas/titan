@@ -1,0 +1,10 @@
+-- S0 c_ffi_spec.lua@1193: C FFI code generation uses the final hoisted field-macro state across ordered imports
+foreign import "cffi_core_20.h"
+local reader = function(): integer
+    return ffi.ffi_final_value.projected as integer
+end
+foreign import "cffi_core_21.h"
+
+function read_projected(): integer
+    return reader()
+end

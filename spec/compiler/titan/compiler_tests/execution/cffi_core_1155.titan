@@ -1,0 +1,18 @@
+-- S0 c_ffi_spec.lua@1155: C FFI code generation emits and executes public dotted field-macro spellings
+foreign import "cffi_core_19.h"
+
+function read_projected(): integer
+    return (ffi.ffi_projection_left_value.projected as integer)
+        + (ffi.ffi_projection_right_ptr.projected as integer)
+end
+
+function write_projected(): integer
+    ffi.ffi_projection_left_value.projected = 17
+    ffi.ffi_projection_right_ptr.projected = 23
+    return (ffi.ffi_projection_left_value.projected as integer)
+        + (ffi.ffi_projection_right_ptr.projected as integer)
+end
+
+function read_physical(): integer
+    return ffi.ffi_projection_physical_sum() as integer
+end

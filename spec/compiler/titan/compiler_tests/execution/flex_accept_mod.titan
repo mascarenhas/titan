@@ -1,0 +1,116 @@
+foreign import "flex_accept_ffi.h"
+
+local trace: integer = 0
+
+record Receiver end
+
+local function mark(digit: integer): integer
+  trace = trace * 10 + digit
+  return digit
+end
+
+local function reset() trace = 0 end
+local function take(first: integer): integer return first end
+function Receiver.static_take(first: integer): integer return first end
+function Receiver:method_take(first: integer): integer return first end
+
+function direct_module(): integer
+  reset()
+  const result = take(mark(1), mark(2), mark(3))
+  return result * 1000 + trace
+end
+
+function direct_static(): integer
+  reset()
+  const result = Receiver.static_take(mark(1), mark(2), mark(3))
+  return result * 1000 + trace
+end
+
+function direct_method(): integer
+  reset()
+  const receiver = Receiver()
+  const result = receiver:method_take(mark(1), mark(2), mark(3))
+  return result * 1000 + trace
+end
+
+function bound_method(): integer
+  reset()
+  const receiver = Receiver()
+  const f: function (integer): integer = receiver:method_take
+  const result = f(mark(1), mark(2), mark(3))
+  return result * 1000 + trace
+end
+
+function lambda_call(): integer
+  reset()
+  const f: function (integer): integer = function (first: integer): integer return first end
+  const result = f(mark(1), mark(2), mark(3))
+  return result * 1000 + trace
+end
+
+function first_class_top(): integer
+  reset()
+  const f: function (integer): integer = take
+  const result = f(mark(1), mark(2), mark(3))
+  return result * 1000 + trace
+end
+
+local function triple(): (integer, integer, integer) return 5, 7, 99 end
+function strict_sum(): integer
+  return ffi.flex_accept_add(triple()) as integer
+end
+
+local function short_input(first: integer): integer return first end
+local function wide_fixed(): (integer, integer, integer) return 1, 2, 3 end
+local function projected(present: boolean): (...: integer)
+  if present then return 7, 8 end
+  return
+end
+local function mixed(): (integer, integer, ...: integer) return 4, 5, 6, 7 end
+
+function call_short_input(): integer
+  const f: function (integer, string): integer = short_input
+  return f(41, "ignored")
+end
+
+function call_narrow_result(): integer
+  const f: function (): integer = wide_fixed
+  return f()
+end
+
+function optional_projection(present: boolean): integer?
+  const f: function (boolean): integer? = projected
+  return f(present)
+end
+
+function required_projection(present: boolean): integer
+  const f: function (boolean): integer = projected
+  return f(present)
+end
+
+function consume_fixed_suffix(): (integer, ...: integer)
+  const f: function (): (integer, ...: integer) = wide_fixed
+  return f()
+end
+
+function consume_fixed_and_flexible(): (integer, ...: integer)
+  const f: function (): (integer, ...: integer) = mixed
+  return f()
+end
+
+function bounce(probe: function (): integer, ...: integer): (integer, ...: integer)
+  return probe(), ...
+end
+
+function exact_bounce(probe: function (): integer, ...: integer): (integer, ...: integer)
+  return bounce(probe, ...)
+end
+
+function generic_bounce(f: function (function (): integer, ...: integer): (integer, ...: integer),
+                        probe: function (): integer, ...: integer): (integer, ...: integer)
+  return f(probe, ...)
+end
+
+function contextual_bounce(f: value, probe: function (): integer, ...: integer): (integer, ...: integer)
+  return f(probe, ...)
+end

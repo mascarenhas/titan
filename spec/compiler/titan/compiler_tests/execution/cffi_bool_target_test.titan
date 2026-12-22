@@ -1,0 +1,58 @@
+-- S0 ffi_bool_spec.lua@996: C bool and Titan boolean behaves the same under --target browser
+-- Built and run on every target, not only the browser.
+local test = import "test"
+foreign import "cffi_bool_1.h"
+
+local function id<|T|>(item: T): T
+  return item
+end
+
+local function maybe(kind: integer): (foreign bool)?
+  if kind == 0 then return nil end
+  const raw: foreign bool = kind > 1
+  return raw
+end
+
+function test_conditions(_: test.Context)
+  local hits = 0
+  if ffi.fb_is_pos(1) then hits = hits + 1 end
+  if ffi.fb_is_pos(-1) then hits = hits + 10 end
+  if not ffi.fb_q_is_pos(0) then hits = hits + 100 end
+  local i = 3
+  while ffi.fb_is_pos(i as foreign int) do i = i - 1 end
+  test.assert(hits == 101 and i == 0, "C truth in conditions")
+end
+
+function test_conversions(_: test.Context)
+  const b: boolean = ffi.fb_is_pos(1)
+  local raw: foreign bool = false
+  ffi.fb_set_out(raw, 5)
+  test.assert(b and raw, "C bool to boolean")
+  test.assert(ffi.fb_as_int(false) == 20, "boolean to C bool")
+  local flags = foreign fb_flags.new()
+  flags.on = true
+  flags.bit = not flags.on
+  test.assert(flags.on and not flags.bit, "C bool fields")
+end
+
+function test_erasure(_: test.Context)
+  const v: value = ffi.fb_is_pos(-1)
+  test.assert(v == false, "erased false")
+  test.assert(id<|foreign bool|>(true) and not id<|foreign bool|>(false), "erased generic")
+  const back: foreign bool = v
+  test.assert(not back, "boolean to C bool from value")
+  const one: value = 1
+  const from_integer: foreign bool = one
+  test.assert(from_integer, "integer 1 to C bool from value")
+  const items: {foreign bool} = { true, false }
+  test.assert(id(items)[1] ~= nil, "container keeps its carrier")
+end
+
+function test_options(_: test.Context)
+  test.assert(not maybe(0) and not maybe(1) and maybe(2), "present and true")
+  test.assert(maybe(1) ~= nil, "a present false is present")
+  const raw: foreign bool = true
+  test.assert(maybe(1) or raw, "default to the C bool")
+  const erased: value = maybe(1)
+  test.assert(erased == false, "erased optional false")
+end

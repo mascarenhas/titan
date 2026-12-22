@@ -1,0 +1,156 @@
+-- A native producer builds real TLB providers. This same program, running
+-- natively and as Wasm, consumes only the resulting ELF/archives and source
+-- bytes for the client. It never executes a target object to inspect it.
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local diagnostic = import "titan-compiler.diagnostic"
+local llvm = import "titan-compiler.llvm"
+local lower = import "titan-compiler.lower"
+local metadata = import "titan-compiler.metadata"
+local physical = import "titan-compiler.physical"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const running = Active()
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, label, message) then raise label .. ": " .. message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local const exported = "function adjust(x: integer): integer return x + 7 end"
+local const private = " local function hidden(): integer return 23 end"
+local const caller = [[local p = import "pkg.calc"
+function apply(x: integer): integer return p.adjust(x) end]]
+local const collaborator = [[local p = import "pkg.calc.titan"
+function internal(): integer return p.hidden() end]]
+
+local function emit(pack: target.TargetPack, emitter: backend.Backend, leaf: string): string
+  const name = "pkg." .. leaf
+  const files = resolver.memory({["src/pkg/" .. leaf .. ".titan"] = exported .. private})
+  const graph = ok(resolver.resolve(files, {"src"}, pack.spec, analysis.Request({name}, {}), nil, running))
+  const ir = ok(lower.build(ok(graph:snapshot(1):checked(name)), running))
+  const object = ok(emitter:emit(ok(physical.lower(ir, running)), running))
+  return object.primary.bytes
+end
+
+local function resolve(spec: target.TargetSpec, contents: {string: string}, static_link: boolean): resolver.Graph
+  if not contents["src/client.titan"] then contents["src/client.titan"] = caller end
+  const files = resolver.memory(contents)
+  const providers = resolver.Providers(files, {"first", "second"}, spec, static_link, metadata.reader())
+  return ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"client"}, {}), nil, running, providers))
+end
+
+local function elected(graph: resolver.Graph, expected: string, shared: boolean)
+  const snapshot = graph:snapshot(1)
+  const checked = ok(snapshot:checked("client"))
+  if #snapshot.issues ~= 0 or #graph.bindings ~= 2 or #graph.ordered ~= 1 or #checked.requirements ~= 1 then
+    raise "wrong binary closure"
+  end
+  const item = graph.bindings[1]
+  if item.name ~= "pkg.calc" or not item.provider or item.provider.shared ~= shared or
+     path.to_slash(item.provider.canonical_path) ~= expected or graph.bindings[2].name ~= "client" then
+    raise "wrong provider for " .. expected
+  end
+  const point = analysis.Point(path.normalize("src/client.titan"), 0, (strings.find(caller, "adjust")))
+  if not snapshot:hover(point) or snapshot:definition(point) then raise "a binary exposed a fabricated source location" end
+  const result = ok(graph:complete(analysis.CompletionRequest(snapshot, {}, point), running))
+  if #result.candidates ~= 1 or result.candidates[1].name ~= "adjust" then raise "lost captured binary completion" end
+end
+
+local function reject(graph: resolver.Graph, expected: string)
+  const issues = graph:diagnostics()
+  for i = 1, #issues do
+    case issues[i].reason
+    when located(problem) then if problem.label == expected then return end
+    when external(_, label) then if label == expected then return end
+    end
+  end
+  raise "missing binary rejection: " .. expected
+end
+
+local function bundled(spec: target.TargetSpec, archive: string)
+  const client = [[local p = import "pkg.calc" local helper = import "pkg.other"
+function f(): integer return p.adjust(helper.adjust(3)) end]]
+  const files = {[ "first/pkg.a" ] = archive, ["src/client.titan"] = client}
+  const graph = resolve(spec, files, true)
+  if #graph:diagnostics() ~= 0 or #graph.bindings ~= 3 or #graph.ordered ~= 1 then raise "missing bundled binary" end
+  if graph.bindings[1].provider.canonical_path ~= graph.bindings[2].provider.canonical_path then raise "split provider" end
+  files["src/client.titan"] = [[local p = import "pkg.calc" local helper = import "pkg.other.titan"]]
+  files["src/pkg/other.titan"] = exported
+  const fs = resolver.memory(files)
+  const providers = resolver.Providers(fs, {"first"}, spec, true, metadata.reader())
+  case resolver.resolve(fs, {"src"}, spec, analysis.Request({"client"}, {}), nil, running, providers)
+  when failed(issues) then
+    case issues[1].reason when external(_, label) then if label == "DuplicateOwner" then return end end
+  end
+  raise "a dormant member overlapped source ownership"
+end
+
+local function exercise(spec: target.TargetSpec, lib: string, other: string, archive: string, wrong: string)
+  -- A complete dynamic pass wins over an archive in an earlier root.
+  elected(resolve(spec, {["first/pkg.a"] = archive, ["second/pkg.so"] = lib}, false), "second/pkg.so", true)
+  elected(resolve(spec, {["first/pkg.a"] = archive, ["second/pkg.so"] = lib}, true), "first/pkg.a", false)
+  -- An occupied ancestor shadows its relative name, not a distinct deeper path.
+  elected(resolve(spec, {["first/pkg.so"] = other, ["second/pkg.so"] = lib, ["second/pkg/calc.so"] = lib}, false),
+          "second/pkg/calc.so", true)
+  elected(resolve(spec, {["first/pkg/calc.so"] = lib, ["second/pkg.so"] = lib}, false), "first/pkg/calc.so", true)
+  reject(resolve(spec, {["first/pkg.so"] = other, ["second/pkg.so"] = lib}, false), "MissingImport")
+  reject(resolve(spec, {["first/pkg/calc.so"] = other, ["second/pkg.so"] = lib}, false), "MissingMarkers")
+  reject(resolve(spec, {["first/pkg.so"] = archive, ["second/pkg/calc.so"] = lib}, false), "InvalidObject")
+  reject(resolve(spec, {["first/pkg.a"] = wrong}, true), "InvalidObject")
+  reject(resolve(spec, {["first/pkg.so"] = "bad", ["src/pkg/calc.titan"] = exported}, false), "InvalidObject")
+  reject(resolve(spec, {["first/pkg.a"] = archive, ["src/client.titan"] = collaborator}, false), "MissingImport")
+  const hidden = [[local p = import "pkg.calc" function invalid(): integer return p.hidden() end]]
+  reject(resolve(spec, {["first/pkg.a"] = archive, ["src/client.titan"] = hidden}, false), "MissingMember")
+  -- A source opt-in discovered through a later dependency replaces an earlier
+  -- binary selection but grants no privilege to the first alias.
+  const mixed = [[local p = import "pkg.calc" local q = import "helper"
+function f(): integer return p.adjust(q.internal()) end]]
+  const roots = {["src/client.titan"] = mixed, ["src/helper.titan"] = collaborator,
+                 ["src/pkg/calc.titan"] = exported .. private, ["first/pkg.a"] = archive}
+  const graph = resolve(spec, roots, false)
+  if #graph:diagnostics() ~= 0 or #graph.ordered ~= 3 or graph.bindings[1].provider ~= nil then raise "source takeover failed" end
+  roots["src/pkg/calc.titan"] = "function adjust(changed: integer): integer return changed end" .. private
+  reject(resolve(spec, roots, false), "InconsistentSelection")
+  roots["src/client.titan"] = collaborator
+  roots["first/pkg.a"] = "malformed but not demanded"
+  if #resolve(spec, roots, false):diagnostics() > 0 then raise "explicit source probed the binary path" end
+end
+
+function main(args: {string}): integer
+  const input = strings.writer()
+  defer input:close()
+  for part in os.stdin:read do input:write(part) end
+  const wire = input:drain()
+  const native, browser, next = strings.unpack("<s4s4", wire)
+  const linux = ok(target.load(native as string, "/pack/linux"))
+  const wasm = ok(target.load(browser as string, "/pack/browser"))
+  if args[1] == "emit" then
+    const host = llvm.open(linux, llvm.worker(linux, args[2]), false)
+    defer host:close()
+    const wasi = llvm.open(wasm, llvm.worker(wasm, args[2]), false)
+    defer wasi:close()
+    os.stdout:write(strings.pack("<s4s4s4", emit(linux, host, "calc"), emit(linux, host, "other"), emit(wasm, wasi, "calc")))
+  else
+    const lib, other, archive, wasm_archive, bundle = strings.unpack("<s4s4s4s4s4", wire, next as integer)
+    bundled(linux.spec, bundle as string)
+    exercise(linux.spec, lib as string, other as string, archive as string, wasm_archive as string)
+    elected(resolve(wasm.spec, {["first/pkg.so"] = "no DSO pass", ["second/pkg.a"] = wasm_archive as string}, false),
+            "second/pkg.a", false)
+    os.stdout:write("PASS: native/wasm providers, source authority, masking, ABI and completion\n")
+  end
+  return 0
+end

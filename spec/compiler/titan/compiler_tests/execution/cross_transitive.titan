@@ -1,0 +1,23 @@
+--- Transitive record consumer importing ONLY cross_mid (never cross_base),
+-- proving transitive nominal owner recovery for spec/coder/coder_spec.lua
+-- L3353 and L3809 without any direct import of cross_base.
+local mid = import "compiler_tests.execution.cross_mid"
+
+function move_transitive_point(): (float, float)
+  const p = mid.make_point(2.0, 3.0)
+  p:move(2.0, 3.0)
+  return p.x, p.y
+end
+
+function transitive_value_roundtrip(): (float, float)
+  local p = mid.make_point(2.0, 3.0)
+  const v: value = p
+  p = v
+  return p.x, p.y
+end
+
+function replace_transitive_point(): (float, float)
+  local p = mid.make_point(2.0, 3.0)
+  p = {x = 4.0, y = 6.0}
+  return p.x, p.y
+end

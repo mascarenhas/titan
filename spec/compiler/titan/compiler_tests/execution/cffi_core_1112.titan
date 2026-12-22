@@ -1,0 +1,6 @@
+-- S0 c_ffi_spec.lua@1112: C FFI code generation bounds-checks static C arrays
+foreign import "cffi_core_17.h"
+
+function bad(): integer
+    return ffi.ffi_values[4] as integer
+end

@@ -1,0 +1,29 @@
+-- S0 c_ffi_counted_strings_spec.lua@215: counted C pointer-to-string code generation captures mutable lengths and lowers generic expressions used only as counts
+local buffer: owned char[] = foreign char.new_array(4)
+record Sized<|T|>
+    length: integer
+    item: T
+end
+local function prefix<|T|>(sized: Sized<|T|>): string
+    const pointer: foreign *char = buffer
+    return pointer as string(sized.length)
+end
+function make(): function(): string
+    const pointer: foreign *char = buffer
+    local length = 1
+    const copy = function(): string
+        return pointer as string(length)
+    end
+    length = 3
+    return copy
+end
+function generic_copy(): string
+    return prefix(Sized(2, true))
+end
+function generic_accepts<|T|>(sized: Sized<|T|>): boolean
+    const pointer: foreign *char = buffer
+    return pointer is string(sized.length)
+end
+function generic_predicate(): boolean
+    return generic_accepts(Sized(-1, "unused"))
+end

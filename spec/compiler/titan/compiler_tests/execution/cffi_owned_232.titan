@@ -1,0 +1,97 @@
+-- S0 c_ffi_owned_types_spec.lua@232: source-written owned C type code generation casts counted character owners with their exact binary length
+foreign import "cffi_owned_4.h"
+
+local type Chars = owned ffi_char[]
+local type SignedChars =
+    owned ffi_signed_char[]
+local type UnsignedChars =
+    owned ffi_unsigned_char[]
+
+local module_bytes: Chars =
+    foreign ffi_char.new_array(4)
+
+local record Box
+    local const bytes: Chars
+end
+
+local function fill(bytes: Chars)
+    bytes[0] = 65 as foreign ffi_char
+    bytes[1] = 0 as foreign ffi_char
+    bytes[2] = 66 as foreign ffi_char
+    bytes[3] = 0 as foreign ffi_char
+end
+
+local function captured(bytes: Chars): function (): string
+    return function(): string
+        return bytes as string
+    end
+end
+
+function zero(): string
+    return foreign ffi_char.new_array(0) as string
+end
+
+function one(): string
+    const bytes: Chars =
+        foreign ffi_char.new_array(1)
+    bytes[0] = 90 as foreign ffi_char
+    return bytes as string
+end
+
+function plain(): string
+    const bytes: Chars =
+        foreign ffi_char.new_array(4)
+    fill(bytes)
+    return bytes as string
+end
+
+function signed_bytes(): string
+    const bytes: SignedChars =
+        foreign ffi_signed_char.new_array(2)
+    bytes[0] = (255 as foreign ffi_int)
+        as foreign ffi_signed_char
+    bytes[1] = 0 as foreign ffi_signed_char
+    return bytes as string
+end
+
+function unsigned_bytes(): string
+    const bytes: UnsignedChars =
+        foreign ffi_unsigned_char.new_array(3)
+    bytes[0] = 0 as foreign ffi_unsigned_char
+    bytes[1] = 254 as foreign ffi_unsigned_char
+    bytes[2] = 0 as foreign ffi_unsigned_char
+    return bytes as string
+end
+
+function through_field_option_and_closure(): string
+    const bytes: Chars =
+        foreign ffi_char.new_array(4)
+    fill(bytes)
+    const box = Box(bytes)
+    const optional: Chars? = box.bytes
+    return captured(optional as Chars)()
+end
+
+function pointer_string(): string
+    const bytes: Chars =
+        foreign ffi_char.new_array(4)
+    fill(bytes)
+    return (bytes as foreign *ffi_char) as string
+end
+
+local predicate_calls = 0
+local function make_for_predicate(): Chars
+    predicate_calls = predicate_calls + 1
+    return foreign ffi_char.new_array(1)
+end
+
+function predicate_once(): boolean
+    predicate_calls = 0
+    const result = make_for_predicate() is string
+    return result and predicate_calls == 1
+end
+
+function module_value(): string
+    fill(module_bytes)
+    return module_bytes as string
+end

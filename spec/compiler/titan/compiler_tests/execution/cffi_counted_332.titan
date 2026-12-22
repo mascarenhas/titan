@@ -1,0 +1,9 @@
+-- S0 c_ffi_counted_strings_spec.lua@332: counted C pointer-to-string code generation converts counted strings to bytes in variadic C function-pointer calls
+foreign import "cffi_c_ffi_counted_strings.h"
+function prefix(): string
+    const pointer: foreign const *void = "abcdef"
+    local output = foreign char.new_array(16)
+    const write = ffi.titan_test_counted_snprintf
+    write(output, 16, "%s|", pointer as string(4))
+    return (output as foreign *char) as string
+end

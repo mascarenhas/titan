@@ -1,0 +1,1982 @@
+-- Live ABI 3 DSO selective binary dependency compatibility suite.
+-- Ports all 76 registrations of spec/coder/binary_compatibility_spec.lua.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+
+local record ModuleSpec
+  const name: string
+  const src: string
+end
+
+local record ChangedCase
+  const label: string
+  const src: string
+end
+
+local record StoredCallbackCase
+  const label: string
+  const definitions: string
+  const field_type: string
+  const initial: string
+  const read_expr: string
+  const invoke_expr: string
+  const inner_replacement: string?
+end
+
+local function repo_root(): string
+  const explicit? = os.getenv("TEST_REPO")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  return fs.realpath(".")
+end
+
+local function tool_env(work: string, sdk: string): {string: string}
+  const cc = proc.clang_bin()
+  local search = path.dirname(cc) .. ":/usr/bin:/bin"
+  const extra: {string: string} = {
+    ["TITAN_ROOT"] = sdk,
+    ["TITAN_PATH_0_7"] = work .. ";" .. path.join(sdk, "lib", "titan", "0.7"),
+    ["TITAN_CLANG"] = cc,
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include/x86_64-linux-gnu;/usr/include",
+    ["TMPDIR"] = work,
+  }
+  const res_dir? = os.getenv("TITAN_CLANG_RESOURCES")
+  if res_dir and #res_dir > 0 then extra["TITAN_CLANG_RESOURCES"] = res_dir end
+  const lld? = os.getenv("TITAN_LLD") or os.getenv("TITAN_LD_LLD")
+  if lld and #lld > 0 then
+    extra["TITAN_LLD"] = lld
+    search = path.dirname(lld) .. ":" .. search
+  end
+  const ar? = os.getenv("TITAN_AR") or os.getenv("TITAN_LLVM_AR")
+  if ar and #ar > 0 then
+    extra["TITAN_AR"] = ar
+    search = path.dirname(ar) .. ":" .. search
+  end
+  extra["PATH"] = search
+  return proc.clean_env(extra)
+end
+
+local function build_so_chain(work: string, sdk: string, modules: const {ModuleSpec},
+                              keep_o: boolean?, extra_include: string?)
+  const titanc = path.join(sdk, "bin", "titanc")
+  const env = tool_env(work, sdk)
+  const src_dir = path.join(work, "src")
+  proc.mkdir_p(src_dir)
+  for i = 1, #modules do
+    const spec = modules[i]
+    const src_file = path.join(src_dir, spec.name .. ".titan")
+    fs.write_file(src_file, spec.src)
+    const args: {string} = {"-q"}
+    if extra_include then
+      args[#args + 1] = "-I"
+      args[#args + 1] = extra_include
+    end
+    args[#args + 1] = "-t"
+    args[#args + 1] = src_dir
+    args[#args + 1] = "-o"
+    args[#args + 1] = work
+    args[#args + 1] = spec.name
+    const res = proc.spawn_capture(titanc, args, env, work)
+    test.assert(res.code == 0,
+      "titanc failed for " .. spec.name .. ":\nstdout:\n" .. res.stdout .. "\nstderr:\n" .. res.stderr)
+    fs.unlink(src_file)
+    const a_path = path.join(work, spec.name .. ".a")
+    if fs.lstat(a_path) then fs.unlink(a_path) end
+    if not keep_o then
+      const o_path = path.join(work, spec.name .. ".o")
+      if fs.lstat(o_path) then fs.unlink(o_path) end
+    end
+    test.assert(fs.lstat(path.join(work, spec.name .. ".so")) ~= nil,
+      "expected built DSO: " .. spec.name .. ".so")
+  end
+end
+
+-- Build a single combined DSO containing multiple co-compiled source modules.
+local function build_combined_so(work: string, sdk: string, modules: const {ModuleSpec}, root_name: string)
+  const titanc = path.join(sdk, "bin", "titanc")
+  const env = tool_env(work, sdk)
+  const src_dir = path.join(work, "src_comb")
+  proc.mkdir_p(src_dir)
+  defer proc.remove_tree(src_dir)
+  for i = 1, #modules do
+    fs.write_file(path.join(src_dir, modules[i].name .. ".titan"), modules[i].src)
+  end
+  const res = proc.spawn_capture(titanc, {"-q", "-t", src_dir, "-o", work, root_name}, env, work)
+  test.assert(res.code == 0,
+    "combined titanc failed for " .. root_name .. ":\nstdout:\n" .. res.stdout .. "\nstderr:\n" .. res.stderr)
+  for i = 1, #modules do
+    const a_path = path.join(work, modules[i].name .. ".a")
+    if fs.lstat(a_path) then fs.unlink(a_path) end
+    const o_path = path.join(work, modules[i].name .. ".o")
+    if fs.lstat(o_path) then fs.unlink(o_path) end
+  end
+  test.assert(fs.lstat(path.join(work, root_name .. ".so")) ~= nil,
+    "expected combined DSO: " .. root_name .. ".so")
+end
+
+local function fixture(work: string, sdk: string, provider_src: string, consumer_src: string,
+                       extra_include: string?): string
+  build_so_chain(work, sdk, {
+    ModuleSpec("bc_provider", provider_src),
+    ModuleSpec("bc_consumer", consumer_src),
+  }, false, extra_include)
+  return fs.read_file(path.join(work, "bc_consumer.so"))
+end
+
+local function replace_provider(work: string, sdk: string, provider_src: string, consumer_image: string)
+  build_so_chain(work, sdk, {ModuleSpec("bc_provider", provider_src)})
+  test.assert(fs.read_file(path.join(work, "bc_consumer.so")) == consumer_image,
+    "replacing bc_provider altered bc_consumer.so")
+end
+
+local function run_lua(work: string, sdk: string, script: string): proc.RunResult
+  const lua_bin = path.join(proc.lua_prefix(), "bin", "lua")
+  const cpath = path.join(work, "?.so") .. ";" .. path.join(sdk, "lib", "lua", "5.5", "?.so")
+  const env = proc.clean_env({
+    ["TITAN_PATH_0_7"] = work .. ";" .. path.join(sdk, "lib", "titan", "0.7"),
+    ["TMPDIR"] = work,
+  })
+  const full = "package.path = ''\n" ..
+    "package.cpath = " .. strings.format("%q", cpath) .. "\n" ..
+    "require 'titan'\n" ..
+    script
+  const script_path = path.join(work, "run.lua")
+  fs.write_file(script_path, full)
+  return proc.spawn_capture(lua_bin, {"-E", script_path}, env, work)
+end
+
+local function assert_lua_ok(work: string, sdk: string, script: string)
+  const res = run_lua(work, sdk, script)
+  test.assert(res.code == 0 and res.signal_number == 0,
+    "lua script failed (code=" .. res.code .. ", sig=" .. res.signal_number ..
+    "):\nstdout:\n" .. res.stdout .. "\nstderr:\n" .. res.stderr)
+end
+
+local function runs(work: string, sdk: string, body: string)
+  assert_lua_ok(work, sdk, 'local consumer = require "bc_consumer"\n' .. body)
+end
+
+local function rejects(work: string, sdk: string, entity: string)
+  assert_lua_ok(work, sdk, [[
+for attempt = 1, 2 do
+  local ok, err = pcall(require, "bc_consumer")
+  assert(not ok, "incompatible replacement loaded on attempt " .. attempt)
+  assert(type(err) == "string", "load failure was not a diagnostic")
+  assert(err:lower():find("compatib", 1, true), "missing compatib in: " .. err)
+  assert(err:find(]] .. strings.format("%q", entity) .. [[, 1, true), "missing entity in: " .. err)
+end
+]])
+end
+
+local function c_escape(s: string): string
+  const out = strings.writer()
+  defer out:close()
+  out:write('"')
+  for i = 1, #s do
+    const b = strings.byte(s, i)
+    if b == 92 then out:write("\\\\")
+    elseif b == 34 then out:write('\\"')
+    elseif b == 10 then out:write("\\n")
+    elseif b == 13 then out:write("\\r")
+    else out:write(strings.char(b)) end
+  end
+  out:write('"')
+  return out:drain()
+end
+
+local function compile_native_harness(work: string, sdk: string, name: string,
+                                      c_body: string, extra_objects: const {string}?): string
+  const inc_rt = path.join(sdk, "lib", "titan", "0.7", "include", "runtime")
+  const inc_lua = path.join(sdk, "lib", "titan", "0.7", "include", "lua")
+  const lib_dir = path.join(sdk, "lib", "titan", "0.7", "lib")
+  const cpath = path.join(work, "?.so") .. ";" .. path.join(sdk, "lib", "lua", "5.5", "?.so")
+  const c_path = path.join(work, name .. ".c")
+  const exe_path = path.join(work, name .. ".exe")
+  const header = [[
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dlfcn.h>
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#include "titan.h"
+
+static int execute(lua_State *L, const char *source) {
+  if (luaL_dostring(L, source) != LUA_OK) {
+    fprintf(stderr, "%s\n", lua_tostring(L, -1));
+    return 0;
+  }
+  return 1;
+}
+
+static lua_State *new_state(void) {
+  lua_State *L = luaL_newstate();
+  assert(L != NULL);
+  luaL_openlibs(L);
+  lua_getglobal(L, "package");
+  lua_pushliteral(L, "");
+  lua_setfield(L, -2, "path");
+  lua_pushstring(L, ]] .. c_escape(cpath) .. [[);
+  lua_setfield(L, -2, "cpath");
+  lua_pop(L, 1);
+  titan_install_searcher(L);
+  return L;
+}
+]]
+  fs.write_file(c_path, header .. "\n" .. c_body)
+  const args: {string} = {
+    "-std=c99", "-O0", "-g", "-Wall", "-Wextra", "-DTITAN_BUILD_ABI3",
+    "-I" .. inc_rt, "-I" .. inc_lua,
+    c_path,
+  }
+  if extra_objects then
+    for i = 1, #extra_objects do args[#args + 1] = extra_objects[i] end
+  end
+  args[#args + 1] = path.join(lib_dir, "titan-runtime.a")
+  args[#args + 1] = path.join(lib_dir, "liblua.a")
+  const bt_a = path.join(lib_dir, "libbacktrace.a")
+  if fs.lstat(bt_a) then args[#args + 1] = bt_a end
+  args[#args + 1] = "-lm"
+  args[#args + 1] = "-ldl"
+  args[#args + 1] = "-pthread"
+  args[#args + 1] = "-Wl,--export-dynamic"
+  args[#args + 1] = "-o"
+  args[#args + 1] = exe_path
+  const cc_res = proc.spawn_capture(proc.clang_bin(), args, tool_env(work, sdk), work)
+  test.assert(cc_res.code == 0,
+    "clang harness failed for " .. name .. ":\n" .. cc_res.stderr)
+  return exe_path
+end
+
+local function run_harness(work: string, sdk: string, exe_path: string)
+  const env = proc.clean_env({
+    ["TITAN_PATH_0_7"] = work .. ";" .. path.join(sdk, "lib", "titan", "0.7"),
+    ["TMPDIR"] = work,
+  })
+  const res = proc.spawn_capture(exe_path, {}, env, work)
+  test.assert(res.code == 0 and res.signal_number == 0,
+    "native harness failed (code=" .. res.code .. ", sig=" .. res.signal_number ..
+    "):\nstdout:\n" .. res.stdout .. "\nstderr:\n" .. res.stderr)
+end
+
+local function build_fake_provider(work: string, sdk: string, c_body: string)
+  const inc_rt = path.join(sdk, "lib", "titan", "0.7", "include", "runtime")
+  const inc_lua = path.join(sdk, "lib", "titan", "0.7", "include", "lua")
+  const c_path = path.join(work, "fake_provider.c")
+  fs.write_file(c_path, [[
+#include <stddef.h>
+#include "lua.h"
+#include "titan.h"
+int luaopen_bc_provider(lua_State *L) { (void)L; return 0; }
+int bc_provider_types(lua_State *L) { lua_pushliteral(L, ""); return 1; }
+]] .. c_body)
+  const res = proc.spawn_capture(proc.clang_bin(), {
+    "-std=c99", "-shared", "-fPIC", "-DTITAN_BUILD_ABI3",
+    "-I" .. inc_rt, "-I" .. inc_lua,
+    "-o", path.join(work, "bc_provider.so"), c_path,
+  }, tool_env(work, sdk), work)
+  test.assert(res.code == 0, "fake provider compile failed:\n" .. res.stderr)
+end
+
+-- Group 1 (9 rows): L185, L200, L228, L253, L337, L1797, L1822, L1842, L1855
+function test_dso_abi_protocol_preload_name_check_and_fake_providers(_: test.Context)
+  const sdk = proc.abi3_prefix()
+
+  -- L185: changed used public foreign signature rejected before initialization
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+foreign function increment(input: int): int return input + 1 end
+]], [[
+local provider = import "bc_provider"
+foreign function raw(): int return provider.increment(41) end
+function answer(): integer return raw() end
+]])
+    runs(work, sdk, "assert(consumer.answer() == 42)")
+    replace_provider(work, sdk, [[
+foreign function increment(input: long): int return input as int end
+]], img)
+    rejects(work, sdk, "increment")
+  end
+
+  -- L200 & L228: mismatched requested module name rejected; package.preload alias kept
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_so_chain(work, sdk, {ModuleSpec("bc_provider", [[
+initializations: integer = 0
+do
+  initializations = initializations + 1
+end
+]])})
+    assert_lua_ok(work, sdk, [[
+local path = "./bc_provider.so"
+local open = assert(package.loadlib(path, "luaopen_bc_provider"))
+local opened, err = pcall(open, "bc_other", path)
+assert(not opened, "a mismatched requested name opened the provider")
+assert(err == "module name mismatch: requested 'bc_other', provider defines 'bc_provider'", err)
+assert(debug.getregistry()["Titan module bc_provider"] == nil,
+  "the provider initialized before its name check")
+local provider = open()
+assert(provider.initializations == 1)
+assert(open("bc_provider", path) == provider)
+assert(open() == provider)
+assert(provider.initializations == 1)
+]])
+    assert_lua_ok(work, sdk, [[
+package.preload["bc_alias"] = assert(package.loadlib("./bc_provider.so", "luaopen_bc_provider"))
+local aliased = require "bc_alias"
+assert(aliased.initializations == 1)
+assert(debug.getregistry()["Titan module bc_provider"] == aliased,
+  "the aliased require did not return the canonical module")
+local open = package.preload["bc_alias"]
+assert(open("bc_provider", "./bc_provider.so") == aliased)
+assert(open() == aliased)
+assert(aliased.initializations == 1)
+]])
+
+    -- L253: Lua-independent ABI value through canonical provider (C harness)
+    const exe253 = compile_native_harness(work, sdk, "harness253", [[
+typedef const char *(*abi_value_fn)(void);
+int main(void) {
+  void *image = dlopen("./bc_provider.so", RTLD_LAZY | RTLD_LOCAL);
+  assert(image != NULL);
+  void *raw = dlsym(image, "bc_provider_abi_value");
+  assert(raw != NULL);
+  abi_value_fn query = titan_cast_func(abi_value_fn, raw);
+  const char *abi = query();
+  assert(abi != NULL);
+  assert(strcmp(abi, TITAN_ABI_VERSION) == 0);
+
+  lua_State *L = new_state();
+  int top = lua_gettop(L);
+  lua_getfield(L, LUA_REGISTRYINDEX, "Titan module bc_provider");
+  assert(lua_isnil(L, -1));
+  lua_pop(L, 1);
+
+  void *legacy_raw = dlsym(image, "bc_provider_abi");
+  assert(legacy_raw != NULL);
+  lua_CFunction legacy = titan_cast_func(lua_CFunction, legacy_raw);
+  assert(legacy(L) == 1);
+  assert(lua_gettop(L) == top + 1);
+  assert(lua_type(L, -1) == LUA_TSTRING);
+  assert(strcmp(lua_tostring(L, -1), abi) == 0);
+  lua_settop(L, top);
+
+  lua_getfield(L, LUA_REGISTRYINDEX, "Titan module bc_provider");
+  assert(lua_isnil(L, -1));
+  lua_pop(L, 1);
+
+  void *open_raw = dlsym(image, "luaopen_bc_provider");
+  assert(open_raw != NULL);
+  lua_CFunction open = titan_cast_func(lua_CFunction, open_raw);
+  assert(open(L) == 1);
+  lua_setglobal(L, "provider");
+  assert(execute(L, "assert(provider.initializations == 1)"));
+
+  top = lua_gettop(L);
+  TitanModuleProvider provider = titan_module_provider(L, "bc_provider", NULL);
+  assert(provider.handle == NULL);
+  assert(provider.symbols != NULL);
+
+  void *canonical = titan_module_symbol(L, provider, "bc_provider_abi_value");
+  assert(canonical == raw);
+  abi_value_fn canonical_query = titan_cast_func(abi_value_fn, canonical);
+  assert(strcmp(canonical_query(), abi) == 0);
+  assert(lua_gettop(L) == top);
+  assert(execute(L, "assert(provider.initializations == 1)"));
+
+  lua_close(L);
+  return 0;
+}
+]])
+    run_harness(work, sdk, exe253)
+  end
+
+  -- L337: copied native providers checked before init; stale loaders & upvalued closures rejected
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    fixture(work, sdk, "function answer(): integer return 42 end", [[
+local p = import "bc_provider"
+function run(): integer return p.answer() end
+]])
+    const exe337 = compile_native_harness(work, sdk, "harness337", [[
+typedef const TitanRuntimeModule *(*runtime_query_fn)(void);
+static int wrong_abi;
+static int abi_calls;
+static int runtime_calls;
+static int loader_calls;
+static int initializer_calls;
+static int initializer_lookups;
+static TitanRuntimeModule fake_mod;
+static TitanRuntimeMember fake_members[1];
+
+static int copied_loader(lua_State *L) {
+  loader_calls++;
+  return luaL_error(L, "copied loader must not run before verification");
+}
+static int replacement_loader(lua_State *L) {
+  return luaL_error(L, "replacement loader must not run during lookup");
+}
+static int copied_abi(lua_State *L) {
+  abi_calls++;
+  lua_pushstring(L, wrong_abi ? "wrong ABI" : TITAN_ABI_VERSION);
+  return 1;
+}
+static const char *copied_abi_value(void) {
+  abi_calls++;
+  return wrong_abi ? "wrong ABI" : TITAN_ABI_VERSION;
+}
+static const TitanRuntimeModule *copied_runtime(void) {
+  runtime_calls++;
+  return &fake_mod;
+}
+static Udata *copied_init(lua_State *L) {
+  initializer_calls++;
+  luaL_error(L, "copied initializer must not run before verification");
+  return NULL;
+}
+static void *copied_symbols(const char *symbol) {
+  if (strcmp(symbol, "bc_provider_abi") == 0) return titan_cast_func(void *, copied_abi);
+  if (strcmp(symbol, "bc_provider_abi_value") == 0) return titan_cast_func(void *, copied_abi_value);
+  if (strcmp(symbol, "bc_provider_runtime") == 0) return titan_cast_func(void *, copied_runtime);
+  if (strcmp(symbol, "bc_provider_init") == 0) {
+    initializer_lookups++;
+    return titan_cast_func(void *, copied_init);
+  }
+  return NULL;
+}
+static int require_canonical(lua_State *L) {
+  (void)titan_module_provider(L, "bc_provider", NULL);
+  return 0;
+}
+static void check_rejection(int abi_mismatch) {
+  lua_State *L = new_state();
+  int top = lua_gettop(L);
+  const char *name = "bc_provider";
+  wrong_abi = abi_mismatch;
+  abi_calls = runtime_calls = loader_calls = 0;
+  initializer_calls = initializer_lookups = 0;
+
+  titan_module_preload(L, name, strlen(name), copied_loader, copied_symbols);
+  assert(lua_gettop(L) == top);
+  assert(titan_module_preload_symbols(L, name, strlen(name), copied_loader) == copied_symbols);
+  assert(lua_gettop(L) == top);
+
+  luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+  lua_pushcfunction(L, replacement_loader);
+  lua_setfield(L, -2, name);
+  lua_pop(L, 1);
+  assert(titan_module_preload_symbols(L, name, strlen(name), copied_loader) == NULL);
+  assert(titan_module_preload_symbols(L, name, strlen(name), replacement_loader) == NULL);
+  assert(lua_gettop(L) == top);
+
+  luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+  lua_pushliteral(L, "host-owned upvalue");
+  lua_pushcclosure(L, copied_loader, 1);
+  lua_setfield(L, -2, name);
+  lua_pop(L, 1);
+  assert(titan_module_preload_symbols(L, name, strlen(name), copied_loader) == NULL);
+  assert(lua_gettop(L) == top);
+  titan_module_preload(L, name, strlen(name), copied_loader, copied_symbols);
+
+  TitanModuleProvider selected = titan_module_provider(L, name, "bc_provider.so");
+  assert(selected.handle == NULL && selected.symbols == copied_symbols);
+  assert(lua_gettop(L) == top);
+  assert(abi_calls == 0 && loader_calls == 0 && initializer_calls == 0);
+
+  lua_pushcfunction(L, require_canonical);
+  assert(lua_pcall(L, 0, 0, 0) != LUA_OK);
+  assert(strstr(lua_tostring(L, -1), "unavailable") != NULL);
+  lua_settop(L, top);
+
+  if (abi_mismatch) {
+    assert(execute(L,
+      "for attempt = 1, 2 do "
+      "local ok, err = pcall(require, 'bc_consumer'); "
+      "assert(not ok, 'copied wrong ABI was accepted'); "
+      "assert(err:find('wrong ABI', 1, true), err); "
+      "assert(not err:find('incompatible', 1, true), err) end"));
+  } else {
+    assert(execute(L,
+      "for attempt = 1, 2 do "
+      "local ok, err = pcall(require, 'bc_consumer'); "
+      "assert(not ok, 'copied incompatible signature was accepted'); "
+      "assert(err:find('incompatible', 1, true), err); "
+      "assert(err:find('answer', 1, true), err) end"));
+  }
+  assert(abi_calls == 2);
+  assert(runtime_calls == (abi_mismatch ? 0 : 2));
+  assert(loader_calls == 0 && initializer_calls == 0 && initializer_lookups == 0);
+  lua_getfield(L, LUA_REGISTRYINDEX, "Titan module bc_provider");
+  assert(lua_isnil(L, -1));
+  lua_pop(L, 1);
+  assert(lua_gettop(L) == top);
+  lua_close(L);
+}
+int main(void) {
+  void *image = dlopen("./bc_provider.so", RTLD_LAZY | RTLD_LOCAL);
+  assert(image != NULL);
+  runtime_query_fn query = titan_cast_func(runtime_query_fn, dlsym(image, "bc_provider_runtime"));
+  assert(query != NULL);
+  const TitanRuntimeModule *real = query();
+  assert(real != NULL && real->member_count == 1);
+  fake_members[0] = real->members[0];
+  fake_members[0].key.len = 11;
+  fake_members[0].key.data = "wrong-ftype";
+  fake_mod = *real;
+  fake_mod.init = copied_init;
+  fake_mod.member_count = 1;
+  fake_mod.members = fake_members;
+  check_rejection(1);
+  check_rejection(0);
+  return 0;
+}
+]])
+    run_harness(work, sdk, exe337)
+  end
+
+  -- L1797: same-binary source dependency does not consult replacement DSOs
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_combined_so(work, sdk, {
+      ModuleSpec("bc_provider", "function answer(): integer return 42 end"),
+      ModuleSpec("bc_consumer", [[
+local p = import "bc_provider"
+function run(): integer return p.answer() end
+]]),
+    }, "bc_consumer")
+    const img = fs.read_file(path.join(work, "bc_consumer.so"))
+    build_fake_provider(work, sdk, [[
+const char *bc_provider_abi_value(void) { return "wrong ABI"; }
+int bc_provider_abi(lua_State *L) { lua_pushstring(L, "wrong ABI"); return 1; }
+]])
+    test.assert(fs.read_file(path.join(work, "bc_consumer.so")) == img, "consumer changed")
+    runs(work, sdk, "assert(consumer.run() == 42)")
+  end
+
+  -- L1822, L1842, L1855: ABI before runtime descriptor; missing _runtime; malformed _runtime
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    fixture(work, sdk, "function answer(): integer return 42 end", [[
+local p = import "bc_provider"
+function run(): integer return p.answer() end
+]])
+    -- L1822: wrong ABI checked before runtime descriptor
+    build_fake_provider(work, sdk, [[
+const char *bc_provider_abi_value(void) { return "wrong ABI"; }
+int bc_provider_abi(lua_State *L) { lua_pushstring(L, "wrong ABI"); return 1; }
+]])
+    assert_lua_ok(work, sdk, [[
+local ok, err = pcall(require, "bc_consumer")
+assert(not ok, "wrong ABI loaded")
+assert(err:find("ABI", 1, true), err)
+assert(err:find("wrong ABI", 1, true), err)
+assert(not err:lower():find("compatib", 1, true), err)
+]])
+    -- L1842: missing ABI 3 runtime descriptor entry rejected before resolving native functions
+    build_fake_provider(work, sdk, [[
+const char *bc_provider_abi_value(void) { return "3"; }
+int bc_provider_abi(lua_State *L) { lua_pushstring(L, "3"); return 1; }
+]])
+    assert_lua_ok(work, sdk, [[
+for attempt = 1, 2 do
+  local ok, err = pcall(require, "bc_consumer")
+  assert(not ok, "missing runtime entry loaded on attempt " .. attempt)
+  assert(err:find("bc_provider_runtime", 1, true), err)
+end
+]])
+    -- L1855: malformed runtime descriptor (NULL / mismatched name) rejected before initialization
+    build_fake_provider(work, sdk, [[
+const char *bc_provider_abi_value(void) { return "3"; }
+int bc_provider_abi(lua_State *L) { lua_pushstring(L, "3"); return 1; }
+const TitanRuntimeModule *bc_provider_runtime(void) { return NULL; }
+]])
+    rejects(work, sdk, "descriptor")
+  end
+end
+
+-- Group 2 (14 rows): L493, L515, L567, L650 (x6), L662, L1058, L1078, L1087, L1096
+function test_dso_unused_changes_moved_slots_adapters_and_function_rejections(_: test.Context)
+  const sdk = proc.abi3_prefix()
+
+  -- L493: removal, addition, type changes of unused declarations accepted
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+unused: integer = 7
+function removed(): integer return 5 end
+function changed(input: integer): integer return input end
+function answer(): integer return 41 end
+record Unused item: integer end
+]], [[
+local p = import "bc_provider"
+function run(): integer return p.answer() end
+]])
+    runs(work, sdk, "assert(consumer.run() == 41)")
+    replace_provider(work, sdk, [[
+function added(): string return "new" end
+function answer(): integer return 42 end
+function changed(input: string): string return input end
+unused: string = "changed"
+record Unused item: string; extra: boolean end
+]], img)
+    runs(work, sdk, "assert(consumer.run() == 42)")
+  end
+
+  -- L515: moved variable and canonical callable slots without changing direct calls
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+counter: integer = 10
+spare: integer = 2
+function answer(input: integer): integer return input + counter end
+function unused(): integer return -1 end
+record Box n: integer end
+function Box.answer(input: integer): integer return input + 100 end
+]], [[
+local p = import "bc_provider"
+function run(): integer
+  p.counter = p.counter + 1
+  local fn = p.answer
+  local stat = p.Box.answer
+  return p.answer(1) + fn(2) + p.Box.answer(3) + stat(4) + p.counter
+end
+function get_function(): function(integer): integer return p.answer end
+function get_static(): function(integer): integer return p.Box.answer end
+]])
+    runs(work, sdk, [[
+local p = require "bc_provider"
+assert(rawequal(consumer.get_function(), p.answer))
+assert(rawequal(consumer.get_static(), p.Box.answer))
+assert(consumer.run() == 243)
+assert(p.counter == 11 and p.spare == 2)
+]])
+    replace_provider(work, sdk, [[
+extra: string = "shifts every later slot"
+spare: integer = 9
+counter: integer = 20
+function unused(): integer return -2 end
+function added(): integer return -3 end
+function answer(input: integer): integer return input + counter end
+record Earlier n: integer end
+record Box n: integer end
+function Box.aaa(): integer return -4 end
+function Box.answer(input: integer): integer return input + 200 end
+]], img)
+    runs(work, sdk, [[
+local p = require "bc_provider"
+assert(rawequal(consumer.get_function(), p.answer))
+assert(rawequal(consumer.get_static(), p.Box.answer))
+assert(consumer.run() == 473)
+assert(p.counter == 21 and p.spare == 9)
+assert(p.extra == "shifts every later slot")
+]])
+  end
+
+  -- L567: cross-module callable adapters use source module state and keep canonical tag
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const buf = strings.writer()
+    defer buf:close()
+    for count = 1, 15 do
+      buf:write("function unused" .. count .. "(")
+      for idx = 1, count do
+        if idx > 1 then buf:write(",") end
+        buf:write("p" .. idx .. ": integer")
+      end
+      buf:write("): integer return 0 end\n")
+    end
+    buf:write([[
+function factory(x: integer): function(): integer
+  return function(): integer return x + 1 end
+end
+record Factory n: integer end
+function Factory:make(x: integer): function(): integer
+  local n = self.n
+  return function(): integer return n + x end
+end
+function new_factory(): Factory return Factory.new(1) end
+]])
+    fixture(work, sdk, buf:drain(), [[
+local p = import "bc_provider"
+function view(): function(value): value
+  local adjusted: function(value): value = p.factory
+  return adjusted
+end
+function nested_view(): function(value, value): value
+  local first: function(value): value = p.factory
+  local second: function(value, value): value = first
+  return second
+end
+function bound_view(): function(value): value
+  local bound = p.new_factory():make
+  local adjusted: function(value): value = bound
+  return adjusted
+end
+function invoke(candidate: value): integer
+  local f: function(): integer = candidate
+  return f()
+end
+]])
+    runs(work, sdk, [[
+local p = require "bc_provider"
+local direct = p.factory(41)
+local direct_bound = p.new_factory():make(41)
+local adapted = consumer.view()(41)
+local nested = consumer.nested_view()(41, "ignored")
+local bound = consumer.bound_view()(41)
+-- ABI 3 emits a counted callable key per function entry (llvm/provider.titan) and
+-- compares key bytes in titan_callable_matches rather than interning a single pointer
+-- across distinct direct and bound entries. Verify that each adapter preserves source
+-- module owner upvalue[1] and its source entry's tag upvalue[2], and that
+-- consumer.invoke verifies common callable type across all entries via key-byte match.
+local _, direct_owner = debug.getupvalue(direct, 1)
+local _, direct_tag = debug.getupvalue(direct, 2)
+local _, direct_bound_tag = debug.getupvalue(direct_bound, 2)
+assert(direct_owner == p, "source function owner is absent")
+assert(direct_tag ~= nil and direct_bound_tag ~= nil, "source function tag is absent")
+for _, pair in ipairs({
+  {direct, direct_tag},
+  {adapted, direct_tag},
+  {nested, direct_tag},
+  {direct_bound, direct_bound_tag},
+  {bound, direct_bound_tag},
+}) do
+  local inner, expected_tag = pair[1], pair[2]
+  local _, owner = debug.getupvalue(inner, 1)
+  local _, tag = debug.getupvalue(inner, 2)
+  assert(owner == p, "adapter lost source module owner")
+  assert(tag == expected_tag, "adapter lost source entry callable tag")
+  assert(inner() == 42)
+  assert(consumer.invoke(inner) == 42)
+end
+]])
+  end
+
+  -- L650 (x6): rejects used function's changed param type/name, result type, vararg, flex, removal
+  const fn_changes: const {ChangedCase} = {
+    ChangedCase("parameter type", "function consume(input: string): integer return 42 end"),
+    ChangedCase("parameter name", "function consume(renamed: integer): integer return renamed end"),
+    ChangedCase("result type", 'function consume(input: integer): string return "changed" end'),
+    ChangedCase("variadic input", "function consume(input: integer, ...: integer): integer return input end"),
+    ChangedCase("flexible results", "function consume(input: integer): (...: integer) return input end"),
+    ChangedCase("removal", "function other(input: integer): integer return input end"),
+  }
+  for i = 1, #fn_changes do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "function consume(input: integer): integer return input end", [[
+local p = import "bc_provider"
+function run(): integer return p.consume { input = 42 } end
+]])
+    replace_provider(work, sdk, fn_changes[i].src, img)
+    rejects(work, sdk, "consume")
+  end
+
+  -- L662: returns canonical consumer without checking another image's dependencies
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_so_chain(work, sdk, {ModuleSpec("bc_consumer", "function seed(): integer return 1 end")})
+    fs.write_file(path.join(work, "bc_seed.so"), fs.read_file(path.join(work, "bc_consumer.so")))
+    const img = fixture(work, sdk, "record Box n: integer end", [[
+local p = import "bc_provider"
+function read(box: p.Box): integer return box.n end
+]])
+    replace_provider(work, sdk, "record Box n: string end", img)
+    fs.unlink(path.join(work, "bc_provider.so"))
+    assert_lua_ok(work, sdk, [[
+local seed = assert(package.loadlib("./bc_seed.so", "luaopen_bc_consumer"))()
+assert(seed.seed() == 1)
+for attempt = 1, 2 do
+  local second = assert(package.loadlib("./bc_consumer.so", "luaopen_bc_consumer"))()
+  assert(rawequal(second, seed))
+  assert(second.seed() == 1)
+  assert(rawequal(require "bc_consumer", seed))
+end
+]])
+  end
+
+  -- L1058: verification independent of mutable Lua globals
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "function answer(): integer return 1 end", [[
+local p = import "bc_provider"
+function run(): integer return p.answer() end
+]])
+    replace_provider(work, sdk, "function answer(): string return 'changed' end", img)
+    assert_lua_ok(work, sdk, [[
+type = function() return "table" end
+next = function() return nil end
+error = function() end
+local ok, err = pcall(require, "bc_consumer")
+assert(not ok, "mutable globals disabled the verifier")
+assert(err:lower():find("compatib", 1, true), err)
+assert(err:find("answer", 1, true), err)
+]])
+  end
+
+  -- L1078: tracks writes even when an imported variable is never read
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "target: integer = 1", [[
+local p = import "bc_provider"
+function store() p.target = 42 end
+]])
+    replace_provider(work, sdk, 'target: string = "changed"', img)
+    rejects(work, sdk, "target")
+  end
+
+  -- L1087: rejects mutable imported variable becoming const
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "target: integer = 1", [[
+local p = import "bc_provider"
+function run(): integer return p.target end
+]])
+    replace_provider(work, sdk, "const target: integer = 1", img)
+    rejects(work, sdk, "target")
+  end
+
+  -- L1096: checks canonical generic signatures rather than individual instantiations
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+record Box<|T|> item: T end
+function identity<|T|>(input: T): T return input end
+function make<|T|>(input: T): Box<|T|> return Box.new(input) end
+]], [[
+local p = import "bc_provider"
+function number(): integer return p.identity<|integer|>(42) end
+function text(): string return p.identity<|string|>("forty-two") end
+function boxed(): integer return p.make<|integer|>(42).item end
+]])
+    runs(work, sdk, [[
+assert(consumer.number() == 42)
+assert(consumer.text() == "forty-two")
+assert(consumer.boxed() == 42)
+]])
+    replace_provider(work, sdk, [[
+function unused(): string return "new" end
+record Box<|Element|> item: Element end
+function make<|Element|>(input: Element): Box<|Element|>
+  return Box.new(input)
+end
+function identity<|Element|>(input: Element): Element return input end
+]], img)
+    runs(work, sdk, [[
+assert(consumer.number() == 42)
+assert(consumer.text() == "forty-two")
+assert(consumer.boxed() == 42)
+]])
+  end
+end
+
+local function canonical_assertions(count: integer, offset: integer): string
+  const spare = offset == 0 and 99 or 999
+  return "consumer.set(" .. count .. ")\n" ..
+    "assert(consumer.count() == " .. count .. ")\n" ..
+    "assert(provider.count == " .. count .. " and provider.spare == " .. spare .. ")\n" ..
+    "assert(consumer.direct(2) == " .. (count + offset + 2) .. ")\n" ..
+    "assert(consumer.first(3) == " .. (count + offset + 3) .. ")\n" ..
+    "assert(consumer.static_call(4) == " .. (count + offset + 104) .. ")\n" ..
+    "assert(consumer.static_value(5) == " .. (count + offset + 105) .. ")\n" ..
+    "assert(consumer.method(6) == " .. (count + offset + 13) .. ")\n" ..
+    "assert(held(8) == " .. (count + offset + 15) .. ")\n" ..
+    "assert(consumer.exact_read(9) == " .. (count + offset + 16) .. ")\n" ..
+    "assert(consumer.adjusted_read(10) == " .. (count + offset + 17) .. ")\n" ..
+    "assert(rawequal(consumer.get_function(), provider.answer))\n" ..
+    "assert(rawequal(consumer.get_static(), provider.Box.answer))\n"
+end
+
+-- Group 3 (7 rows): L775, L793, L818, L852, L877, L935, L1020
+function test_dso_canonical_providers_embedded_raw_bindings_and_concurrency(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const original = [[
+count: integer = 10
+spare: integer = 99
+function answer(input: integer): integer return count + input end
+record Box n: integer end
+function make(n: integer): Box return Box.new(n) end
+function Box.answer(input: integer): integer return count + input + 100 end
+function Box:read(input: integer): integer return self.n + count + input end
+]]
+  const replacement = [[
+added: string = "different slots and implementation"
+spare: integer = 999
+count: integer = 200
+function unused(): integer return -1 end
+record Box n: integer end
+function Box.aaa(): integer return -2 end
+function Box.answer(input: integer): integer return count + input + 1100 end
+function make(n: integer): Box return Box.new(n) end
+function answer(input: integer): integer return count + input + 1000 end
+function Box:read(input: integer): integer return self.n + count + input + 1000 end
+]]
+  const consumer = [[
+local p = import "bc_provider"
+interface ExactRead
+  function read(input: integer): integer
+end
+interface AdjustedRead
+  function read(input: value): value
+end
+function count(): integer return p.count end
+function set(n: integer) p.count = n end
+function direct(input: integer): integer return p.answer(input) end
+function first(input: integer): integer
+  local f = p.answer
+  return f(input)
+end
+function get_function(): function(integer): integer return p.answer end
+function static_call(input: integer): integer return p.Box.answer(input) end
+function static_value(input: integer): integer
+  local f = p.Box.answer
+  return f(input)
+end
+function get_static(): function(integer): integer return p.Box.answer end
+function method(input: integer): integer return p.make(7):read(input) end
+function get_bound(n: integer): function(integer): integer
+  return p.make(n):read
+end
+function exact_read(input: integer): integer
+  local wrapped: ExactRead = p.make(7)
+  return wrapped:read(input)
+end
+function adjusted_read(input: integer): integer
+  local wrapped: AdjustedRead = p.make(7)
+  return wrapped:read(input) as integer
+end
+]]
+
+  -- L775: uses elected provider before reordered or absent candidate DSO
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, original, consumer)
+    fs.write_file(path.join(work, "bc_saved.so"), fs.read_file(path.join(work, "bc_provider.so")))
+    replace_provider(work, sdk, replacement, img)
+    const script = [[
+local provider = assert(package.loadlib("./bc_saved.so", "luaopen_bc_provider"))()
+local consumer = require "bc_consumer"
+local held = consumer.get_bound(7)
+]] .. canonical_assertions(40, 0)
+    assert_lua_ok(work, sdk, script)
+    fs.unlink(path.join(work, "bc_provider.so"))
+    assert_lua_ok(work, sdk, script)
+    test.assert(fs.read_file(path.join(work, "bc_consumer.so")) == img, "consumer mutated")
+  end
+
+  -- L793: checks canonical provider contract even when candidate matches
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_so_chain(work, sdk, {ModuleSpec("bc_provider", 'function answer(): string return "original" end')})
+    fs.write_file(path.join(work, "bc_saved.so"), fs.read_file(path.join(work, "bc_provider.so")))
+    fixture(work, sdk, "function answer(): integer return 42 end", [[
+local p = import "bc_provider"
+function run(): integer return p.answer() end
+]])
+    assert_lua_ok(work, sdk, [[
+local provider = assert(package.loadlib("./bc_saved.so", "luaopen_bc_provider"))()
+assert(provider.answer() == "original")
+for attempt = 1, 2 do
+  local ok, err = pcall(require, "bc_consumer")
+  assert(not ok, "candidate metadata overrode the canonical contract")
+  assert(err:lower():find("compatib", 1, true), err)
+  assert(err:find("answer", 1, true), err)
+end
+]])
+  end
+
+  -- L818: uses provider elected while initializing an earlier dependency
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_combined_so(work, sdk, {
+      ModuleSpec("bc_provider", original),
+      ModuleSpec("bc_facade", [[
+local p = import "bc_provider"
+function count(): integer return p.count end
+]]),
+    }, "bc_facade")
+    build_so_chain(work, sdk, {
+      ModuleSpec("bc_provider", replacement),
+      ModuleSpec("bc_consumer", 'local facade = import "bc_facade"\n' .. consumer ..
+        "\nfunction facade_count(): integer return facade.count() end\n"),
+    })
+    assert_lua_ok(work, sdk, [[
+local consumer = require "bc_consumer"
+local provider = require "bc_provider"
+local held = consumer.get_bound(7)
+assert(consumer.count() == 10)
+]] .. canonical_assertions(40, 0) .. [[
+assert(consumer.facade_count() == 40)
+]])
+  end
+
+  -- L852: keeps executable's embedded provider when dynamic consumer is loaded
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_so_chain(work, sdk, {
+      ModuleSpec("bc_provider", original),
+      ModuleSpec("bc_consumer", consumer),
+    }, true)
+    const img = fs.read_file(path.join(work, "bc_consumer.so"))
+    const embedded_o = path.join(work, "bc_embedded.o")
+    fs.write_file(embedded_o, fs.read_file(path.join(work, "bc_provider.o")))
+    fs.unlink(path.join(work, "bc_provider.o"))
+    fs.unlink(path.join(work, "bc_consumer.o"))
+    replace_provider(work, sdk, replacement, img)
+    const lua_check = 'consumer = require "bc_consumer"\nheld = consumer.get_bound(7)\n' ..
+      canonical_assertions(40, 0)
+    const exe852 = compile_native_harness(work, sdk, "harness852", [[
+extern int luaopen_bc_provider(lua_State *L);
+int main(void) {
+  lua_State *L = new_state();
+  assert(luaopen_bc_provider(L) == 1);
+  lua_setglobal(L, "provider");
+  int ok = execute(L, ]] .. c_escape(lua_check) .. [[);
+  lua_close(L);
+  return ok ? 0 : 1;
+}
+]], {embedded_o})
+    run_harness(work, sdk, exe852)
+    fs.unlink(path.join(work, "bc_provider.so"))
+    run_harness(work, sdk, exe852)
+    test.assert(fs.read_file(path.join(work, "bc_consumer.so")) == img, "consumer mutated")
+  end
+
+  -- L877: keeps raw foreign bindings stable across conflicting state providers
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+foreign function increment(input: int): int return input + 1 end
+function own(): integer return increment(40) end
+]], [[
+local provider = import "bc_provider"
+local foreign function invoke(input: int): int
+  return provider.increment(input)
+end
+function exercise(): integer
+  local callback: foreign function(int): int = provider.increment
+  return invoke(41) + callback(40)
+end
+]])
+    fs.write_file(path.join(work, "bc_raw_first.so"), fs.read_file(path.join(work, "bc_provider.so")))
+    replace_provider(work, sdk, [[
+foreign function increment(input: int): int return input + 2 end
+function own(): integer return increment(40) end
+]], img)
+    fs.write_file(path.join(work, "bc_raw_second.so"), fs.read_file(path.join(work, "bc_provider.so")))
+    fs.unlink(path.join(work, "bc_provider.so"))
+    const first_lua = [[
+local support = require "titan"
+provider = assert(support._loadlibglobal("./bc_raw_first.so", "luaopen_bc_provider", "bc_provider"))()
+consumer = assert(support._loadlibglobal("./bc_consumer.so", "luaopen_bc_consumer", "bc_consumer"))()
+assert(provider.own() == 41 and consumer.exercise() == 83)
+]]
+    const second_lua = [[
+local support = require "titan"
+provider = assert(support._loadlibglobal("./bc_raw_second.so", "luaopen_bc_provider", "bc_provider"))()
+assert(provider.own() == 42)
+local opener = assert(support._loadlibglobal("./bc_consumer.so", "luaopen_bc_consumer", "bc_consumer"))
+for attempt = 1, 2 do
+  local ok, err = pcall(opener)
+  assert(not ok, "conflicting raw provider changed the binding")
+  assert(tostring(err):find("different native binding", 1, true), err)
+end
+]]
+    const exe877 = compile_native_harness(work, sdk, "harness877", [[
+int main(void) {
+  lua_State *first = new_state();
+  lua_State *second = new_state();
+  int ok = execute(first, ]] .. c_escape(first_lua) .. [[)
+      && execute(second, ]] .. c_escape(second_lua) .. [[);
+  lua_close(second);
+  if (ok) ok = execute(first, "assert(consumer.exercise() == 83)");
+  lua_close(first);
+  return ok ? 0 : 1;
+}
+]])
+    run_harness(work, sdk, exe877)
+    test.assert(fs.read_file(path.join(work, "bc_consumer.so")) == img, "consumer mutated")
+  end
+
+  -- L935: publishes raw foreign bindings during concurrent independent initialization
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    fixture(work, sdk, [[
+foreign function increment(input: int): int return input + 1 end
+]], [[
+local provider = import "bc_provider"
+local foreign function invoke(input: int): int
+  return provider.increment(input)
+end
+function exercise(): integer
+  local callback: foreign function(int): int = provider.increment
+  return invoke(41) + callback(40)
+end
+]])
+    const prepare_lua = [[
+require "bc_provider"
+local support = require "titan"
+open_consumer = assert(support._loadlibglobal("./bc_consumer.so", "luaopen_bc_consumer", "bc_consumer"))
+]]
+    const exercise_lua = [[
+local consumer = open_consumer()
+for count = 1, 2000 do assert(consumer.exercise() == 83) end
+]]
+    const exe935 = compile_native_harness(work, sdk, "harness935", [[
+#include <pthread.h>
+enum { THREADS = 8 };
+typedef struct { lua_State *state; int ok; } Worker;
+static int ready, start;
+static void *initialize(void *argument) {
+  Worker *worker = (Worker *)argument;
+  __atomic_add_fetch(&ready, 1, __ATOMIC_RELEASE);
+  while (!__atomic_load_n(&start, __ATOMIC_ACQUIRE)) {}
+  worker->ok = execute(worker->state, ]] .. c_escape(exercise_lua) .. [[);
+  return 0;
+}
+int main(void) {
+  Worker workers[THREADS];
+  pthread_t threads[THREADS];
+  for (int i = 0; i < THREADS; i++) {
+    workers[i].state = new_state();
+    workers[i].ok = 0;
+    if (!execute(workers[i].state, ]] .. c_escape(prepare_lua) .. [[)) return 1;
+  }
+  for (int i = 0; i < THREADS; i++) {
+    if (pthread_create(&threads[i], NULL, initialize, &workers[i]) != 0) return 2;
+  }
+  while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) != THREADS) {}
+  __atomic_store_n(&start, 1, __ATOMIC_RELEASE);
+  int ok = 1;
+  for (int i = 0; i < THREADS; i++) {
+    if (pthread_join(threads[i], NULL) != 0) return 3;
+    ok = ok && workers[i].ok;
+    lua_close(workers[i].state);
+  }
+  return ok ? 0 : 1;
+}
+]])
+    run_harness(work, sdk, exe935)
+  end
+
+  -- L1020: keeps one consumer DSO's bindings independent in two live Lua states
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, original, consumer)
+    fs.write_file(path.join(work, "bc_saved_first.so"), fs.read_file(path.join(work, "bc_provider.so")))
+    replace_provider(work, sdk, replacement, img)
+    fs.write_file(path.join(work, "bc_saved_second.so"), fs.read_file(path.join(work, "bc_provider.so")))
+    fs.unlink(path.join(work, "bc_provider.so"))
+    const init_first = [[
+local support = require "titan"
+provider = assert(support._loadlibglobal("./bc_saved_first.so", "luaopen_bc_provider", "bc_provider"))()
+assert(provider.count == 10)
+consumer = assert(support._loadlibglobal("./bc_consumer.so", "luaopen_bc_consumer", "bc_consumer"))()
+held = consumer.get_bound(7)
+]]
+    const init_second = [[
+local support = require "titan"
+provider = assert(support._loadlibglobal("./bc_saved_second.so", "luaopen_bc_provider", "bc_provider"))()
+assert(provider.count == 200)
+consumer = assert(support._loadlibglobal("./bc_consumer.so", "luaopen_bc_consumer", "bc_consumer"))()
+held = consumer.get_bound(7)
+]]
+    const exe1020 = compile_native_harness(work, sdk, "harness1020", [[
+int main(void) {
+  lua_State *first = new_state();
+  lua_State *second = new_state();
+  int ok = execute(first, ]] .. c_escape(init_first) .. [[)
+      && execute(second, ]] .. c_escape(init_second) .. [[);
+  for (int i = 0; ok && i < 4; i++) {
+    ok = execute(first, ]] .. c_escape(canonical_assertions(40, 0)) .. [[)
+        && execute(second, ]] .. c_escape(canonical_assertions(400, 1000)) .. [[);
+  }
+  lua_close(second);
+  if (ok) ok = execute(first, ]] .. c_escape(canonical_assertions(50, 0)) .. [[);
+  lua_close(first);
+  return ok ? 0 : 1;
+}
+]])
+    run_harness(work, sdk, exe1020)
+    test.assert(fs.read_file(path.join(work, "bc_consumer.so")) == img, "consumer mutated")
+  end
+end
+
+-- Group 4 (12 rows): L1127, L1179 (x4), L1193, L1208, L1221, L1237, L1250, L1502, L1528
+function test_dso_records_private_storage_literal_authority_and_fused_native(_: test.Context)
+  const sdk = proc.abi3_prefix()
+
+  -- L1127: accepts changed private record storage and unused concrete members
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+record Box
+  local hidden: integer
+  n: integer
+  text: string
+end
+function make(): Box return Box.new(1, 40, "old") end
+function Box:read(): integer return self.n end
+function Box:unused(): integer return 1 end
+function Box.unused_static(): integer return 2 end
+]], [[
+local p = import "bc_provider"
+function run(): integer
+  local box = p.make()
+  box.n = box.n + 2
+  return box:read()
+end
+function text(): string return p.make().text end
+]])
+    replace_provider(work, sdk, [[
+record Box
+  local hidden: string
+  local extra: integer
+  n: integer
+  local another: string
+  text: string
+end
+function Box:read(): integer return self.n end
+function make(): Box return Box.new("private", 7, 50, "more", "new") end
+function Box:added(): string return "new" end
+]], img)
+    runs(work, sdk, 'assert(consumer.run() == 52)\nassert(consumer.text() == "new")')
+  end
+
+  -- L1179 (x4): rejects referenced record's changed public field type/order/constness/addition
+  const rec_changes: const {ChangedCase} = {
+    ChangedCase("type", 'record Box n: string; text: string end\nfunction make(): Box return Box.new("1", "x") end'),
+    ChangedCase("order", 'record Box text: string; n: integer end\nfunction make(): Box return Box.new("x", 1) end'),
+    ChangedCase("constness", 'record Box const n: integer; text: string end\nfunction make(): Box return Box.new(1, "x") end'),
+    ChangedCase("addition", 'record Box n: integer; text: string; more: integer end\nfunction make(): Box return Box.new(1, "x", 2) end'),
+  }
+  for i = 1, #rec_changes do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+record Box n: integer; text: string end
+function make(): Box return Box.new(1, "x") end
+]], [[
+local p = import "bc_provider"
+function run(): integer return p.make().n end
+]])
+    replace_provider(work, sdk, rec_changes[i].src, img)
+    rejects(work, sdk, "Box")
+  end
+
+  -- L1193: accepts first private record field for accessor-only consumers
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+record Box n: integer end
+function make(): Box return Box.new(41) end
+]], [[
+local p = import "bc_provider"
+function run(): integer return p.make().n end
+]])
+    replace_provider(work, sdk, [[
+record Box n: integer; local hidden: string end
+function make(): Box return Box.new(42, "private") end
+]], img)
+    runs(work, sdk, "assert(consumer.run() == 42)")
+  end
+
+  -- L1208: rejects removal of record literal authority by a private field
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "record Box n: integer end", [[
+local p = import "bc_provider"
+function run(): integer
+  local box: p.Box = { n = 42 }
+  return box.n
+end
+]])
+    runs(work, sdk, "assert(consumer.run() == 42)")
+    replace_provider(work, sdk, "record Box n: integer; local hidden: string end", img)
+    rejects(work, sdk, "Box")
+  end
+
+  -- L1221: rejects replacing literal authority with a same-signature custom new
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "record Box n: integer end", [[
+local p = import "bc_provider"
+function run(): integer
+  local box: p.Box = {n = 42}
+  return box.n
+end
+]])
+    runs(work, sdk, "assert(consumer.run() == 42)")
+    replace_provider(work, sdk, [[
+record Box n: integer end
+function Box.new(n: integer): Box return {n = n + 1} end
+]], img)
+    rejects(work, sdk, "Box")
+  end
+
+  -- L1237: allows unchanged direct new consumer to use a same-signature override
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "record Box n: integer end", [[
+local p = import "bc_provider"
+function run(): integer return p.Box.new(41).n end
+]])
+    runs(work, sdk, "assert(consumer.run() == 41)")
+    replace_provider(work, sdk, [[
+record Box n: integer end
+function Box.new(n: integer): Box return {n = n + 1} end
+]], img)
+    runs(work, sdk, "assert(consumer.run() == 42)")
+  end
+
+  -- L1250: uses a replacement imported constructor in a module initializer
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "record Box n: integer end", [[
+local p = import "bc_provider"
+box: p.Box = p.Box(41)
+function run(): integer return box.n end
+]])
+    runs(work, sdk, "assert(consumer.run() == 41)")
+    replace_provider(work, sdk, [[
+record Box n: integer end
+function Box.new(n: integer): Box return {n = n + 1} end
+]], img)
+    runs(work, sdk, "assert(consumer.run() == 42)")
+  end
+
+  -- L1502: requires raw construction authority for a DSO constructor with fused native storage
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "record Buffer const data: foreign *int end", [[
+foreign import "spec/fixtures/nominal_allocation_probe.h"
+local p = import "bc_provider"
+function make(): (p.Buffer, integer)
+  ffi.nominal_probe_begin(L)
+  local buffer = p.Buffer(foreign int.new_array(3))
+  local allocations = ffi.nominal_probe_end(L)
+  buffer.data[0] = 42
+  return buffer, allocations
+end
+function read(buffer: p.Buffer): integer return buffer.data[0] end
+]], repo_root())
+    runs(work, sdk, [[
+local buffer, allocations = consumer.make()
+assert(allocations == 1, "expected 1 fused allocation, got " .. tostring(allocations))
+collectgarbage("collect")
+assert(consumer.read(buffer) == 42)
+]])
+    replace_provider(work, sdk, [[
+record Buffer const data: foreign *int end
+function Buffer.new(data: foreign *int): Buffer return {data = data} end
+]], img)
+    rejects(work, sdk, "Buffer")
+  end
+
+  -- L1528: tracks a bound method even when no direct method call exists
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+record Box n: integer end
+function Box:add(amount: integer): integer return self.n + amount end
+]], [[
+local p = import "bc_provider"
+function run(box: p.Box): function(integer): integer
+  return box:add
+end
+]])
+    replace_provider(work, sdk, [[
+record Box n: integer end
+function Box:add(renamed: integer): integer return self.n + renamed end
+]], img)
+    rejects(work, sdk, "add")
+  end
+end
+
+-- Group 5 (19 rows): L1269 (x3), L1292, L1317 (x2), L1441 (x11), L1472 (x2)
+function test_dso_initializer_callbacks_and_witness_authority(_: test.Context)
+  const sdk = proc.abi3_prefix()
+
+  -- L1269 (x3): keeps discarded initializer callbacks out of stored-constructor proof
+  const discarded: const {string} = {
+    "p.Box(41, function(): integer return seed end)",
+    "p.Box(41, ...{function(): integer return seed end})",
+    "p.Box(...{41 as value, (function(): integer return seed end) as value})",
+  }
+  for i = 1, #discarded do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+record Box number: integer end
+record Outer item: Box end
+]], [[
+local p = import "bc_provider"
+local seed: integer?
+local held = p.Outer(]] .. discarded[i] .. [[)
+function run(): integer return held.item.number end
+do seed = 42 end
+]])
+    runs(work, sdk, "assert(consumer.run() == 41)")
+    replace_provider(work, sdk, [[
+record Box number: integer end
+record Outer item: Box end
+function Box.new(number: integer): Box return {number = number + 1} end
+function Outer.new(item: Box): Outer return {item = item} end
+]], img)
+    runs(work, sdk, "assert(consumer.run() == 42)")
+  end
+
+  -- L1292: requires non-invoking default construction for a stored initializer callback
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "record Holder callback: function(): integer end", [[
+local p = import "bc_provider"
+local seed: integer?
+local held = p.Holder(function(): integer return seed end)
+function run(): integer return held.callback() end
+do seed = 42 end
+]])
+    runs(work, sdk, "assert(consumer.run() == 42)")
+    replace_provider(work, sdk, [[
+record Holder callback: function(): integer end
+function Holder.new(callback: function(): integer): Holder
+  callback()
+  return {callback = callback}
+end
+]], img)
+    rejects(work, sdk, "Holder")
+  end
+
+  -- L1317 (x2): guards raw own record & union witness dispatch during initializer replacement
+  const own_defs: const {ChangedCase} = {
+    ChangedCase("record", "record Own end\nfunction Own:read(): integer return seed end\nfunction witness(item: Own): p.Reader return item end\nlocal held = p.Holder(Own())"),
+    ChangedCase("union", "union Own Some() end\nfunction Own:read(): integer return seed end\nfunction witness(item: Own): p.Reader return item end\nlocal held = p.Holder(Own.Some())"),
+  }
+  for i = 1, #own_defs do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const decls = [[
+interface Reader function read(): integer end
+record Holder item: value end
+function invoke(item: value): integer
+  local reader: Reader = item
+  return reader:read()
+end
+]]
+    const img = fixture(work, sdk, decls, [[
+local p = import "bc_provider"
+local seed: integer?
+]] .. own_defs[i].src .. [[
+function run(): integer return p.invoke(held.item) end
+do seed = 42 end
+]])
+    runs(work, sdk, "assert(consumer.run() == 42)")
+    replace_provider(work, sdk, decls .. [[
+function Holder.new(item: value): Holder
+  invoke(item)
+  return {item = item}
+end
+]], img)
+    rejects(work, sdk, "Holder")
+  end
+
+  -- L1441 (x11): preserves non-invoking initializer construction across all 11 stored callback forms
+  const cb = "function(): integer return seed end"
+  const stored_cases: const {StoredCallbackCase} = {
+    StoredCallbackCase("Array-spread callback", "", "function(): integer",
+      "...{" .. cb .. "}", "return held.item()", "item()", nil),
+    StoredCallbackCase("Map-spread callback", "", "function(): integer",
+      "...{[1] = " .. cb .. "}", "return held.item()", "item()", nil),
+    StoredCallbackCase("Array callback", "", "{function(): integer}",
+      "{" .. cb .. "}", "return held.item[1]()", "item[1]()", nil),
+    StoredCallbackCase("Map callback", "", "{string: function(): integer}",
+      '{["read"] = ' .. cb .. "}", 'return held.item["read"]()', 'item["read"]()', nil),
+    StoredCallbackCase("erased callback", "", "value",
+      "(" .. cb .. ") as value", "local f: function(): integer = held.item\nreturn f()",
+      "local f: function(): integer = item\nf()", nil),
+    StoredCallbackCase("operator callback", "", "function(): integer",
+      "true and " .. cb, "return held.item()", "item()", nil),
+    StoredCallbackCase("own bound method", "", "function(): integer",
+      "Own(1):read", "return held.item()", "item()", nil),
+    StoredCallbackCase("own Interface", "interface Reader function read(): integer end\n", "Reader",
+      "Own(1)", "return held.item:read()", "item:read()", nil),
+    StoredCallbackCase("nested own Interface", "interface Reader function read(): integer end\n", "{Reader}",
+      "{Own(1)}", "return held.item[1]:read()", "item[1]:read()", nil),
+    StoredCallbackCase("nested generated record", "record Inner item: function(): integer end\n", "Inner",
+      "p.Inner(" .. cb .. ")", "return held.item.item()", "item.item()", [[
+record Inner item: function(): integer end
+record Holder item: Inner end
+function Inner.new(item: function(): integer): Inner
+  item()
+  return {item = item}
+end
+]]),
+    StoredCallbackCase("nested generated union", "union Choice Some(function(): integer) end\n", "Choice",
+      "p.Choice.Some(" .. cb .. ")", "case held.item\n  when Some(f) then return f()\n  end",
+      "case item\n  when Some(f) then f()\n  end", nil),
+  }
+  for i = 1, #stored_cases do
+    const c = stored_cases[i]
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const decls = c.definitions .. "record Holder item: " .. c.field_type .. " end\n"
+    const img = fixture(work, sdk, decls, [[
+local p = import "bc_provider"
+local seed: integer?
+record Own number: integer end
+function Own:read(): integer return seed end
+local held = p.Holder(]] .. c.initial .. [[)
+function run(): integer
+  ]] .. c.read_expr .. "\n" .. [[
+end
+do seed = 42 end
+]])
+    runs(work, sdk, "assert(consumer.run() == 42)")
+    replace_provider(work, sdk, decls ..
+      "function Holder.new(item: " .. c.field_type .. "): Holder\n" ..
+      c.invoke_expr .. "\nreturn {item = item}\nend\n", img)
+    rejects(work, sdk, "Holder")
+    const inner_rep? = c.inner_replacement
+    if inner_rep then
+      replace_provider(work, sdk, inner_rep, img)
+      rejects(work, sdk, "Inner")
+    end
+  end
+
+  -- L1472 (x2): keeps a safe imported callback replaceable
+  const safe_exprs: const {string} = {
+    "p.external",
+    "(p.Box(42) as Reader):read",
+  }
+  for i = 1, #safe_exprs do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const decls = [[
+local ready = false
+record Holder callback: function(): integer end
+record Box number: integer end
+function Box:read(): integer return self.number end
+function external(): integer
+  if not ready then raise "provider not initialized" end
+  return 42
+end
+]]
+    const img = fixture(work, sdk, decls .. "do ready = true end", [[
+local p = import "bc_provider"
+interface Reader function read(): integer end
+local held = p.Holder(]] .. safe_exprs[i] .. [[)
+function run(): integer return held.callback() end
+]])
+    runs(work, sdk, "assert(consumer.run() == 42)")
+    replace_provider(work, sdk, decls .. [[
+function Holder.new(callback: function(): integer): Holder
+  if callback() ~= 42 then raise "wrong imported callback" end
+  return {callback = callback}
+end
+do ready = true end
+]], img)
+    runs(work, sdk, "assert(consumer.run() == 42)")
+  end
+end
+
+-- Group 6 (14 rows): L1545, L1590 (x4), L1610 (x2), L1626, L1647, L1666, L1677, L1699, L1729, L1745
+function test_dso_unions_interfaces_transitive_owners_and_aliases(_: test.Context)
+  const sdk = proc.abi3_prefix()
+
+  -- L1545: public union tags stable across private additions and ordinary fallthrough
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+union Choice first(n: integer); second(text: string) end
+function make(which: integer): Choice
+  if which == 1 then return Choice.first(41) end
+  return Choice.second("public")
+end
+]], [[
+local p = import "bc_provider"
+function run(which: integer): integer
+  local result = 99
+  case p.make(which)
+  when first(n) then result = n
+  when second(text) then result = #text
+  end
+  return result
+end
+]])
+    replace_provider(work, sdk, [[
+union Choice
+  local hidden()
+  first(n: integer)
+  local another(value: string)
+  second(text: string)
+end
+function make(which: integer): Choice
+  if which == 1 then return Choice.first(42) end
+  if which == 2 then return Choice.second("public") end
+  return Choice.hidden()
+end
+]], img)
+    runs(work, sdk, [[
+assert(consumer.run(1) == 42)
+assert(consumer.run(2) == 6)
+assert(consumer.run(3) == 99)
+]])
+  end
+
+  -- L1590 (x4): rejects referenced union's changed variant order / payload name / payload type / public addition
+  const union_changes: const {ChangedCase} = {
+    ChangedCase("variant order", "second(); first(n: integer)"),
+    ChangedCase("payload name", "first(renamed: integer); second()"),
+    ChangedCase("payload type", "first(n: string); second()"),
+    ChangedCase("public addition", "first(n: integer); second(); third()"),
+  }
+  for i = 1, #union_changes do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "union Choice first(n: integer); second() end", [[
+local p = import "bc_provider"
+function run(choice: p.Choice): integer
+  local result = 0
+  case choice
+  when first(n) then result = n
+  end
+  return result
+end
+]])
+    replace_provider(work, sdk, "union Choice " .. union_changes[i].src .. " end", img)
+    rejects(work, sdk, "Choice")
+  end
+
+  -- L1610 (x2): rejects private union additions invalidating a return proof (with & without falling-through else)
+  const trailing_elses: const {string} = {"", "else local unreachable = 1"}
+  for i = 1, #trailing_elses do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "union Choice first(); second() end", [[
+local p = import "bc_provider"
+function run(choice: p.Choice): string
+  case choice
+  when first() then return "first"
+  when second() then return "second"
+  ]] .. trailing_elses[i] .. [[
+  end
+end
+]])
+    replace_provider(work, sdk, "union Choice local hidden(); first(); second() end", img)
+    rejects(work, sdk, "Choice")
+  end
+
+  -- L1626: accepts private union additions when an else independently returns
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+union Choice first(); second() end
+function make(): Choice return Choice.first() end
+]], [[
+local p = import "bc_provider"
+function run(): string
+  case p.make()
+  when first() then return "first"
+  when second() then return "second"
+  else return "private"
+  end
+end
+]])
+    replace_provider(work, sdk, [[
+union Choice local hidden(); first(); second() end
+function make(): Choice return Choice.hidden() end
+]], img)
+    runs(work, sdk, 'assert(consumer.run() == "private")')
+  end
+
+  -- L1647: checks every Interface method even when the consumer calls only one
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+interface Reader
+  function read(): integer
+  function unused(limit: integer): integer
+end
+]], [[
+local p = import "bc_provider"
+function run(reader: p.Reader): integer return reader:read() end
+]])
+    replace_provider(work, sdk, [[
+interface Reader
+  function read(): integer
+  function unused(renamed: integer): integer
+end
+]], img)
+    rejects(work, sdk, "Reader")
+  end
+
+  -- L1666: checks ordered Interface fields even when the consumer reads only one
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, "interface Reader first: integer; second: integer end", [[
+local p = import "bc_provider"
+function run(reader: p.Reader): integer return reader.first end
+]])
+    replace_provider(work, sdk, "interface Reader second: integer; first: integer end", img)
+    rejects(work, sdk, "Reader")
+  end
+
+  -- L1677: tracks concrete methods used only by implicit Interface conversion
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const img = fixture(work, sdk, [[
+record Box n: integer end
+function make(): Box return Box.new(40) end
+function Box:add(amount: integer): integer return self.n + amount end
+]], [[
+local p = import "bc_provider"
+interface Adder function add(amount: integer): integer end
+function run(): integer
+  local wrapped: Adder = p.make()
+  return wrapped:add(2)
+end
+]])
+    runs(work, sdk, "assert(consumer.run() == 42)")
+    replace_provider(work, sdk, [[
+record Box n: integer end
+function make(): Box return Box.new(40) end
+function Box:add(renamed: integer): integer return self.n + renamed end
+]], img)
+    rejects(work, sdk, "add")
+  end
+
+  -- L1699: checks transitive nominal-owner methods without requiring a direct import
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_so_chain(work, sdk, {
+      ModuleSpec("bc_owner", [[
+record Box n: integer end
+function make(): Box return Box.new(42) end
+function Box:read(): integer return self.n end
+]]),
+      ModuleSpec("bc_provider", [[
+local owner = import "bc_owner"
+type Item = owner.Box
+function make(): Item return owner.make() end
+]]),
+      ModuleSpec("bc_consumer", [[
+local p = import "bc_provider"
+function run(): integer return p.make():read() end
+]]),
+    })
+    const consumer_img = fs.read_file(path.join(work, "bc_consumer.so"))
+    const provider_img = fs.read_file(path.join(work, "bc_provider.so"))
+    runs(work, sdk, "assert(consumer.run() == 42)")
+    build_so_chain(work, sdk, {ModuleSpec("bc_owner", [[
+record Box n: integer end
+function make(): Box return Box.new(42) end
+function Box:read(): string return "changed" end
+]])})
+    test.assert(fs.read_file(path.join(work, "bc_consumer.so")) == consumer_img, "consumer changed")
+    test.assert(fs.read_file(path.join(work, "bc_provider.so")) == provider_img, "provider changed")
+    rejects(work, sdk, "read")
+  end
+
+  -- L1729: requires a referenced nominal alias to remain exposed
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_so_chain(work, sdk, {ModuleSpec("bc_owner", "record Box n: integer end")})
+    const img = fixture(work, sdk, [[
+local owner = import "bc_owner"
+type Item = owner.Box
+]], [[
+local p = import "bc_provider"
+function run(item: p.Item): integer return item.n end
+]])
+    replace_provider(work, sdk, [[
+local owner = import "bc_owner"
+type Renamed = owner.Box
+]], img)
+    rejects(work, sdk, "Item")
+  end
+
+  -- L1745: rejects rebinding a nominal alias to a structurally identical owner
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    build_so_chain(work, sdk, {
+      ModuleSpec("bc_owner", "record Box n: integer end"),
+      ModuleSpec("bc_other", "record Box n: integer end"),
+    })
+    const img = fixture(work, sdk, [[
+local owner = import "bc_owner"
+type Item = owner.Box
+]], [[
+local p = import "bc_provider"
+function run(item: p.Item): integer return item.n end
+]])
+    replace_provider(work, sdk, [[
+local owner = import "bc_other"
+type Item = owner.Box
+]], img)
+    rejects(work, sdk, "Item")
+  end
+end
+
+-- Group 7 (1 row): L1885 incremental replacement through compile-only and warm final links
+function test_dso_incremental_compile_only_and_warm_replacement(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  const titanc = path.join(sdk, "bin", "titanc")
+  const env = tool_env(work, sdk)
+  const src_dir = path.join(work, "consumer_src")
+  proc.mkdir_p(src_dir)
+
+  build_so_chain(work, sdk, {
+    ModuleSpec("bc_owner", [[
+record Item n: integer end
+function make(): Item return Item.new(7) end
+function Item:read(): integer return self.n end
+]]),
+    ModuleSpec("bc_provider", [[
+local owner = import "bc_owner"
+counter: integer = 10
+function answer(delta: integer): integer return counter + delta end
+function make(): owner.Item return owner.make() end
+record Box n: integer end
+function Box.answer(): integer return 100 end
+]]),
+  })
+
+  fs.write_file(path.join(src_dir, "bc_consumer.titan"), [[
+local p = import "bc_provider"
+function run(): integer
+  p.counter = p.counter + 1
+  local answer = p.answer
+  local static = p.Box.answer
+  local item = p.make()
+  local method = item:read
+  return answer(1) + p.answer(2) + static() + method()
+end
+]])
+
+  const compile_inc = function (extra: const {string}): string
+    const args: {string} = {"-t", src_dir, "-o", work, "--incremental", "-v"}
+    for i = 1, #extra do args[#args + 1] = extra[i] end
+    args[#args + 1] = "bc_consumer"
+    const res = proc.spawn_capture(titanc, args, env, work)
+    test.assert(res.code == 0,
+      "incremental titanc failed:\nstdout:\n" .. res.stdout .. "\nstderr:\n" .. res.stderr)
+    return res.stdout .. "\n" .. res.stderr
+  end
+
+  const initial = compile_inc({"-c"})
+  test.assert(strings.find(initial, "compiled bc_consumer") ~= nil,
+    "expected initial compile-only miss:\n" .. initial)
+  const obj_path = path.join(work, "bc_consumer.o")
+  const obj_bytes = fs.read_file(obj_path)
+  -- Backdate bc_consumer.o well into the past so a same-second identical-byte
+  -- rewrite during warm final link cannot evade the modified_seconds check.
+  const backdate = proc.spawn_capture("/usr/bin/touch", {"-t", "200801020304.05", obj_path}, env, work)
+  test.assert(backdate.code == 0, "touch backdate failed:\n" .. backdate.stderr)
+  const st0? = fs.lstat(obj_path)
+  test.assert(st0 ~= nil, "missing bc_consumer.o")
+  const mtime0 = st0 and st0.modified_seconds or 0
+  test.assert(mtime0 > 0 and mtime0 < 1500000000, "backdated mtime did not take effect: " .. mtime0)
+
+  for idx = 1, 2 do
+    const warm = compile_inc({})
+    test.assert(strings.find(warm, "reused bc_consumer") ~= nil,
+      "expected warm object reuse on attempt " .. idx .. ":\n" .. warm)
+    const sti? = fs.lstat(obj_path)
+    test.assert(sti ~= nil and sti.modified_seconds == mtime0,
+      "warm final link touched bc_consumer.o mtime")
+    test.assert(fs.read_file(obj_path) == obj_bytes,
+      "warm final link rebuilt bc_consumer.o")
+    runs(work, sdk, "assert(consumer.run() == 132)")
+  end
+
+  const img = fs.read_file(path.join(work, "bc_consumer.so"))
+  replace_provider(work, sdk, [[
+local owner = import "bc_owner"
+unrelated: string = "moves variable and closure slots"
+counter: integer = 20
+function unused(): integer return -1 end
+function make(): owner.Item return owner.make() end
+function answer(delta: integer): integer return counter + delta end
+record Box n: integer end
+function Box.aaa(): integer return -2 end
+function Box.answer(): integer return 200 end
+]], img)
+  runs(work, sdk, "assert(consumer.run() == 252)")
+
+  build_so_chain(work, sdk, {ModuleSpec("bc_owner", [[
+record Item n: integer end
+function make(): Item return Item.new(7) end
+function Item:read(): string return "incompatible" end
+]])})
+  test.assert(fs.read_file(path.join(work, "bc_consumer.so")) == img, "consumer changed")
+  test.assert(fs.read_file(obj_path) == obj_bytes, "object changed")
+  rejects(work, sdk, "read")
+
+  build_so_chain(work, sdk, {ModuleSpec("bc_owner", [[
+record Item n: integer end
+function make(): Item return Item.new(17) end
+function Item:read(): integer return self.n end
+]])})
+  const import_miss = compile_inc({})
+  test.assert(strings.find(import_miss, "compiled bc_consumer") ~= nil,
+    "expected provider interface edit to recompile bc_consumer:\n" .. import_miss)
+  runs(work, sdk, "assert(consumer.run() == 262)")
+
+  build_so_chain(work, sdk, {ModuleSpec("bc_owner", [[
+record Item
+  local hidden: integer
+  n: integer
+end
+function make(): Item return Item.new(1, 27) end
+function Item:read(): integer return self.n end
+]])})
+  const owner_miss = compile_inc({})
+  test.assert(strings.find(owner_miss, "compiled bc_consumer") ~= nil,
+    "expected owner interface edit to recompile bc_consumer:\n" .. owner_miss)
+  runs(work, sdk, "assert(consumer.run() == 272)")
+end

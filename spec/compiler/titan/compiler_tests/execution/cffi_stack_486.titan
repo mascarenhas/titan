@@ -1,0 +1,175 @@
+-- S0 c_ffi_stack_objects_spec.lua@486: automatic C object code generation retains aggregate out-arguments when ordinary Titan callees return or raise
+foreign import "cffi_stack_3.h"
+
+local function fill_point(target: foreign *ffi_point)
+    target.x = 21
+    target.y = 22
+end
+
+local function fill_then_raise(target: foreign *ffi_point)
+    target.x = 31
+    target.y = 32
+    raise "callee"
+end
+
+local function fill_count(target: foreign *ffi_point): integer
+    target.y = 40
+    return 2
+end
+
+local function fill_values(values: foreign *ffi_int)
+    values[0] = 3
+    values[1] = 4
+    values[2] = 5
+end
+
+record Filler
+    base: integer
+end
+
+-- titan-lint: allow(header-dependent-public-c-export): the 0.6 case exports the header type
+function Filler:fill(target: foreign *ffi_point)
+    target.x = self.base as foreign ffi_int
+    target.y = (self.base + 1) as foreign ffi_int
+end
+
+local function sum(point: foreign *ffi_point): integer
+    return point.x as integer + point.y as integer
+end
+
+function tracked_write(): integer
+    local point = foreign ffi_point.new()
+    do
+        point.x = 1
+        fill_point(point)
+        raise "after-call"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function explicit_address(): integer
+    local point = foreign ffi_point.new()
+    do
+        point.x = 1
+        fill_point(point as foreign *ffi_point)
+        raise "after-call"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function call_only_write(): integer
+    local point = foreign ffi_point.new()
+    do
+        fill_point(point)
+        raise "after-call"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function raising_callee(): integer
+    local point = foreign ffi_point.new()
+    do
+        point.x = 1
+        fill_then_raise(point)
+        raise "unreachable"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function expression_call(): integer
+    local point = foreign ffi_point.new()
+    do
+        point.x = 1
+        if fill_count(point) == 2 then
+            raise "after-call"
+        end
+        raise "wrong count"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function array_out(): integer
+    local values = foreign ffi_int.new_array(3)
+    do
+        values[0] = 1
+        fill_values(values)
+        raise "after-call"
+    catch
+        return values[0] as integer + values[1] as integer
+            + values[2] as integer
+    end
+end
+
+function method_call(): integer
+    local point = foreign ffi_point.new()
+    const filler = Filler(50)
+    do
+        point.x = 1
+        filler:fill(point)
+        raise "after-call"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function value_call(): integer
+    local point = foreign ffi_point.new()
+    const fill: function (foreign *ffi_point): () =
+        fill_point
+    do
+        point.x = 1
+        fill(point)
+        raise "after-call"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function named_call(): integer
+    local point = foreign ffi_point.new()
+    do
+        point.x = 1
+        fill_point { target = point }
+        raise "after-call"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function immediate_call(): integer
+    local point = foreign ffi_point.new()
+    do
+        point.x = 1
+        local _ = (function (
+                target: foreign *ffi_point): integer
+            target.x = 21
+            target.y = 22
+            return 0
+        end)(point)
+        raise "after-call"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function before_region(skip: boolean): integer
+    local point = foreign ffi_point.new()
+    fill_point(point)
+    do
+        if not skip then point.x = 1 end
+        raise "before-region"
+    catch
+        return point.x as integer + point.y as integer
+    end
+end
+
+function untracked(): integer
+    local plain = foreign ffi_point.new()
+    fill_point(plain)
+    return sum(plain)
+end

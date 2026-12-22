@@ -1,0 +1,149 @@
+-- Native real-checkout stdlib inventory regressions (spec/driver_spec.lua L14367..L14699).
+-- Drives resolver.sources(resolver.filesystem(), ...) directly against the shipped
+-- titan/ directory for all four target labels (linux, darwin, windows, browser) so
+-- any added, removed, or mis-targeted stdlib contributor is caught immediately.
+local os = import "os"
+local path = import "path"
+local test = import "test"
+local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local function expect_ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem.label .. ": " .. problem.message
+    when external(_, code, text) then raise code .. ": " .. text
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function expect_failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then test.assert(problem.label == code, problem.label .. ": " .. problem.message)
+    when external(_, label, text) then test.assert(label == code, label .. ": " .. text)
+    end
+  else raise "expected failure " .. code end
+end
+
+local function basenames(unit: resolver.Unit): const {string}
+  const names: {string} = {}
+  for i = 1, #unit.files do names[i] = path.basename(unit.files[i].canonical_path) end
+  return names as const {string}
+end
+
+local function same_list(actual: const? {string}, expected: const? {string}): boolean
+  if #actual ~= #expected then return false end
+  for i = 1, #actual do
+    if actual[i] ~= expected[i] then return false end
+  end
+  return true
+end
+
+local function select_unit(src: resolver.Sources, name: string): resolver.Unit
+  case expect_ok(src:select(name, active))
+  when selected(unit) then return unit
+  when missing() then raise "expected stdlib module " .. name
+  end
+end
+
+local function assert_missing(src: resolver.Sources, name: string)
+  case expect_ok(src:select(name, active))
+  when missing() then
+  when selected(unit) then raise "expected missing " .. name .. ", got " .. unit.files[1].canonical_path
+  end
+end
+
+local function assert_files(src: resolver.Sources, name: string, expected: const? {string})
+  const actual = basenames(select_unit(src, name))
+  if not same_list(actual, expected) then
+    local got = ""
+    for i = 1, #actual do got = got .. (i > 1 and ", " or "") .. actual[i] end
+    raise "inventory mismatch for " .. name .. ": got {" .. got .. "}"
+  end
+end
+
+function test_real_checkout_stdlib_target_inventories(_: test.Context)
+  const files = resolver.filesystem()
+  const checkout = os.getenv("TITAN_STDLIB_ROOT") or "."
+  const labels: const {target.SourceLabel} = {
+    target.SourceLabel.linux(),
+    target.SourceLabel.darwin(),
+    target.SourceLabel.windows(),
+    target.SourceLabel.browser(),
+  }
+
+  for idx = 1, #labels do
+    const lbl = labels[idx]
+    const browser = idx == 4
+    const src = expect_ok(resolver.sources(files, {checkout}, lbl, {}))
+
+    if browser then
+      assert_missing(src, "titan.net")
+      assert_missing(src, "titan.ssl")
+      assert_missing(src, "titan.uv")
+      assert_files(src, "titan.browser", {
+        "browser.browser.titan", "buffers.browser.titan", "events.browser.titan",
+        "handle_scope.browser.titan", "options.browser.titan", "reflection.browser.titan",
+      })
+    else
+      assert_files(src, "titan.net", {"net.native.titan"})
+      assert_files(src, "titan.ssl", {"ssl.native.titan"})
+      assert_files(src, "titan.uv", {
+        "uv.native.titan", "address.titan", "callbacks.titan", "capabilities.titan",
+        "constants.titan", "data.titan", "dll.titan", "dns.titan", "external_wake.titan",
+        "fd.titan", "identifiers.titan", "pipe_tty.titan", "platform_constants.titan",
+        "process.titan", "startup.titan", "stream_ops.titan", "stream_owners.titan",
+        "sync.titan", "tcp.titan", "threading.titan", "transfer.titan", "udp.titan",
+        "utilities.titan",
+      })
+      assert_missing(src, "titan.browser")
+    end
+
+    -- Native-only folder contributor titan.uv.tcp is blocked on every target (including browser).
+    expect_failed(src:select("titan.uv.tcp", active), "FolderConstituent")
+
+    assert_files(src, "titan.async", browser
+      and {"async.titan", "external.browser.titan", "runtime.browser.titan"}
+      or  {"async.titan", "external.native.titan", "foreign.native.titan", "receiver.native.titan", "runtime.native.titan"})
+
+    assert_files(src, "titan.http", browser
+      and {"http.titan", "client.browser.titan", "headers.titan", "options.titan"}
+      or  {"http.titan", "client.native.titan", "headers.titan", "native_imports.native.titan", "options.titan",
+           "parser.native.titan", "pool.native.titan", "server.native.titan", "transfer.native.titan", "upgrade.native.titan"})
+
+    assert_files(src, "titan.websocket", browser
+      and {"websocket.browser.titan", "client.browser.titan", "types.titan", "utf8.titan"}
+      or  {"websocket.native.titan", "connection.native.titan", "crypto.native.titan", "frames.native.titan",
+           "handshake.native.titan", "types.titan", "utf8.titan"})
+
+    assert_files(src, "titan.timer", browser and {"timer.browser.titan"} or {"timer.native.titan"})
+    assert_files(src, "titan.io", {"io.titan"})
+    assert_files(src, "titan.fs", browser and {"fs.browser.titan"} or {"fs.native.titan"})
+
+    assert_files(src, "titan.sqlite3", browser
+      and {"sqlite3.browser.titan", "bindings.browser.titan", "row.titan", "validation.titan"}
+      or  {"sqlite3.native.titan", "bindings.native.titan", "row.titan", "validation.titan", "worker.native.titan"})
+
+    assert_files(src, "titan.lua", browser
+      and {"lua.titan", "loading.titan", "worker.titan"}
+      or  {"lua.titan", "background.native.titan", "loading.titan", "worker.titan"})
+
+    assert_files(src, "titan.os", browser
+      and {"os.titan", "clock.browser.titan", "environment.browser.titan", "process.browser.titan", "stdio.browser.titan"}
+      or  {"os.titan", "clock.native.titan", "environment.native.titan", "process.native.titan", "stdio.native.titan"})
+
+    assert_files(src, "titan.thread", browser
+      and {"thread.browser.titan", "channel.browser.titan", "group.titan", "spawn.browser.titan", "wire.browser.titan"}
+      or  {"thread.native.titan", "channel.native.titan", "group.titan", "spawn.native.titan"})
+  end
+end

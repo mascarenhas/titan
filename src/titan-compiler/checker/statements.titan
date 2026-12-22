@@ -1,0 +1,387 @@
+-- Expressions remain in source order, including unused computations. Types
+-- describe destination positions, not producers: the final call may fill more
+-- than one position without evaluating it again.
+local record Values
+  const expressions: {Expression}
+  const types: {types.Type}
+  const expansion: Expansion?
+  projections: {types.Projection}?
+end
+
+local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, expected: const? {types.Type},
+                            direct_local: boolean?, tail: types.Type?, prepared: {Expression}?,
+                            infer: boolean?, iterator: boolean?, site: AllocationSite?): Values?
+  const values: {Expression}, slots: {types.Type} = {}, {}
+  local expansion: Expansion?
+  local valid = true
+  for i = 1, #expressions do
+    const written = expressions[i]
+    const last = i == #expressions
+    local demand = remaining(wanted, i)
+    local list: ListDemand?
+    if last then
+      list = ListDemand(expected, i, tail, infer == true, false, iterator)
+      if iterator == true and dots_syntax(written) and i > 1 then
+        const sig? = slots[1] and iterator_signature(slots[1])
+        if sig then
+          const n = #sig.inputs > 2 and 2 or #sig.inputs
+          demand = remaining(1 + n, i)
+          if demand < 1 then demand = 1 end
+        end
+      end
+    elseif demand > 0 or tail or infer == true then demand = 1 end
+    local item? = prepared and prepared[i]
+    if not item then
+      local c_close: syntax.Expr?
+      if iterator and i == 4 then c_close = self:c_function_syntax(written) end
+      if c_close then item = self:c_function_read(c_close, written.span)
+      elseif last and is_run(written) then item = self:spread(written)
+      elseif iterator and i == 4 and slots[2] and not slots[2]:same(nil_type) and not call_syntax(written) then
+        const close = types.Signature({slots[2]}, nil, {}, nil)
+        item = self:expression(written, demand, types.Type.callable(close), false, list)
+      else item = self:expression(written, demand, expected[i] or tail, direct_local, list, site, i) end
+    end
+    if item then
+      values[i] = item
+      if last and (call_syntax(written) or is_run(written)) then
+        expansion = finite_shape(item, dots_syntax(written), demand, list, slots)
+      end
+      if not expansion and (demand > 0 or tail or infer == true) then
+        local scalar = true
+        if last and call_syntax(written) then
+          case item.kind when call(plan) then scalar = #plan.results.fixed > 0 or plan.results.tail ~= nil end
+        end
+        if scalar then slots[i] = item.ty end
+      end
+    else valid = false end
+  end
+  if not valid then return nil end
+  return Values(values, slots, expansion)
+end
+
+local function State:adjust_slot(values: Values, index: integer, ty: types.Type, context: string,
+                                 temporary_ok: boolean?, field: cmodel.CField?)
+  const items = values.expressions
+  if values.expansion and index >= #items then
+    const source_type = values.types[index]
+    if source_type:same(ty) then return end
+    const pos = index - #items + 1
+    const fill? = values.expansion.fills and values.expansion.fills[pos]
+    const step? = self:project(source_type, ty, items[#items].span, context, temporary_ok, fill)
+    if step then
+      if not values.projections then values.projections = {} end
+      values.projections[pos] = step
+    end
+  else
+    if self:copied_scope(items[index], ty, context) then return end
+    const adjusted? = self:adjust(items[index], ty, context, temporary_ok, field)
+    if adjusted then items[index] = adjusted end
+  end
+end
+
+local function State:enough(values: Values, count: integer, expressions: const {syntax.Expr}): boolean
+  if #values.types >= count then return true end
+  self:problem(expressions[#expressions].span, "MissingValues", "left-hand side expects " .. count ..
+               " value(s) but the expression list produces " .. #values.types)
+  return false
+end
+
+local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
+                          expressions: const {syntax.Expr}): StatementKind?
+  const annotations: {types.Type} = {}
+  for i = 1, #names do
+    const annotation? = names[i].annotation
+    if annotation then
+      local ty? = self.state:storage_type(names[i].name, annotation)
+      if ty and names[i].preserve_option then ty = ty:optional() end
+      annotations[i] = ty
+    end
+  end
+  const values? = self:values(expressions, #names, annotations, true)
+  const empty = #expressions == 0
+  if not values or not empty and not self.state:enough(values, #names, expressions) then
+    -- Annotated names stay declared, so their later uses are not reported again.
+    for i = 1, #names do
+      const ty? = annotations[i]
+      if ty then self:declare(names[i].name, ty, is_const, false, false) end
+    end
+    return nil
+  end
+  const bindings: {Binding} = {}
+  for i = 1, #names do
+    const binding = names[i]
+    local ty: types.Type?
+    if binding.annotation then ty = annotations[i]
+    elseif empty then
+      self.state:problem(binding.name.span, "MissingAnnotation", "local variable '" .. binding.name.text ..
+                         "' without an initializer requires an explicit type")
+    else
+      ty = values.types[i]:required()
+      const source_expr? = values.expressions[i]
+      if source_expr then case source_expr.kind when read(place) then
+        case place when c_value(decl) then
+          if decl.enum_owner then ty = types.Type.foreign(decl.enum_owner) end
+        end
+      end end
+    end
+    if ty then
+      if not binding.annotation and binding.preserve_option then ty = ty:optional() end
+      if empty and not ty:accepts_nil() then
+        if self.raw then
+          self.state:problem(binding.name.span, "RawInitializer", "a local declaration inside a foreign function requires an initializer")
+        else self.state:check_uninitialized(binding.name, ty) end
+      end
+      if not empty then
+        self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text,
+                               hidden_owner(values.expressions[i], ty))
+        if whole_array(ty) and not fresh_array(values.expressions[i]) then
+          self.state:problem(binding.name.span, "CArrayCopy", "cannot initialize a local by copying a whole C array")
+        end
+      end
+      local owner? = anchor(values.expressions[i])
+      if values.projections and i >= #values.expressions then
+        const projection? = values.projections[i - #values.expressions + 1]
+        if projection and borrow_target(ty) and borrowed_projection(projection.adjustment) then
+          owner = Binding("", projection.source_type:required(), true, StorageClass.stable(), binding.name.span)
+        end
+      end
+      bindings[i] = self:declare(binding.name, ty, is_const, false, empty and not ty:accepts_nil(), nil, owner)
+      const value? = values.expressions[i]
+      if value then case value.kind when allocate_c(_, _, storage) then
+        case storage when automatic_fam(count) then self.state.flexible_counts[bindings[i]] = count end
+      end end
+    end
+  end
+  if not values:finish(self.state, nil, nil) then return nil end
+  if #expressions == 1 then
+    self:terminal(values.expressions)
+    if #names == 1 and bindings[1] and self.state.linear:fresh(values.expressions[1]) then
+      self.state.linear.builders[bindings[1]] = BuilderUse(self.current, 0, nil)
+    end
+  end
+  return StatementKind.bind(bindings as const {Binding}, values.expressions as const {Expression})
+end
+
+local function Frame:assign(targets: const {syntax.Expr}, expressions: const {syntax.Expr}): StatementKind?
+  const places: {PlacePlan}, expected: {types.Type} = {}, {}
+  local valid = true
+  for i = 1, #targets do
+    const access? = self:access(targets[i], true)
+    if access then
+      places[i], expected[i] = access.place, access.ty
+      -- Only a nominal value's embedded storage takes a whole C array.
+      case access.place when field() then else
+        if whole_array(access.ty) then
+          self.state:problem(targets[i].span, "CArrayCopy",
+                             "cannot assign to a whole C array; assign its elements or retain a pointer instead")
+          valid = false
+        end
+      end
+    else valid = false end
+  end
+  const values? = self:values(expressions, #targets, expected)
+  if not valid or values == nil or not self.state:enough(values, #targets, expressions) then return nil end
+  for i = 1, #targets do
+    if self.adoption and i <= #expressions then
+      self:adopt_escape(expressions[i], values.expressions[i], expected[i], places[i])
+    end
+    local field: cmodel.CField?
+    if not self.raw then case places[i] when c_field(_, target) then field = target end end
+    self.state:adjust_slot(values, i, expected[i], "assignment", false, field)
+  end
+  if not values:finish(self.state, nil, nil) then return nil end
+  for i = 1, #places do
+    case places[i] when binding(binding) then self.pending[binding] = nil end
+  end
+  return StatementKind.assign(places as const {PlacePlan}, values.expressions as const {Expression})
+end
+
+local function Frame:return_values(span: source.Span, expressions: const {syntax.Expr}): StatementKind?
+  if self.in_cleanup then self.state:problem(span, "CleanupReturn", "cannot 'return' from inside a finally block") end
+  const wanted = #self.results
+  const values? = self:values(expressions, wanted, self.results, false, self.flex)
+  self.dead = true
+  if values == nil then return nil end
+  const n = #values.types
+  if n < wanted then
+    if wanted == 1 and self.results[1]:same(nil_type) then
+      values.expressions[1] = literal(span, syntax.Literal.nil_value())
+    else
+      const where = #expressions == 0 and span or expressions[#expressions].span
+      self.state:problem(where, "ReturnCount", "returned " .. n .. " value(s) but function expected " .. wanted)
+      return nil
+    end
+  else
+    for i = 1, wanted do
+      if self.adoption and i <= #expressions then
+        self:adopt_escape(expressions[i], values.expressions[i], self.results[i], nil)
+      end
+      self.state:adjust_slot(values, i, self.results[i], "return")
+    end
+    if self.flex then
+      for i = wanted + 1, n do
+        if values.expansion and i >= #values.expressions then
+          self.state:adjust_slot(values, i, self.flex, "flexible return")
+        else
+          const input = values.expressions[i]
+          const plan? = self.state:project(input.ty, self.flex, input.span, "flexible return")
+          if not plan then return nil end
+          values.expressions[i] = Expression(self.flex, input.span, ExpressionKind.tail_value(input, plan))
+        end
+      end
+    end
+  end
+  if not values:finish(self.state, self.flex, nil, self.flex ~= nil and n > wanted) then return nil end
+  self:terminal(values.expressions)
+  const result = values.expressions as const {Expression}
+  if self.return_sites then self.return_sites[#self.return_sites + 1] = result end
+  return StatementKind.return_values(result)
+end
+
+local function Frame:branch(arms: const {syntax.Branch}, index: integer, otherwise: syntax.Block?,
+                            span: source.Span): StatementKind?
+  const arm = arms[index]
+  const condition? = self:expression(arm.condition, 1, boolean_type)
+  const yes = self:fork()
+  const on_true = yes:block(arm.body)
+  local no: Frame?, on_false: Block?
+  if index < #arms then
+    no = self:fork()
+    const rest = source.Span(span.file, arms[index + 1].condition.span.first, span.limit)
+    const nested? = no:branch(arms, index + 1, otherwise, rest)
+    if nested then on_false = Block({Statement(rest, nested)}, rest) end
+  elseif otherwise then
+    no = self:fork()
+    on_false = no:block(otherwise)
+  end
+  self:meet(yes, no)
+  if condition == nil then return nil end
+  const test? = self:condition_test(condition)
+  if test == nil then return nil end
+  return StatementKind.branch(test, on_true, on_false)
+end
+
+local function Frame:call_statement(expr: syntax.Expr): StatementKind?
+  case expr.kind
+  when call() then
+  when named_call() then
+  else
+    const probe? = self.state.probe
+    if probe then
+      case expr.kind
+      when name(name) then if probe:matches(name.span) then probe:lexical(self, true); return nil end
+      when member(receiver, name) then
+        if probe:matches(name.span) then self:member(receiver, name, false); return nil end
+      when method_ref(receiver, name) then
+        if probe:matches(name.span) then self:method(receiver, name); return nil end
+      end
+    end
+    self.state:problem(expr.span, "ExpectedCall", "only a function call may be used as a statement")
+    return nil
+  end
+  const call? = self:expression(expr, 0)
+  if call then return StatementKind.evaluate(call) end
+  return nil
+end
+
+local record Deferred
+  const parent: Frame
+  const previous: {Statement}
+  const span: source.Span
+  const cleanup: syntax.Block
+end
+
+-- A defer protects the suffix, including its final return. Descend iteratively
+-- so a long sequence of defers does not consume one stack frame per cleanup.
+local function Frame:statements(block: syntax.Block, items: {Statement}, until_expr: syntax.Expr?,
+                                unreachable: boolean?): Expression?
+  local defers: {Deferred}?
+  local current = self
+  local rest = 0
+  for i = 1, #block.statements do
+    if self.state:cancelled() then return nil end
+    -- Retain unreachable syntax for editor and lint consumers, but do not
+    -- invent typed declarations, captures or effects on an impossible edge.
+    if current.dead and not self.state.probe and not unreachable then rest = i; break end
+    const stmt = block.statements[i]
+    local kind: StatementKind?
+    case stmt.kind
+    when raise_error(payload, trace) then kind = current:raise_error(stmt.span, payload, trace)
+    when catch_block(body, keyword, handler) then kind = current:guard(body, keyword, handler)
+    when publish(storage, body) then kind = current:publish(stmt.span, storage, body)
+    when adopt(token, body, keyword, handler, otherwise) then kind = current:adopt(token, body, keyword, handler, otherwise)
+    when bind(is_const, names, expressions) then kind = current:bind(is_const, names, expressions)
+    when assign(targets, expressions) then kind = current:assign(targets, expressions)
+    when branch(arms, otherwise) then kind = current:branch(arms, 1, otherwise, stmt.span)
+    when case_of(subject, arms, otherwise) then kind = current:case_of(subject, arms, otherwise)
+    when while_loop(condition, body) then kind = current:while_loop(condition, body)
+    when repeat_loop(body, condition) then kind = current:repeat_loop(body, condition)
+    when numeric_for(index, first, last, step, body) then kind = current:numeric_for(index, first, last, step, body)
+    when iterate(bindings, values, body) then kind = current:iterate(stmt.span, bindings, values, body)
+    when break_loop() then kind = current:break_loop(stmt.span)
+    when return_values(expressions) then kind = current:return_values(stmt.span, expressions)
+    when call(expr) then kind = current:call_statement(expr)
+    when deferred(cleanup) then
+      if defers == nil then defers = {} end
+      defers[#defers + 1] = Deferred(current, items, stmt.span, cleanup)
+      -- Breaks issued after this defer reach the enclosing loop only if
+      -- cleanup completes. Keep earlier sibling exits in their original set.
+      local pending: ExitSet?
+      if current.loop then pending = ExitSet(current.loop.entry, {}, false) end
+      current, items = current:fork {loop = pending}, {}
+    when scope(body) then
+      const child = current:fork()
+      const extent = #items
+      child:statements(body, items)
+      current:follow(child)
+      if child.current.retains_owner == true then
+        const nested: {Statement} = {}
+        for j = extent + 1, #items do nested[j - extent] = items[j] end
+        for j = #items, extent + 1, -1 do items[j] = nil end
+        kind = StatementKind.scope(Block(nested as const {Statement}, body.span))
+      end
+    end
+    if kind then items[#items + 1] = Statement(stmt.span, kind) end
+  end
+  local condition: Expression?
+  if until_expr then
+    if current.dead and not self.state.probe and not unreachable then
+      -- A body that always leaves the loop never evaluates its `until`, but
+      -- the rest of the body and the condition are still checked, as dead
+      -- code that keeps no statements and whose breaks reach no loop.
+      const suffix: {syntax.Stmt} = {}
+      if rest > 0 then for i = rest, #block.statements do suffix[#suffix + 1] = block.statements[i] end end
+      const dead = current:fork(nil, nil, ExitSet({}, {}, false))
+      dead:statements(syntax.Block(block.span, suffix as const {syntax.Stmt}), {}, until_expr, true)
+      condition = Expression(boolean_type, until_expr.span, ExpressionKind.constant(types.Constant.boolean(true)))
+    else
+      -- A read reported in `until` still reports after the loop exits.
+      condition = current:fork():check_condition(until_expr)
+    end
+  end
+  if not defers then return condition end
+  -- Resolve `until` in the innermost suffix scope, but keep the expression
+  -- on the loop. It runs only after every cleanup has returned normally.
+  for i = #defers, 1, -1 do
+    const saved = defers[i]
+    const final = saved.parent:fork { enter_cleanup = true }
+    const cleanup = final:block(saved.cleanup)
+    saved.parent:follow(current)
+    if final.dead then saved.parent.dead = true
+    elseif saved.parent.loop and current.loop.live then
+      saved.parent.loop.live = true
+      for binding in iteration.pairs(current.loop.missing) do saved.parent.loop.missing[binding] = true end
+    end
+    const tail = source.Span(saved.span.file, saved.span.limit, block.span.limit)
+    const body = Block(items as const {Statement}, tail)
+    current, items = saved.parent, saved.previous
+    items[#items + 1] = Statement(saved.span, StatementKind.protected(body, nil, cleanup))
+  end
+  return condition
+end
+
+local function Frame:block(block: syntax.Block): Block
+  const items: {Statement} = {}
+  self:statements(block, items)
+  return Block(items as const {Statement}, block.span)
+end

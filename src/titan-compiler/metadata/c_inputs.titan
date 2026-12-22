@@ -1,0 +1,487 @@
+-- A consumer replays inherited directives in its own translation unit. The
+-- resulting Clang facts have a different lifetime: check them here but never
+-- give a producer's complete query response authority in another module.
+local record Evidence
+  const target: targets.TargetSpec
+  const reader: Reader?
+  const cancel: diagnostic.Cancel?
+  const heights: {cmodel.CType: integer}
+  count: integer
+end
+
+local function Evidence:step()
+  if self.count == max_edges then invalid("C evidence exceeds edge limit") end
+  if self.count % 256 == 0 then checkpoint(self.cancel) end
+  self.count = self.count + 1
+  if self.reader then self.reader:charge(1, 128) end
+end
+
+local function Evidence:text(text: string)
+  if #text > max_page then invalid("oversized C evidence text") end
+  if self.reader then self.reader:charge(#text, 0) end
+  if strings.find(text, "\0") then invalid("embedded zero in C evidence text") end
+end
+
+local function check_origin_path(root_name: string, path: string)
+  file_name(path)
+  if #root_name == 0 or strings.sub(path, 1, 1) == "/" or strings.find(path, "\\") or
+     strings.find(path, ":") or strings.find("/" .. path .. "/", "/../") then
+    invalid("non-relative C origin")
+  end
+end
+
+local function Evidence:origin(origin: cmodel.Origin)
+  if #origin.root == 0 or #origin.root > max_page then invalid("invalid C origin root") end
+  self:text(origin.relative_path)
+  self:text(origin.scope)
+  self:text(origin.name)
+  if #origin.name == 0 or #origin.scope == 0 then invalid("missing C origin") end
+  check_origin_path(origin.root, origin.relative_path)
+end
+
+local function Evidence:visit(ty: cmodel.CType, depth: integer): integer
+  self:step()
+  if depth > 49 then invalid("C type nesting exceeds 48") end
+  const old? = self.heights[ty]
+  if old then
+    if old == 0 or old > 50 - depth then invalid("recursive or overdeep C evidence") end
+    return old
+  end
+  self.heights[ty] = 0
+  local height = 0
+  case ty
+  when plain_char(signed) then check_char(self.target.runtime_layout:scalar("char"), signed)
+  when integer(rank, bits) then
+    if rank < 1 or rank > 6 or bits < 1 or bits > 128 then invalid("invalid C integer evidence") end
+  when pointer(base) then height = self:visit(base, depth + 1)
+  when qualified(base, immutable, volatile) then
+    if not immutable and not volatile then invalid("missing C qualifier") end
+    height = self:visit(base, depth + 1)
+  when array(element, count) then
+    if count and count < 0 then invalid("negative C array bound") end
+    height = self:visit(element, depth + 1)
+  when typedef(origin, base) then
+    self:origin(origin)
+    case origin.namespace when ordinary() then else invalid("invalid C typedef namespace") end
+    identifier(origin.name, false)
+    height = self:visit(base, depth + 1)
+  when tag(origin, kind, complete, builtin, carrier) then
+    self:origin(origin)
+    case origin.namespace when tag() then else invalid("invalid C tag namespace") end
+    check_builtin(self.target.abi_key, origin, kind, complete, builtin)
+    check_enum(self.target, kind, complete, carrier)
+  when function_type(proto) then
+    if #proto.inputs > 65535 or (#proto.names ~= 0 and #proto.inputs ~= #proto.names) then
+      invalid("invalid C prototype arity")
+    end
+    height = self:visit(proto.result, depth + 1)
+    for i = 1, #proto.inputs do
+      if #proto.names > 0 then self:text(proto.names[i]) end
+      height = taller(height, self:visit(proto.inputs[i], depth + 1))
+    end
+    for i = 1, #proto.attributes do self:step(); self:text(proto.attributes[i]) end
+  end
+  self.heights[ty] = height + 1
+  return height + 1
+end
+
+local function Evidence:headers(headers: const {cmodel.Header})
+  for i = 1, #headers do
+    self:step()
+    const item = headers[i]
+    const name = item.spelling
+    self:text(name)
+    self:text(item.origin)
+    if #name == 0 or strings.find(name, "\n") or strings.find(name, "\r") or strings.find(name, ">") or
+       strings.find(item.origin, "\n") or strings.find(item.origin, "\r") or
+       (item.quoted and (#item.origin == 0 or strings.find(name, '"') or strings.find(item.origin, '"'))) then
+      invalid("invalid C header spelling")
+    end
+    const alias? = item.typedef_decl
+    if alias then
+      if item.quoted or alias.name ~= name or #item.origin == 0 then invalid("invalid typed C typedef header") end
+      identifier(alias.name, false)
+      self:text(alias.module)
+      identifier(alias.module, true)
+      self:visit(alias.base, 1)
+    end
+  end
+end
+
+-- Promoted fields are a flat declaration-order traversal. Shared anonymous
+-- prefixes must describe the same physical member, offset and kind. A new
+-- sibling advances the parent's ordinal; a path cannot re-enter an old one.
+local function Evidence:promotion(field: cmodel.CField, previous: const {cmodel.FieldStep},
+                                  is_union: boolean)
+  const path = field.path
+  if #path == 0 then
+    if is_union and field.bit_offset ~= 0 then invalid("nonzero C union offset") end
+    return
+  end
+  if #path < 2 or #path > 48 then invalid("invalid promoted C field depth") end
+  local remaining = field.bit_offset
+  local shared = true
+  for i = 1, #path do
+    self:step()
+    const step = path[i]
+    if step.ordinal < 0 or step.ordinal >= 65535 then invalid("invalid C field ordinal") end
+    if (i == 1 and is_union ~= step.owner_union) or (step.owner_union and step.bit_offset ~= 0) then
+      invalid("incorrect promoted C union owner")
+    end
+    if (i == #path and step.name ~= field.name) or (i < #path and step.name ~= nil) then
+      invalid("incorrect promoted C field name")
+    end
+    if step.bit_offset < 0 or step.bit_offset > remaining then invalid("invalid promoted C field offset") end
+    remaining = remaining - step.bit_offset
+    if shared and i <= #previous then
+      const prior = previous[i]
+      if prior.owner_union ~= step.owner_union then invalid("inconsistent promoted C union owner") end
+      if prior.ordinal > step.ordinal then invalid("unordered C field ordinal") end
+      if prior.ordinal < step.ordinal then shared = false
+      elseif i == #path or i == #previous then invalid("duplicate C field ordinal")
+      elseif prior.bit_offset ~= step.bit_offset then invalid("inconsistent promoted C field offset") end
+    end
+  end
+  if remaining ~= 0 then invalid("incorrect promoted C field offset") end
+end
+
+local function scalar_bits(ty: cmodel.CType, target: targets.TargetSpec): integer?
+  case ty
+  when c_bool() then return 8
+  when plain_char() then return 8
+  when integer(_, bits) then return bits
+  when pointer() then return target.pointer_bits
+  when tag(_, _, _, _, carrier) then if carrier then return carrier.bits end
+  when floating(format) then
+    case format
+    when f32() then return 32
+    when f64() then return 64
+    when long_double() then
+      const scalar? = target.runtime_layout:scalar("long double")
+      if scalar then return scalar.bits end
+    end
+  end
+  return nil
+end
+
+local function has_typedef(ty: cmodel.CType): boolean
+  case ty
+  when typedef() then return true
+  when qualified(inner) then return has_typedef(inner)
+  else return false end
+end
+
+local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType, raw: cmodel.CType)
+  local is_union = false
+  case ty
+  when tag(_, kind, complete) then
+    if not complete then invalid("incomplete C layout owner") end
+    case kind when c_union() then is_union = true when c_enum() then invalid("enum used as C layout") end
+  else invalid("non-record C layout owner") end
+  -- A typedef with __attribute__((aligned(N))) raises alignment without
+  -- changing the underlying struct/union sizeof; bare tags still require
+  -- size to be a multiple of alignment.
+  if layout.size < 0 or layout.size > 0x0fffffffffffffff or not aligned(layout.alignment) or
+     (not has_typedef(raw) and layout.size % layout.alignment ~= 0) or #layout.fields > 65535 then
+    invalid("invalid C record layout extent")
+  end
+  const bits = layout.size * 8
+  const names: {string: boolean} = {}
+  const physical = layout:physical_count()
+  local previous: const {cmodel.FieldStep} = {}
+  for i = 1, #layout.fields do
+    const field = layout.fields[i]
+    self:step()
+    self:text(field.name)
+    const alias? = field.alias
+    if alias then
+      if i <= physical or #field.path < 2 or #field.path > 48 then invalid("misplaced C field alias") end
+      if i > physical + 1 and not byte_less(layout.fields[i - 1].name, field.name) then
+        invalid("unordered C field aliases")
+      end
+      self:origin(alias.origin)
+      case alias.origin.namespace when macro() then else invalid("invalid C field alias origin") end
+      if alias.origin.name ~= field.name then invalid("mismatched C field alias name") end
+      valid_digest(alias.digest)
+    elseif field.name ~= "" then
+      if names[field.name] then invalid("duplicate C field name") end
+      names[field.name] = true
+    end
+    if field.bit_offset < 0 or field.bit_offset > bits then invalid("C field outside record extent") end
+    self:visit(field.ty, 1)
+    const base = cmodel.normalized(field.ty)
+    if not alias then
+      self:promotion(field, previous, is_union)
+      previous = field.path
+    end
+    const width? = field.bit_width
+    if width then
+      local capacity: integer?
+      case base
+      when integer(_, n) then capacity = n
+      when c_bool() then capacity = 1
+      when plain_char() then capacity = 8
+      when tag(_, _, _, _, carrier) then
+        if not carrier then invalid("invalid C bit-field type") end
+        capacity = carrier.rank == 0 and 1 or carrier.bits
+      else invalid("invalid C bit-field type") end
+      if width < 0 or width > bits - field.bit_offset or field.alignment ~= 0 or
+         (capacity and width > capacity) or (width == 0 and #field.name > 0) then invalid("invalid C bit-field extent") end
+    else
+      if not aligned(field.alignment) or field.alignment > layout.alignment or
+         field.bit_offset % (field.alignment * 8) ~= 0 then
+        invalid("invalid C field alignment")
+      end
+      const size? = scalar_bits(base, self.target)
+      if size and size > bits - field.bit_offset then invalid("C field outside record extent") end
+    end
+    local flexible = false
+    case base when array(_, count) then flexible = count == nil end
+    if field.is_flexible ~= flexible or (flexible and not alias and (i ~= physical or is_union or width ~= nil)) then
+      invalid("invalid C flexible array field")
+    end
+  end
+  if #layout.blocked > 65535 then invalid("invalid C record layout extent") end
+  const alias_names: {string: boolean} = {}
+  for i = physical + 1, #layout.fields do alias_names[layout.fields[i].name] = true end
+  for i = 1, #layout.blocked do
+    const item = layout.blocked[i]
+    self:step()
+    self:text(item.name)
+    self:text(item.expansion)
+    if #item.name == 0 then invalid("missing blocked C field name") end
+    if i > 1 and not byte_less(layout.blocked[i - 1].name, item.name) then
+      invalid("unordered blocked C fields")
+    end
+    if alias_names[item.name] then invalid("blocked C field collides with alias") end
+    case item.kind
+    when unsupported() then
+    when missing_segment(segment, owner) then
+      self:text(segment)
+      if #segment == 0 then invalid("missing blocked C field segment") end
+      self:visit(owner, 1)
+    when non_aggregate(segment, owner) then
+      self:text(segment)
+      if #segment == 0 then invalid("missing blocked C field segment") end
+      self:visit(owner, 1)
+    when incomplete_owner(segment, owner) then
+      self:text(segment)
+      if #segment == 0 then invalid("missing blocked C field segment") end
+      self:visit(owner, 1)
+    end
+  end
+end
+
+local function Evidence:declaration(decl: cmodel.Declaration)
+  self:step()
+  self:origin(decl.origin)
+  self:visit(decl.ty, 1)
+  const base, immutable = cmodel.normalized(decl.ty)
+  if decl.layout then self:layout(decl.layout, base, decl.ty) end
+  local is_macro = false
+  case decl.origin.namespace when macro() then is_macro = true end
+  const macro? = decl.macro
+  if is_macro ~= (macro ~= nil) then invalid("invalid C macro witness") end
+  if macro then
+    const a, b = decl.origin, macro.origin
+    case b.namespace when macro() then else invalid("invalid C macro origin") end
+    if a.root ~= b.root or a.relative_path ~= b.relative_path or a.scope ~= b.scope or a.name ~= b.name then
+      invalid("mismatched C macro origin")
+    end
+    valid_digest(macro.digest)
+  end
+  const category? = decl.category
+  local constant, function_name = false, false
+  if category then
+    case decl.origin.namespace when tag() then invalid("C tag with value category") end
+    case category
+    when constant() then constant = true
+    when function_decl() then function_name = true
+    when rvalue() then if not macro then invalid("non-macro C rvalue") end
+    when lvalue(readonly) then
+      if not readonly then
+        if immutable then invalid("const C object marked writable") end
+        case base when array() then invalid("C array marked writable") end
+      end
+    end
+    case base
+    when function_type() then if not function_name then invalid("missing C function category") end
+    else if function_name then invalid("C function category on a non-function") end end
+  else
+    if macro then invalid("missing C macro category") end
+    case decl.ty when tag() then when typedef() then else invalid("missing C value category") end
+  end
+  const owner? = decl.enum_owner
+  if owner then
+    if not constant then invalid("non-constant with an enum owner") end
+    case owner
+    when tag(_, kind, complete) then
+      case kind when c_enum() then else invalid("invalid enum owner kind") end
+      if not complete then invalid("incomplete enum owner") end
+    else invalid("invalid enum owner") end
+    self:visit(owner, 1)
+    case base
+    when integer() then when c_bool() then when plain_char() then
+    when tag(_, kind) then case kind when c_enum() then else invalid("non-integral enumerator") end
+    else invalid("non-integral enumerator") end
+  end
+  const bytes? = decl.constant_bits
+  if constant ~= (bytes ~= nil) then invalid("inconsistent C constant evidence") end
+  if bytes then
+    const width? = scalar_bits(base, self.target)
+    -- TCQ returns APFloat value bits, not the target's padded object. In
+    -- particular, x87's 80-bit value lives in a 16-byte long double.
+    local extended = false
+    case base
+    when floating(format) then
+      case format when long_double() then extended = #bytes == 10 and width == 128 end
+    end
+    if #bytes == 0 or #bytes > 16 or (width and #bytes ~= (width + 7) // 8 and not extended) then
+      invalid("invalid C constant width")
+    end
+    case base
+    when c_bool() then when plain_char() then when integer() then when floating() then
+    when tag(_, kind) then case kind when c_enum() then else invalid("non-scalar C constant") end
+    else invalid("non-scalar C constant") end
+  end
+end
+
+-- Dotted macros select physical fields, never other projections. Walk each
+-- named segment through its actual layout, including any anonymous prefix.
+-- Build the name index only for a layout reached by a projection.
+local record Member
+  const field: cmodel.CField
+  const ordinal: integer
+end
+
+local record Physical
+  const layout: cmodel.CRecordLayout
+  const union_owner: boolean
+  members: {string: Member}?
+end
+
+local function Evidence:member(owner: Physical, name: string): Member
+  if not owner.members then
+    const members: {string: Member} = {}
+    local ordinal = 0
+    for i = 1, owner.layout:physical_count() do
+      self:step()
+      const field = owner.layout.fields[i]
+      if #field.path > 0 then ordinal = field.path[1].ordinal end
+      if field.name ~= "" then members[field.name] = Member(field, ordinal) end
+      ordinal = ordinal + 1
+    end
+    owner.members = members
+  end
+  const item? = owner.members[name]
+  if not item then invalid("unknown C field alias component") end
+  return item
+end
+
+local function Evidence:layout_key(ty: cmodel.CType): string
+  case ty
+  when tag(origin, kind, complete) then
+    if not complete then invalid("incomplete C field alias owner") end
+    local code = 0
+    case kind
+    when c_struct() then
+    when c_union() then code = 1
+    when c_enum() then invalid("enum C field alias owner")
+    end
+    const n = 17 + #origin.root + #origin.relative_path + #origin.scope + #origin.name
+    if self.reader then self.reader:charge(n, n * 2 + 128) end
+    return strings.pack("<Bs4s4s4s4", code, origin.root, origin.relative_path, origin.scope, origin.name)
+  else invalid("non-record C field alias owner") end
+  raise "unreachable"
+end
+
+local function Evidence:projection(index: {string: Physical}, owner: Physical, field: cmodel.CField)
+  local start, remaining, names = 1, field.bit_offset, 0
+  local immutable, volatile = false, false
+  const path = field.path
+  for i = 1, #path do
+    self:step()
+    const step = path[i]
+    const name? = step.name
+    if name then
+      self:text(name)
+      names = names + 1
+      const item = self:member(owner, name)
+      const actual = item.field
+      if #actual.path == 0 then
+        if i ~= start or step.ordinal ~= item.ordinal or step.owner_union ~= owner.union_owner or
+           step.bit_offset ~= actual.bit_offset then invalid("incorrect C field alias hop") end
+      else
+        if i - start + 1 ~= #actual.path then invalid("incorrect C field alias depth") end
+        for j = 1, #actual.path do
+          const a, b = actual.path[j], path[start + j - 1]
+          if a.name ~= b.name or a.ordinal ~= b.ordinal or a.bit_offset ~= b.bit_offset or
+             a.owner_union ~= b.owner_union then invalid("incorrect promoted C field alias hop") end
+        end
+      end
+      if actual.bit_offset > remaining then invalid("incorrect C field alias offset") end
+      if field.alignment > actual.alignment then invalid("overaligned C field alias") end
+      remaining = remaining - actual.bit_offset
+      const base, fixed, sensitive = cmodel.normalized(actual.ty)
+      immutable, volatile = immutable or fixed, volatile or sensitive
+      if i == #path then
+        const leaf, read_only, vol = cmodel.normalized(field.ty)
+        if names < 2 or remaining ~= 0 or actual.bit_width ~= field.bit_width or
+           immutable ~= read_only or volatile ~= vol or not base:same(leaf) then
+          invalid("incorrect C field alias leaf")
+        end
+        return
+      end
+      const nested? = index[self:layout_key(base)]
+      if not nested then invalid("missing C field alias layout") end
+      owner = nested
+      start = i + 1
+    end
+  end
+  invalid("missing C field alias leaf")
+end
+
+local function Evidence:projections(declarations: const {cmodel.Declaration})
+  const layouts: {string: Physical} = {}
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    if decl.layout then
+      self:step()
+      const base = cmodel.normalized(decl.ty)
+      local is_union = false
+      case base when tag(_, kind) then case kind when c_union() then is_union = true end end
+      layouts[self:layout_key(base)] = Physical(decl.layout, is_union)
+    end
+  end
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const layout? = decl.layout
+    if layout and #layout.fields > 0 and layout.fields[#layout.fields].alias then
+      const owner = layouts[self:layout_key(cmodel.normalized(decl.ty))]
+      for j = layout:physical_count() + 1, #layout.fields do self:projection(layouts, owner, layout.fields[j]) end
+    end
+  end
+end
+
+--- Validate detached Clang facts within the same admission budget as TTMD.
+-- These declarations are never persisted as a substitute for a new TU.
+function check_c_inputs(headers: const {cmodel.Header}, declarations: const {cmodel.Declaration},
+                        target: targets.TargetSpec, reader: Reader,
+                        cancel: diagnostic.Cancel): diagnostic.Result<|boolean|>
+  return guarded("C inputs", function (): boolean
+    destination(target)
+    checkpoint(cancel)
+    if #declarations > 65535 then invalid("too many C declarations") end
+    const evidence = Evidence(target, reader, cancel, {}, 0)
+    evidence:headers(headers)
+    local aliases = false
+    for i = 1, #declarations do
+      const decl = declarations[i]
+      evidence:declaration(decl)
+      const layout? = decl.layout
+      if layout and #layout.fields > 0 and layout.fields[#layout.fields].alias then aliases = true end
+    end
+    if aliases then evidence:projections(declarations) end
+    return true
+  end)
+end

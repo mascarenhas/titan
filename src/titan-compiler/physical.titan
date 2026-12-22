@@ -1,0 +1,2469 @@
+--- Lower a semantically verified graph without modifying it. Allocate all
+-- block and definition identities before wiring edges, including backedges.
+local iteration = import "iteration"
+local abi = import "titan-compiler.abi"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local const condition = abi.Rep.i1()
+local const address = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.void_type()))
+local const object = types.Type.value()
+
+local record Shape
+  const scheme: types.Scheme?
+  const declared: const {types.Field}
+  const fields: const {types.Field}
+end
+
+local record DirectTail
+  const symbol: types.Callable
+  const application: types.Application?
+end
+
+local record Owners
+  const declarations: {string: Shape}
+  const calls: {string: types.Callable}
+end
+
+local function coordinate(owner: types.Owner): string
+  return owner.module .. "\0" .. owner.name
+end
+
+local function Owners:add(entries: const {types.Export})
+  for i = 1, #entries do
+    case entries[i]
+    when record_type(id, fields, _, _, scheme) then
+      self.declarations[coordinate(id)] = Shape(scheme, fields, abi.storage_fields(fields, scheme))
+    when union_type(id, _, _, scheme) then self.declarations[coordinate(id)] = Shape(scheme, {}, {})
+    when interface_type(id, fields, _, scheme) then
+      self.declarations[coordinate(id)] = Shape(scheme, fields, abi.storage_fields(fields, scheme))
+    end
+  end
+end
+
+local function collect(ir: tir.TirModule): Owners
+  const owners = Owners({}, {})
+  owners:add(ir.declared.exports)
+  owners:add(ir.local_entries)
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i].symbol
+    owners.calls[fn.module .. "\0" .. fn:qualified_name()] = fn
+  end
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when record_shape(id, fields, _, scheme) then
+      owners.declarations[coordinate(id)] = Shape(scheme, fields, abi.storage_fields(fields, scheme))
+    when union_shape(id, _, _, scheme) then owners.declarations[coordinate(id)] = Shape(scheme, {}, {})
+    when interface_shape(id, fields, _, scheme) then
+      owners.declarations[coordinate(id)] = Shape(scheme, fields, abi.storage_fields(fields, scheme))
+    when callable(fn) then owners.calls[fn.module .. "\0" .. fn:qualified_name()] = fn
+    end
+  end
+  owners:add(ir.source_shapes)
+  return owners
+end
+
+local record Pending
+  const block: tir.Block
+  const parameters: const {tir.Def}
+  const code: {tir.Inst}
+  const term: tir.Term
+  const scope: tir.Region?
+  const inline_frame: tir.InlineFrame?
+  const root_frame: tir.InlineFrame?
+  const clear_after: integer
+end
+
+-- Guards inserted at an erased boundary may split an originally straight-line
+-- block. Only explicit block parameters cross that edge.
+local record Segment
+  block: tir.Block
+  parameters: const {tir.Def}
+  code: {tir.Inst}
+  const scope: tir.Region?
+  const inline_frame: tir.InlineFrame?
+  const root_frame: tir.InlineFrame?
+  clear_after: integer
+  const pending: {Pending}?
+end
+
+local function Segment:finish(term: tir.Term)
+  if self.pending then
+    const list = self.pending
+    list[#list + 1] = Pending(self.block, self.parameters, self.code, term, self.scope,
+                              self.inline_frame, self.root_frame, self.clear_after)
+  else
+    self.block:seal(tir.Body(self.parameters, self.code as const {tir.Inst}, term, self.scope,
+                             self.inline_frame, self.root_frame))
+  end
+end
+
+local record Graph
+  const blocks: {tir.Block: tir.Block}
+  const defs: {tir.Def: tir.Def}
+  const target: target.TargetSpec
+  const module: string
+  const state: tir.Def?
+  const owner: tir.Def?
+  const homes: {tir.Home}
+  const storage: {tir.Home: tir.Home}
+  const regions: {tir.Region: tir.Region}
+  const actions: {tir.Action: tir.Action}
+  const owners: Owners
+  const scheme: types.Scheme?
+  const member_scheme: types.Scheme?
+  const erased: {types.Type: types.Type}
+  const added: {tir.Block}
+  const landings: {tir.Region: tir.Block}
+  const inlines: {tir.InlineFrame: tir.InlineFrame}
+  const pending: {Pending}?
+  const ssa_roots: {tir.Def: tir.Home}
+  const tail_calls: {tir.Home: DirectTail}
+  const peeled: {tir.Def: tir.Def}
+  propagate: tir.Block?
+end
+
+local function unsupported(span: source.Span, what: string): diagnostic.Diagnostic
+  return diagnostic.Diagnostic(span, "PhysicalLowering", "no physical lowering for " .. what)
+end
+
+local function Graph:erase(ty: types.Type): types.Type
+  const known? = self.erased[ty]
+  if known then return known end
+  const result = types.erase(ty, self.scheme, self.member_scheme)
+  self.erased[ty] = result
+  return result
+end
+
+local function Graph:definition(def: tir.Def, rep: abi.Rep?): tir.Def
+  if self.peeled[def] then return tir.Def(object, abi.parameter(object), def.span) end
+  const ty = self:erase(def.ty)
+  return tir.Def(ty, rep or abi.parameter(ty), def.span)
+end
+
+local function check_entry(fn: tir.Func)
+  case fn.role
+  when raw() then return
+  when adopt() then return
+  when initializer() then
+  when body() then
+  when lambda() then
+  else raise unsupported(fn.entry.span, "this entry role")
+  end
+end
+
+local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
+  case op
+  when constant() then
+  when run_range() then
+  when run_read() then
+  when dots_count() then
+  when flex_begin() then
+  when flex_finish() then
+  when raw_address() then
+  when c_constant() then
+  when c_cast() then
+  when capture() then
+  when cell_capture() then
+  when cell_set() then
+  when cell_get() then
+  when c_global() then
+  when c_global_address() then
+  when c_reference() then
+  when c_member() then
+  when c_field_address() then
+  when c_binary() then
+  when c_unary() then
+  when c_compare() then
+  when c_truth() then
+  when lua_state() then
+  when module_self() then
+  when record_field() then
+  when embedded() then
+  when scope_token() then
+  when scope_retract() then
+  when borrow() then
+  when c_storage() then
+  when c_subarray() then
+  when raw_index() then
+  when c_load() then
+  when c_store() then
+  when allocate_c() then
+  when own_c() then
+  when root_clear() then
+  when keep_alive() then
+  when c_read() then
+  when c_write() then
+  when c_literal() then
+  when from_foreign() then
+  when mul_wrap() then
+  when address() then
+  when load() then
+  when store() then
+  when save_exit() then
+  when resume_exit() then
+  when global_read() then
+  when global_write() then
+  when arithmetic() then
+  when compare() then
+  when unary() then
+  when is_nil() then
+  when length() then
+  when array_init() then
+  when for_init() then
+  when for_step() then
+  when instantiate() then
+  when case_part() then
+  when type_test() then
+  when c_bytes() then
+  when adjust() then
+  when field_read() then
+  when field_write() then
+  when string_length() then
+  when add_wrap() then
+  when sub_wrap() then
+  when less_signed() then return condition
+  when coverage_hit() then
+  when convert(_, plan) then
+    case plan
+    when identity() then
+    when int_to_float() then
+    when wrap() then
+    when test() then
+    when foreign() then
+    when to_tvalue() then
+    when to_udata() then
+    when from_tvalue() then
+    when from_udata() then
+    else raise unsupported(span, "a non-scalar conversion")
+    end
+  else raise unsupported(span, "this operation")
+  end
+  return nil
+end
+
+-- A bound method still has the declaration's rigid type on the semantic
+-- edge. Its receiver-free carrier belongs to the method, not the caller's
+-- binder context. Seed both sides before declaring blocks in arbitrary order.
+local function Graph:bound_edge(body: tir.Body)
+  case body.terminator
+  when invoke(op, normal) then
+    case op
+    when bound_method(_, method) then
+      const ty = types.Type.callable(method.erased)
+      const edge, source_def = normal.continuation, normal.produced[1]
+      self.defs[source_def] = tir.Def(ty, abi.Rep.boxed(), source_def.span)
+      for i = 1, #edge.arguments do
+        if edge.arguments[i] == source_def then
+          const param = edge.target:body().parameters[i]
+          self.defs[param] = tir.Def(ty, abi.Rep.boxed(), param.span)
+        end
+      end
+    end
+  end
+end
+
+local function Graph:produced(exit: tir.ExitEdge)
+  for i = 1, #exit.produced do
+    const def = exit.produced[i]
+    if not self.defs[def] then self.defs[def] = self:definition(def) end
+  end
+end
+
+local function Graph:declare(block: tir.Block, body: tir.Body)
+  self.blocks[block] = tir.Block(block.span)
+  for i = 1, #body.parameters do
+    const param = body.parameters[i]
+    if not self.defs[param] then self.defs[param] = self:definition(param) end
+  end
+  for i = 1, #body.instructions do
+    const inst = body.instructions[i]
+    const rep? = output_rep(inst.op, inst.span)
+    for j = 1, #inst.outputs do
+      const def = inst.outputs[j]
+      local ty: types.Type?
+      case inst.op
+      when global_read(module, name) then
+        const known? = self.owners.calls[module .. "\0" .. name]
+        if known then ty = types.Type.callable(known.erased) end
+      end
+      if ty then self.defs[def] = tir.Def(ty, abi.parameter(ty), def.span)
+      else self.defs[def] = self:definition(def, rep) end
+    end
+  end
+  case body.terminator
+  when invoke(op, normal, failure, _, span) then
+    case op
+    when direct() then
+    when run_range() then
+    when run_read() then
+    when pack() then
+    when collect() then
+    when flex_push() then
+    when flex_append() then
+    when protect(region) then self.landings[region] = failure.continuation.target
+    when arithmetic() then
+    when compare() then
+    when length() then
+    when for_init() then
+    when alloc_array() then
+    when array_set() then
+    when array_get() then
+    when gc_poll() then
+    when allocate_c() then
+    when own_c() then
+    when inline_storage() then
+    when c_index() then
+    when scope_publish() then
+    when instantiate() then
+    when from_foreign() then
+    when raw_call() then
+    when foreign() then
+    when alloc_variant() then
+    when closure() then
+    when cell_new() then
+    when bound_method() then
+    when indirect() then
+    when type_test() then
+    when c_bytes() then
+    when adjust() then
+    when alloc_record() then
+    when alloc_map() then
+    when map_init() then
+    when map_get() then
+    when map_set() then
+    when concat() then
+    when number_text() then
+    when convert() then
+    else raise unsupported(span, "this invoking operation") end
+    self:produced(normal)
+    if failure then self:produced(failure) end
+  when raise_error(_, _, exit) then if exit then self:produced(exit) end
+  when adopt(_, _, _, _, result) then if result then self:produced(result) end
+  end
+end
+
+local function Graph:home_list(homes: const {tir.Home}): const {tir.Home}
+  const result: {tir.Home} = {}
+  const seen: {tir.Home: boolean} = {}
+  const add = function(home: tir.Home)
+    if not seen[home] then seen[home], result[#result + 1] = true, home end
+  end
+  for i = 1, #homes do
+    const mapped = self.storage[homes[i]]
+    add(mapped)
+    case mapped.kind
+    when tail_backing(roots) then if roots then add(roots) end
+    end
+  end
+  return result as const {tir.Home}
+end
+
+local function is_parameter_leaf(ty: types.Type): boolean
+  case ty when parameter() then return true end
+  return false
+end
+
+local function Graph:find_peeled(fn: tir.Func)
+  const cand_input: {tir.Def: tir.Def} = {}
+  const cand_prod: {tir.Def: tir.Def} = {}
+  const pred_count: {tir.Block: integer} = {}
+  const pack_symbol: {tir.Home: types.Callable} = {}
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    body.terminator:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+      pred_count[edge.target] = (pred_count[edge.target] or 0) + 1
+    end)
+    case body.terminator
+    when invoke(op) then
+      case op when direct(symbol, _, _, _, input) then if input then pack_symbol[input] = symbol end end
+    end
+  end
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when invoke(op, normal) then
+      case op
+      when convert(input, plan, implicit) then
+        if implicit == true and input.ty:same(object) and #normal.produced == 1 and
+           #normal.continuation.arguments == 1 and normal.continuation.arguments[1] == normal.produced[1] and
+           pred_count[normal.continuation.target] == 1 then
+          case plan
+          when strict() then
+            const param = normal.continuation.target:body().parameters[1]
+            cand_input[param], cand_prod[param] = input, normal.produced[1]
+          end
+        end
+      end
+    end
+  end
+  const uses: {tir.Def: integer} = {}
+  const ok_ingress: {tir.Def: boolean} = {}
+  const count_use = function(d: tir.Def)
+    if cand_input[d] then uses[d] = (uses[d] or 0) + 1 end
+  end
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    for j = 1, #body.instructions do body.instructions[j].op:each_input(count_use) end
+    body.terminator:each_input(count_use)
+    body.terminator:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+      for j = 1, #edge.arguments do count_use(edge.arguments[j]) end
+    end)
+    case body.terminator
+    when invoke(op) then
+      case op
+      when direct(symbol, _, arguments) then
+        for j = 1, #arguments do
+          if is_parameter_leaf(symbol.declared.inputs[j]) then ok_ingress[arguments[j]] = true end
+        end
+      when pack(home, values) then
+        const sym? = pack_symbol[home]
+        if sym and sym.declared.vararg and is_parameter_leaf(sym.declared.vararg) then
+          for j = 1, #values do ok_ingress[values[j]] = true end
+        end
+      when alloc_record(owner, fields) then
+        const decls = self.owners.declarations[coordinate(owner)].declared
+        for j = 1, #fields do
+          if is_parameter_leaf(decls[j].ty) then ok_ingress[fields[j]] = true end
+        end
+      when alloc_variant(_, variant, parts) then
+        for j = 1, #parts do
+          if is_parameter_leaf(variant.constructor.declared.inputs[j]) then ok_ingress[parts[j]] = true end
+        end
+      end
+    end
+  end
+  for i = 1, #fn.blocks do
+    const params = fn.blocks[i]:body().parameters
+    for j = 1, #params do
+      const param = params[j]
+      const raw? = cand_input[param]
+      if raw and uses[param] == 1 and ok_ingress[param] then
+        self.peeled[param] = raw
+        self.peeled[cand_prod[param]] = raw
+      end
+    end
+  end
+end
+
+local function Graph:prepare(fn: tir.Func): const {tir.Region}
+  const tail_types: {tir.Home: types.Type} = {}
+  const tail_caps: {tir.Home: integer} = {}
+  const grow_cap = function(home: tir.Home, cap: integer)
+    const prev? = tail_caps[home]
+    if not prev or cap > prev then tail_caps[home] = cap end
+  end
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when invoke(op) then
+      case op
+      when direct(symbol, _, _, app, input, output) then
+        if input and symbol.erased.vararg then
+          tail_types[input] = symbol.erased.vararg
+          self.tail_calls[input] = DirectTail(symbol, app)
+        end
+        if output and symbol.erased.flex then
+          tail_types[output.home] = symbol.erased.flex
+          grow_cap(output.home, output.want < 0 and 200 or output.want)
+        end
+      when pack(home, fixed, rest) then grow_cap(home, rest and 200 or #fixed)
+      end
+    end
+  end
+  for i = 1, #fn.homes do
+    const old = fn.homes[i]
+    case old.kind
+    when tail_backing(roots) then
+      if roots and tail_types[old] then tail_types[roots] = tail_types[old] end
+    end
+  end
+  for i = 1, #fn.homes do
+    const old = fn.homes[i]
+    local kind = old.kind
+    const ty = tail_types[old] or self:erase(old.ty)
+    case old.kind
+    when recovery_field() then
+      case abi.parameter(ty)
+      when boxed() then kind = tir.HomeKind.root_slot()
+      when collectable() then kind = tir.HomeKind.root_slot()
+      else kind = tir.HomeKind.stable_local() end
+    when foreign_auto(flexible) then
+      kind = tir.HomeKind.stable_local(flexible)
+    end
+    const home = tir.Home(ty, kind, old.span)
+    self.storage[old], self.homes[i] = home, home
+  end
+  for i = 1, #fn.homes do
+    const old = fn.homes[i]
+    case old.kind
+    when tail_backing(roots) then
+      local mapped_roots: tir.Home?
+      if roots then
+        mapped_roots = self.storage[roots]
+      else
+        const ty = self.homes[i].ty
+        const cap = tail_caps[old] or 0
+        if cap > 0 then
+          case abi.parameter(ty)
+          when collectable() then mapped_roots = tir.Home(ty, tir.HomeKind.tail_roots(cap), old.span)
+          when boxed() then mapped_roots = tir.Home(ty, tir.HomeKind.tail_roots(cap), old.span)
+          end
+          if mapped_roots then self.homes[#self.homes + 1] = mapped_roots end
+        end
+      end
+      if mapped_roots then
+        const mapped = tir.Home(self.homes[i].ty, tir.HomeKind.tail_backing(mapped_roots), old.span)
+        self.storage[old], self.homes[i] = mapped, mapped
+      end
+    end
+  end
+  const regions: {tir.Region} = {}
+  for i = 1, #fn.regions do
+    const old = fn.regions[i]
+    local parent: tir.Region?, handler: tir.Block?, cleanup: tir.Block?
+    if old.parent then parent = self.regions[old.parent] end
+    if old.handler then handler = self.blocks[old.handler] end
+    if old.cleanup then cleanup = self.blocks[old.cleanup] end
+    const region = tir.Region(parent, handler, cleanup, self:home_list(old:live_homes()))
+    self.regions[old], regions[i] = region, region
+    self.landings[region] = self.blocks[self.landings[old]]
+  end
+  return regions as const {tir.Region}
+end
+
+local function Graph:action(original: tir.Action): tir.Action
+  const previous? = self.actions[original]
+  if previous then return previous end
+  local action = original
+  case original
+  when return_saved(values, flex) then action = tir.Action.return_saved(self:home_list(values), flex and self.storage[flex])
+  when propagate(payload, trace) then action = tir.Action.propagate(self.storage[payload], self.storage[trace])
+  when break_loop() then action = tir.Action.break_loop()
+  end
+  self.actions[original] = action
+  return action
+end
+
+-- A closed generic callable uses the application at the adjustment site,
+-- not a guessed signature on the function's defining closure. Component
+-- directions are fixed by the declared -> erased relationship.
+local function relay_component(from: types.Type, to: types.Type): types.Adjustment
+  if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+  case from when value() then return types.Adjustment.scalar(types.Conversion.strict(to)) end
+  case to when value() then return types.Adjustment.scalar(types.Conversion.wrap(to)) end
+  case from
+  when callable(source_sig) then
+    case to
+    when callable(target_sig) then return types.Adjustment.callable(relay_plan(source_sig, target_sig))
+    end
+  end
+  return types.Adjustment.view(to)
+end
+
+local function relay_slots(source_types: const {types.Type}, source_tail: types.Type?,
+                           target_types: const {types.Type}, target_tail: types.Type?): const {types.AdapterAction}
+  const actions: {types.AdapterAction} = {}
+  for i = 1, #source_types do
+    actions[i] = types.AdapterAction.slot(i, relay_component(source_types[i], target_types[i]))
+  end
+  if source_tail and target_tail then
+    actions[#actions + 1] = types.AdapterAction.tail(relay_component(source_tail, target_tail))
+  end
+  return actions as const {types.AdapterAction}
+end
+
+local function relay_plan(source_sig: types.Signature, target_sig: types.Signature): types.CallableAdapter
+  const incoming = relay_slots(target_sig.inputs, target_sig.vararg, source_sig.inputs, source_sig.vararg)
+  const outgoing = relay_slots(source_sig.results, source_sig.flex, target_sig.results, target_sig.flex)
+  return types.CallableAdapter(source_sig, target_sig, incoming, outgoing)
+end
+
+local function Graph:source_run(origin: tir.RunSource): tir.RunSource
+  case origin
+  when dots(input) then return tir.RunSource.dots(input and self.storage[input])
+  when buffer(home) then return tir.RunSource.buffer(self.storage[home])
+  when array(base) then return tir.RunSource.array(self.defs[base])
+  when map(base) then return tir.RunSource.map(self.defs[base])
+  end
+end
+
+local function Graph:source_element(origin: tir.RunSource, fallback: types.Type): types.Type
+  case origin
+  when buffer(home) then return self.storage[home].ty
+  when dots(home) then if home then return self.storage[home].ty end
+  end
+  return self:erase(fallback)
+end
+
+local function Graph:run(run: tir.Run): tir.Run
+  return tir.Run(self:source_run(run.source),self:source_element(run.source,run.element),
+                 self.defs[run.first],self.defs[run.count])
+end
+
+-- Erasure changes the endpoint types, not the checker's arity schedule.
+-- In particular a discarded surplus argument must not be projected, and
+-- a missing fixed result may consume an element of the source's open tail.
+local function Graph:adapter_actions(actions: const {types.AdapterAction}, sources: const {types.Type},
+                                      source_tail: types.Type?, targets: const {types.Type},
+                                      target_tail: types.Type?): const {types.AdapterAction}
+  local rewritten: {types.AdapterAction}?
+  for i = 1, #actions do
+    const action = actions[i]
+    local next = action
+    case action
+    when slot(index, plan) then
+      const erased = self:adjustment(plan,sources[index],targets[index])
+      if erased ~= plan then next = types.AdapterAction.slot(index,erased) end
+    when fill_nil(index, target) then
+      if targets[index] ~= target then next = types.AdapterAction.fill_nil(index,targets[index]) end
+    when into_tail(index, plan) then
+      const erased = self:adjustment(plan,sources[index],target_tail)
+      if erased ~= plan then next = types.AdapterAction.into_tail(index,erased) end
+    when from_tail(index, plan, absent) then
+      const erased = self:adjustment(plan,source_tail,targets[index])
+      if erased ~= plan then next = types.AdapterAction.from_tail(index,erased,absent) end
+    when tail(plan) then
+      const erased = self:adjustment(plan,source_tail,target_tail)
+      if erased ~= plan then next = types.AdapterAction.tail(erased) end
+    end
+    if not rewritten and next ~= action then
+      rewritten = {}
+      for j = 1, i - 1 do rewritten[j] = actions[j] end
+    end
+    if rewritten then rewritten[i] = next end
+  end
+  if rewritten then
+    const result: {types.AdapterAction} = rewritten
+    return result as const {types.AdapterAction}
+  end
+  return actions
+end
+
+local function Graph:erased_step(from: types.Type, to: types.Type): types.Adjustment
+  if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+  case to when value() then return types.Adjustment.scalar(types.Conversion.wrap(object)) end
+  case from
+  when value() then return types.Adjustment.scalar(types.Conversion.strict(to))
+  when callable(source_sig) then
+    case to
+    when callable(target_sig) then return types.Adjustment.callable(relay_plan(source_sig, target_sig))
+    end
+  end
+  if from == from:required() and to ~= to:required() then
+    if to:same(from:optional()) then return types.Adjustment.scalar(types.Conversion.wrap(to)) end
+    return types.Adjustment.optional(types.Absence.keep_nil(), true, self:erased_step(from, to:required()))
+  end
+  if from ~= from:required() and to == to:required() then
+    if from:required():same(to) then return types.Adjustment.scalar(types.Conversion.present()) end
+    return types.Adjustment.optional(types.Absence.require_present(), false, self:erased_step(from:required(), to))
+  end
+  return types.Adjustment.view(to)
+end
+
+local function requires_presence(plan: types.Adjustment): boolean
+  case plan
+  when optional(absent) then case absent when require_present() then return true end
+  when scalar(step) then case step when present() then return true end
+  end
+  return false
+end
+
+local function is_container(ty: types.Type): boolean
+  case ty:required()
+  when array() then return true
+  when map() then return true
+  else return false end
+end
+
+local function Graph:bound_interface(declared: types.Type, owner_scheme: types.Scheme?,
+                                     owner_args: (const {types.Type})?, fn_scheme: types.Scheme?,
+                                     fn_args: (const {types.Type})?): types.Type?
+  case declared:required()
+  when parameter(binder, ordinal) then
+    local declaration? = fn_scheme
+    if not declaration or not binder:same(declaration.binder) then declaration = owner_scheme end
+    const bound? = declaration and declaration.parameters[ordinal + 1].constraint
+    if bound then
+      local target_type = bound
+      if owner_scheme and owner_args and #owner_args == #owner_scheme.parameters then
+        target_type = types.instantiate(owner_scheme, owner_args):rewrite(target_type)
+      end
+      if fn_scheme and fn_args and #fn_args == #fn_scheme.parameters then
+        target_type = types.instantiate(fn_scheme, fn_args):rewrite(target_type)
+      end
+      return target_type
+    end
+  end
+  return nil
+end
+
+local function Graph:adjustment(plan: types.Adjustment, from: types.Type, to: types.Type): types.Adjustment
+  case plan
+  when callable(adapter) then
+    if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+    if not from:same(types.Type.callable(adapter.source)) or not to:same(types.Type.callable(adapter.target)) then
+      const source_sig = types.erase_signature(adapter.source,self.scheme,self.member_scheme)
+      const target_sig = types.erase_signature(adapter.target,self.scheme,self.member_scheme)
+      const incoming = self:adapter_actions(adapter.inputs,target_sig.inputs,target_sig.vararg,
+                                           source_sig.inputs,source_sig.vararg)
+      const outgoing = self:adapter_actions(adapter.outputs,source_sig.results,source_sig.flex,
+                                           target_sig.results,target_sig.flex)
+      return types.Adjustment.callable(types.CallableAdapter(source_sig,target_sig,incoming,outgoing))
+    end
+  when view() then return self:erased_step(from, to)
+  when optional(absent, _, inner) then
+    if from == from:required() and to == to:required() then return self:adjustment(inner,from,to) end
+    return types.Adjustment.optional(absent,to ~= to:required(),self:adjustment(inner,from:required(),to:required()))
+  when scalar(step) then
+    case step
+    when identity() then return self:erased_step(from, to)
+    when present() then
+      if from ~= from:required() and from:required():same(to) then return plan end
+      if from ~= from:required() then
+        return types.Adjustment.optional(types.Absence.require_present(), to ~= to:required(),
+                                         self:erased_step(from:required(), to:required()))
+      end
+      return self:erased_step(from, to)
+    when strict() then return types.Adjustment.scalar(types.Conversion.strict(to))
+    when dynamic() then return types.Adjustment.scalar(types.Conversion.dynamic(to))
+    when wrap() then
+      if to:same(object) or to:same(from:optional()) or (from:same(types.Type.nil_type()) and to:accepts_nil()) then
+        return types.Adjustment.scalar(types.Conversion.wrap(to))
+      end
+      return self:erased_step(from, to)
+    end
+  end
+  return plan
+end
+
+local function Graph:projected(p: types.Projection, source_override: types.Type?,
+                               target_override: types.Type?, direct: DirectTail?): types.Projection
+  const from = source_override or self:erase(p.source_type)
+  const to = target_override or self:erase(p.target_type)
+  if p.source_type == from and p.target_type == to then return p end
+  if direct and direct.application and direct.symbol.declared.vararg then
+    const app = direct.application
+    local scope: types.Scheme?
+    if direct.symbol.owner then scope = self.owners.declarations[coordinate(direct.symbol.owner)].scheme end
+    const target_iface? = self:bound_interface(direct.symbol.declared.vararg, scope, app.owner_args,
+                                               direct.symbol.scheme, app.function_args)
+    if target_iface then
+      const src_req = from:required()
+      case src_req
+      when nominal(id) then
+        case id.kind
+        when interface_type() then
+        else
+          local step = types.Adjustment.wrapper(p.source_type:required(), target_iface)
+          if src_req ~= from or to ~= to:required() then
+            const wrap = to ~= to:required()
+            const absent = wrap and types.Absence.keep_nil() or types.Absence.require_present()
+            step = types.Adjustment.optional(absent, wrap, step)
+          end
+          return types.Projection(from, to, step, p.nil_fill)
+        end
+      end
+    end
+  end
+  if from:same(object) and to:same(object) then
+    if requires_presence(p.adjustment) then
+      const guarded = self:erase(p.target_type)
+      if is_container(guarded) then
+        return types.Projection(from, to, types.Adjustment.scalar(types.Conversion.strict(guarded)), p.nil_fill)
+      end
+    end
+    return types.Projection(from, to, types.Adjustment.scalar(types.Conversion.identity()), p.nil_fill)
+  end
+  if not from:same(object) and to:same(object) and
+     not is_container(from) and not is_container(self:erase(p.target_type)) then
+    return types.Projection(from, to, types.Adjustment.scalar(types.Conversion.wrap(object)), p.nil_fill)
+  end
+  if from:same(object) and not to:same(object) then
+    return types.Projection(from, to, types.Adjustment.scalar(types.Conversion.strict(to)), p.nil_fill)
+  end
+  return types.Projection(from, to, self:adjustment(p.adjustment, from, to), p.nil_fill)
+end
+
+local function Graph:suffix(rest: tir.Append?, target_override: types.Type?, direct: DirectTail?): tir.Append?
+  if not rest then return nil end
+  const plan = rest.plan
+  const run = self:run(rest.run)
+  return tir.Append(run, types.OpenRun(self:projected(plan.element, run.element, target_override, direct), plan.first))
+end
+
+local function Graph:budget(result: tir.Flex?): tir.Flex?
+  if not result then return nil end
+  return tir.Flex(self.storage[result.home],result.want,result.inherit and self.storage[result.inherit],result.prefix)
+end
+
+local function Graph:scope_place(place: tir.ScopePlace): tir.ScopePlace
+  case place
+  when local_storage(home) then return tir.ScopePlace.local_storage(self.storage[home])
+  when owned_storage(owner) then return tir.ScopePlace.owned_storage(self.defs[owner])
+  when field(owner, field) then return tir.ScopePlace.field(self.defs[owner], field)
+  end
+end
+
+local function Graph:operation(op: tir.Op): tir.Op
+  case op
+  when constant() then return op
+  when global_read() then return op
+  when dots_count(home) then return tir.Op.dots_count(home and self.storage[home])
+  when run_range(origin, item, first, last) then
+    return tir.Op.run_range(self:source_run(origin),self:source_element(origin,item),
+                            first and self.defs[first],last and self.defs[last])
+  when run_read(run, index, fill) then return tir.Op.run_read(self:run(run), self.defs[index], fill)
+  when flex_begin(home) then return tir.Op.flex_begin(self.storage[home])
+  when flex_finish(home) then return tir.Op.flex_finish(self.storage[home])
+  when capture() then return op
+  when cell_capture(home, ordinal) then return tir.Op.cell_capture(self.storage[home], ordinal)
+  when cell_get(home) then return tir.Op.cell_get(self.storage[home])
+  when length(item) then return tir.Op.length(self.defs[item])
+  when is_nil(value) then return tir.Op.is_nil(self.defs[value])
+  when arithmetic(kind, a, b) then return tir.Op.arithmetic(kind, self.defs[a], self.defs[b])
+  when compare(kind, a, b, mode) then return tir.Op.compare(kind, self.defs[a], self.defs[b], mode)
+  when unary(kind, value) then return tir.Op.unary(kind, self.defs[value])
+  when for_init(a, b, step, mode) then return tir.Op.for_init(self.defs[a], self.defs[b], self.defs[step], mode)
+  when for_step(a, b, step, count) then return tir.Op.for_step(self.defs[a], self.defs[b], self.defs[step], count and self.defs[count])
+  when alloc_array(ty, count) then return tir.Op.alloc_array(self:erase(ty), count)
+  when array_get(owner, key) then return tir.Op.array_get(self.defs[owner], self.defs[key])
+  when gc_poll() then return op
+  when coverage_hit() then return op
+  when instantiate(input, app) then
+    const adjusted = types.erase_signature(app.applied, self.scheme, self.member_scheme)
+    if app.erased:same(adjusted) then
+      if app.erased:same(app.applied) then
+        return tir.Op.convert(self.defs[input], types.Conversion.identity())
+      end
+      -- A checked instantiation with a potentially throwing adjustment
+      -- retains its exits, but needs neither a relay nor a new closure.
+      return tir.Op.adjust(self.defs[input], types.Type.callable(adjusted),
+                           types.Adjustment.scalar(types.Conversion.identity()))
+    end
+    const plan = types.Adjustment.callable(relay_plan(app.erased, adjusted))
+    return tir.Op.adjust(self.defs[input], types.Type.callable(adjusted), plan)
+  when case_part(subject, variant, part) then return tir.Op.case_part(self.defs[subject], variant, part)
+  when bound_method(receiver, method) then return tir.Op.bound_method(self.defs[receiver], method)
+  when adjust(input, ty, plan) then
+    const actual, expected = self.defs[input], self:erase(ty)
+    case plan
+    when view() then
+      if actual.ty:same(expected) then return tir.Op.convert(actual, types.Conversion.identity()) end
+      return tir.Op.adjust(actual, expected, types.Adjustment.view(expected))
+    end
+    return tir.Op.adjust(actual, expected, self:adjustment(plan,actual.ty,expected))
+  when type_test(input, ty, plan) then
+    const actual, expected = self.defs[input],self:erase(ty)
+    return tir.Op.type_test(actual,expected,self:adjustment(plan,actual.ty,expected))
+  when c_bytes(input, count, test) then return tir.Op.c_bytes(self.defs[input], count and self.defs[count], test)
+  when borrow(owner, ty) then return tir.Op.borrow(self.defs[owner], ty)
+  when allocate_c(ty, count, storage) then return tir.Op.allocate_c(ty, count and self.defs[count], storage)
+  when own_c(input, count) then return tir.Op.own_c(self.defs[input], count)
+  when inline_storage(ty, count, storage, previous, owner, tag) then
+    return tir.Op.inline_storage(ty, count and self.defs[count], storage, previous and self.defs[previous], owner, tag)
+  when root_clear(slot) then return tir.Op.root_clear(self.storage[slot])
+  when keep_alive(input) then return tir.Op.keep_alive(self.defs[input])
+  when c_storage(home, path) then return tir.Op.c_storage(self.storage[home], path)
+  when c_subarray(base, path) then return tir.Op.c_subarray(self.defs[base], path)
+  when c_index(base, key, item, bounds) then return tir.Op.c_index(self.defs[base], self.defs[key], item, bounds)
+  when raw_index(base, key, item) then return tir.Op.raw_index(self.defs[base], self.defs[key], item)
+  when c_load(base) then return tir.Op.c_load(self.defs[base])
+  when c_store(base, path, input) then return tir.Op.c_store(self.defs[base], path, self.defs[input])
+  when c_constant() then return op
+  when c_cast(input, ct) then return tir.Op.c_cast(self.defs[input], ct)
+  when c_global() then return op
+  when c_global_address() then return op
+  when lua_state() then return op
+  when module_self() then return op
+  when c_reference(input, ct) then return tir.Op.c_reference(self.defs[input], ct)
+  when c_member(address, field) then return tir.Op.c_member(self.defs[address], field)
+  when c_field_address(base, path, target) then return tir.Op.c_field_address(self.defs[base], path, target)
+  when c_binary(kind, left, right) then return tir.Op.c_binary(kind, self.defs[left], self.defs[right])
+  when c_compare(kind, left, right) then return tir.Op.c_compare(kind, self.defs[left], self.defs[right])
+  when c_unary(kind, input) then return tir.Op.c_unary(kind, self.defs[input])
+  when c_truth(input) then return tir.Op.c_truth(self.defs[input])
+  when scope_token(place) then return tir.Op.scope_token(self:scope_place(place))
+  when scope_publish(place) then return tir.Op.scope_publish(self:scope_place(place))
+  when scope_retract(place, token) then return tir.Op.scope_retract(self:scope_place(place), self.defs[token])
+  when record_field(input, owner, field) then return tir.Op.record_field(self.defs[input], owner, field)
+  when embedded(owner, field) then return tir.Op.embedded(self.defs[owner], field)
+  when raw_address() then return op
+  when address(home) then return tir.Op.address(self.storage[home])
+  when from_foreign(input, target_type) then return tir.Op.from_foreign(self.defs[input], target_type)
+  when mul_wrap(a, b) then return tir.Op.mul_wrap(self.defs[a], self.defs[b])
+  when c_read(receiver, field) then return tir.Op.c_read(self.defs[receiver], field)
+  when c_write(home, path, input) then return tir.Op.c_write(self.storage[home], path, self.defs[input])
+  when c_literal(layout, fields) then
+    const init: {tir.CInit} = {}
+    for i = 1, #fields do init[i] = tir.CInit(fields[i].field, self.defs[fields[i].input]) end
+    return tir.Op.c_literal(layout, init as const {tir.CInit})
+  when protect(region, entry) then return tir.Op.protect(self.regions[region], self.blocks[entry])
+  when save_exit(region, action) then return tir.Op.save_exit(self.regions[region], self:action(action))
+  when resume_exit(region) then return tir.Op.resume_exit(self.regions[region])
+  when load(home) then return tir.Op.load(self.storage[home])
+  when add_wrap(left, right) then return tir.Op.add_wrap(self.defs[left], self.defs[right])
+  when sub_wrap(left, right) then return tir.Op.sub_wrap(self.defs[left], self.defs[right])
+  when less_signed(left, right) then return tir.Op.less_signed(self.defs[left], self.defs[right])
+  when field_read(owner, field) then return tir.Op.field_read(self.defs[owner], field)
+  when string_length(input) then return tir.Op.string_length(self.defs[input])
+  when number_text(input) then return tir.Op.number_text(self.defs[input])
+  when alloc_map(key, item) then return tir.Op.alloc_map(self:erase(key),self:erase(item):required())
+  when convert(input, plan) then
+    local next_plan = plan
+    case plan
+    when present() then
+      const actual = self.defs[input]
+      if actual.ty == actual.ty:required() then
+        return tir.Op.adjust(actual, actual.ty, types.Adjustment.scalar(types.Conversion.identity()))
+      end
+    when strict(ty) then next_plan = types.Conversion.strict(self:erase(ty))
+    when dynamic(ty) then next_plan = types.Conversion.dynamic(self:erase(ty))
+    when from_tvalue(ty) then
+      const erased = self:erase(ty)
+      next_plan = types.Conversion.from_tvalue(erased)
+      if not ty:same(erased) and erased:same(object) then
+        -- Preserve the checked operation's guard exits even when erasure
+        -- leaves a complete TValue snapshot with no conversion to do.
+        return tir.Op.adjust(self.defs[input],erased,types.Adjustment.scalar(next_plan))
+      end
+    when from_udata(ty) then next_plan = types.Conversion.from_udata(self:erase(ty))
+    when wrap(ty) then next_plan = types.Conversion.wrap(self:erase(ty))
+    end
+    return tir.Op.convert(self.defs[input], next_plan)
+  else raise "undeclared physical operation"
+  end
+end
+
+-- Block parameters and every typed value boundary carry normalized i32
+-- booleans. A branch on the comparison itself consumes i1 directly.
+local function Graph:pass(value: tir.Def, instructions: {tir.Inst}): tir.Def
+  const input = self.defs[value]
+  if not input.rep:same(condition) then return input end
+  const output = tir.Def(input.ty, abi.parameter(input.ty), input.span)
+  const extend = tir.Op.convert(input, types.Conversion.identity())
+  instructions[#instructions + 1] = tir.Inst({output}, extend, input.span)
+  return output
+end
+
+local function Graph:transfer(values: const {tir.Def}, instructions: {tir.Inst}): const {tir.Def}
+  if #values == 0 then return values end
+  const mapped: {tir.Def} = {}
+  for i = 1, #values do mapped[i] = self:pass(values[i], instructions) end
+  return mapped as const {tir.Def}
+end
+
+local function Graph:edge(edge: tir.Edge, instructions: {tir.Inst}): tir.Edge
+  return tir.Edge(self.blocks[edge.target], self:transfer(edge.arguments, instructions))
+end
+
+local function Graph:exit(exit: tir.ExitEdge, instructions: {tir.Inst}): tir.ExitEdge
+  const produced: {tir.Def} = {}
+  for i = 1, #exit.produced do produced[i] = self.defs[exit.produced[i]] end
+  return tir.ExitEdge(produced as const {tir.Def}, self:edge(exit.continuation, instructions))
+end
+
+local function Graph:extra(span: source.Span): tir.Block
+  const next = tir.Block(span)
+  self.added[#self.added + 1] = next
+  return next
+end
+
+local function physical_def(ty: types.Type, span: source.Span): tir.Def
+  return tir.Def(ty, abi.parameter(ty), span)
+end
+
+local function Graph:failure(scope: tir.Region?, span: source.Span): tir.ExitEdge
+  const text = types.Type.string()
+  local landing: tir.Block
+  if scope then landing = self.landings[scope]
+  else
+    if not self.propagate then
+      const error_value, trace = physical_def(object, span), physical_def(text, span)
+      const sink = self:extra(span)
+      sink:seal(tir.Body({error_value, trace}, {}, tir.Term.propagate(error_value, trace)))
+      self.propagate = sink
+    end
+    landing = self.propagate
+  end
+  const produced: const {tir.Def} = {physical_def(object, span), physical_def(text, span)}
+  return tir.ExitEdge(produced, tir.Edge(landing, produced))
+end
+
+local function projection(input: tir.Def, output: tir.Def, span: source.Span): tir.Op
+  -- A constrained parameter is stored as its bound Interface. Recover the
+  -- underlying receiver through the same checked identity projection as a
+  -- written downcast; an optional carrier must preserve nil on both sides.
+  const source_type, target_type = input.ty:required(), output.ty:required()
+  case source_type
+  when nominal(owner) then
+    case owner.kind
+    when interface_type() then
+      case target_type
+      when nominal(concrete) then
+        case concrete.kind
+        when interface_type() then
+        else
+          local plan = types.Adjustment.unwrap(target_type)
+          if source_type ~= input.ty or target_type ~= output.ty then
+            const wrap = target_type ~= output.ty
+            const absent = wrap and types.Absence.keep_nil() or types.Absence.require_present()
+            plan = types.Adjustment.optional(absent,wrap,plan)
+          end
+          return tir.Op.adjust(input,output.ty,plan)
+        end
+      end
+    end
+  end
+  case output.ty
+  when value() then return tir.Op.convert(input, types.Conversion.wrap(object))
+  end
+  case input.ty
+  when value() then return tir.Op.convert(input, types.Conversion.strict(output.ty))
+  when array() then case output.ty when array() then return tir.Op.adjust(input,output.ty,types.Adjustment.view(output.ty)) end
+  when map() then case output.ty when map() then return tir.Op.adjust(input,output.ty,types.Adjustment.view(output.ty)) end
+  when option() then case output.ty when option() then return tir.Op.adjust(input,output.ty,types.Adjustment.view(output.ty)) end
+  when callable(actual) then
+    case output.ty
+    when callable(expected) then return tir.Op.adjust(input, output.ty, types.Adjustment.callable(relay_plan(actual, expected)))
+    end
+  end
+  raise unsupported(span, "erased projection " .. input.ty:display() .. " to " .. output.ty:display())
+end
+
+local function Graph:project(segment: Segment, input: tir.Def, output: tir.Def, span: source.Span, selected: tir.Op?): tir.Def
+  const op = selected or projection(input, output, span)
+  if tir.effects(op).raises then
+    const next = self:extra(span)
+    const produced = physical_def(output.ty, span)
+    const normal = tir.ExitEdge({produced}, tir.Edge(next, {produced}))
+    segment:finish(tir.Term.invoke(op, normal, self:failure(segment.scope, span), nil, span))
+    segment.block, segment.parameters, segment.code, segment.clear_after = next, {output}, {}, 0
+  else segment.code[#segment.code + 1] = tir.Inst({output}, op, span) end
+  self:publish(output, segment.code)
+  return output
+end
+
+local function Graph:adapt(segment: Segment, input: tir.Def, expected: types.Type, span: source.Span): tir.Def
+  if input.ty:same(expected) then return input end
+  return self:project(segment, input, physical_def(expected, span), span)
+end
+
+-- Use the checked application to recover the precise witness pair before
+-- erasure. Two instantiations of the same owners can have different adapters.
+local function Graph:constrain(segment: Segment, actual: tir.Def, semantic_actual: types.Type,
+                               declared: types.Type, expected: types.Type,
+                               owner_scheme: types.Scheme?, owner_args: (const {types.Type})?,
+                               fn_scheme: types.Scheme?, fn_args: (const {types.Type})?,
+                               span: source.Span): tir.Def
+  if actual.ty:same(expected) then return actual end
+  const target_type? = self:bound_interface(declared, owner_scheme, owner_args, fn_scheme, fn_args)
+  if target_type then
+    const source_type = actual.ty:required()
+    case source_type
+    when nominal(id) then
+      case id.kind
+      when interface_type() then
+      else
+        local step = types.Adjustment.wrapper(semantic_actual:required(), target_type)
+        if source_type ~= actual.ty or expected ~= expected:required() then
+          const wrap = expected ~= expected:required()
+          const absent = wrap and types.Absence.keep_nil() or types.Absence.require_present()
+          step = types.Adjustment.optional(absent, wrap, step)
+        end
+        return self:project(segment, actual, physical_def(expected, span), span,
+                            tir.Op.adjust(actual, expected, step))
+      end
+    end
+  end
+  return self:adapt(segment, actual, expected, span)
+end
+
+local function Graph:argument(segment: Segment, actual: tir.Def, symbol: types.Callable,
+                              app: types.Application?, index: integer, span: source.Span): tir.Def
+  const expected = symbol.erased.inputs[index]
+  if actual.ty:same(expected) then return actual end
+  if app then
+    local scope: types.Scheme?
+    if symbol.owner then scope = self.owners.declarations[coordinate(symbol.owner)].scheme end
+    return self:constrain(segment, actual, app.applied.inputs[index], symbol.declared.inputs[index], expected,
+                          scope, app.owner_args, symbol.scheme, app.function_args, span)
+  end
+  return self:adapt(segment, actual, expected, span)
+end
+
+local function descriptor(code: {tir.Inst}, args: {tir.Def}, op: tir.Op, span: source.Span)
+  const head = tir.Def(address, abi.Rep.pointer(), span)
+  const control = tir.Def(types.Type.integer(), abi.Rep.i32(), span)
+  code[#code + 1] = tir.Inst({head, control}, op, span)
+  args[#args + 1], args[#args + 2] = head, control
+end
+
+local function Graph:invoke(op: tir.Op, normal: tir.ExitEdge, segment: Segment, span: source.Span): tir.Op
+  local instructions = segment.code
+  case op
+  when closure(symbol, sources) then
+    const actuals: {tir.CaptureSource} = {}
+    for i = 1, #sources do
+      case sources[i]
+      when copy(operand) then actuals[i] = tir.CaptureSource.copy(self:pass(operand, instructions))
+      when cell(home) then actuals[i] = tir.CaptureSource.cell(self.storage[home])
+      end
+    end
+    return tir.Op.closure(symbol, actuals as const {tir.CaptureSource})
+  when cell_new(home, initial) then
+    return tir.Op.cell_new(self.storage[home], initial and self:pass(initial, instructions))
+  when raw_call(raw, actuals) then return tir.Op.raw_call(raw, self:transfer(actuals, instructions))
+  when foreign(adapter, pointer, actuals) then
+    local callee: tir.Def?
+    if pointer then callee = self.defs[pointer] end
+    return tir.Op.foreign(adapter, callee, self:transfer(actuals, instructions))
+  when pack(home, values, rest) then
+    const dest = self.storage[home]
+    const direct? = self.tail_calls[home]
+    const items: {tir.Def} = {}
+    for i = 1, #values do
+      const actual = self:pass(values[i], segment.code)
+      if actual.ty:same(dest.ty) then items[i] = actual
+      elseif direct and direct.application and direct.symbol.declared.vararg then
+        const app = direct.application
+        local scope: types.Scheme?
+        if direct.symbol.owner then scope = self.owners.declarations[coordinate(direct.symbol.owner)].scheme end
+        items[i] = self:constrain(segment, actual, values[i].ty, direct.symbol.declared.vararg, dest.ty,
+                                  scope, app.owner_args, direct.symbol.scheme, app.function_args, values[i].span)
+      else items[i] = self:adapt(segment, actual, dest.ty, values[i].span) end
+    end
+    return tir.Op.pack(dest, items as const {tir.Def}, self:suffix(rest, dest.ty, direct))
+  when collect(ty, prefix, rest) then
+    const erased = self:erase(ty)
+    local elem: types.Type?
+    case erased
+    when array(_, item) then elem = item
+    when map(_, item) then elem = item
+    end
+    return tir.Op.collect(erased, self:transfer(prefix, instructions), self:suffix(rest, elem, nil))
+  when flex_push(home, input, plan) then
+    const dest = self.storage[home]
+    const actual = self:pass(input, instructions)
+    return tir.Op.flex_push(dest, actual, self:projected(plan, actual.ty, dest.ty, nil))
+  when flex_append(home, rest) then
+    const dest = self.storage[home]
+    return tir.Op.flex_append(dest, self:suffix(rest, dest.ty, nil))
+  when indirect(callee, signature, inputs, request, input, output, raw_tail) then
+    const erased = types.erase_signature(signature, self.scheme, self.member_scheme)
+    return tir.Op.indirect(self.defs[callee], erased, self:transfer(inputs, instructions), request,
+                           input and self.storage[input], self:budget(output), self:suffix(raw_tail, erased.vararg, nil))
+  when direct(symbol, receiver, arguments, application, input, output) then
+    const values: {tir.Def} = {}
+    for i = 1, #arguments do
+      const actual = self:pass(arguments[i], segment.code)
+      values[i] = self:argument(segment, actual, symbol, application, i, arguments[i].span)
+    end
+    instructions = segment.code
+    const signature = abi.signature(symbol, self.target)
+    local owner: tir.Def = self.owner
+    if symbol.module ~= self.module then
+      owner = tir.Def(object, signature.parameters[2], span)
+      instructions[#instructions + 1] = tir.Inst({owner}, tir.Op.module_ref(symbol.module), span)
+    end
+    const closure = tir.Def(object, signature.parameters[3], span)
+    instructions[#instructions + 1] = tir.Inst({closure}, tir.Op.null_closure(), span)
+    const args: {tir.Def} = {self.state, owner, closure}
+    if receiver then args[4] = self.defs[receiver] end
+    for i = 1, #values do args[#args + 1] = values[i] end
+    if input then descriptor(instructions, args, tir.Op.tail_params(self.storage[input]), span) end
+    for i = signature.result and 2 or 1, #symbol.erased.results do
+      const destination = tir.Def(address, abi.Rep.pointer(), span)
+      const placement = tir.Op.result_address(i, symbol.erased.results[i])
+      instructions[#instructions + 1] = tir.Inst({destination}, placement, span)
+      args[#args + 1] = destination
+    end
+    if output then descriptor(instructions, args, tir.Op.tail_results(self:budget(output)), span) end
+    return tir.Op.native_call(symbol, signature, args as const {tir.Def})
+  when alloc_record(owner, fields) then
+    const shape = self.owners.declarations[coordinate(owner)]
+    const storage, declared = shape.fields, shape.declared
+    local owner_args: (const {types.Type})?
+    if #normal.produced > 0 then
+      case normal.produced[1].ty when nominal(_, params) then owner_args = params end
+    end
+    const args: {tir.Def} = {}
+    for i = 1, #fields do
+      const actual = self:pass(fields[i], segment.code)
+      args[i] = self:constrain(segment, actual, fields[i].ty, declared[i].ty, storage[i].ty,
+                               shape.scheme, owner_args, nil, nil, fields[i].span)
+    end
+    return tir.Op.alloc_record(owner, args as const {tir.Def})
+  when alloc_variant(owner, variant, parts) then
+    const shape = self.owners.declarations[coordinate(owner)]
+    local owner_args: (const {types.Type})?
+    if #normal.produced > 0 then
+      case normal.produced[1].ty when nominal(_, params) then owner_args = params end
+    end
+    const args: {tir.Def} = {}
+    for i = 1, #parts do
+      const actual = self:pass(parts[i], segment.code)
+      args[i] = self:constrain(segment, actual, parts[i].ty, variant.parts[i].ty,
+                               variant.constructor.erased.inputs[i],
+                               shape.scheme, owner_args, nil, nil, parts[i].span)
+    end
+    return tir.Op.alloc_variant(owner, variant, args as const {tir.Def})
+  when concat(parts) then return tir.Op.concat(self:transfer(parts, instructions))
+  when map_init(owner, key, input) then
+    return tir.Op.map_init(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))
+  when array_set(owner, key, input) then return tir.Op.array_set(self.defs[owner], self.defs[key], self:pass(input, instructions))
+  when map_get(owner, key) then return tir.Op.map_get(self.defs[owner], self:pass(key, instructions))
+  when map_set(owner, key, input) then
+    return tir.Op.map_set(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))
+  else return self:operation(op) end
+end
+
+local function Graph:normal(op: tir.Op, exit: tir.ExitEdge, segment: Segment, span: source.Span): tir.ExitEdge
+  local expected: (const {types.Type})?
+  case op
+  when native_call(symbol) then expected = symbol.erased.results
+  when run_read(run, _, fill) then expected = {fill and run.element:optional() or run.element}
+  end
+  if not expected then return self:exit(exit, segment.code) end
+  -- The native ABI always produces every fixed result. Only the semantic
+  -- demand prefix is observed through the applied generic result types.
+  const visible = #exit.produced
+  local split = visible ~= #expected
+  for i = 1, visible do
+    if not expected[i]:same(self.defs[exit.produced[i]].ty) then split = true; break end
+  end
+  if not split then return self:exit(exit, segment.code) end
+  const start = self:extra(span)
+  const produced: {tir.Def}, parameters: {tir.Def} = {}, {}
+  const code: {tir.Inst} = {}
+  for i = 1, #expected do
+    produced[i], parameters[i] = physical_def(expected[i], span), physical_def(expected[i], span)
+    if i <= visible then self:publish(parameters[i], code) end
+  end
+  const continuation = Segment(start, parameters as const {tir.Def}, code, segment.scope,
+                               segment.inline_frame, segment.root_frame, #code, self.pending)
+  for i = 1, visible do
+    const source_result = exit.produced[i]
+    self.defs[source_result] = self:adapt(continuation, parameters[i], self.defs[source_result].ty, span)
+  end
+  continuation:finish(tir.Term.jump(self:edge(exit.continuation, continuation.code)))
+  const results = produced as const {tir.Def}
+  return tir.ExitEdge(results, tir.Edge(start, results))
+end
+
+local function Graph:terminator(term: tir.Term, segment: Segment): tir.Term
+  local instructions = segment.code
+  case term
+  when jump(edge) then return tir.Term.jump(self:edge(edge, instructions))
+  when select_variant(subject, choices, otherwise) then
+    const arms: {tir.Choice} = {}
+    for i = 1, #choices do
+      const choice = choices[i]
+      arms[i] = tir.Choice(choice.variant, self:edge(choice.target, instructions))
+    end
+    return tir.Term.select_variant(self.defs[subject], arms as const {tir.Choice}, self:edge(otherwise, instructions))
+  when branch(input, yes, no) then
+    const positive = self:edge(yes, instructions)
+    const negative = self:edge(no, instructions)
+    return tir.Term.branch(self.defs[input], positive, negative)
+  when invoke(op, normal, failure, abandon, span) then
+    if #normal.produced == 1 and self.peeled[normal.produced[1]] then
+      const raw = self.peeled[normal.produced[1]]
+      return tir.Term.jump(tir.Edge(self.blocks[normal.continuation.target], {self:pass(raw, instructions)}))
+    end
+    const lowered = self:invoke(op, normal, segment, span)
+    instructions = segment.code
+    local errors: tir.ExitEdge?, unwind: tir.Edge?
+    if failure then errors = self:exit(failure, instructions) end
+    if abandon then unwind = self:edge(abandon, instructions) end
+    return tir.Term.invoke(lowered, self:normal(lowered, normal, segment, span), errors, unwind, span)
+  when leave(region, edge) then return tir.Term.leave(self.regions[region], self:edge(edge, instructions))
+  when dispatch(region, arms) then
+    const mapped: {tir.Resume} = {}
+    for i = 1, #arms do
+      const arm = arms[i]
+      mapped[i] = tir.Resume(self:action(arm.action), self:edge(arm.target, instructions))
+    end
+    return tir.Term.dispatch(self.regions[region], mapped as const {tir.Resume})
+  when raise_error(input, mode, exit, span) then
+    local trace = mode
+    case mode
+    when pin(value) then trace = tir.TraceMode.pin(self.defs[value])
+    when rethrow(value) then trace = tir.TraceMode.rethrow(self.defs[value])
+    end
+    local failure: tir.ExitEdge?
+    if exit then failure = self:exit(exit, instructions) end
+    return tir.Term.raise_error(self:pass(input, instructions), trace, failure, span)
+  when propagate(payload, trace) then return tir.Term.propagate(self.defs[payload], self.defs[trace])
+  when unwind() then return term
+  when adopt_done() then return term
+  when adopt(token, helper, captures, done, result, refused, span) then
+    return tir.Term.adopt(self.defs[token], helper, self:home_list(captures),
+                          done and self:edge(done, instructions), result and self:exit(result, instructions),
+                          self:edge(refused, instructions), span)
+  when ret(results) then return tir.Term.ret(self:transfer(results, instructions))
+  when unreachable() then return term
+  else raise "undeclared physical terminator"
+  end
+end
+
+local function Graph:publish(input: tir.Def, instructions: {tir.Inst})
+  -- A raw foreign body has no Titan state or root frame. Borrowed copies
+  -- of TValue and Udata* remain under the enclosing C callback's authority.
+  if not self.state then return end
+  case input.rep
+  when collectable() then
+  when boxed() then
+  else return end
+  const slot = tir.Home(input.ty, tir.HomeKind.root_slot(), input.span)
+  self.homes[#self.homes + 1] = slot
+  self.ssa_roots[input] = slot
+  instructions[#instructions + 1] = tir.Inst({}, tir.Op.root_publish(slot, input), input.span)
+end
+
+local function Graph:stored_type(subject: tir.Def, field: types.Field): types.Type
+  case subject.ty
+  when nominal(id) then
+    const shape = self.owners.declarations[coordinate(id)]
+    return types.erase(field.ty, shape.scheme, nil)
+  else raise unsupported(subject.span, "nonnominal field receiver") end
+end
+
+local function Graph:append(inst: tir.Inst, segment: Segment)
+  local instructions = segment.code
+  const outputs: {tir.Def} = {}
+  for i = 1, #inst.outputs do outputs[i] = self.defs[inst.outputs[i]] end
+  local op: tir.Op
+  case inst.op
+  when cell_set(home, input) then op = tir.Op.cell_set(self.storage[home], self:pass(input, instructions))
+  when store(home, input) then
+    const physical = self.storage[home]
+    const item = self:pass(input, instructions)
+    case physical.kind
+    when root_slot() then op = tir.Op.root_publish(physical, item)
+    else op = tir.Op.store(physical, item) end
+  when field_read(owner, field) then
+    op = self:operation(inst.op)
+    const ty = self:stored_type(owner, field)
+    if not outputs[1].ty:same(ty) then
+      const raw = physical_def(ty, inst.span)
+      instructions[#instructions + 1] = tir.Inst({raw}, op, inst.span)
+      self:publish(raw, instructions)
+      self:project(segment, raw, outputs[1], inst.span)
+      return
+    end
+  when run_read(run, _, fill) then
+    op = self:operation(inst.op)
+    const phys = self:source_element(run.source, run.element)
+    const ty = fill and phys:optional() or phys
+    if not outputs[1].ty:same(ty) then
+      const raw = physical_def(ty, inst.span)
+      instructions[#instructions + 1] = tir.Inst({raw}, op, inst.span)
+      self:publish(raw, instructions)
+      self:project(segment, raw, outputs[1], inst.span)
+      return
+    end
+  when case_part(_, variant, part) then
+    op = self:operation(inst.op)
+    const ty = variant.constructor.erased.inputs[part.logical_index + 1]
+    if not outputs[1].ty:same(ty) then
+      const raw = physical_def(ty, inst.span)
+      instructions[#instructions + 1] = tir.Inst({raw}, op, inst.span)
+      self:publish(raw, instructions)
+      self:project(segment, raw, outputs[1], inst.span)
+      return
+    end
+  when global_write(module, name, input) then
+    op = tir.Op.global_write(module, name, self:pass(input, instructions))
+  when array_init(owner, index, input) then
+    op = tir.Op.array_init(self.defs[owner], index, self:pass(input, instructions))
+  when compare(kind, a, b, mode) then
+    op = tir.Op.compare(kind, self:pass(a, instructions), self:pass(b, instructions), mode)
+  when unary(kind, value) then op = tir.Op.unary(kind, self:pass(value, instructions))
+  when field_write(owner, field, input) then
+    local owner_scheme: types.Scheme?, owner_args: (const {types.Type})?
+    case owner.ty
+    when nominal(id, params) then
+      owner_scheme = self.owners.declarations[coordinate(id)].scheme
+      owner_args = params
+    end
+    const stored = self:constrain(segment, self:pass(input, instructions), input.ty, field.ty,
+                                  self:stored_type(owner, field), owner_scheme, owner_args, nil, nil, inst.span)
+    instructions = segment.code
+    op = tir.Op.field_write(self.defs[owner], field, stored)
+  when convert(input, plan) then
+    case plan
+    when wrap(ty) then op = tir.Op.convert(self:pass(input, instructions), types.Conversion.wrap(self:erase(ty)))
+    when test() then op = tir.Op.convert(self:pass(input, instructions), plan)
+    else op = self:operation(inst.op) end
+  else op = self:operation(inst.op)
+  end
+  instructions[#instructions + 1] = tir.Inst(outputs as const {tir.Def}, op, inst.span)
+  case op
+  when field_write(owner, _, input) then
+    if abi.traced(input.ty) then
+      instructions[#instructions + 1] = tir.Inst({}, tir.Op.barrier(owner, input, tir.Barrier.backward()), inst.span)
+    end
+  end
+  for i = 1, #outputs do self:publish(outputs[i], instructions) end
+end
+
+local function Graph:inline_scope(frame: tir.InlineFrame): tir.InlineFrame
+  const known? = self.inlines[frame]
+  if known then return known end
+  const parent? = frame.parent and self:inline_scope(frame.parent)
+  const root_parent? = frame.root_parent and self:inline_scope(frame.root_parent)
+  const sig = types.erase_signature(frame.signature, self.scheme, self.member_scheme)
+  const next = tir.InlineFrame(parent, frame.declaration, frame.call_site, sig,
+                                frame.input and self.storage[frame.input], self:budget(frame.output),
+                                root_parent)
+  self.inlines[frame] = next
+  return next
+end
+
+local function Graph:seal(block: tir.Block, entry: tir.Block, sig: abi.Signature)
+  const body = block:body()
+  const parameters: {tir.Def} = {}
+  if block == entry and self.state then
+    parameters[1], parameters[2] = self.state, self.owner
+    parameters[3] = tir.Def(object, sig.parameters[3], entry.span)
+  end
+  for i = 1, #body.parameters do parameters[#parameters + 1] = self.defs[body.parameters[i]] end
+  if block == entry and self.state then
+    for i = #parameters + 1, #sig.parameters do
+      const rep = sig.parameters[i]
+      const ty = rep:same(abi.Rep.i32()) and types.Type.integer() or address
+      parameters[i] = tir.Def(ty, rep, entry.span)
+    end
+  end
+  const instructions: {tir.Inst} = {}
+  if block ~= entry then
+    case body.terminator
+    when propagate() then
+    else for i = 1, #parameters do self:publish(parameters[i], instructions) end end
+  end
+  const clear_after = #instructions
+  local scope: tir.Region?
+  if body.scope then scope = self.regions[body.scope] end
+  const frame? = body.inline_frame and self:inline_scope(body.inline_frame)
+  const root_frame? = body.root_frame and self:inline_scope(body.root_frame)
+  const segment = Segment(self.blocks[block], parameters as const {tir.Def}, instructions, scope,
+                          frame, root_frame, clear_after, self.pending)
+  for i = 1, #body.instructions do self:append(body.instructions[i], segment) end
+  const term = self:terminator(body.terminator, segment)
+  segment:finish(term)
+end
+
+local function parent_root(frame: tir.InlineFrame): tir.InlineFrame?
+  return frame.root_parent or frame.parent
+end
+
+local function is_root_ancestor(ancestor: tir.InlineFrame?, frame: tir.InlineFrame?): boolean
+  if ancestor == nil then return true end
+  local cur? = frame
+  while cur do
+    if cur == ancestor then return true end
+    cur = parent_root(cur)
+  end
+  return false
+end
+
+local function common_root(a: tir.InlineFrame?, b: tir.InlineFrame?): tir.InlineFrame?
+  local cur? = a
+  while cur and not is_root_ancestor(cur, b) do cur = parent_root(cur) end
+  return cur
+end
+
+local function visit_run_source(origin: tir.RunSource, frame: tir.InlineFrame?,
+                                visit: function(tir.Home, tir.InlineFrame?))
+  case origin
+  when dots(home) then if home then visit(home, frame) end
+  when buffer(home) then visit(home, frame)
+  end
+end
+
+local function visit_action_homes(action: tir.Action, frame: tir.InlineFrame?,
+                                  visit: function(tir.Home, tir.InlineFrame?))
+  case action
+  when return_saved(values, flex) then
+    for i = 1, #values do visit(values[i], frame) end
+    if flex then visit(flex, frame) end
+  when propagate(payload, trace) then visit(payload, frame); visit(trace, frame)
+  end
+end
+
+local function visit_op_homes(op: tir.Op, frame: tir.InlineFrame?,
+                              visit: function(tir.Home, tir.InlineFrame?),
+                              pinned: {tir.Home: boolean},
+                              input_backing: {tir.Home: tir.InlineFrame})
+  case op
+  when load(home) then visit(home, frame)
+  when store(home) then visit(home, frame)
+  when root_publish(home) then visit(home, frame)
+  when root_clear(home) then visit(home, frame)
+  when pin_begin(home) then pinned[home] = true; visit(home, frame)
+  when pin_end(home) then visit(home, frame)
+  when cell_new(home) then visit(home, frame)
+  when cell_capture(home) then visit(home, frame)
+  when cell_get(home) then visit(home, frame)
+  when cell_set(home) then visit(home, frame)
+  when closure(_, sources) then
+    for i = 1, #sources do
+      case sources[i] when cell(home) then visit(home, frame) end
+    end
+  when dots_count(home) then if home then visit(home, frame) end
+  when run_range(origin) then visit_run_source(origin, frame, visit)
+  when run_read(run) then visit_run_source(run.source, frame, visit)
+  when pack(home, _, rest) then
+    const callee? = input_backing[home]
+    if callee and (callee == frame or parent_root(callee) == frame) then visit(home, callee) else visit(home, frame) end
+    if rest then visit_run_source(rest.run.source, frame, visit) end
+  when collect(_, _, rest) then if rest then visit_run_source(rest.run.source, frame, visit) end
+  when flex_begin(home) then visit(home, frame)
+  when flex_finish(home) then visit(home, frame)
+  when flex_push(home) then visit(home, frame)
+  when flex_append(home, rest) then
+    visit(home, frame)
+    if rest then visit_run_source(rest.run.source, frame, visit) end
+  when tail_params(home) then visit(home, frame)
+  when tail_results(flex) then
+    visit(flex.home, frame)
+    if flex.inherit then visit(flex.inherit, frame) end
+  when indirect(_, _, _, _, input, output, raw_tail) then
+    if input then visit(input, frame) end
+    if output then
+      visit(output.home, frame)
+      if output.inherit then visit(output.inherit, frame) end
+    end
+    if raw_tail then visit_run_source(raw_tail.run.source, frame, visit) end
+  when save_exit(_, action) then visit_action_homes(action, frame, visit)
+  end
+end
+
+-- Clear every stack-rooted home strictly owned by an exited immediate-lambda
+-- root scope (argument evaluation and body) at its continuation and ancestor
+-- unwind targets, after the target publishes its own incoming parameters.
+-- Demanded result roots and enclosing locals stay live in the caller.
+local record CleanupContext
+  const nested: const {tir.Region}
+  const in_nested: {tir.Region: boolean}
+  const parent_ctx: {tir.Region: tir.Region}
+  const ctx_in: {tir.Region: {integer: {tir.Home: boolean}}}
+end
+
+local function is_escape_sink(term: tir.Term): boolean
+  case term
+  when propagate() then return true
+  when unwind() then return true
+  when adopt_done() then return true
+  when unreachable() then return true
+  else return false end
+end
+
+local function seal_pending(pending: const {Pending}, entry: tir.Block, homes: {tir.Home},
+                            ssa_roots: {tir.Def: tir.Home}, has_inlines: boolean)
+  -- Phase 1: Backward SSA liveness over synthesized SSA root_slots so dead
+  -- temporaries and overwritten values do not stay pinned until function exit.
+  const n = #pending
+  const index_of: {tir.Block: integer} = {}
+  const def_block: {tir.Def: integer} = {}
+  const def_order: {tir.Def} = {}
+  for i = 1, n do
+    const p = pending[i]
+    index_of[p.block] = i
+    for k = 1, #p.parameters do
+      if ssa_roots[p.parameters[k]] then
+        def_block[p.parameters[k]] = i
+        def_order[#def_order + 1] = p.parameters[k]
+      end
+    end
+    for k = 1, #p.code do
+      const outs = p.code[k].outputs
+      for j = 1, #outs do
+        if ssa_roots[outs[j]] then
+          def_block[outs[j]] = i
+          def_order[#def_order + 1] = outs[j]
+        end
+      end
+    end
+  end
+  const succs: {{integer}}, preds: {{integer}} = {}, {}
+  const live_in: {{tir.Def: boolean}}, live_out: {{tir.Def: boolean}} = {}, {}
+  const term_uses: {{tir.Def}} = {}
+  for i = 1, n do
+    succs[i], preds[i], live_in[i], live_out[i], term_uses[i] = {}, {}, {}, {}, {}
+  end
+  for i = 1, n do
+    const p = pending[i]
+    const live = live_in[i]
+    const read = function(d: tir.Def)
+      if ssa_roots[d] and def_block[d] ~= i then live[d] = true end
+    end
+    for k = 1, #p.code do
+      const op = p.code[k].op
+      local self_publish = false
+      case op
+      when root_publish(slot, input) then
+        if ssa_roots[input] == slot then self_publish = true end
+      end
+      if not self_publish then op:each_input(read) end
+    end
+    const tuses = term_uses[i]
+    const tseen: {tir.Def: boolean} = {}
+    const read_term = function(d: tir.Def)
+      if ssa_roots[d] then
+        if def_block[d] ~= i then live[d] = true end
+        if not tseen[d] then tseen[d] = true; tuses[#tuses + 1] = d end
+      end
+    end
+    p.term:each_input(read_term)
+    p.term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+      for j = 1, #edge.arguments do read_term(edge.arguments[j]) end
+      const target? = index_of[edge.target]
+      if target then
+        succs[i][#succs[i] + 1] = target
+        preds[target][#preds[target] + 1] = i
+      end
+    end)
+  end
+  local changed = true
+  while changed do
+    changed = false
+    for i = n, 1, -1 do
+      const out_set, in_set = live_out[i], live_in[i]
+      const edges = succs[i]
+      for j = 1, #edges do
+        for d in iteration.pairs(live_in[edges[j]]) do
+          if not out_set[d] then out_set[d] = true end
+          if def_block[d] ~= i and not in_set[d] then in_set[d], changed = true, true end
+        end
+      end
+    end
+  end
+  const out_order: {{tir.Def}} = {}
+  for i = 1, n do
+    const out_set, tuses = live_out[i], term_uses[i]
+    const list: {tir.Def} = {}
+    const seen: {tir.Def: boolean} = {}
+    for k = 1, #tuses do
+      const d = tuses[k]
+      if not seen[d] then seen[d] = true; list[#list + 1] = d end
+    end
+    local has_out = false
+    for _ in iteration.pairs(out_set) do has_out = true; break end
+    if has_out then
+      for k = 1, #def_order do
+        const d = def_order[k]
+        if out_set[d] and not seen[d] then seen[d] = true; list[#list + 1] = d end
+      end
+    end
+    out_order[i] = list
+  end
+  const dropped_homes: {tir.Home: boolean} = {}
+  const per_block_code: {{tir.Inst}} = {}
+  const per_block_clear_after: {integer} = {}
+  for i = 1, n do
+    const p = pending[i]
+    const code = p.code
+    const live: {tir.Def: boolean} = {}
+    const out_list = out_order[i]
+    for k = 1, #out_list do live[out_list[k]] = true end
+    const drop: {integer: boolean} = {}
+    const after: {integer: {tir.Home}} = {}
+    for k = #code, 1, -1 do
+      const inst = code[k]
+      local self_def: tir.Def?
+      case inst.op
+      when root_publish(slot, input) then
+        if ssa_roots[input] == slot then self_def = input end
+      end
+      if self_def then
+        if not live[self_def] then
+          drop[k] = true
+          dropped_homes[ssa_roots[self_def]] = true
+        end
+      else
+        const dead: {tir.Home} = {}
+        inst.op:each_input(function(d: tir.Def)
+          const slot? = ssa_roots[d]
+          if slot and not live[d] then
+            live[d] = true
+            dead[#dead + 1] = slot
+          end
+        end)
+        if #dead > 0 then after[k] = dead end
+      end
+    end
+    const entry_clears: {tir.Home} = {}
+    if not is_escape_sink(p.term) then
+      const p_preds = preds[i]
+      const in_set = live_in[i]
+      const seen_clear: {tir.Home: boolean} = {}
+      for j = 1, #p_preds do
+        const pr_list = out_order[p_preds[j]]
+        for k = 1, #pr_list do
+          const d = pr_list[k]
+          if not in_set[d] and def_block[d] ~= i then
+            const slot = ssa_roots[d]
+            if not seen_clear[slot] then
+              seen_clear[slot] = true
+              entry_clears[#entry_clears + 1] = slot
+            end
+          end
+        end
+      end
+    end
+    const merged: {tir.Inst} = {}
+    for k = 1, p.clear_after do
+      if not drop[k] then merged[#merged + 1] = code[k] end
+      const clears? = after[k]
+      if clears then
+        for j = 1, #clears do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(clears[j]), code[k].span) end
+      end
+    end
+    const new_clear_after = #merged
+    for j = 1, #entry_clears do
+      merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(entry_clears[j]), p.block.span)
+    end
+    for k = p.clear_after + 1, #code do
+      if not drop[k] then merged[#merged + 1] = code[k] end
+      const clears? = after[k]
+      if clears then
+        for j = 1, #clears do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(clears[j]), code[k].span) end
+      end
+    end
+    per_block_code[i] = merged
+    per_block_clear_after[i] = new_clear_after
+  end
+  local keep_n = 0
+  for i = 1, #homes do
+    if not dropped_homes[homes[i]] then
+      keep_n = keep_n + 1
+      homes[keep_n] = homes[i]
+    end
+  end
+  for i = #homes, keep_n + 1, -1 do homes[i] = nil end
+  -- Phase 1b: Backward liveness over tail_backing homes with tail_roots so
+  -- consumed open flexible suffixes and variadic argument packs release GC
+  -- roots immediately instead of retaining them until function exit.
+  const tail_roots_of: {tir.Home: tir.Home} = {}
+  const tail_order: {tir.Home} = {}
+  for i = 1, #homes do
+    const home = homes[i]
+    case home.kind
+    when tail_backing(roots) then
+      if roots then
+        tail_roots_of[home] = roots
+        tail_order[#tail_order + 1] = home
+      end
+    end
+  end
+  if #tail_order > 0 then
+    const visit_tsrc = function(origin: tir.RunSource, mark: function(tir.Home))
+      case origin
+      when dots(h) then if h and tail_roots_of[h] then mark(h) end
+      when buffer(h) then if tail_roots_of[h] then mark(h) end
+      end
+    end
+    const t_live_in: {{tir.Home: boolean}}, t_live_out: {{tir.Home: boolean}} = {}, {}
+    const t_term_use: {{tir.Home: boolean}}, t_term_def: {{tir.Home: boolean}}, t_term_kill: {{tir.Home: boolean}} = {}, {}, {}
+    for i = 1, n do
+      t_live_in[i], t_live_out[i] = {}, {}
+      const tu: {tir.Home: boolean}, td: {tir.Home: boolean}, tk: {tir.Home: boolean} = {}, {}, {}
+      const add_u = function(h: tir.Home) tu[h] = true end
+      const code = per_block_code[i]
+      for k = 1, #code do
+        case code[k].op
+        when tail_params(h) then if tail_roots_of[h] then tu[h] = true end
+        when tail_results(flex) then
+          if tail_roots_of[flex.home] then td[flex.home], tk[flex.home] = true, true end
+        end
+      end
+      case pending[i].term
+      when invoke(op) then
+        case op
+        when pack(h, _, rest) then
+          if rest then visit_tsrc(rest.run.source, add_u) end
+          if tail_roots_of[h] then td[h], tk[h] = true, true end
+        when collect(_, _, rest) then
+          if rest then visit_tsrc(rest.run.source, add_u) end
+        when flex_push(h) then
+          if tail_roots_of[h] then tu[h], td[h] = true, true end
+        when flex_append(h, rest) then
+          if rest then visit_tsrc(rest.run.source, add_u) end
+          if tail_roots_of[h] then tu[h], td[h] = true, true end
+        when run_read(run) then visit_tsrc(run.source, add_u)
+        when indirect(_, _, _, _, input, output, raw_tail) then
+          if input and tail_roots_of[input] then tu[input] = true end
+          if raw_tail then visit_tsrc(raw_tail.run.source, add_u) end
+          if output then
+            if output.inherit and tail_roots_of[output.inherit] then tu[output.inherit] = true end
+            if tail_roots_of[output.home] then td[output.home], tk[output.home] = true, true end
+          end
+        end
+      when adopt(_, _, captures) then
+        for j = 1, #captures do if tail_roots_of[captures[j]] then tu[captures[j]] = true end end
+      end
+      t_term_use[i], t_term_def[i], t_term_kill[i] = tu, td, tk
+    end
+    const step_back_tail = function(op: tir.Op, cur: {tir.Home: boolean})
+      const add_u = function(h: tir.Home) cur[h] = true end
+      case op
+      when flex_begin(h) then cur[h] = nil
+      when tail_results(flex) then
+        cur[flex.home] = nil
+        if flex.inherit and tail_roots_of[flex.inherit] then cur[flex.inherit] = true end
+      when dots_count(h) then if h and tail_roots_of[h] then cur[h] = true end
+      when run_range(origin) then visit_tsrc(origin, add_u)
+      when run_read(run) then visit_tsrc(run.source, add_u)
+      when flex_finish(h) then if tail_roots_of[h] then cur[h] = true end
+      when tail_params(h) then if tail_roots_of[h] then cur[h] = true end
+      when save_exit(_, action) then
+        case action
+        when return_saved(_, flex) then if flex and tail_roots_of[flex] then cur[flex] = true end
+        end
+      when root_clear(roots) then
+        for j = 1, #tail_order do
+          if tail_roots_of[tail_order[j]] == roots then cur[tail_order[j]] = nil end
+        end
+      end
+    end
+    const save_region: {integer: tir.Region} = {}
+    const save_action: {integer: tir.Action} = {}
+    const region_list: {tir.Region} = {}
+    const region_seen: {tir.Region: boolean} = {}
+    const cleanup_idx: {tir.Region: integer} = {}
+    const dispatch_idx: {tir.Region: integer} = {}
+    const dispatch_arms: {tir.Region: const {tir.Resume}} = {}
+    const register_region = function(region: tir.Region)
+      if not region_seen[region] then
+        region_seen[region] = true
+        region_list[#region_list + 1] = region
+        if region.cleanup then cleanup_idx[region] = index_of[region.cleanup] end
+      end
+    end
+    for i = 1, n do
+      const code = per_block_code[i]
+      for k = 1, #code do
+        case code[k].op
+        when save_exit(region, action) then
+          save_region[i], save_action[i] = region, action
+          register_region(region)
+        end
+      end
+      case pending[i].term
+      when dispatch(region, arms) then
+        dispatch_idx[region], dispatch_arms[region] = i, arms
+        register_region(region)
+      end
+    end
+    const entry_idx = index_of[entry]
+    const cleanup_nodes: {tir.Region: {integer}} = {}
+    const cleanup_set: {tir.Region: {integer: boolean}} = {}
+    const cleanup_own: {tir.Region: {tir.Home: boolean}} = {}
+    for r = 1, #region_list do
+      const region = region_list[r]
+      const c_idx? = cleanup_idx[region]
+      if c_idx then
+        const outside: {integer: boolean} = {}
+        if entry_idx ~= c_idx then
+          const queue: {integer} = {entry_idx}
+          outside[entry_idx] = true
+          local head = 1
+          while head <= #queue do
+            const cur_b = queue[head]
+            head = head + 1
+            const es = succs[cur_b]
+            for j = 1, #es do
+              const nxt = es[j]
+              if nxt ~= c_idx and not outside[nxt] then
+                outside[nxt] = true
+                queue[#queue + 1] = nxt
+              end
+            end
+          end
+        end
+        const d_idx? = dispatch_idx[region]
+        const nodes: {integer} = {c_idx}
+        const member: {integer: boolean} = {[c_idx] = true}
+        local head = 1
+        while head <= #nodes do
+          const cur_b = nodes[head]
+          head = head + 1
+          if cur_b ~= d_idx then
+            const es = succs[cur_b]
+            for j = 1, #es do
+              const nxt = es[j]
+              if not outside[nxt] and not member[nxt] then
+                member[nxt] = true
+                nodes[#nodes + 1] = nxt
+              end
+            end
+          end
+        end
+        cleanup_nodes[region], cleanup_set[region], cleanup_own[region] = nodes, member, {}
+      end
+    end
+    -- Precompute each cleanup region's fixed lexical nesting context once.
+    -- Solving all nested subregions in one monotone joint fixed point avoids
+    -- exponential recursive re-solving across nested save_exit arms.
+    const contexts: {tir.Region: CleanupContext} = {}
+    for r = 1, #region_list do
+      const root = region_list[r]
+      const root_set? = cleanup_set[root]
+      if root_set then
+        const nested: {tir.Region} = {}
+        const in_nested: {tir.Region: boolean} = {}
+        for j = 1, #region_list do
+          const cand = region_list[j]
+          const c_idx? = cleanup_idx[cand]
+          if c_idx and cleanup_nodes[cand] and root_set[c_idx] then
+            nested[#nested + 1] = cand
+            in_nested[cand] = true
+          end
+        end
+        -- Order innermost-first by cleanup subgraph size so joint sweeps settle rapidly.
+        for a = 2, #nested do
+          const item = nested[a]
+          const size = #cleanup_nodes[item]
+          local pos = a - 1
+          while pos >= 1 and #cleanup_nodes[nested[pos]] > size do
+            nested[pos + 1] = nested[pos]
+            pos = pos - 1
+          end
+          nested[pos + 1] = item
+        end
+        const parent_ctx: {tir.Region: tir.Region} = {}
+        const ctx_in: {tir.Region: {integer: {tir.Home: boolean}}} = {}
+        for a = 1, #nested do
+          const sub = nested[a]
+          const sub_nodes = cleanup_nodes[sub]
+          const table_in: {integer: {tir.Home: boolean}} = {}
+          for j = 1, #sub_nodes do table_in[sub_nodes[j]] = {} end
+          ctx_in[sub] = table_in
+          if sub ~= root then
+            const sub_c = cleanup_idx[sub]
+            local best: tir.Region?
+            local best_size = 0
+            for b_i = 1, #nested do
+              const enc = nested[b_i]
+              if enc ~= sub and cleanup_set[enc][sub_c] then
+                const enc_size = #cleanup_nodes[enc]
+                if not best or enc_size < best_size then best, best_size = enc, enc_size end
+              end
+            end
+            if best then parent_ctx[sub] = best end
+          end
+        end
+        contexts[root] = CleanupContext(nested as const {tir.Region}, in_nested, parent_ctx, ctx_in)
+      end
+    end
+    local t_changed = true
+    while t_changed do
+      t_changed = false
+      for r = 1, #region_list do
+        const root = region_list[r]
+        const ctx? = contexts[root]
+        if ctx then
+          const nested = ctx.nested
+          const in_nested = ctx.in_nested
+          const parent_ctx = ctx.parent_ctx
+          const ctx_in = ctx.ctx_in
+          const live_at = function(sub: tir.Region, idx: integer): {tir.Home: boolean}
+            local cur?: tir.Region = sub
+            while cur do
+              if cleanup_set[cur][idx] then return ctx_in[cur][idx] end
+              cur = parent_ctx[cur]
+            end
+            return t_live_in[idx]
+          end
+          local local_changed = true
+          while local_changed do
+            local_changed = false
+            for ni = 1, #nested do
+              const sub = nested[ni]
+              const nodes = cleanup_nodes[sub]
+              const sub_set = cleanup_set[sub]
+              const d_idx? = dispatch_idx[sub]
+              const own_in = ctx_in[sub]
+              for j = #nodes, 1, -1 do
+                const b = nodes[j]
+                const cur: {tir.Home: boolean} = {}
+                if b ~= d_idx then
+                  const sr? = save_region[b]
+                  if sr and sr ~= sub and cleanup_idx[sr] then
+                    const inner_c = cleanup_idx[sr]
+                    const inner_live = live_at(sub, inner_c)
+                    local own_sr: {tir.Home: boolean}
+                    if in_nested[sr] and sub_set[inner_c] then own_sr = ctx_in[sr][inner_c]
+                    else own_sr = cleanup_own[sr] end
+                    for h in iteration.pairs(own_sr) do cur[h] = true end
+                    const arms? = dispatch_arms[sr]
+                    const act = save_action[b]
+                    if arms then
+                      for a = 1, #arms do
+                        if arms[a].action == act then
+                          const t_set = live_at(sub, index_of[arms[a].target.target])
+                          for h in iteration.pairs(t_set) do
+                            if inner_live[h] then cur[h] = true end
+                          end
+                        end
+                      end
+                    end
+                  else
+                    const es = succs[b]
+                    for e = 1, #es do
+                      for h in iteration.pairs(live_at(sub, es[e])) do cur[h] = true end
+                    end
+                  end
+                end
+                for h in iteration.pairs(t_term_kill[b]) do cur[h] = nil end
+                for h in iteration.pairs(t_term_use[b]) do cur[h] = true end
+                const code = per_block_code[b]
+                for k = #code, 1, -1 do step_back_tail(code[k].op, cur) end
+                const prev = own_in[b]
+                for h in iteration.pairs(cur) do
+                  if not prev[h] then prev[h], local_changed = true, true end
+                end
+              end
+            end
+          end
+          const summary = cleanup_own[root]
+          for h in iteration.pairs(ctx_in[root][cleanup_idx[root]]) do
+            if not summary[h] then summary[h], t_changed = true, true end
+          end
+        end
+      end
+      for i = n, 1, -1 do
+        const out_set, in_set = t_live_out[i], t_live_in[i]
+        const sr? = save_region[i]
+        if sr and cleanup_idx[sr] then
+          const own_sr = cleanup_own[sr]
+          for h in iteration.pairs(own_sr) do out_set[h] = true end
+          const arms? = dispatch_arms[sr]
+          const act = save_action[i]
+          const c_live = t_live_in[cleanup_idx[sr]]
+          if arms then
+            for a = 1, #arms do
+              if arms[a].action == act then
+                const t_idx = index_of[arms[a].target.target]
+                for h in iteration.pairs(t_live_in[t_idx]) do
+                  if c_live[h] then out_set[h] = true end
+                end
+              end
+            end
+          end
+        else
+          const edges = succs[i]
+          for j = 1, #edges do
+            for h in iteration.pairs(t_live_in[edges[j]]) do out_set[h] = true end
+          end
+        end
+        const cur: {tir.Home: boolean} = {}
+        for h in iteration.pairs(out_set) do cur[h] = true end
+        for h in iteration.pairs(t_term_kill[i]) do cur[h] = nil end
+        for h in iteration.pairs(t_term_use[i]) do cur[h] = true end
+        const code = per_block_code[i]
+        for k = #code, 1, -1 do step_back_tail(code[k].op, cur) end
+        for h in iteration.pairs(cur) do
+          if not in_set[h] then in_set[h], t_changed = true, true end
+        end
+      end
+    end
+    for i = 1, n do
+      const p = pending[i]
+      const code = per_block_code[i]
+      const live: {tir.Home: boolean} = {}
+      for h in iteration.pairs(t_live_out[i]) do live[h] = true end
+      for h in iteration.pairs(t_term_kill[i]) do live[h] = nil end
+      for h in iteration.pairs(t_term_use[i]) do live[h] = true end
+      local is_ret = false
+      case p.term when ret() then is_ret = true end
+      const after: {integer: {tir.Home}} = {}
+      local has_after = false
+      for k = #code, 1, -1 do
+        const op = code[k].op
+        const dead: {tir.Home} = {}
+        const record_use = function(h: tir.Home)
+          if not live[h] then
+            live[h] = true
+            dead[#dead + 1] = tail_roots_of[h]
+          end
+        end
+        case op
+        when flex_begin(h) then live[h] = nil
+        when tail_results(flex) then
+          live[flex.home] = nil
+          if flex.inherit and tail_roots_of[flex.inherit] then record_use(flex.inherit) end
+        when dots_count(h) then if h and tail_roots_of[h] then record_use(h) end
+        when run_range(origin) then visit_tsrc(origin, record_use)
+        when run_read(run) then visit_tsrc(run.source, record_use)
+        when flex_finish(h) then
+          if tail_roots_of[h] then
+            if is_ret then live[h] = true else record_use(h) end
+          end
+        when tail_params(h) then if tail_roots_of[h] then live[h] = true end
+        when save_exit(_, action) then
+          case action
+          when return_saved(_, flex) then if flex and tail_roots_of[flex] then record_use(flex) end
+          end
+        when root_clear(roots) then
+          for j = 1, #tail_order do
+            if tail_roots_of[tail_order[j]] == roots then live[tail_order[j]] = nil end
+          end
+        end
+        if #dead > 0 then after[k], has_after = dead, true end
+      end
+      const entry_clears: {tir.Home} = {}
+      if not is_escape_sink(p.term) then
+        const p_preds = preds[i]
+        const in_set = t_live_in[i]
+        const need: {tir.Home: boolean} = {}
+        for j = 1, #p_preds do
+          const pr = p_preds[j]
+          for h in iteration.pairs(t_live_out[pr]) do if not in_set[h] then need[h] = true end end
+          for h in iteration.pairs(t_term_use[pr]) do if not in_set[h] then need[h] = true end end
+          for h in iteration.pairs(t_term_def[pr]) do if not in_set[h] then need[h] = true end end
+        end
+        for j = 1, #tail_order do
+          if need[tail_order[j]] then entry_clears[#entry_clears + 1] = tail_roots_of[tail_order[j]] end
+        end
+      end
+      if #entry_clears > 0 or has_after then
+        const cut = per_block_clear_after[i]
+        const merged: {tir.Inst} = {}
+        for k = 1, cut do
+          merged[#merged + 1] = code[k]
+          const clears? = after[k]
+          if clears then
+            for j = 1, #clears do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(clears[j]), code[k].span) end
+          end
+        end
+        const new_cut = #merged
+        for j = 1, #entry_clears do
+          merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(entry_clears[j]), p.block.span)
+        end
+        for k = cut + 1, #code do
+          merged[#merged + 1] = code[k]
+          const clears? = after[k]
+          if clears then
+            for j = 1, #clears do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(clears[j]), code[k].span) end
+          end
+        end
+        per_block_code[i] = merged
+        per_block_clear_after[i] = new_cut
+      end
+    end
+  end
+  if not has_inlines then
+    for i = 1, n do
+      const p = pending[i]
+      const code = per_block_code[i]
+      p.block:seal(tir.Body(p.parameters, code as const {tir.Inst}, p.term, p.scope,
+                            p.inline_frame, p.root_frame))
+    end
+    return
+  end
+  -- Phase 2: Clear InlineFrame-local homes on root_scope exits.
+  const frame_of: {tir.Block: tir.InlineFrame} = {}
+  const frames: {tir.InlineFrame} = {}
+  const frame_seen: {tir.InlineFrame: boolean} = {}
+  for i = 1, #pending do
+    const f? = pending[i].root_frame or pending[i].inline_frame
+    if f then
+      frame_of[pending[i].block] = f
+      local cur? = f
+      while cur and not frame_seen[cur] do
+        frame_seen[cur] = true
+        frames[#frames + 1] = cur
+        cur = parent_root(cur)
+      end
+    end
+  end
+  const input_backing: {tir.Home: tir.InlineFrame} = {}
+  const home_seen: {tir.Home: boolean} = {}
+  const home_owner: {tir.Home: tir.InlineFrame} = {}
+  const pinned: {tir.Home: boolean} = {}
+  const def_seen: {tir.Def: boolean} = {}
+  const def_defined: {tir.Def: tir.InlineFrame} = {}
+  const def_owner: {tir.Def: tir.InlineFrame} = {}
+  const mark_single = function(home: tir.Home, frame: tir.InlineFrame?)
+    if not home_seen[home] then
+      home_seen[home] = true
+      if frame then home_owner[home] = frame end
+    else
+      const prev? = home_owner[home]
+      if prev then home_owner[home] = common_root(prev, frame) end
+    end
+  end
+  const mark_home = function(home: tir.Home, frame: tir.InlineFrame?)
+    mark_single(home, frame)
+    case home.kind when tail_backing(roots) then if roots then mark_single(roots, frame) end end
+  end
+  const mark_def = function(def: tir.Def, frame: tir.InlineFrame?)
+    if not def_seen[def] then
+      def_seen[def] = true
+      if frame then def_owner[def] = frame end
+    else
+      const prev? = def_owner[def]
+      if prev then def_owner[def] = common_root(prev, frame) end
+    end
+  end
+  for i = 1, #frames do
+    const f = frames[i]
+    if f.input then
+      input_backing[f.input] = f
+      mark_home(f.input, f)
+    end
+    if f.output then
+      const outer? = parent_root(f)
+      mark_home(f.output.home, outer)
+      if f.output.inherit then mark_home(f.output.inherit, outer) end
+    end
+  end
+  for i = 1, #pending do
+    const p = pending[i]
+    const f? = p.root_frame or p.inline_frame
+    const mark_input = function(d: tir.Def) mark_def(d, f) end
+    for k = 1, #p.parameters do
+      const param = p.parameters[k]
+      if f then def_defined[param] = f end
+      mark_def(param, f)
+    end
+    const code = per_block_code[i]
+    for k = 1, #code do
+      const inst = code[k]
+      for j = 1, #inst.outputs do
+        const out = inst.outputs[j]
+        if f then def_defined[out] = f end
+        mark_def(out, f)
+      end
+      inst.op:each_input(mark_input)
+      visit_op_homes(inst.op, f, mark_home, pinned, input_backing)
+    end
+    p.term:each_input(mark_input)
+    p.term:each_edge(function(edge: tir.Edge, exit: tir.ExitEdge?)
+      for j = 1, #edge.arguments do mark_def(edge.arguments[j], f) end
+      if exit then
+        for j = 1, #exit.produced do
+          const out = exit.produced[j]
+          if f then def_defined[out] = f end
+          mark_def(out, f)
+        end
+      end
+    end)
+    case p.term
+    when invoke(op) then visit_op_homes(op, f, mark_home, pinned, input_backing)
+    when adopt(_, _, captures) then for j = 1, #captures do mark_home(captures[j], f) end
+    when dispatch(_, arms) then for j = 1, #arms do visit_action_homes(arms[j].action, f, mark_home) end
+    end
+  end
+  for i = 1, #pending do
+    const code = per_block_code[i]
+    for k = 1, #code do
+      case code[k].op
+      when root_publish(slot, input) then
+        const defined? = def_defined[input]
+        if defined then
+          const live? = def_owner[input]
+          if live ~= defined then mark_single(slot, live) end
+        end
+      end
+    end
+  end
+  const frame_roots: {tir.InlineFrame: {tir.Home}} = {}
+  for i = 1, #homes do
+    const home = homes[i]
+    const owner? = not pinned[home] and home_owner[home]
+    if owner then
+      local clearable = false
+      case home.kind
+      when root_slot() then clearable = true
+      when cell() then clearable = true
+      end
+      if clearable then
+        local list? = frame_roots[owner]
+        if not list then list = {}; frame_roots[owner] = list end
+        list[#list + 1] = home
+      end
+    end
+  end
+  const exits: {tir.Block: {tir.InlineFrame}} = {}
+  const exit_seen: {tir.Block: {tir.InlineFrame: boolean}} = {}
+  for i = 1, #pending do
+    const src? = pending[i].root_frame or pending[i].inline_frame
+    if src then
+      pending[i].term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+        const target = edge.target
+        const dst? = frame_of[target]
+        local cur? = src
+        while cur and not is_root_ancestor(cur, dst) do
+          if frame_roots[cur] then
+            local seen? = exit_seen[target]
+            if not seen then seen = {}; exit_seen[target] = seen end
+            if not seen[cur] then
+              seen[cur] = true
+              local list? = exits[target]
+              if not list then list = {}; exits[target] = list end
+              list[#list + 1] = cur
+            end
+          end
+          cur = parent_root(cur)
+        end
+      end)
+    end
+  end
+  for i = 1, #pending do
+    const p = pending[i]
+    const code = per_block_code[i]
+    const cleared? = not is_escape_sink(p.term) and exits[p.block]
+    if cleared then
+      const cut = per_block_clear_after[i]
+      const merged: {tir.Inst} = {}
+      for k = 1, cut do merged[#merged + 1] = code[k] end
+      for j = 1, #cleared do
+        const list = frame_roots[cleared[j]]
+        for k = 1, #list do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(list[k]), p.block.span) end
+      end
+      for k = cut + 1, #code do merged[#merged + 1] = code[k] end
+      p.block:seal(tir.Body(p.parameters, merged as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
+    else
+      p.block:seal(tir.Body(p.parameters, code as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
+    end
+  end
+end
+
+local function lower_function(fn: tir.Func, destination: target.TargetSpec, owners: Owners, cancel: diagnostic.Cancel): tir.Func?
+  local sig: abi.Signature
+  local state: tir.Def?, owner: tir.Def?
+  case fn.role
+  when raw(symbol) then sig = abi.raw_signature(symbol.prototype)
+  when adopt() then
+    sig = abi.adopt_signature()
+    state, owner = tir.Def(address, sig.parameters[1], fn.entry.span), tir.Def(object, sig.parameters[2], fn.entry.span)
+  else
+    sig = abi.signature(fn.symbol, destination)
+    state, owner = tir.Def(address, sig.parameters[1], fn.entry.span), tir.Def(object, sig.parameters[2], fn.entry.span)
+  end
+  check_entry(fn)
+  local scheme: types.Scheme?
+  if fn.symbol.owner then scheme = owners.declarations[coordinate(fn.symbol.owner)].scheme end
+  local method_scheme? = fn.symbol.scheme
+  case fn.role when lambda(_, _, outer, member) then scheme, method_scheme = outer, member end
+  local pending: {Pending}?
+  local has_inlines = false
+  if state then
+    pending = {}
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      if body.inline_frame or body.root_frame then has_inlines = true; break end
+    end
+  end
+  const graph = Graph({}, {}, destination, fn.symbol.module, state, owner, {}, {}, {}, {}, owners, scheme,
+                      method_scheme, {}, {}, {}, {}, pending, {}, {}, {}, nil)
+  const blocks: {tir.Block} = {}
+  graph:find_peeled(fn)
+  for i = 1, #fn.blocks do graph:bound_edge(fn.blocks[i]:body()) end
+  for i = 1, #fn.blocks do
+    if cancel:cancelled() then return nil end
+    const block = fn.blocks[i]
+    graph:declare(block, block:body())
+    blocks[i] = graph.blocks[block]
+  end
+  const regions = graph:prepare(fn)
+  for i = 1, #fn.blocks do
+    if cancel:cancelled() then return nil end
+    graph:seal(fn.blocks[i], fn.entry, sig)
+  end
+  if pending then
+    const sealed: {Pending} = pending
+    seal_pending(sealed as const {Pending}, graph.blocks[fn.entry], graph.homes, graph.ssa_roots, has_inlines)
+  end
+  for i = 1, #graph.added do blocks[#blocks + 1] = graph.added[i] end
+  return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block},
+                  graph.homes as const {tir.Home}, regions)
+end
+
+local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirModule
+  const visible: {types.Layout}, private: {types.Layout}, imported: {types.Layout} = {}, {}, {}
+  const prefixes: {string: const {types.Field}} = {}
+  const present: {string: boolean} = {}
+  const original = ir.declared
+  for i = 1, #original.exports do
+    case original.exports[i]
+    when record_type(owner, fields, _, _, scheme) then
+      const projection = abi.storage_fields(fields, scheme)
+      visible[#visible + 1] = abi.layout(owner, projection, ir.target, nil, ir.c_declarations)
+      prefixes[owner.name] = projection
+    end
+  end
+  for i = 1, #ir.local_entries do
+    case ir.local_entries[i]
+    when record_type(owner, fields, _, _, scheme) then
+      private[#private + 1] = abi.layout(owner, abi.storage_fields(fields, scheme), ir.target, prefixes[owner.name], ir.c_declarations)
+    end
+  end
+  const projections: {string: const {types.Field}} = {}
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when record_shape(owner, fields, _, scheme) then projections[coordinate(owner)] = abi.storage_fields(fields, scheme)
+    end
+  end
+  for i = 1, #ir.source_shapes do
+    case ir.source_shapes[i]
+    when record_type(owner, fields, _, _, scheme) then
+      const key = coordinate(owner)
+      imported[#imported + 1] = abi.layout(owner, abi.storage_fields(fields, scheme), ir.target, projections[key], ir.c_declarations)
+      present[key] = true
+    end
+  end
+  for i = 1, #ir.imported_layouts do
+    const layout = ir.imported_layouts[i]
+    const key = layout.owner.module .. "\0" .. layout.owner.name
+    if not present[key] then imported[#imported + 1], present[key] = layout, true end
+  end
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when record_shape(owner) then
+      const key = coordinate(owner)
+      if not present[key] then
+        imported[#imported + 1] = abi.layout(owner, projections[key], ir.target, nil, ir.c_declarations)
+        present[key] = true
+      end
+    end
+  end
+  const view = types.InterfaceSnapshot(original.name, original.abi_key, original.exports, original.imports,
+                                       visible as const {types.Layout}, original.obligations, original.docs, original.link)
+  return tir.TirModule(ir.name, ir.target, tir.Phase.physical(), view, ir.requirements, functions,
+                       ir.environment, ir.adapters, ir.local_entries, imported as const {types.Layout},
+                       private as const {types.Layout}, ir.c_declarations, ir.source_shapes, ir.witnesses,
+                       ir.method_sites, ir.local_surface, ir.coverage_enabled, ir.coverage, ir.coverage_build)
+end
+
+function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>
+  case verifier.semantic(ir, cancel)
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when ok() then
+  end
+  const functions: {tir.Func} = {}
+  const owners = collect(ir)
+  for i = 1, #ir.functions do
+    const fn? = lower_function(ir.functions[i], ir.target, owners, cancel)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[i] = fn
+  end
+  return verifier.physical(planned(ir, functions as const {tir.Func}), cancel)
+catch
+  if error is abi.LayoutError then
+    const reason = diagnostic.Reason.external(ir.name, "InvalidLayout", (error as abi.LayoutError).message)
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.verify(), diagnostic.Severity.error(), reason)})
+  end
+  if not (error is diagnostic.Diagnostic) then raise end
+  const problem: diagnostic.Diagnostic = error
+  const issue = diagnostic.Issue(diagnostic.Stage.verify(), diagnostic.Severity.error(), diagnostic.Reason.located(problem))
+  return diagnostic.Result.failed({issue})
+end

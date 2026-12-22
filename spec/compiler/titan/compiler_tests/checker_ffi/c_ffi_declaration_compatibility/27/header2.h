@@ -1,0 +1,3 @@
+#undef FFI_REDEFINED
+#define FFI_REDEFINED 2.5
+#undef FFI_REMOVED

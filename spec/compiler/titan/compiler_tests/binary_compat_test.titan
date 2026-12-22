@@ -1,0 +1,372 @@
+-- ABI 3 binary compatibility projection, key, and runtime-member inventory tests
+-- covering every retained contract of spec/binary_compatibility_spec.lua.
+local test = import "test"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, text) then raise text
+    end
+  end
+end
+
+local function snapshot(exports: const {types.Export}, imports: (const {types.Import})?): types.InterfaceSnapshot
+  return types.InterfaceSnapshot("provider", destination().abi_key, exports, imports or {}, {}, {}, {})
+end
+
+local function func(name: string, inputs: const {types.Type}, results: const {types.Type},
+                    names: const {string}, vararg: types.Type?, flex: types.Type?): types.Callable
+  const sig = types.Signature(inputs, vararg, results, flex)
+  return types.Callable("provider", nil, name, names, nil, sig, sig)
+end
+
+local function find_member(rows: const {metadata.RuntimeMember}, name: string, kind: integer): metadata.RuntimeMember?
+  for i = 1, #rows do
+    const row = rows[i]
+    if row.name == name and row.kind == kind then return row end
+  end
+  return nil
+end
+
+-- Check consumer requirements against an authenticated provider inventory
+-- using the exact same member-name, kind, flag, and key rules as titan_runtime_check.
+local function check_requirements(view: types.InterfaceSnapshot, needs: const {types.Requirement}): string?
+  const rows = metadata.inventory(view)
+  for i = 1, #needs do
+    const req = needs[i]
+    const key = abi.requirement_key(req)
+    case req
+    when callable(symbol) then
+      const row? = find_member(rows, symbol:qualified_name(), 1)
+      if not row or row.key ~= key or row.callable_key ~= abi.callable_key(symbol) then
+        return "functions." .. symbol:qualified_name()
+      end
+    when variable(_, name, _, is_const) then
+      const row? = find_member(rows, name, 2)
+      const want_flags = is_const and 1 or 0
+      if not row or row.key ~= key or row.flags ~= want_flags then
+        return "variables." .. name
+      end
+    when record_shape(owner, _, literal) then
+      const row? = find_member(rows, owner.name, 3)
+      if not row or row.key ~= key or (literal and (row.flags & 2) == 0) then
+        return "records." .. owner.name
+      end
+    when alias(_, name) then
+      const row? = find_member(rows, name, 4)
+      if not row or row.key ~= key then return "aliases." .. name end
+    when raw(entry) then
+      const row? = find_member(rows, entry.name, 5)
+      if not row or row.key ~= key then return "raw." .. entry.name end
+    when union_shape(owner, _, closed_count) then
+      const row? = find_member(rows, owner.name, 6)
+      if not row or row.key ~= key then return "unions." .. owner.name end
+      if closed_count ~= nil then
+        const closed? = find_member(rows, owner.name, 8)
+        if not closed or closed.key ~= abi.closed_count_key(closed_count) then
+          return "unions." .. owner.name .. ".nvariants"
+        end
+      end
+    when interface_shape(owner) then
+      const row? = find_member(rows, owner.name, 7)
+      if not row or row.key ~= key then return "interfaces." .. owner.name end
+    end
+  end
+  return nil
+end
+
+local function accept(view: types.InterfaceSnapshot, needs: const {types.Requirement})
+  const mismatch? = check_requirements(view, needs)
+  test.assert(mismatch == nil, "unexpected mismatch: " .. (mismatch or ""))
+end
+
+local function reject_req(view: types.InterfaceSnapshot, needs: const {types.Requirement}, fragment: string)
+  const mismatch? = check_requirements(view, needs)
+  test.assert(mismatch ~= nil and strings.find(mismatch, fragment) ~= nil,
+              "expected mismatch " .. fragment .. ", got " .. (mismatch or "accepted"))
+end
+
+function test_order_and_unused_exports(_: test.Context)
+  const int, str = types.Type.integer(), types.Type.string()
+  const used = func("used", {int}, {str}, {"count"})
+  const unused = func("unused", {}, {}, {})
+  const added = func("added", {}, {}, {})
+  const state = types.Export.variable("state", str, false)
+  const needs: const {types.Requirement} = {
+    types.Requirement.callable(used),
+    types.Requirement.variable("provider", "state", str, false),
+  }
+  accept(snapshot({types.Export.func(used), types.Export.func(unused), state}), needs)
+  accept(snapshot({state, types.Export.func(added), types.Export.func(used)}), needs)
+  reject_req(snapshot({state}), needs, "functions.used")
+  reject_req(snapshot({types.Export.func(used)}), needs, "variables.state")
+end
+
+function test_callable_names_fixed_signatures_and_tails(_: test.Context)
+  const int, flt, str = types.Type.integer(), types.Type.float(), types.Type.string()
+  const original = func("used", {int}, {str}, {"count"}, str, int)
+  const needs: const {types.Requirement} = {types.Requirement.callable(original)}
+  accept(snapshot({types.Export.func(original)}), needs)
+  const replacements: const {types.Callable} = {
+    func("used", {int}, {str}, {"number"}, str, int),
+    func("used", {flt}, {str}, {"count"}, str, int),
+    func("used", {int}, {int}, {"count"}, str, int),
+    func("used", {int}, {str}, {"count"}, nil, int),
+    func("used", {int}, {str}, {"count"}, str, nil),
+  }
+  for i = 1, #replacements do
+    reject_req(snapshot({types.Export.func(replacements[i])}), needs, "functions.used")
+  end
+end
+
+function test_variable_mutability_and_nested_qualification(_: test.Context)
+  const int = types.Type.integer()
+  const mut_arr = types.Type.array(types.Qualifier.mutable(), int)
+  const imm_arr = types.Type.array(types.Qualifier.immutable(), int)
+  const view_arr = types.Type.array(types.Qualifier.view(), int)
+  const needs: const {types.Requirement} = {
+    types.Requirement.variable("provider", "state", mut_arr, false),
+  }
+  accept(snapshot({types.Export.variable("state", mut_arr, false)}), needs)
+  reject_req(snapshot({types.Export.variable("state", mut_arr, true)}), needs, "variables.state")
+  reject_req(snapshot({types.Export.variable("state", imm_arr, false)}), needs, "variables.state")
+  reject_req(snapshot({types.Export.variable("state", view_arr, false)}), needs, "variables.state")
+end
+
+function test_generic_erasure_and_snapshot_immutability(_: test.Context)
+  const box = types.Owner("provider", "Box", types.OwnerKind.record_type())
+  const box_binder = types.Binder("provider", box, types.BinderKind.nominal(), "Box", 1)
+  const box_scheme = types.Scheme(box_binder, {types.Parameter("E", nil)})
+  const view_owner = types.Owner("provider", "View", types.OwnerKind.interface_type())
+  const view_ty = types.Type.nominal(view_owner, {})
+  const read_sig = types.Signature({}, nil, {types.Type.integer()}, nil)
+  const read_m = types.Callable("provider", view_owner, "read", {}, view_ty, read_sig, read_sig)
+  const fn_binder = types.Binder("provider", nil, types.BinderKind.func(), "identity", 1)
+  const t = types.Type.parameter(fn_binder, 0, "T")
+  const scheme = types.Scheme(fn_binder, {types.Parameter("T", nil)})
+  const declared = types.Signature({t, types.Type.nominal(box, {t})}, nil, {t}, nil)
+  const erased = types.Signature({types.Type.value(), types.Type.nominal(box, {})}, nil, {types.Type.value()}, nil)
+  const generic_id = types.Callable("provider", nil, "identity", {"item", "box"}, nil, declared, erased, scheme)
+  const box_export = types.Export.record_type(box, {}, false, nil, box_scheme)
+  const view_export = types.Export.interface_type(view_owner, {}, {read_m})
+  const snap = snapshot({box_export, view_export, types.Export.func(generic_id)})
+  const before = ok(metadata.encode_public(snap, destination()))
+  const plain_erased = func("identity", {types.Type.value(), types.Type.nominal(box, {})},
+                            {types.Type.value()}, {"item", "box"})
+  const renamed_erased = func("identity", {types.Type.value(), types.Type.nominal(box, {})},
+                              {types.Type.value()}, {"value_arg", "box"})
+  accept(snapshot({box_export, view_export, types.Export.func(plain_erased)}),
+         {types.Requirement.callable(generic_id)})
+  reject_req(snapshot({box_export, view_export, types.Export.func(renamed_erased)}),
+             {types.Requirement.callable(generic_id)}, "functions.identity")
+  test.assert(abi.callable_key(generic_id) == abi.callable_key(plain_erased))
+  const constrained_scheme = types.Scheme(fn_binder, {types.Parameter("T", view_ty)})
+  const constrained_erased = types.Signature({view_ty, types.Type.nominal(box, {})}, nil, {view_ty}, nil)
+  const changed = types.Callable("provider", nil, "identity", {"item", "box"}, nil, declared, constrained_erased,
+                                 constrained_scheme)
+  reject_req(snapshot({box_export, view_export, types.Export.func(changed)}),
+             {types.Requirement.callable(generic_id)}, "functions.identity")
+  test.assert(abi.callable_key(generic_id) ~= abi.callable_key(changed))
+  test.assert(before == ok(metadata.encode_public(snap, destination())))
+end
+
+function test_record_public_fields_and_private_gaps(_: test.Context)
+  const owner = types.Owner("provider", "Item", types.OwnerKind.record_type())
+  const count0 = types.Field("count", types.Type.integer(), false, 1)
+  const label0 = types.Field("label", types.Type.string(), false, 2)
+  const needs: const {types.Requirement} = {types.Requirement.record_shape(owner, {count0, label0}, false)}
+  -- Private fields shift logical indices (0 and 3 instead of 1 and 2); public shape matches.
+  const count1 = types.Field("count", types.Type.integer(), false, 0)
+  const label1 = types.Field("label", types.Type.string(), false, 3)
+  accept(snapshot({types.Export.record_type(owner, {count1, label1}, false, nil)}), needs)
+  -- Swapped field order, mutated constness, or added public field all fail.
+  reject_req(snapshot({types.Export.record_type(owner, {label1, count1}, false, nil)}), needs, "records.Item")
+  const count_const = types.Field("count", types.Type.integer(), true, 0)
+  reject_req(snapshot({types.Export.record_type(owner, {count_const, label1}, false, nil)}), needs, "records.Item")
+  const extra = types.Field("extra", types.Type.integer(), false, 4)
+  reject_req(snapshot({types.Export.record_type(owner, {count1, label1, extra}, false, nil)}), needs, "records.Item")
+end
+
+function test_referenced_record_methods_and_statics(_: test.Context)
+  const owner = types.Owner("provider", "Item", types.OwnerKind.record_type())
+  const item_ty = types.Type.nominal(owner, {})
+  const int, str = types.Type.integer(), types.Type.string()
+  const new_sig = types.Signature({}, nil, {item_ty}, nil)
+  const new_fn = types.Callable("provider", owner, "new", {}, nil, new_sig, new_sig)
+  const used_sig = types.Signature({int}, nil, {int}, nil)
+  const used_m = types.Callable("provider", owner, "used", {"item"}, item_ty, used_sig, used_sig)
+  const unused_sig = types.Signature({str}, nil, {int}, nil)
+  const unused_m = types.Callable("provider", owner, "unused", {"item"}, item_ty, unused_sig, unused_sig)
+  const added_m = types.Callable("provider", owner, "added", {}, item_ty, new_sig, new_sig)
+  const renamed_m = types.Callable("provider", owner, "used", {"renamed"}, item_ty, used_sig, used_sig)
+  const rec_with_new = types.Export.record_type(owner, {}, false, new_fn)
+  const rec_no_new = types.Export.record_type(owner, {}, false, nil)
+  const needs: const {types.Requirement} = {
+    types.Requirement.record_shape(owner, {}, false),
+    types.Requirement.callable(new_fn),
+    types.Requirement.callable(used_m),
+  }
+  accept(snapshot({rec_with_new, types.Export.func(used_m), types.Export.func(unused_m)}), needs)
+  accept(snapshot({rec_with_new, types.Export.func(used_m), types.Export.func(added_m)}), needs)
+  reject_req(snapshot({rec_no_new, types.Export.func(used_m)}), needs, "functions.Item.new")
+  reject_req(snapshot({rec_with_new, types.Export.func(renamed_m)}), needs, "functions.Item.used")
+end
+
+function test_record_access_vs_new_construction(_: test.Context)
+  const owner = types.Owner("provider", "Item", types.OwnerKind.record_type())
+  const item_ty = types.Type.nominal(owner, {})
+  const count = types.Field("count", types.Type.integer(), false, 0)
+  const sig = types.Signature({types.Type.integer()}, nil, {item_ty}, nil)
+  const ctor = types.Callable("provider", owner, "new", {"count"}, nil, sig, sig)
+  const accessor: const {types.Requirement} = {types.Requirement.record_shape(owner, {count}, false)}
+  const caller: const {types.Requirement} = {
+    types.Requirement.record_shape(owner, {count}, false),
+    types.Requirement.callable(ctor),
+  }
+  -- Replacement adds a private field and loses public new.
+  const replacement = snapshot({types.Export.record_type(owner, {count}, false, nil)})
+  accept(replacement, accessor)
+  reject_req(replacement, caller, "functions.Item.new")
+end
+
+function test_record_literal_authority_independent_of_new(_: test.Context)
+  const owner = types.Owner("provider", "Item", types.OwnerKind.record_type())
+  const item_ty = types.Type.nominal(owner, {})
+  const count = types.Field("count", types.Type.integer(), false, 0)
+  const sig = types.Signature({types.Type.integer()}, nil, {item_ty}, nil)
+  const ctor = types.Callable("provider", owner, "new", {"count"}, nil, sig, sig)
+  const literal_req: const {types.Requirement} = {types.Requirement.record_shape(owner, {count}, true)}
+  const call_req: const {types.Requirement} = {types.Requirement.callable(ctor)}
+  const access_req: const {types.Requirement} = {types.Requirement.record_shape(owner, {count}, false)}
+  const default_snap = snapshot({types.Export.record_type(owner, {count}, true, ctor)})
+  const custom_snap = snapshot({types.Export.record_type(owner, {count}, false, ctor)})
+  const default_row? = find_member(metadata.inventory(default_snap), "Item", 3)
+  const custom_row? = find_member(metadata.inventory(custom_snap), "Item", 3)
+  test.assert(default_row ~= nil and default_row.flags == 2)
+  test.assert(custom_row ~= nil and custom_row.flags == 0)
+  accept(default_snap, literal_req)
+  reject_req(custom_snap, literal_req, "records.Item")
+  accept(custom_snap, call_req)
+  accept(custom_snap, access_req)
+end
+
+function test_union_shape_and_closed_inventory(_: test.Context)
+  const owner = types.Owner("provider", "Item", types.OwnerKind.union_type())
+  const item_ty = types.Type.nominal(owner, {})
+  const part = types.Field("value", types.Type.integer(), true, 0)
+  const sig = types.Signature({types.Type.integer()}, nil, {item_ty}, nil)
+  const ctor = types.Callable("provider", owner, "ready", {"value"}, nil, sig, sig)
+  const ready = types.Variant("ready", 0, {part}, ctor)
+  const ordinary: const {types.Requirement} = {types.Requirement.union_shape(owner, {ready}, nil)}
+  const closed: const {types.Requirement} = {types.Requirement.union_shape(owner, {ready}, 1)}
+  accept(snapshot({types.Export.union_type(owner, {ready}, 1)}), ordinary)
+  accept(snapshot({types.Export.union_type(owner, {ready}, 1)}), closed)
+  -- Adding a private variant increases total count from 1 to 2: ordinary passes, closed fails.
+  accept(snapshot({types.Export.union_type(owner, {ready}, 2)}), ordinary)
+  reject_req(snapshot({types.Export.union_type(owner, {ready}, 2)}), closed, "unions.Item.nvariants")
+  -- Renaming a payload part or changing a variant tag fails ordinary shape check.
+  const renamed = types.Variant("ready", 0, {types.Field("renamed", types.Type.integer(), true, 0)}, ctor)
+  reject_req(snapshot({types.Export.union_type(owner, {renamed}, 1)}), ordinary, "unions.Item")
+  const retagged = types.Variant("ready", 1, {part}, ctor)
+  reject_req(snapshot({types.Export.union_type(owner, {retagged}, 1)}), ordinary, "unions.Item")
+end
+
+function test_ordered_interface_fields_and_methods(_: test.Context)
+  const owner = types.Owner("provider", "View", types.OwnerKind.interface_type())
+  const ty = types.Type.nominal(owner, {})
+  const int, str = types.Type.integer(), types.Type.string()
+  const f1 = types.Field("first", int, true, 0)
+  const f2 = types.Field("second", str, true, 1)
+  const sig_r = types.Signature({int}, nil, {int}, nil)
+  const sig_w = types.Signature({str}, nil, {int}, nil)
+  const m1 = types.Callable("provider", owner, "read", {"item"}, ty, sig_r, sig_r)
+  const m2 = types.Callable("provider", owner, "write", {"item"}, ty, sig_w, sig_w)
+  const m3 = types.Callable("provider", owner, "extra", {}, ty, sig_r, sig_r)
+  const needs: const {types.Requirement} = {
+    types.Requirement.interface_shape(owner, {f1, f2}, {m1, m2}),
+  }
+  accept(snapshot({types.Export.interface_type(owner, {f1, f2}, {m1, m2})}), needs)
+  reject_req(snapshot({types.Export.interface_type(owner, {f2, f1}, {m1, m2})}), needs, "interfaces.View")
+  reject_req(snapshot({types.Export.interface_type(owner, {f1, f2}, {m2, m1})}), needs, "interfaces.View")
+  reject_req(snapshot({types.Export.interface_type(owner, {f1, f2}, {m1, m2, m3})}), needs, "interfaces.View")
+end
+
+function test_nominal_and_generic_aliases(_: test.Context)
+  const box = types.Owner("owner", "Box", types.OwnerKind.record_type())
+  const other = types.Owner("other", "Box", types.OwnerKind.record_type())
+  const concrete = types.Type.nominal(box, {types.Type.string()})
+  const generic_alias_ty = types.Type.nominal(box, {})
+  const snap = snapshot({
+    types.Export.alias("Alias", generic_alias_ty),
+    types.Export.alias("Concrete", concrete),
+    types.Export.alias("Count", types.Type.integer()),
+  }, {types.Import("owner", false)})
+  accept(snap, {
+    types.Requirement.alias("provider", "Alias", generic_alias_ty),
+    types.Requirement.alias("provider", "Concrete", concrete),
+    types.Requirement.alias("provider", "Count", types.Type.integer()),
+  })
+  reject_req(snapshot({types.Export.alias("Alias", types.Type.nominal(other, {}))}),
+             {types.Requirement.alias("provider", "Alias", generic_alias_ty)}, "aliases.Alias")
+  -- Non-nominal alias is distinct from nominal alias.
+  reject_req(snap, {types.Requirement.alias("provider", "Count", generic_alias_ty)}, "aliases.Count")
+end
+
+function test_deterministic_public_metadata_and_inventory(_: test.Context)
+  const first = func("first", {}, {}, {})
+  const second = func("second", {}, {}, {})
+  const left = snapshot({types.Export.func(first), types.Export.func(second)})
+  const right = snapshot({types.Export.func(second), types.Export.func(first)})
+  const inv_left, inv_right = metadata.inventory(left), metadata.inventory(right)
+  test.assert(#inv_left == 2 and #inv_right == 2)
+  for i = 1, 2 do
+    test.assert(inv_left[i].name == inv_right[i].name and inv_left[i].kind == inv_right[i].kind and
+                inv_left[i].flags == inv_right[i].flags and inv_left[i].key == inv_right[i].key and
+                inv_left[i].callable_key == inv_right[i].callable_key)
+  end
+  const encoded_left = ok(metadata.encode_public(left, destination()))
+  const restored = ok(metadata.read_public(encoded_left, "provider", destination(), metadata.reader(), Active()))
+  test.assert(ok(metadata.encode_public(restored, destination())) == encoded_left)
+  accept(restored, {types.Requirement.callable(first)})
+end
+
+function test_rejects_malformed_metadata_and_missing_used_members(_: test.Context)
+  const used = func("used", {}, {}, {})
+  const missing = func("missing", {}, {}, {})
+  const snap = snapshot({types.Export.func(used)})
+  const wire = ok(metadata.encode_public(snap, destination()))
+  const refuse = function(bytes: string, expected: string, module_name: string?)
+    case metadata.read_public(bytes, module_name or "provider", destination(), metadata.reader(), Active())
+    when failed(issues) then
+      case issues[1].reason
+      when external(_, _, text) then test.assert(strings.find(text, expected) ~= nil, text)
+      else raise "unexpected located issue" end
+    else raise "accepted malformed metadata: " .. expected end
+  end
+  refuse("not-ttmd", "extent")
+  refuse("XXXX" .. strings.sub(wire, 5), "magic")
+  refuse(strings.sub(wire, 1, 6) .. "\2" .. strings.sub(wire, 8), "ABI")
+  refuse(wire, "name mismatch", "other")
+  refuse(strings.sub(wire, 1, 48) .. "\0" .. strings.sub(wire, 50), "checksum")
+  reject_req(snap, {types.Requirement.callable(missing)}, "functions.missing")
+  reject_req(snap, {types.Requirement.variable("provider", "used", types.Type.integer(), false)}, "variables.used")
+end

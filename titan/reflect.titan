@@ -5,7 +5,8 @@
 foreign import "lua.h"
 foreign import "titan/ffi.h"
 foreign import "lobject.h"
-local iteration = import "iteration"
+foreign import "transfer.h"
+local gc = import "gc"
 
 --- An inspected record retaining its owner and public field descriptors.
 -- @field n_fields Number of public fields; use one-based descriptor ordinals for access.
@@ -134,9 +135,7 @@ end
 -- @field methods Public method descriptors sorted by name.
 -- @usage standard-library-reflect.md#public-nominal-members
 record RecordType
-  local const module: value
-  local const projector: foreign function (*lua_State, *Udata, lua_Integer, *TValue): void
-  local const constructor: foreign function (*lua_State, *Udata, lua_Integer, *TValue, *TValue): void
+  local const identity: {value: value}
   const name: string
   const is_public: boolean
   const all_public: boolean
@@ -152,10 +151,7 @@ end
 -- @field methods Public method descriptors sorted by name.
 -- @usage standard-library-reflect.md#public-nominal-members
 record UnionType
-  local const payload_reader: foreign function (*lua_State, *Udata, lua_Integer, *TValue): void
-  local const module: value
-  local const projector: foreign function (*lua_State, *Udata, lua_Integer, *TValue): void
-  local const constructor: foreign function (*lua_State, *Udata, lua_Integer, *TValue, *TValue): void
+  local const identity: {value: value}
   const name: string
   const is_public: boolean
   const all_public: boolean
@@ -182,9 +178,8 @@ end
 -- @field is_const Whether the public field is read-only.
 -- @usage standard-library-reflect.md#public-nominal-members
 record FieldType
-  -- Module ownership and accessor identity are captured once during hydration.
+  -- Retain the declaration even if this field outlives its enclosing view.
   local const module: value
-  local const accessor: foreign function (*lua_State, *Udata, *Udata, *TValue, int): void
   const name: string
   const index: integer
   const type: Type
@@ -300,12 +295,21 @@ record OwnedForeignArrayType
   const elem_descriptor: Type
 end
 
---- A qualified C declaration key retaining its own hydration's declaration table.
+-- A borrowed pointer is not a root. The emitting module anchors the arena;
+-- memoized type IDs are meaningful only in that module's image.
+local record Arena
+  const module: value
+  const data: foreign const *TitanReflectionModule
+  const descriptors: {integer: Type}
+end
+
+--- A qualified C declaration key retaining its originating descriptor arena.
 -- @field name Qualified C declaration key in the captured declaration table.
 -- @usage standard-library-reflect.md#c-type-details
 record ForeignNamedType
   const name: string
-  local const declarations: {string: Type}
+  local const arena: Arena
+  local const reference: integer
 end
 
 --- A C struct's name, fields, completeness, and flexible-array information.
@@ -452,10 +456,8 @@ function RecordValue:get(i: integer): value
   if i < 1 or i > self.n_fields then
     raise "field index " .. i .. " out of bounds [1, " .. self.n_fields .. "]"
   end
-  const field = self.type.fields[i]
-  local module: foreign TValue = field.module
   local result: foreign TValue = nil
-  field.accessor(L, ffi.lmacro_uvalue(module), self.udata, result, 0)
+  ffi.titan_reflect_field(L, self.udata, i, result, 0)
   return result as value
 end
 
@@ -468,10 +470,8 @@ function RecordValue:set(i: integer, v: value)
   if i < 1 or i > self.n_fields then
     raise "field index " .. i .. " out of bounds [1, " .. self.n_fields .. "]"
   end
-  const field = self.type.fields[i]
-  local module: foreign TValue = field.module
   local source: foreign TValue = v
-  field.accessor(L, ffi.lmacro_uvalue(module), self.udata, source, 1)
+  ffi.titan_reflect_field(L, self.udata, i, source, 1)
 end
 
 --- Read a public field as a lossless native-storage projection.
@@ -482,7 +482,21 @@ function RecordValue:project(i: integer): value
   const top = ffi.lua_gettop(L)
   defer ffi.lua_settop(L, top)
   local result: foreign TValue = nil
-  self.type.projector(L, self.udata, i, result)
+  ffi.titan_reflect_project(L, self.udata, i, result)
+  return result as value
+end
+
+local function construct(identity: {value: value}, tag: integer, fields: const {value}): value
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  local mt: foreign TValue = identity as value
+  local view = foreign TitanReflectView {}
+  if ffi.titan_reflect_metatable(L, mt.value_.gc as foreign *Table, view) == 0 then
+    raise "invalid reflected construction"
+  end
+  local input: foreign TValue = fields
+  local result: foreign TValue = nil
+  ffi.titan_reflect_construct(L, view, tag, input, result)
   return result as value
 end
 
@@ -490,13 +504,7 @@ end
 -- This uses default storage construction and never invokes a custom new.
 function RecordType:construct(fields: const {value}): value
   if not self.all_public then raise "cannot construct a record with private fields" end
-  const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
-  local module: foreign TValue = self.module
-  local input: foreign TValue = fields
-  local result: foreign TValue = nil
-  self.constructor(L, ffi.lmacro_uvalue(module), 0, input, result)
-  return result as value
+  return construct(self.identity, 0, fields)
 end
 
 --- Read an active variant part by its one-based payload position.
@@ -509,7 +517,7 @@ function UnionValue:get(i: integer): value
     raise "part index " .. i .. " out of bounds [1, " .. self.n_parts .. "]"
   end
   local result: foreign TValue = nil
-  self.type.payload_reader(L, self.udata, i, result)
+  ffi.titan_reflect_field(L, self.udata, i, result, 0)
   return result as value
 end
 
@@ -519,19 +527,13 @@ function UnionValue:project(i: integer): value
   const top = ffi.lua_gettop(L)
   defer ffi.lua_settop(L, top)
   local result: foreign TValue = nil
-  self.type.projector(L, self.udata, i, result)
+  ffi.titan_reflect_project(L, self.udata, i, result)
   return result as value
 end
 
 --- Initialize a public variant from its ordered payload projections.
 function UnionType:construct(tag: integer, parts: const {value}): value
-  const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
-  local module: foreign TValue = self.module
-  local input: foreign TValue = parts
-  local result: foreign TValue = nil
-  self.constructor(L, ffi.lmacro_uvalue(module), tag, input, result)
-  return result as value
+  return construct(self.identity, tag, parts)
 end
 
 --- Read a captured Interface field by its one-based public ordinal.
@@ -542,10 +544,8 @@ function InterfaceValue:get(i: integer): value
   if i < 1 or i > self.n_fields then
     raise "field index " .. i .. " out of bounds [1, " .. self.n_fields .. "]"
   end
-  const field = self.type.fields[i]
-  local module: foreign TValue = field.module
   local result: foreign TValue = nil
-  field.accessor(L, ffi.lmacro_uvalue(module), self.udata, result, 0)
+  ffi.titan_reflect_field(L, self.udata, i, result, 0)
   return result as value
 end
 
@@ -579,11 +579,7 @@ end
 -- @return One retained C struct, union, or typedef descriptor.
 -- @usage standard-library-reflect.md#nominal-lookup-and-resolution
 function ForeignNamedType:resolve(): Type
-  const resolved: Type? = self.declarations[self.name]
-  if resolved == nil then
-    raise "unknown foreign type " .. self.name
-  end
-  return resolved
+  return self.arena:descriptor(self.reference)
 end
 
 --- Resolve a named Titan or C descriptor once; leave all other descriptors unchanged.
@@ -600,471 +596,251 @@ function Type:resolve(): Type
   end
 end
 
--- Titan metatable by name registry
-local METATABLE_BY_NAME: { string: { value: value } } = {}
-
-local function init_metatable_by_name()
-  const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
-  if ffi.lua_checkstack(L, 1) == 0 then
-    raise "cannot reserve stack for the nominal registry"
-  end
-  const t = ffi.lua_getfield(L, ffi.LUA_REGISTRYINDEX, ffi.TITAN_METATABLES_KEY)
-  if t ~= ffi.LUA_TTABLE then
-    raise "Titan metatable by name registry is not a table"
-  end
-  METATABLE_BY_NAME = ffi.lua_totvalue(L, -1) as value
-end
-
--- Cache from metatable ({ value: value }) to type
-local mt_cache: { { value: value } : Type } = {}
-
--- Cache from qualified nominal name to NominalType
+-- Implementation notes: doc/implementation/standard-library-reflect.md#abi-3-reflection-arenas
+-- Weak keys avoid pinning an abandoned initializer through its own cache.
+-- Name lookup below, unlike a live receiver lookup, starts from publication.
+local arenas: {value: Arena} = {}
+local mt_cache: {{value: value}: Type} = {}
 local nominal_cache: {string: NominalType} = {}
-
--- Cache from erased qualified nominal name to the immutable Type that
--- NamedType:resolve returns. Only registered names enter it, so an unknown
--- name keeps resolving to a fresh is_value until its module registers it.
 local resolved_named_types: {string: Type} = {}
 
--- Active tables during hydration
-local active_membermap: { string: value }? = nil
-local active_statics: { string: value }? = nil
-local active_module: value = nil
-local active_has_fields = false
-local active_payload_reader: value = nil
-local active_projector: value = nil
-local active_constructor: value = nil
-local active_public = false
-local seen_ctypes: { string: Type } = {}
-
-local function sort_strings(arr: {string})
-  for i = 2, #arr do
-    const key = arr[i]
-    local j = i - 1
-    while j >= 1 and arr[j] > key do
-      arr[j + 1] = arr[j]
-      j = j - 1
-    end
-    arr[j + 1] = key
-  end
+local function arena(view: foreign *TitanReflectView): Arena
+  local boxed: foreign TValue = nil
+  ffi.lmacro_setuvalue(L, boxed, view.module)
+  const module = boxed as value
+  const cached? = arenas[module]
+  if cached then return cached end
+  const found = Arena(module, view.arena, {})
+  arenas[module] = found
+  return found
 end
 
-local function to_array<|T|>(v: {integer: T}?): const {T}
-  const res: {T} = {}
-  if v == nil then return res as const {T} end
-  for i = 1, #v do
-    res[#res + 1] = v[i]
-  end
-  return res as const {T}
+local function Arena:text(id: integer): string
+  const text = self.data.strings + id
+  if text.len == 0 then return "" end
+  return text.data as string(text.len)
 end
 
-local function to_sorted_array<|T|>(v: {string: T}?): const {T}
-  const res: {T} = {}
-  if v == nil then return res as const {T} end
+local function Arena:spelling(id: integer): string
+  if id == ffi.TITAN_REFLECT_NONE then return "" end
+  return self:text(id)
+end
+
+local function Arena:qualifiers(span: foreign TitanReflectSpan): const {string}
   const names: {string} = {}
-  for name, _ in iteration.pairs(v) do
-    names[#names + 1] = name
+  for i = 1, span.count as integer do
+    names[i] = self:text(self.data.refs[span.first + i - 1])
   end
-  sort_strings(names)
-  for i = 1, #names do
-    res[#res + 1] = v[names[i]]
-  end
-  return res as const {T}
+  return names as const {string}
 end
 
-local hydration_env: {string: value} = {}
-
-local function foreign_declaration_key(kind: string, origin: string?, name: string): string
-  if origin ~= nil then return kind .. "@" .. origin .. "@" .. name end
-  return kind .. "@" .. name
+local function Arena:optional_type(id: integer): Type?
+  if id == ffi.TITAN_REFLECT_NONE then return nil end
+  return self:descriptor(id)
 end
 
-local function init_hydration_env()
-  hydration_env["Integer"] = function(): Type
-    return Type.is_integer()
+-- A method descriptor exposes only its written parameters. Inspecting its
+-- unbound callable directly also exposes the required leading receiver.
+local function Arena:signature(id: integer, receiver: boolean): FunctionType
+  const sig = self.data.signatures + id
+  const inputs: {Type}, results: {Type} = {}, {}
+  if receiver and sig.receiver ~= ffi.TITAN_REFLECT_NONE then
+    inputs[1] = self:descriptor(sig.receiver)
   end
-
-  hydration_env["Boolean"] = function(): Type
-    return Type.is_boolean()
+  for i = 0, (sig.inputs.count as integer) - 1 do
+    inputs[#inputs + 1] = self:descriptor(self.data.formals[sig.inputs.first + i].type_id)
   end
-
-  hydration_env["String"] = function(): Type
-    return Type.is_string()
+  for i = 1, sig.results.count as integer do
+    results[i] = self:descriptor(self.data.refs[sig.results.first + i - 1])
   end
+  return FunctionType(inputs as const {Type}, self:optional_type(sig.vararg),
+                      results as const {Type}, self:optional_type(sig.flex))
+end
 
-  hydration_env["Nil"] = function(): Type
-    return Type.is_nil()
+local function Arena:foreign_fields(span: foreign TitanReflectSpan): const {ForeignFieldType}
+  const fields: {ForeignFieldType} = {}
+  for i = 1, span.count as integer do
+    const item = self.data.c_fields + span.first + i - 1
+    local width: value = nil
+    if item.bit_width ~= ffi.TITAN_REFLECT_NONE then width = item.bit_width as integer end
+    fields[i] = ForeignFieldType(self:text(item.name), self:descriptor(item.type_id), width,
+                                 (item.flags & ffi.TITAN_CFIELD_FLEXIBLE) ~= 0)
   end
+  return fields as const {ForeignFieldType}
+end
 
-  hydration_env["Float"] = function(): Type
-    return Type.is_float()
+local function Arena:foreign_type(node: foreign const *TitanReflectType): Type
+  const kind = node.kind
+  if kind == ffi.TITAN_TYPE_C_FUNCTION then
+    const sig = self:signature(node.detail, false)
+    const flags = self.data.signatures[node.detail].flags
+    return Type.is_foreign_function(sig.param_descriptors,
+        (flags & ffi.TITAN_SIGNATURE_C_VARARG) ~= 0, sig.return_descriptors[1])
   end
-
-  hydration_env["Value"] = function(): Type
-    return Type.is_value()
-  end
-
-  hydration_env["Void"] = function(): Type
-    return Type.is_foreign_void()
-  end
-
-  hydration_env["CVoid"] = function(): Type
-    return Type.is_foreign_void()
-  end
-
-  hydration_env["Option"] = function(base: Type): Type
-    case base
-    when is_value() then return base
-    when is_option() then return base
-    else return Type.is_option(base)
+  const row = self.data.foreign_types + node.detail
+  const name = self:spelling(row.spelling)
+  if kind == ffi.TITAN_TYPE_C_INTEGER or kind == ffi.TITAN_TYPE_C_ENUM then
+    return Type.is_foreign_integer(name, (row.flags & ffi.TITAN_FOREIGN_SIGNED) ~= 0,
+                                   row.rank, row.bits)
+  elseif kind == ffi.TITAN_TYPE_C_FLOAT then return Type.is_foreign_float(name)
+  elseif kind == ffi.TITAN_TYPE_C_VOID then return Type.is_foreign_void()
+  elseif kind == ffi.TITAN_TYPE_C_NAMED then
+    -- Never follow a backreference while constructing its target. The
+    -- checked local ID, not a spelling in a process-wide map, resolves it.
+    return Type.is_foreign_named({name = name, arena = self, reference = row.reference})
+  elseif kind == ffi.TITAN_TYPE_C_STRUCT or kind == ffi.TITAN_TYPE_C_UNION then
+    const fields = self:foreign_fields(row.fields)
+    const complete = (row.flags & ffi.TITAN_FOREIGN_COMPLETE) ~= 0
+    const tag, alias = self:spelling(row.tag), self:spelling(row.alias)
+    if kind == ffi.TITAN_TYPE_C_UNION then
+      return Type.is_foreign_union(ForeignUnionType(name, tag, alias, fields, complete))
     end
+    return Type.is_foreign_struct(ForeignStructType(name, tag, alias, fields, complete,
+        (row.flags & ffi.TITAN_FOREIGN_FAM) ~= 0))
   end
-
-  hydration_env["Array"] = function(elem: Type, isconst: {string: string}): Type
-    const tag = isconst["tag"]
-    local ic = ArrayTypeConstness.is_mutable()
-    if tag == "yes" then
-      ic = ArrayTypeConstness.is_const()
-    elseif tag == "maybe" then
-      ic = ArrayTypeConstness.is_maybe_const()
-    elseif tag ~= "no" then
-      raise "unknown Array const qualifier '" .. tag .. "'"
-    end
-    return Type.is_array{ is_const = ic, elem_descriptor = elem }
+  const child = self:descriptor(self.data.refs[node.arguments.first])
+  const quals = self:qualifiers(row.qualifiers)
+  if kind == ffi.TITAN_TYPE_C_POINTER then return Type.is_foreign_pointer(child, quals)
+  elseif kind == ffi.TITAN_TYPE_C_ARRAY then
+    local extent: value = nil
+    if row.extent >= 0 then extent = row.extent as integer end
+    return Type.is_foreign_array(child, extent, quals)
   end
+  local origin: string?
+  if row.origin ~= ffi.TITAN_REFLECT_NONE then origin = self:text(row.origin) end
+  return Type.is_foreign_typedef(self:spelling(row.alias), child, quals, origin)
+end
 
-  hydration_env["Map"] = function(keys: Type, values: Type): Type
-    return Type.is_map{ key_descriptor = keys, value_descriptor = values }
+local function Arena:read_type(id: integer): Type
+  const node = self.data.types + id
+  const kind = node.kind
+  if kind == ffi.TITAN_TYPE_NIL then return Type.is_nil()
+  elseif kind == ffi.TITAN_TYPE_BOOLEAN then return Type.is_boolean()
+  elseif kind == ffi.TITAN_TYPE_INTEGER then return Type.is_integer()
+  elseif kind == ffi.TITAN_TYPE_FLOAT then return Type.is_float()
+  elseif kind == ffi.TITAN_TYPE_STRING then return Type.is_string()
+  elseif kind == ffi.TITAN_TYPE_VALUE then return Type.is_value()
+  elseif kind == ffi.TITAN_TYPE_NOMINAL then return Type.is_named(NamedType(self:text(node.name)))
+  elseif kind == ffi.TITAN_TYPE_FUNCTION then return Type.is_function(self:signature(node.detail, true))
+  elseif kind >= ffi.TITAN_TYPE_C_VOID then return self:foreign_type(node) end
+  const child = self:descriptor(self.data.refs[node.arguments.first])
+  if kind == ffi.TITAN_TYPE_OPTION then return Type.is_option(child)
+  elseif kind == ffi.TITAN_TYPE_ARRAY then
+    local qualifier = ArrayTypeConstness.is_mutable()
+    if node.qualifier == ffi.TITAN_REFLECT_CONST then qualifier = ArrayTypeConstness.is_const()
+    elseif node.qualifier == ffi.TITAN_REFLECT_VIEW then qualifier = ArrayTypeConstness.is_maybe_const() end
+    return Type.is_array(qualifier, child)
+  elseif kind == ffi.TITAN_TYPE_MAP then
+    return Type.is_map(child, self:descriptor(self.data.refs[node.arguments.first + 1]))
+  elseif kind == ffi.TITAN_TYPE_OWNED_POINTER then
+    return Type.is_owned_foreign_pointer(OwnedForeignPointerType(child))
   end
+  return Type.is_owned_foreign_array(OwnedForeignArrayType(child))
+end
 
-  hydration_env["Nominal"] = function(fqtn: string): Type
-    return Type.is_named({ name = fqtn })
+local function Arena:descriptor(id: integer): Type
+  const erased = self.data.types[id].erased
+  if erased ~= ffi.TITAN_REFLECT_NONE then id = erased as integer end
+  const cached? = self.descriptors[id]
+  if cached then return cached end
+  const descriptor = self:read_type(id)
+  self.descriptors[id] = descriptor
+  return descriptor
+end
+
+local function Arena:fields(span: foreign TitanReflectSpan): const {FieldType}
+  const fields: {FieldType} = {}
+  for i = 1, span.count as integer do
+    const row = self.data.fields + span.first + i - 1
+    fields[i] = {module = self.module, name = self:text(row.name), index = row.logical_index,
+                 type = self:descriptor(row.type_id),
+                 is_const = (row.flags & ffi.TITAN_REFLECT_FIELD_CONST) ~= 0}
   end
+  return fields as const {FieldType}
+end
 
-  hydration_env["Field"] = function(fqtn: string, name: string, typ: Type, index: integer, isconst: boolean): FieldType
-    local accessor: foreign function (*lua_State, *Udata, *Udata, *TValue, int): void = nil
-    if active_has_fields then
-      accessor = active_membermap[name] as foreign function (*lua_State, *Udata, *Udata, *TValue, int): void
-    end
-    return {
-      module = active_module,
-      accessor = accessor,
-      name = name,
-      index = index,
-      type = typ,
-      is_const = isconst
-    }
+local function Arena:member(view: foreign *TitanReflectView, span: foreign TitanReflectSpan,
+                            group: foreign uint32_t, i: integer): (string, const {string}, FunctionType, value)
+  const member = self.data.callables + self.data.refs[span.first + i - 1]
+  const sig = self.data.signatures + member.declared
+  const names: {string} = {}
+  for j = 1, sig.inputs.count as integer do
+    names[j] = self:spelling(self.data.formals[sig.inputs.first + j - 1].name)
   end
+  local fn: foreign TValue = nil
+  ffi.titan_reflect_member(L, view, group, i, fn)
+  return self:text(member.name), names as const {string}, self:signature(member.erased, false), fn as value
+end
 
-  hydration_env["Variant"] = function(fqtn: string, name: string,
-        fields: {integer: FieldType}, index: integer): VariantType
-    const descriptors = to_array(fields)
+local function Arena:methods(view: foreign *TitanReflectView, span: foreign TitanReflectSpan): const {MethodType}
+  const result: {MethodType} = {}
+  for i = 1, span.count as integer do
+    const name, labels, sig, fn = self:member(view, span, ffi.TITAN_REFLECT_METHOD, i)
+    result[i] = MethodType(name, labels, sig.param_descriptors, sig.vararg_descriptor,
+                            sig.return_descriptors, sig.flexret_descriptor, fn)
+  end
+  return result as const {MethodType}
+end
+
+local function Arena:statics(view: foreign *TitanReflectView, span: foreign TitanReflectSpan): const {StaticFunctionType}
+  const result: {StaticFunctionType} = {}
+  for i = 1, span.count as integer do
+    const name, labels, sig, fn = self:member(view, span, ffi.TITAN_REFLECT_STATIC, i)
+    result[i] = StaticFunctionType(name, labels, sig.param_descriptors, sig.vararg_descriptor,
+                                    sig.return_descriptors, sig.flexret_descriptor, fn)
+  end
+  return result as const {StaticFunctionType}
+end
+
+local function Arena:variants(view: foreign *TitanReflectView, span: foreign TitanReflectSpan): const {VariantType}
+  const result: {VariantType} = {}
+  for i = 1, span.count as integer do
+    const row = self.data.variants + span.first + i - 1
     const parts: {VariantPartType} = {}
-    for i = 1, #descriptors do
-      parts[i] = { name = descriptors[i].name, type = descriptors[i].type }
+    for j = 1, row.parts.count as integer do
+      const part = self.data.fields + row.parts.first + j - 1
+      parts[j] = VariantPartType(self:text(part.name), self:descriptor(part.type_id))
     end
-    return {
-      name = name,
-      tag = index,
-      parts = parts as const {VariantPartType},
-      callable = active_statics[name]
-    }
+    local fn: foreign TValue = nil
+    ffi.titan_reflect_member(L, view, ffi.TITAN_REFLECT_VARIANT, i, fn)
+    result[i] = VariantType(self:text(row.name), row.tag, parts as const {VariantPartType}, fn as value)
   end
-
-  hydration_env["Method"] = function(fqtn: string,
-        name: string, params: {integer: Type},
-        rettypes: {integer: Type}, varargtype: Type?, flexrettype: Type?,
-        paramnames: {integer: string}?): MethodType
-    return {
-      name = name,
-      param_names = to_array(paramnames),
-      param_descriptors = to_array(params),
-      vararg_descriptor = varargtype,
-      return_descriptors = to_array(rettypes),
-      flexret_descriptor = flexrettype,
-      callable = active_membermap[name]
-    }
-  end
-
-  hydration_env["StaticMethod"] = function(fqtn: string,
-        name: string, params: {integer: Type},
-        rettypes: {integer: Type}, varargtype: Type?, flexrettype: Type?,
-        paramnames: {integer: string}?): StaticFunctionType
-    return {
-      name = name,
-      param_names = to_array(paramnames),
-      param_descriptors = to_array(params),
-      vararg_descriptor = varargtype,
-      return_descriptors = to_array(rettypes),
-      flexret_descriptor = flexrettype,
-      callable = active_statics[name]
-    }
-  end
-
-  hydration_env["Function"] = function(params: {integer: Type},
-        rettypes: {integer: Type}, _: boolean,
-        varargtype: Type?, flexrettype: Type?): Type
-    return Type.is_function({
-      param_descriptors = to_array(params),
-      vararg_descriptor = varargtype,
-      return_descriptors = to_array(rettypes),
-      flexret_descriptor = flexrettype,
-    })
-  end
-
-  hydration_env["Record"] = function(name: string,
-       fields: {integer: FieldType},
-       functions: {string: StaticFunctionType},
-       methods: {string: MethodType}, nfields: integer): Type
-    return Type.is_record({
-      module = active_module,
-      projector = active_projector as foreign function (*lua_State, *Udata, lua_Integer, *TValue): void,
-      constructor = active_constructor as foreign function (*lua_State, *Udata, lua_Integer, *TValue, *TValue): void,
-      name = name,
-      is_public = active_public,
-      all_public = nfields == #fields,
-      fields = to_array(fields),
-      statics = to_sorted_array(functions),
-      methods = to_sorted_array(methods)
-    })
-  end
-
-  hydration_env["Union"] = function(name: string,
-       variants: {integer: VariantType},
-       functions: {string: StaticFunctionType},
-       methods: {string: MethodType}, nvariants: integer): Type
-    return Type.is_union({
-      payload_reader = active_payload_reader as foreign function (*lua_State, *Udata, lua_Integer, *TValue): void,
-      module = active_module,
-      projector = active_projector as foreign function (*lua_State, *Udata, lua_Integer, *TValue): void,
-      constructor = active_constructor as foreign function (*lua_State, *Udata, lua_Integer, *TValue, *TValue): void,
-      name = name,
-      is_public = active_public,
-      all_public = nvariants == #variants,
-      variants = to_array(variants),
-      statics = to_sorted_array(functions),
-      methods = to_sorted_array(methods)
-    })
-  end
-
-  hydration_env["Interface"] = function(name: string,
-        fields: {integer: FieldType},
-        methods: {integer: MethodType}): Type
-    return Type.is_interface({
-      name = name,
-      fields = to_array(fields),
-      methods = to_array(methods)
-    })
-  end
-
-  hydration_env["COwned"] = function(pointee: Type, count: boolean): Type
-    if count then
-      return Type.is_owned_foreign_array({ elem_descriptor = pointee })
-    else
-      return Type.is_owned_foreign_pointer({ pointee_descriptor = pointee })
-    end
-  end
-
-  hydration_env["CInteger"] = function(spelling: string, is_signed: boolean,
-        rank: integer?, bits: integer?): Type
-    return Type.is_foreign_integer{
-      spelling = spelling,
-      is_signed = is_signed,
-      rank = rank,
-      bits = bits
-    }
-  end
-
-  hydration_env["CFloat"] = function(spelling: string): Type
-    return Type.is_foreign_float{ spelling = spelling }
-  end
-
-  hydration_env["CPointer"] = function(pointee: Type, quals: {integer: string}?): Type
-    return Type.is_foreign_pointer{
-      pointee_descriptor = pointee,
-      quals = to_array(quals)
-    }
-  end
-
-  hydration_env["CArray"] = function(elem: Type, len: value, quals: {integer: string}?): Type
-    return Type.is_foreign_array{
-      elem_descriptor = elem,
-      len = len,
-      quals = to_array(quals)
-    }
-  end
-
-  hydration_env["CNamed"] = function(name: string): Type
-    -- Child descriptors hydrate before their enclosing declaration. Retain
-    -- this hydration's table so the reference can resolve after registration.
-    return Type.is_foreign_named({ name = name, declarations = seen_ctypes })
-  end
-
-  hydration_env["CStruct"] = function(cname: string?, tagname: string?, typedef: string?,
-        fields: {integer: ForeignFieldType}, complete: boolean, has_fam: boolean,
-        origin: string?): Type
-    local name? = cname
-    if name == nil then name = tagname end
-    const t = Type.is_foreign_struct({
-      cname = cname or "",
-      tagname = tagname or "",
-      typedef = typedef or "",
-      fields = to_array(fields),
-      is_complete = complete,
-      has_fam = has_fam
-    })
-    if name ~= nil then
-      seen_ctypes[foreign_declaration_key("struct", origin, name)] = t
-    end
-    return t
-  end
-
-  hydration_env["CUnion"] = function(cname: string?, tagname: string?, typedef: string?,
-        fields: {integer: ForeignFieldType}, complete: boolean, origin: string?): Type
-    local name? = cname
-    if name == nil then name = tagname end
-    const t = Type.is_foreign_union({
-      cname = cname or "",
-      tagname = tagname or "",
-      typedef = typedef or "",
-      fields = to_array(fields),
-      is_complete = complete
-    })
-    if name ~= nil then
-      seen_ctypes[foreign_declaration_key("union", origin, name)] = t
-    end
-    return t
-  end
-
-  hydration_env["CField"] = function(_: nil, name: string, typ: Type,
-        bitfield: value, flex: boolean): ForeignFieldType
-    return {
-      name = name,
-      type = typ,
-      bitfield = bitfield,
-      is_flexible_array = flex
-    }
-  end
-
-  hydration_env["CTypedef"] = function(name: string, target: Type, quals: {integer: string}?,
-        origin: string?): Type
-    const t = Type.is_foreign_typedef{
-      name = name,
-      target_descriptor = target,
-      quals = to_array(quals),
-      origin = origin
-    }
-    seen_ctypes[foreign_declaration_key("typedef", origin, name)] = t
-    return t
-  end
-
-  hydration_env["CFunction"] = function(params: {integer: Type}, ret: Type,
-        vararg: boolean, _abi: string?): Type
-    return Type.is_foreign_function{
-      param_descriptors = to_array(params),
-      is_vararg = vararg,
-      return_descriptor = ret
-    }
-  end
-
-  -- Parameters erase at the outer nominal boundary. Generic arguments and
-  -- binder declarations do not describe additional runtime identities.
-  hydration_env["Parameter"] = function(scope: nil, index: integer,
-        name: string, constraint: Type?): Type
-    return constraint or Type.is_value()
-  end
-  hydration_env["FunctionScheme"] = function(scope: nil,
-        parameters: {integer: value}, signature: Type): Type
-    return signature
-  end
-
-  -- Binder and module tokens do not contribute runtime descriptors.
-  const ignore_fn = function(): value return nil end
-  hydration_env["GenericScope"] = ignore_fn
-  hydration_env["TypeParameter"] = ignore_fn
-  hydration_env["GenericAlias"] = ignore_fn
-  hydration_env["Module"] = ignore_fn
-  hydration_env["ModuleMember"] = ignore_fn
-  hydration_env["ModuleVariable"] = ignore_fn
-  hydration_env["CModule"] = ignore_fn
+  return result as const {VariantType}
 end
 
--- Implementation notes: doc/implementation/standard-library-reflect.md#descriptor-hydration
-local function hydrate_type(typestr: string, mt: {value: value}?): Type
-  const previous_membermap? = active_membermap
-  const previous_statics? = active_statics
-  const previous_module = active_module
-  const previous_has_fields = active_has_fields
-  const previous_payload_reader = active_payload_reader
-  const previous_projector = active_projector
-  const previous_constructor = active_constructor
-  const previous_public = active_public
-  const previous_ctypes = seen_ctypes
-  seen_ctypes = {}
-  if mt then
-    active_membermap = mt[ffi.TITAN_MT_MEMBERMAP]
-    active_statics = mt[ffi.TITAN_MT_STATICS]
-    active_module = mt[ffi.TITAN_MT_MOD]
-    const brand: integer = mt[ffi.TITAN_BRAND]
-    active_has_fields = brand == ffi.TITAN_RECORD or brand == ffi.TITAN_INTERFACE
-    active_payload_reader = mt[ffi.TITAN_MT_PAYLOAD]
-    active_projector = mt[ffi.TITAN_MT_PROJECT]
-    active_constructor = mt[ffi.TITAN_MT_CONSTRUCT]
-    active_public = mt[ffi.TITAN_MT_PUBLIC] == true
-  else
-    active_membermap = nil
-    active_statics = nil
-    active_module = nil
-    active_has_fields = false
-    active_payload_reader = nil
-    active_projector = nil
-    active_constructor = nil
-    active_public = false
-  end
-  defer do
-    seen_ctypes = previous_ctypes
-    active_membermap = previous_membermap
-    active_statics = previous_statics
-    active_module = previous_module
-    active_has_fields = previous_has_fields
-    active_payload_reader = previous_payload_reader
-    active_projector = previous_projector
-    active_constructor = previous_constructor
-    active_public = previous_public
-  end
-  -- Trusted compiler metadata only. Keep this loader independent of titan.lua.
-  const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
-  if ffi.lua_checkstack(L, 2) == 0 then
-    raise "cannot reserve stack for reflection hydration"
-  end
-  const source = "return " .. typestr
-  if ffi.luaL_loadbufferx(L, source, #source as foreign size_t, "=descriptor", "t") ~= ffi.LUA_OK then
-    const failure: value = ffi.lua_totvalue(L, -1)
-    raise failure
-  end
-  ffi.lua_pushtvalue(L, hydration_env)
-  if not ffi.lua_setupvalue(L, -2, 1) then
-    raise "reflection descriptor has no environment"
-  end
-  const loaded: value = ffi.lua_totvalue(L, -1)
-  const chunk: function(): Type = loaded
-  return chunk()
-end
-
-local function get_or_hydrate_from_metatable(mt: { value: value }): Type
+local function nominal(view: foreign *TitanReflectView): Type
+  const row = view.arena.nominals + view.index
+  const slots = view.module.uv as foreign *UValue
+  const mt: {value: value} = slots[row.mt_slot].uv as value
   const cached? = mt_cache[mt]
-  if cached then
-    return cached
+  if cached then return cached end
+  const image = arena(view)
+  const name = image:text(row.name)
+  const public = (row.flags & ffi.TITAN_REFLECT_PUBLIC) ~= 0
+  const methods = image:methods(view, row.methods)
+  local result: Type
+  if row.brand == ffi.TITAN_INTERFACE then
+    result = Type.is_interface(InterfaceType(name, image:fields(row.fields), methods))
+  elseif row.brand == ffi.TITAN_RECORD then
+    result = Type.is_record({identity = mt, name = name, is_public = public,
+        all_public = row.declared_count == row.fields.count, fields = image:fields(row.fields),
+        statics = image:statics(view, row.statics), methods = methods})
+  else
+    result = Type.is_union({identity = mt, name = name, is_public = public,
+        all_public = row.declared_count == row.variants.count, variants = image:variants(view, row.variants),
+        statics = image:statics(view, row.statics), methods = methods})
   end
-  const typestr: string? = mt[ffi.TITAN_MT_TYPE]
-  if typestr == nil then
+  mt_cache[mt] = result
+  return result
+end
+
+local function nominal_from_metatable(mt: {value: value}): Type
+  local raw: foreign TValue = mt as value
+  local view = foreign TitanReflectView {}
+  if ffi.titan_reflect_metatable(L, raw.value_.gc as foreign *Table, view) == 0 then
     raise "metatable has no type descriptor"
   end
-  const t = hydrate_type(typestr, mt)
-  mt_cache[mt] = t
-  return t
+  return nominal(view)
 end
 
 --- Look up an initialized nominal type without importing its module.
@@ -1072,72 +848,52 @@ end
 -- @return Registered nominal descriptor, or nil when the name is unknown.
 -- @usage standard-library-reflect.md#nominal-lookup-and-resolution
 function find_nominal(name: string): NominalType?
-  const cached: NominalType? = nominal_cache[name]
-  if cached then
-    return cached
+  const cached? = nominal_cache[name]
+  if cached then return cached end
+  local view = foreign TitanReflectView {}
+  if ffi.titan_reflect_named(L, name, #name as foreign size_t, view) == 0 then return nil end
+  local found: NominalType
+  case nominal(view)
+  when is_record(rec) then found = NominalType.is_record(rec)
+  when is_union(un) then found = NominalType.is_union(un)
+  when is_interface(iface) then found = NominalType.is_interface(iface)
+  else raise "invalid nominal descriptor"
   end
-  const mt? = METATABLE_BY_NAME[name]
-  if mt == nil then
-    return nil
+  nominal_cache[name] = found
+  return found
+end
+
+local function owned_descriptor(mt: foreign *Table): Type?
+  local view = foreign TitanReflectView {}
+  if ffi.titan_reflect_owned(L, mt, view) == 0 then return nil end
+  if view.builtin ~= nil then
+    const spec = view.builtin
+    const spelling = spec.spelling as string
+    local element: Type
+    if spec.is_float ~= 0 then element = Type.is_foreign_float(spelling)
+    else
+      element = Type.is_foreign_integer(spelling, spec.is_signed ~= 0, spec.rank,
+                                        (spec.elem_size as integer) * ffi.CHAR_BIT)
+    end
+    return Type.is_owned_foreign_array(OwnedForeignArrayType(element))
   end
-  const brand: integer? = mt[ffi.TITAN_BRAND]
-  if brand == nil then
-    return nil
-  end
-  local nom: NominalType? = nil
-  const t = get_or_hydrate_from_metatable(mt)
-  case t
-    when is_record(rec) then
-      nom = NominalType.is_record(rec)
-    when is_union(u) then
-      nom = NominalType.is_union(u)
-    when is_interface(iface) then
-      nom = NominalType.is_interface(iface)
-  else
-    return nil
-  end
-  nominal_cache[name] = nom
-  return nom
+  return arena(view):descriptor(view.arena.owned[view.index].type_id)
 end
 
 --- Look up an initialized owned foreign array metatable in the Lua registry without importing.
 -- @param registry_key Canonical owned C metatable registry key.
--- @return Hydrated OwnedForeignArrayType descriptor, or nil when absent or not an owned array.
+-- @return OwnedForeignArrayType descriptor, or nil when absent or not an owned array.
 -- @usage standard-library-reflect.md#nominal-lookup-and-resolution
 function find_owned_foreign_array(registry_key: string): OwnedForeignArrayType?
-  const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
-  if ffi.lua_checkstack(L, 2) == 0 then
-    raise "cannot reserve stack for owned foreign array lookup"
+  const mt = ffi.titan_registry_lookup_owned_mt(L, registry_key, #registry_key as foreign size_t)
+  if mt == nil then return nil end
+  const descriptor? = owned_descriptor(mt)
+  if descriptor then
+    case descriptor
+    when is_owned_foreign_array(arr) then return arr
+    end
   end
-  ffi.lua_pushlstring(L, registry_key, #registry_key as foreign size_t)
-  if ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) ~= ffi.LUA_TTABLE then
-    return nil
-  end
-  const mt_val: value = ffi.lua_totvalue(L, -1)
-  const mt: {value: value} = mt_val
-  const brand: integer? = mt[ffi.TITAN_BRAND]
-  if brand == nil or brand ~= (ffi.TITAN_OWNED as integer) then
-    return nil
-  end
-  case get_or_hydrate_from_metatable(mt)
-  when is_owned_foreign_array(arr_t) then
-    return arr_t
-  else
-    return nil
-  end
-end
-
-local function is_titan_closure(cl: foreign *CClosure): boolean
-  if cl.nupvalues < 5 then
-    return false
-  end
-  -- Lua declares a one-element trailing array; nupvalues owns its real extent.
-  const upvalues = cl.upvalue as foreign *TValue
-  if ffi.lmacro_ttislightuserdata(upvalues[3]) == 0 then
-    return false
-  end
-  return ffi.lmacro_pvalue(upvalues[3]) == ffi.TITAN_BRAND
+  return nil
 end
 
 -- Implementation notes: doc/implementation/standard-library-reflect.md#function-inspection
@@ -1178,19 +934,11 @@ local function inspect_function(v: value): Value
     }
   elseif ffi.lmacro_ttisCclosure(tv) ~= 0 then
     const cl: foreign *CClosure = ffi.lmacro_clCvalue(tv)
-    if is_titan_closure(cl) then
-      const upvalues = cl.upvalue as foreign *TValue
-      const native_entry = ffi.lmacro_pvalue(upvalues[2])
+    local view = foreign TitanReflectView {}
+    if ffi.titan_reflect_callable(L, cl, view) ~= 0 then
+      const native_entry = view.arena.transfer.entries[view.index].native
       const lua_entry: foreign function (*lua_State): int = cl.f
-      const tag_ptr = ffi.lmacro_pvalue(upvalues[1]) as foreign *char
-      const tag_str = tag_ptr as string
-      const ftype = hydrate_type(tag_str)
-      const desc = (function (descriptor: Type): FunctionType
-        case descriptor
-        when is_function(ft) then return ft
-        else raise "invalid function descriptor for Titan function"
-        end
-      end)(ftype)
+      const desc = arena(view):signature(view.arena.callables[view.index].erased, true)
       return Value.is_titan_function{
         value = v as function (...: value): (...: value),
         native_entry = native_entry,
@@ -1227,7 +975,7 @@ local function init_brand_handlers()
   end
 
   brand_handlers[ffi.TITAN_RECORD] = function(v: value, mt: {value: value}?): Value
-    const t = get_or_hydrate_from_metatable(mt)
+    const t = nominal_from_metatable(mt)
     case t
     when is_record(desc) then
       local tv: foreign TValue = v
@@ -1244,16 +992,14 @@ local function init_brand_handlers()
   end
 
   brand_handlers[ffi.TITAN_UNION] = function(v: value, mt: {value: value}?): Value
-    const t = get_or_hydrate_from_metatable(mt)
+    const t = nominal_from_metatable(mt)
     case t
     when is_union(desc) then
       local tv: foreign TValue = v
       const u = ffi.lmacro_uvalue(tv)
-      local descriptor: foreign TValue = nil
-      desc.payload_reader(L, u, 0, descriptor)
-      const tag: integer = descriptor as value
-      desc.payload_reader(L, u, -1, descriptor)
-      const arity: integer = descriptor as value
+      local tag: foreign lua_Integer = 0
+      local arity: foreign lua_Integer = 0
+      ffi.titan_reflect_union(L, u, tag, arity)
       return Value.is_union({
         tag = tag,
         udata = u,
@@ -1267,13 +1013,14 @@ local function init_brand_handlers()
   end
 
   brand_handlers[ffi.TITAN_INTERFACE] = function(v: value, mt: {value: value}?): Value
-    const t = get_or_hydrate_from_metatable(mt)
+    const t = nominal_from_metatable(mt)
     case t
     when is_interface(desc) then
       local tv: foreign TValue = v
       const u = ffi.lmacro_uvalue(tv)
+      if u.nuvalue ~= #desc.fields + 2 then raise "invalid Interface field storage" end
       const uv_ptr = u.uv as foreign *UValue
-      local wrapped = uv_ptr[1].uv
+      const wrapped = uv_ptr[1].uv
       return Value.is_interface({
         udata = u,
         n_fields = #desc.fields,
@@ -1286,27 +1033,26 @@ local function init_brand_handlers()
     end
   end
 
-  brand_handlers[ffi.TITAN_OWNED] = function(v: value, mt: {value: value}?): Value
-    const t = get_or_hydrate_from_metatable(mt)
+  brand_handlers[ffi.TITAN_OWNED] = function(v: value, _: {value: value}?): Value
     local tv: foreign TValue = v
     const u = ffi.lmacro_uvalue(tv)
+    const t? = owned_descriptor(u.metatable)
+    if not t then raise "metatable does not describe an owned type" end
     const payload = ffi.lmacro_getudatamem(u)
     const size = u.len as integer
     case t
     when is_owned_foreign_array(arr_t) then
-      local count: integer = 0
-      if (u.nuvalue as integer) > 0 then
-        const uv_ptr = u.uv as foreign *UValue
-        const count_val: value = uv_ptr[0].uv
-        if count_val is integer then
-          count = count_val as integer
-        end
+      local data: foreign const *uint8_t = nil
+      local count: foreign size_t = 0
+      local bytes: foreign size_t = 0
+      if ffi.titan_owned_udata_info(tv, data, count, bytes) == 0 then
+        raise "invalid owned foreign array"
       end
       return Value.is_owned_foreign_array{
         value = v,
         payload = payload,
         size = size,
-        count = count,
+        count = count as integer,
         type = arr_t
       }
     when is_owned_foreign_pointer(ptr_t) then
@@ -1406,8 +1152,8 @@ function inspect(v: value): Value
 end
 
 do
-  init_metatable_by_name()
-  init_hydration_env()
+  gc.ephemeron(arenas as {value: value})
+  gc.ephemeron(mt_cache as {value: value})
   init_brand_handlers()
   init_tag_handlers()
 end

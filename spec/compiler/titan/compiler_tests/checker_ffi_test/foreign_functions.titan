@@ -1,0 +1,830 @@
+-- Foreign functions: the 0.6 foreign_functions_spec.lua checks over the fixture
+-- headers in checker_ffi/foreign_functions/.
+function test_foreign_function_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 foreign_functions_spec.lua@67: lowers written callback types to C function pointers and declarations to C functions
+  out:module([[foreign import "foreign_functions/2.h"
+foreign type EmptyCallback = function (): void
+foreign type Callback = function (*ffi_item, ffi_int): ffi_int
+foreign type HigherOrder = function (Callback): Callback
+
+foreign function noop(): void
+    return
+end
+
+foreign function invoke(
+    callback: Callback,
+    item: *ffi_item,
+    input: ffi_int
+): ffi_int
+    return callback(item, input)
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@125: imports public C declarations in ordinary and foreign bodies
+  out:module([[local provider = import "provider"
+foreign function raw(input: int): int
+    local callback: function(int, int): int = provider.add
+    return callback(input, provider.add { right = 2, left = 3 })
+end
+function ordinary(): integer
+    local callback: foreign function(int, int): int = provider.add
+    return callback(20, 22)
+end
+]],
+    [[]],
+    {Provider("provider", [[foreign function add(left: int, right: int): int
+    return left + right
+end
+local foreign function hidden(): int return 0 end
+]])})
+  -- S0 foreign_functions_spec.lua@158: supports forward calls, named calls, and contextual address decay
+  out:module([[foreign import "foreign_functions/2.h"
+foreign type Binary = function (ffi_int, ffi_int): ffi_int
+
+foreign function first(
+    left: ffi_int,
+    right: ffi_int
+): ffi_int
+    return second { rhs = right, lhs = left }
+end
+
+foreign function second(
+    lhs: ffi_int,
+    rhs: ffi_int
+): ffi_int
+    return ffi.ffi_add(lhs, rhs)
+end
+
+local function address(): foreign Binary
+    return second
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@198: requires original headers for public foreign signatures
+  out:module([[local provider = import "provider"
+function unused(): integer return 0 end
+]],
+    [[test.titan:1:25: type error: imported C declaration 'foreign ffi_item' from module 'provider' is not visible with its original identity and layout; foreign import its declaring header or use an explicit .titan source import
+]],
+    {Provider("provider", [[foreign import "foreign_functions/2.h"
+foreign function read(item: *ffi_item): int
+    return item.value
+end
+]])})
+  out:module([[foreign import "foreign_functions/2.h"
+local provider = import "provider"
+foreign function read(item: *ffi_item): int
+    return provider.read(item)
+end
+]],
+    [[]],
+    {Provider("provider", [[foreign import "foreign_functions/2.h"
+foreign function read(item: *ffi_item): int
+    return item.value
+end
+]])})
+  -- S0 foreign_functions_spec.lua@227: keeps nonexportable C signature graphs local
+  out:module([[foreign import "foreign_functions/4.h"
+foreign function count(item: *ffi_flexible): int
+    return item.count
+end
+]],
+    [[test.titan:2:1: type error: cannot export C FFI type 'foreign function (*ffi_flexible): int' from Titan module 'test'; this non-portable header-defined type remains local to modules that import its header
+]])
+  out:module([[foreign import "foreign_functions/4.h"
+local                 foreign function count(item: *ffi_flexible): int
+                    return item.count
+                end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@244: uses raw C literals, scalar conditions, and C numeric for controls
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function flow(
+    item: *ffi_item,
+    callback: ffi_callback,
+    count: ffi_int,
+    limit: ffi_double
+): ffi_int
+    local total: ffi_int = 0
+    local flag = true
+    local text: const *ffi_char = "ffi"
+    local missing: *ffi_item = nil
+
+    if item then total = total + 1 end
+    if callback then total = total + 1 end
+    if count then total = total + 1 end
+    if limit then total = total + 1 end
+    if flag then total = total + 1 end
+
+    while count do
+        total = total + 1
+        break
+    end
+    repeat
+        total = total + 1
+    until item
+
+    for i: ffi_int = 0, count, 1 do
+        total = total + i
+    end
+    for n: ffi_double = 0.0, limit, 1.0 do
+        if n then break end
+    end
+    return total + ffi.ffi_text_present(text)
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@312: classifies uncontextualized foreign numerals with target C99 types
+  out:module([[foreign function literals(input: int)
+    local sum = input + 3000000000
+    local decimal = 3000000000
+    local hexadecimal = 0xFFFFFFFF
+    local greatest = 0xFFFFFFFFFFFFFFFF
+    local fraction = 0.5
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@342: preserves foreign literal declarations, returns, arguments and for bounds
+  out:module([[local foreign function identity(input: int): int return input end
+local foreign function fraction(input: double): double return input end
+foreign function contextual(): int
+    local integral: int = 1
+    local floating: double = 0.5
+    local result = identity(2)
+    local other = fraction(0.25)
+    for count: unsigned long long = 0, 2, 1 do
+        integral = integral + 1
+    end
+    return 3
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@370: contextually types fitting foreign literals at every C sink
+  out:module([[foreign import "foreign_functions/5.h"
+local foreign function takes_wide(input: long long): long long
+    return input
+end
+local foreign function returns_wide(): long long return 10 end
+foreign function sinks(item: *ffi_context, elements: *long long)
+    local wide: long long = 5
+    wide = 7
+    item.big = 6
+    elements[0] = 8
+    local positional = takes_wide(9)
+    local named = takes_wide { input = 9 }
+    local memory = ffi.malloc(16)
+    ffi.free(memory)
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@408: fits exact signed minima and unsigned magnitudes contextually
+  out:module([[foreign function boundaries()
+    local small: signed char = -128
+    local minimum: long long = -9223372036854775808
+    local maximum: unsigned long long = 18446744073709551615
+    local hexadecimal: long long = -0xFFFFFFFF
+    local fractional: float = -0.1
+    local widened: long double = 0.1
+end
+]],
+    [[]])
+  -- Parentheses around a numeral, inside or outside its negation, keep it contextual.
+  out:module([[foreign function grouped(): long long
+    local small: signed char = -(5)
+    local paren: signed char = (5)
+    return -(9223372036854775808)
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@427: keeps non-fitting and cross-kind literals at their C99 types
+  out:module([[foreign function rejected(input: int)
+    local number: unsigned char = 300                end
+]],
+    [[test.titan:2:35: type error: types in declaration of local variable number do not match, expected foreign unsigned char but found foreign int (only compile-time C constants convert implicitly; write 'as foreign unsigned char')
+]])
+  out:module([[foreign function rejected(input: int)
+    local number: unsigned char = -1                end
+]],
+    [[test.titan:2:35: type error: types in declaration of local variable number do not match, expected foreign unsigned char but found foreign int (only compile-time C constants convert implicitly; write 'as foreign unsigned char')
+]])
+  out:module([[foreign function rejected(input: int)
+    local number: signed char = -129                end
+]],
+    [[test.titan:2:33: type error: types in declaration of local variable number do not match, expected foreign signed char but found foreign int (only compile-time C constants convert implicitly; write 'as foreign signed char')
+]])
+  out:module([[foreign function rejected(input: int)
+    local number: float = 1e100                end
+]],
+    [[test.titan:2:27: type error: types in declaration of local variable number do not match, expected foreign float but found foreign double
+]])
+  out:module([[foreign function rejected(input: int)
+    local number: long double = 1e400                end
+]],
+    [[test.titan:2:33: type error: types in declaration of local variable number do not match, expected foreign long double but found foreign double
+]])
+  out:module([[foreign function rejected(input: int)
+    local number: unsigned int = 1.0                end
+]],
+    [[test.titan:2:34: type error: types in declaration of local variable number do not match, expected foreign unsigned int but found foreign double
+]])
+  out:module([[foreign function rejected(input: int)
+    local number: float = 1                end
+]],
+    [[test.titan:2:27: type error: types in declaration of local variable number do not match, expected foreign float but found foreign int
+]])
+  out:module([[foreign function rejected(input: int)
+    local number: long long = input + 1                end
+]],
+    [[test.titan:2:31: type error: types in declaration of local variable number do not match, expected foreign long long but found foreign int (only compile-time C constants convert implicitly; write 'as foreign long long')
+]])
+  -- S0 foreign_functions_spec.lua@451: rejects numeric literals at every enum sink without rejecting enumerators
+  out:module([[foreign import "foreign_functions/6.h"
+local foreign function takes_color(_: ffi_color) end
+local foreign function rejected(box: *ffi_color_box,
+                                 elements: *ffi_color): ffi_color
+    local color: ffi_color = 7                        return ffi.FFI_RED                    end
+]],
+    [[test.titan:5:30: type error: types in declaration of local variable color do not match, expected foreign ffi_color but found foreign int (only compile-time C constants convert implicitly; write 'as foreign ffi_color')
+]])
+  out:module([[foreign import "foreign_functions/6.h"
+local foreign function takes_color(_: ffi_color) end
+local foreign function rejected(box: *ffi_color_box,
+                                 elements: *ffi_color): ffi_color
+    local color: ffi_color_alias = 1                        return ffi.FFI_RED                    end
+]],
+    [[test.titan:5:36: type error: types in declaration of local variable color do not match, expected foreign ffi_color_alias but found foreign int (only compile-time C constants convert implicitly; write 'as foreign ffi_color_alias')
+]])
+  out:module([[foreign import "foreign_functions/6.h"
+local foreign function takes_color(_: ffi_color) end
+local foreign function rejected(box: *ffi_color_box,
+                                 elements: *ffi_color): ffi_color
+    box.color = 1                        return ffi.FFI_RED                    end
+]],
+    [[test.titan:5:17: type error: types in assignment do not match, expected foreign ffi_color but found foreign int (only compile-time C constants convert implicitly; write 'as foreign ffi_color')
+]])
+  out:module([[foreign import "foreign_functions/6.h"
+local foreign function takes_color(_: ffi_color) end
+local foreign function rejected(box: *ffi_color_box,
+                                 elements: *ffi_color): ffi_color
+    elements[0] = 1                        return ffi.FFI_RED                    end
+]],
+    [[test.titan:5:19: type error: types in assignment do not match, expected foreign ffi_color but found foreign int (only compile-time C constants convert implicitly; write 'as foreign ffi_color')
+]])
+  out:module([[foreign import "foreign_functions/6.h"
+local foreign function takes_color(_: ffi_color) end
+local foreign function rejected(box: *ffi_color_box,
+                                 elements: *ffi_color): ffi_color
+    takes_color(1)                        return ffi.FFI_RED                    end
+]],
+    [[test.titan:5:17: type error: types in argument 1 of call to function 'takes_color' do not match, expected foreign ffi_color but found foreign int (only compile-time C constants convert implicitly; write 'as foreign ffi_color')
+]])
+  out:module([[foreign import "foreign_functions/6.h"
+local foreign function takes_color(_: ffi_color) end
+local foreign function rejected(box: *ffi_color_box,
+                                 elements: *ffi_color): ffi_color
+    return 1                                            end
+]],
+    [[test.titan:5:12: type error: types in return do not match, expected foreign ffi_color but found foreign int (only compile-time C constants convert implicitly; write 'as foreign ffi_color')
+]])
+  out:module([[foreign import "foreign_functions/6.h"
+local foreign function takes_color(_: ffi_color) end
+local foreign function accepted(box: *ffi_color_box,
+                                 elements: *ffi_color): ffi_color
+    local color: ffi_color = ffi.FFI_RED
+    local alias: ffi_color_alias = ffi.FFI_BLUE
+    box.color = color
+    elements[0] = alias
+    takes_color(color)
+    return alias
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@495: adapts bool literals only within the bool range
+  out:module([[foreign function flags()
+    local zero: bool = 0
+    local one: bool = 1
+    local half: float = -0.5
+end
+]],
+    [[]])
+  out:module([[foreign function rejected()
+    local flag: bool = 2
+end
+]],
+    [[test.titan:2:24: type error: types in declaration of local variable flag do not match, expected foreign bool but found foreign int (only compile-time C constants convert implicitly; write 'as foreign bool')
+]])
+  -- S0 foreign_functions_spec.lua@516: rejects an unrepresentable foreign for-bound integer spelling
+  out:module([[foreign function rejected()
+    for index: int = 0, 99999999999999999999 do break end
+end
+]],
+    [[test.titan:2:25: type error: C integer literal '99999999999999999999' does not fit any C99 candidate type (int, long, long long)
+]])
+  -- S0 foreign_functions_spec.lua@527: keeps explicit foreign for controls ahead of default literal classification
+  out:module([[foreign function controls()
+    for index: unsigned long long =
+        18446744073709551615, 18446744073709551615 do
+        break
+    end
+    for index: double = 0, 2 do break end
+    for index: unsigned char = 300, 300 do break end
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@547: keeps size and alignment in the C size_t domain inside foreign bodies
+  out:module([[foreign import "foreign_functions/7.h"
+foreign function layout(): size_t
+    local size = foreign ffi_item.sizeof
+    local alignment = foreign ffi_item.alignof
+    return size + alignment
+end
+
+function ordinary_size(): integer
+    return foreign ffi_item.sizeof
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@574: takes exact mutable pointer outputs without discarding pointee const
+  out:module([[foreign import "foreign_functions/8.h"
+foreign function outputs()
+    local item: *ffi_item = nil
+    local text: const *char = nil
+    ffi.ffi_outputs(item, text)
+    local erased: *void = item
+end
+]],
+    [[]])
+  out:module([[foreign import "foreign_functions/8.h"
+foreign function wrong()
+    local text: const *char = nil
+    ffi.ffi_mutable_text(text)
+end
+]],
+    [[test.titan:4:26: type error: unsafe C conversion from 'foreign const *char' to 'foreign **char' would discard const in argument 1 of call to function 'ffi.ffi_mutable_text'
+]])
+  out:module([[foreign import "foreign_functions/8.h"
+foreign function immutable()
+    const item: *ffi_item = nil
+    local text: const *char = nil
+    ffi.ffi_outputs(item, text)
+end
+]],
+    [[test.titan:5:21: type error: cannot take a mutable C address of non-addressable expression of type 'foreign *ffi_item' in argument 1 of call to function 'ffi.ffi_outputs'
+]])
+  -- S0 foreign_functions_spec.lua@615: retains written pointer reinterpretations beside implicit outputs
+  out:module([[foreign import "foreign_functions/9.h"
+foreign type Pointer = *void
+
+foreign function call_pointer(): *Pointer
+    return ffi.ffi_pointer_source() as *Pointer
+end
+
+foreign function local_pointer()
+    local raw = ffi.ffi_pointer_source()
+    ffi.ffi_pointer_sink(raw as *Pointer)
+end
+
+foreign function unrelated(pointer: *double): *int
+    return pointer as *int
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@645: parses one inherited C environment per module without Titan declarations
+  out:module([[local provider = import "provider.titan"
+foreign import "foreign_functions/11.h"
+local function observed(item: foreign *ffi_replay_item): integer
+    return item.FFI_REPLAY_FIELD
+end
+]],
+    [[]],
+    {Provider("provider", [[foreign import "foreign_functions/10.h"
+foreign function callback(input: ffi_replay_int): ffi_replay_int
+    return input
+end
+]])})
+  -- S0 foreign_functions_spec.lua@700: seeds a source-only consumer with configured preprocessor macros
+  out:module([[local provider = import "provider.titan"
+foreign function observed(item: Item): Int
+    return item.FFI_CONFIG_FIELD
+end
+]],
+    [[test.titan:3:17: type error: field 'FFI_CONFIG_FIELD' not found in C type 'foreign ffi_config_item'
+]],
+    {Provider("provider", [[foreign import "foreign_functions/12.h"
+foreign type Item = *ffi_config_item
+foreign type Int = ffi_config_int
+foreign function noop(): void return end
+]])})
+  -- S0 foreign_functions_spec.lua@761: retains forced headers for contextual C without foreign imports
+  out:module([[foreign function reinterpret(pointer: *int): *double
+    return pointer as *double
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@811: keeps nested generated include spellings stable across resolvers
+  out:module([[local middle = import "middle.titan"
+foreign function ready(): void
+  return
+end
+]],
+    [[]],
+    {Provider("leaf", [[foreign function leaf(): void
+  return
+end
+]]),
+     Provider("middle", [[local leaf = import "leaf.titan"
+foreign function middle(): void
+  return
+end
+]])})
+  -- S0 foreign_functions_spec.lua@907: keeps local foreign members direct-only and out of compiled interfaces
+  out:module([[foreign import "foreign_functions/13.h"                    local provider = import "provider.titan"
+foreign type Callback = function (ffi_int): ffi_int
+
+foreign function through(
+    input: ffi_int
+): ffi_int
+    return provider.increment(input)
+end
+
+local function address(): foreign Callback
+    return provider.increment
+end
+]],
+    [[]],
+    {Provider("provider", [[foreign import "foreign_functions/13.h"                    local foreign function increment(
+    input: ffi_int
+): ffi_int
+    return input + 1
+end
+
+function ordinary(input: integer): integer
+    return input + 1
+end
+]]),
+     Provider("bridge", [[foreign import "foreign_functions/13.h"                local provider = import "provider.titan"
+foreign function through(
+    input: ffi_int
+): ffi_int
+    return provider.increment(input)
+end
+]])})
+  out:module([[foreign import "foreign_functions/13.h"                local provider = import "provider"
+foreign type Callback = function (ffi_int): ffi_int
+
+foreign function through(
+    input: ffi_int
+): ffi_int
+    return provider.increment(input)
+end
+
+local function address(): foreign Callback
+    return provider.increment
+end
+]],
+    [[test.titan:7:21: type error: member 'increment' not found inside module 'provider'
+test.titan:11:21: type error: member 'increment' not found inside module 'provider'
+]],
+    {Provider("provider", [[foreign import "foreign_functions/13.h"                    local foreign function increment(
+    input: ffi_int
+): ffi_int
+    return input + 1
+end
+
+function ordinary(input: integer): integer
+    return input + 1
+end
+]]),
+     Provider("bridge", [[foreign import "foreign_functions/13.h"                local provider = import "provider.titan"
+foreign function through(
+    input: ffi_int
+): ffi_int
+    return provider.increment(input)
+end
+]])})
+  out:module([[foreign import "foreign_functions/13.h"                local bridge = import "bridge.titan"
+local provider = import "provider.titan"
+
+foreign function transitive_view(
+    input: ffi_int
+): ffi_int
+    return bridge.increment(input)
+end
+
+foreign function ordinary_member(
+    input: ffi_int
+): ffi_int
+    return provider.ordinary(input as integer)
+        as ffi_int
+end
+]],
+    [[test.titan:7:19: type error: member 'increment' not found inside module 'bridge'
+test.titan:13:21: type error: ordinary Titan member 'provider.ordinary' is not visible inside a foreign function
+]],
+    {Provider("provider", [[foreign import "foreign_functions/13.h"                    local foreign function increment(
+    input: ffi_int
+): ffi_int
+    return input + 1
+end
+
+function ordinary(input: integer): integer
+    return input + 1
+end
+]]),
+     Provider("bridge", [[foreign import "foreign_functions/13.h"                local provider = import "provider.titan"
+foreign function through(
+    input: ffi_int
+): ffi_int
+    return provider.increment(input)
+end
+]])})
+  -- S0 foreign_functions_spec.lua@998: diagnoses invalid foreign signatures and result shapes
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(input: integer): void end
+]],
+    [[test.titan:2:29: unknown C declaration: integer
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(input: ffi_row): void end
+]],
+    [[test.titan:2:29: type error: parameter 1 of foreign function 'bad' must be a direct C FFI type other than void, not 'foreign ffi_row'
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(
+                        input: ffi_incomplete
+                    ): void end
+]],
+    [[test.titan:3:32: type error: parameter 'input' of function 'bad' requires complete C struct type 'foreign ffi_incomplete', but its definition is incomplete or not yet visible
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(
+                        ...
+                    ): void end
+]],
+    [[test.titan:3:25: type error: foreign function 'bad' cannot have variadic parameters
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign type Bad = function (ffi_int, ...): void
+]],
+    [[test.titan:2:20: type error: foreign function type cannot have variadic parameters
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(): ffi_int end
+]],
+    [[test.titan:2:1: type error: foreign function can reach its end without returning a value
+]])
+  -- S0 foreign_functions_spec.lua@1036: plans zeroed automatic locals at a direct foreign-body sink
+  out:module([[foreign import "foreign_functions/14.h"
+foreign function zeroed(): ffi_int
+    local item = foreign ffi_item.new()
+    local typed: ffi_item = foreign ffi_item.new()
+    local row = foreign ffi_int.new_array(3)
+    local counted = foreign ffi_int.new_array(ffi.FFI_COUNT)
+    local view: ffi_int[] = foreign ffi_int.new_array(3)
+    local pointer: *ffi_int = foreign ffi_int.new_array(3)
+    local tail = foreign ffi_tail.new(2)
+    return item.value + typed.value + row[0] + counted[0]
+        + view[0] + pointer[0] + tail.count
+end
+]],
+    [[]])
+  -- S0 foreign_functions_spec.lua@1067: rejects foreign-body allocations that need a Lua owner
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(): void
+                          local number = foreign ffi_int.new()
+                      end
+]],
+    [[test.titan:3:58: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(count: ffi_int): void
+                          local row = foreign ffi_int.new_array(count)
+                      end
+]],
+    [[test.titan:3:55: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(count: ffi_int): void
+                          local tail = foreign ffi_tail.new(count)
+                      end
+]],
+    [[test.titan:3:57: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(): void
+                          local item: *ffi_item = foreign ffi_item.new()
+                      end
+]],
+    [[test.titan:3:68: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(count: ffi_int): void
+                          local row: *ffi_int = foreign ffi_int.new_array(count)
+                      end
+]],
+    [[test.titan:3:65: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(): void
+                          local row: ffi_int[] = foreign ffi_int.new_array(0)
+                      end
+]],
+    [[test.titan:3:66: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(): ffi_int
+                          return ffi.ffi_take(foreign ffi_item.new())
+                      end
+]],
+    [[test.titan:3:64: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(): *ffi_item
+                          return foreign ffi_item.new()
+                      end
+]],
+    [[test.titan:3:51: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(): void
+                          local item: *ffi_item = nil
+                          item = foreign ffi_item.new()
+                      end
+]],
+    [[test.titan:4:51: type error: a foreign function cannot allocate or root a Lua-owned object; only automatic local C storage is available
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(): ffi_int
+                          local row = foreign ffi_int.new_array(3)
+                          return #row
+                      end
+]],
+    [[test.titan:4:34: type error: the length operator '#' is not available inside a foreign function, where indexing is raw C and no element count is kept
+]])
+  out:module([[foreign import "foreign_functions/1.h"
+foreign function bad(): void
+                          local item = foreign ffi_incomplete.new()
+                      end
+]],
+    [[test.titan:3:48: type error: cannot allocate incomplete C struct type 'foreign ffi_incomplete' in this FFI version because its definition is incomplete or not yet visible
+]])
+  -- S0 foreign_functions_spec.lua@1149: diagnoses Titan declarations, Titan type names and non-value locals in foreign bodies
+  out:module([[foreign import "foreign_functions/2.h"
+local function helper(): integer return 1 end
+                      foreign function bad(): ffi_int
+                          return helper()
+                      end
+]],
+    [[test.titan:4:34: type error: ordinary Titan declaration 'helper' is not visible inside a foreign function
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(): ffi_int
+                          local count: integer = 1
+                          return 0
+                      end
+]],
+    [[test.titan:3:40: unknown C declaration: integer
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(input: ffi_int): ffi_int
+                          local boxed = input as value
+                          return input
+                      end
+]],
+    [[test.titan:3:50: unknown C declaration: value
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(pointer: *void): void
+                          local nothing = pointer[0]
+                      end
+]],
+    [[test.titan:3:43: type error: cannot index a value of type 'foreign *void'
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(): void
+                          local namespace = ffi
+                      end
+]],
+    [[test.titan:3:45: type error: trying to access module 'ffi' as a first-class value
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(): void
+                          local designator = ffi.ffi_add
+                      end
+]],
+    [[test.titan:3:46: type error: a foreign (C) function cannot be used as a first-class value
+]])
+  -- S0 foreign_functions_spec.lua@1202: gives operators their C99 result types in foreign bodies
+  out:module([[foreign import "foreign_functions/3.h"
+foreign function typed(first: *int, last: *int, left: int, right: int): void
+    local distance: ptrdiff_t = last - first
+    local inferred = last - first
+    local sum: ptrdiff_t = -inferred + (last - first) * 2
+    local less: int = left < right
+    local equal: int = (left < right) == (right < left)
+    local null: int = first == nil
+    local size = foreign int.sizeof
+    local element: int = first[last - first] + first[size]
+    first[last - first] = element
+    for index = last - first, last - first do end
+    if last - first then return end
+    while (left < right) & (first ~= last) do return end
+end
+]],
+    [[]])
+  out:module([[foreign import "foreign_functions/3.h"
+foreign function bad(first: *int, last: *int, left: int, right: int): void
+local narrow: ffi_short = last - first
+end
+]],
+    [[test.titan:3:27: type error: types in declaration of local variable narrow do not match, expected foreign ffi_short but found foreign long (only compile-time C constants convert implicitly; write 'as foreign ffi_short')
+]])
+  out:module([[foreign import "foreign_functions/3.h"
+foreign function bad(first: *int, last: *int, left: int, right: int): void
+local flag: bool = left < right
+end
+]],
+    [[test.titan:3:20: type error: types in declaration of local variable flag do not match, expected foreign bool but found foreign int (only compile-time C constants convert implicitly; write 'as foreign bool')
+]])
+  out:module([[foreign import "foreign_functions/3.h"
+foreign function bad(first: *int, last: *int, left: int, right: int): void
+local element = first[1.5]
+end
+]],
+    [[test.titan:3:23: type error: C indexing requires an integer index
+]])
+  out:module([[foreign import "foreign_functions/3.h"
+foreign function bad(first: *int, last: *int, left: int, right: int): void
+local floor = left // right
+end
+]],
+    [[test.titan:3:20: type error: operator '//' has no C meaning inside a foreign function; C division is '/'
+]])
+  out:module([[foreign import "foreign_functions/3.h"
+foreign function bad(first: *int, last: *int, left: int, right: int): void
+local power = left ^ right
+end
+]],
+    [[test.titan:3:20: type error: operator '^' has no C meaning inside a foreign function; the C exclusive-or is '~'
+]])
+  out:module([[foreign import "foreign_functions/3.h"
+foreign function bad(first: *int, last: *int, left: int, right: int): void
+local same = nil == nil
+end
+]],
+    [[test.titan:3:7: type error: a foreign function local must have a C type
+]])
+  -- S0 foreign_functions_spec.lua@1251: diagnoses non-scalar conditions and invalid C numeric loops
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(item: ffi_item): void
+    if item then return end
+end
+]],
+    [[test.titan:3:8: type error: a foreign function condition must have a C scalar type, found foreign ffi_item
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(limit: ffi_int): void
+    for i: ffi_int = 0, limit, 0 do end
+end
+]],
+    [[test.titan:3:32: type error: a numeric for loop inside a foreign function requires a nonzero step
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(limit: ffi_double): void
+    for i: ffi_double = 0.0, limit, 0.0 do end
+end
+]],
+    [[test.titan:3:37: type error: a numeric for loop inside a foreign function requires a nonzero step
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(): void
+    for i = 0.0, 1.0, -0.0 do end
+end
+]],
+    [[test.titan:3:23: type error: a numeric for loop inside a foreign function requires a nonzero step
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(): void
+    for i = 0, 1, -0 do end
+end
+]],
+    [[test.titan:3:19: type error: a numeric for loop inside a foreign function requires a nonzero step
+]])
+  out:module([[foreign import "foreign_functions/2.h"
+foreign function bad(item: *ffi_item): void
+    for current: *ffi_item = item, item do end
+end
+]],
+    [[test.titan:3:9: type error: type of for control variable current must be integer or float
+]])
+  -- C returns a complete scalar, pointer or aggregate by value, never an array.
+  out:module([[foreign import "foreign_functions/1.h"
+local foreign function row(): ffi_row end
+local foreign function opaque(): ffi_incomplete end
+]],
+    [[test.titan:2:31: type error: return type of foreign function 'row' must be a direct C FFI type, not 'foreign ffi_row'
+test.titan:3:34: type error: return type 1 of function 'opaque' requires complete C struct type 'foreign ffi_incomplete', but its definition is incomplete or not yet visible
+]])
+  if out.text ~= "" then raise out.text end
+end

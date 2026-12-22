@@ -1,0 +1,474 @@
+-- Checked arithmetic names both promoted operands and the exact result.
+-- There is no host-C integer width, signedness or rank in this code.
+local function integer_fits(n: integer, bits: integer, signed: boolean): boolean
+  if bits >= 64 then return signed or n >= 0 end
+  if not signed then return n >= 0 and n < 1 << bits end
+  const sign = 1 << (bits - 1)
+  return -sign <= n and n < sign
+end
+
+local const signed_ranks = {"int", "long", "long long"}
+local const unsigned_ranks = {"unsigned int", "unsigned long", "unsigned long long"}
+
+local function hexadecimal(spelling: string): boolean
+  const prefix = strings.sub(spelling, 1, 2)
+  return prefix == "0x" or prefix == "0X"
+end
+
+-- A numeral written with only digits is a C integer token, even when its
+-- value is too large for a Lua integer.
+local function integer_token(spelling: string): boolean
+  const hex = hexadecimal(spelling)
+  const first = hex and 3 or 1
+  if first > #spelling then return false end
+  for i = first, #spelling do
+    const byte = strings.byte(spelling, i)
+    const digit = byte >= 48 and byte <= 57
+    const letter = hex and ((byte >= 97 and byte <= 102) or (byte >= 65 and byte <= 70))
+    if not digit and not letter then return false end
+  end
+  return true
+end
+
+-- The exact value of a C integer token as an unsigned 64-bit pattern, or nil
+-- when it does not fit 64 bits.
+local function magnitude(spelling: string): integer?
+  local base, first, limit = 10, 1, 0x1999999999999999
+  if hexadecimal(spelling) then base, first, limit = 16, 3, 0x0FFFFFFFFFFFFFFF end
+  local value = 0
+  for i = first, #spelling do
+    const byte = strings.byte(spelling, i)
+    local digit = byte - 48
+    if byte >= 97 then digit = byte - 87 elseif byte >= 65 then digit = byte - 55 end
+    if math.ult(limit, value) then return nil end
+    const next = value * base + digit
+    if math.ult(next, digit) then return nil end
+    value = next
+  end
+  return value
+end
+
+-- Whether a value of `size` (an unsigned pattern), negated when `negative`,
+-- lies in the range of a C integer type.
+local function magnitude_fits(size: integer, negative: boolean, bits: integer, signed: boolean): boolean
+  if size == 0 then return true end
+  if not signed then return not negative and (bits >= 64 or math.ult(size, 1 << bits)) end
+  const limit = 1 << (bits - 1)
+  if negative then return not math.ult(limit, size) end
+  return math.ult(size, limit)
+end
+
+-- C99 gives a decimal token the signed candidates and a hexadecimal token the
+-- unsigned ones as well, in rank order.
+local function State:numeral_type(span: source.Span, spelling: string): cmodel.CType?
+  const nondecimal = hexadecimal(spelling)
+  const size? = magnitude(spelling)
+  if size then
+    for i = 1, #signed_ranks do
+      const scalar = self.destination.runtime_layout:scalar(signed_ranks[i])
+      if magnitude_fits(size, false, scalar.bits, true) then return self:c_builtin(signed_ranks[i], span) end
+      if nondecimal and magnitude_fits(size, false, scalar.bits, false) then
+        return self:c_builtin(unsigned_ranks[i], span)
+      end
+    end
+  end
+  const candidates = nondecimal and "int, unsigned int, long, unsigned long, long long, unsigned long long" or
+                     "int, long, long long"
+  self:problem(span, "CNumeral", "C integer literal '" .. spelling .. "' does not fit any C99 candidate type (" ..
+               candidates .. ")")
+  return nil
+end
+
+-- An integer token, negated when `negative`, as a constant of the C integer
+-- type `target` when its value lies in that type. An enum keeps its identity.
+local function contextual_integer(spelling: string, negative: boolean, target: cmodel.CType): types.Constant?
+  const size? = magnitude(spelling)
+  if not size then return nil end
+  local fits = false
+  case cmodel.normalized(target)
+  when integer(_, bits, signed) then fits = magnitude_fits(size, negative, bits, signed)
+  when plain_char(signed) then fits = magnitude_fits(size, negative, 8, signed)
+  when c_bool() then fits = magnitude_fits(size, negative, 1, false)
+  end
+  if not fits then return nil end
+  return types.Constant.integer(negative and -size or size)
+end
+
+-- A finite floating numeral as a constant of the C floating type `target`
+-- when it does not overflow that type.
+local function contextual_float(n: float, target: cmodel.CType): types.Constant?
+  case cmodel.normalized(target) when floating(format) then
+    local limit = 1.7976931348623157e308
+    case format when f32() then limit = 3.4028234663852886e38 end
+    if n == n and -limit <= n and n <= limit then return types.Constant.float(n) end
+  end
+  return nil
+end
+
+local function zero_constant(expr: Expression): boolean
+  case expr.kind
+  when constant(item) then
+    case item when integer(n) then return n == 0 when float(n) then return n == 0.0 end
+  when unary(op, input) then case op when negate() then return zero_constant(input) end
+  end
+  return false
+end
+
+local function float_rank(ty: cmodel.CType): integer
+  case ty when floating(format) then
+    case format when f32() then return 1 when f64() then return 2 when long_double() then return 3 end
+  end
+  return 0
+end
+
+local function c_integral(ty: cmodel.CType): boolean
+  case ty
+  when integer() then return true
+  when plain_char() then return true
+  when c_bool() then return true
+  when tag(_, kind) then case kind when c_enum() then return true end
+  end
+  return false
+end
+
+local function State:promote(ty: cmodel.CType, span: source.Span): cmodel.CType
+  case ty
+  when tag(_, _, _, _, carrier) then if carrier then return self:promote(carrier:ty(), span) end
+  when integer(rank, bits, signed) then
+    if rank >= 3 then return ty end
+    const int = self.destination.runtime_layout:scalar("int")
+    if not signed and bits >= int.bits then return self:c_builtin("unsigned int", span) end
+  when floating() then return ty
+  end
+  return self:c_builtin("int", span)
+end
+
+local function arithmetic_result(left: cmodel.CType, right: cmodel.CType): cmodel.CType
+  const l, r = float_rank(left), float_rank(right)
+  if l > 0 or r > 0 then return l >= r and left or right end
+  case left when integer(a, width, signed) then
+    case right when integer(b, bits, signed_b) then
+      if a < b then return arithmetic_result(right, left) end
+      if signed == signed_b or not signed or width > bits then return left end
+      return cmodel.CType.integer(a, width, false)
+    end
+  end
+  raise "expected promoted C arithmetic operands"
+end
+
+local function as_c(expr: Expression, target: cmodel.CType): Expression
+  const ty = types.Type.foreign(target)
+  if ty:same(expr.ty) then return expr end
+  return Expression(ty, expr.span, ExpressionKind.convert(expr, types.Conversion.foreign(target)))
+end
+
+-- A Titan number meets C as lua_Integer or a double; any other Titan value
+-- has no C operand type.
+local function State:operand_type(expr: Expression): cmodel.CType?
+  case expr.ty
+  when foreign(raw) then
+    const ty = cmodel.normalized(raw)
+    case ty when array(element) then return cmodel.CType.pointer(element) end
+    return ty
+  when integer() then return self:c_builtin("lua_Integer", expr.span)
+  when float() then return cmodel.CType.floating(cmodel.FloatKind.f64())
+  end
+  return nil
+end
+
+local function comparison(op: syntax.BinaryOp): boolean
+  case op
+  when eq() then return true when ne() then return true
+  when lt() then return true when le() then return true
+  when gt() then return true when ge() then return true
+  else return false end
+end
+
+local function in_c_mode(op: syntax.BinaryOp, a: types.Type, b: types.Type): boolean
+  case op when logical_and() then return false when logical_or() then return false
+  when idiv() then return false when pow() then return false end
+  return as_foreign(a) ~= nil or as_foreign(b) ~= nil
+end
+
+local function function_pointer(raw: cmodel.CType): boolean
+  case cmodel.normalized(raw) when function_type() then return true end
+  return false
+end
+
+local function pointer_item(ty: cmodel.CType?): cmodel.CType?
+  if ty then case cmodel.normalized(ty) when pointer(item) then return item end end
+  return nil
+end
+
+-- What a C pointer value points to, including an uncounted `T[]` view, which
+-- is a borrowed element pointer.
+local function pointer_view_item(ty: cmodel.CType?): cmodel.CType?
+  if ty then
+    case cmodel.normalized(ty)
+    when pointer(item) then return item
+    when array(item, count) then if not count then return item end
+    end
+  end
+  return nil
+end
+
+
+-- The qualifier converting a pointer to `a` into one to `b` would discard,
+-- at the pointee or through the pointees of nested pointers.
+local function discarded_qualifier(a: cmodel.CType, b: cmodel.CType): string?
+  const immutable, volatile = c_qualifiers(a)
+  const readonly, target_volatile = c_qualifiers(b)
+  if immutable and not readonly then return "const" end
+  if volatile and not target_volatile then return "volatile" end
+  const p?, q? = pointer_item(a), pointer_item(b)
+  if p and q then return discarded_qualifier(p, q) end
+  return nil
+end
+
+local function pointer_conversion(from: cmodel.CType, to: cmodel.CType, written: boolean): boolean
+  const a?, b? = pointer_view_item(from), pointer_view_item(to)
+  if not a or not b then return false end
+  if function_pointer(a) or function_pointer(b) then
+    return a:compatible(b) or (written and (c_void(a) or c_void(b)))
+  end
+  const source_type = cmodel.normalized(a)
+  const target = cmodel.normalized(b)
+  if discarded_qualifier(a, b) then return false end
+  if written or c_void(target) then return true end
+  return not c_void(source_type) or not character_buffer(target)
+end
+
+-- The operand kinds C operator mode tells apart. An array operand has
+-- already decayed to a pointer.
+local function operand_kind(ty: cmodel.CType?, titan: types.Type): string
+  if titan:same(nil_type) then return "nil" end
+  if not ty then return "unsupported" end
+  if c_integral(ty) then return "integer" end
+  if float_rank(ty) > 0 then return "float" end
+  case ty
+  when pointer() then return "pointer"
+  when tag() then return "object"
+  when void_type() then return "void"
+  when function_type() then return "function"
+  end
+  return "unsupported"
+end
+
+local function arithmetic_kind(kind: string): boolean
+  return kind == "integer" or kind == "float"
+end
+
+-- Why a pointer cannot take part in arithmetic, if it cannot.
+local function pointer_arithmetic(pointer: cmodel.CType?): string?
+  const item? = pointer_item(pointer)
+  if item and not c_void(item) and not function_pointer(item) then return nil end
+  return "pointer arithmetic requires a complete non-void object type"
+end
+
+-- Why two pointers do not relate under `mode`, if they do not. Any two object
+-- pointers are equality-comparable; ordering and subtraction need the same
+-- object type, which `void` is not.
+local function pointer_pair(p: cmodel.CType?, q: cmodel.CType?, mode: string): string?
+  if not p or not q then return nil end
+  if function_pointer(p) or function_pointer(q) then
+    if mode == "equality" and p:compatible(q) then return nil end
+    return "only matching function pointers support equality"
+  end
+  if mode == "equality" then return nil end
+  if not c_void(p) and cmodel.normalized(p):same(cmodel.normalized(q)) then return nil end
+  if mode == "ordering" then return "pointer ordering requires qualification-compatible object types" end
+  return "pointer subtraction requires compatible complete non-void object types"
+end
+
+-- Why C operator mode rejects these operand kinds, if it does.
+local function shape_error(op: syntax.BinaryOp, l: cmodel.CType?, r: cmodel.CType?,
+                           left: string, right: string): string?
+  const arithmetic = arithmetic_kind(left) and arithmetic_kind(right)
+  const integers = left == "integer" and right == "integer"
+  case op
+  when add() then
+    if arithmetic then return nil end
+    if left == "pointer" and right == "integer" then return pointer_arithmetic(l) end
+    if left == "integer" and right == "pointer" then return pointer_arithmetic(r) end
+    return "requires an arithmetic pair or a complete object pointer/array and an integer"
+  when sub() then
+    if arithmetic then return nil end
+    if left == "pointer" and right == "integer" then return pointer_arithmetic(l) end
+    if left == "pointer" and right == "pointer" then return pointer_pair(pointer_item(l), pointer_item(r), "subtraction") end
+    return "requires an arithmetic pair, a complete object pointer/array minus an integer, or compatible " ..
+           "complete object pointers"
+  when mul() then if not arithmetic then return "requires arithmetic operands" end
+  when div() then if not arithmetic then return "requires arithmetic operands" end
+  when mod() then
+    if not integers then return "requires C integer operands; floating remainder is not part of C operator mode" end
+  when eq() then
+    if arithmetic then return nil end
+    if (left == "pointer" or left == "nil") and (right == "pointer" or right == "nil") then
+      return pointer_pair(pointer_item(l), pointer_item(r), "equality")
+    end
+    return "requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers"
+  when ne() then
+    if arithmetic then return nil end
+    if (left == "pointer" or left == "nil") and (right == "pointer" or right == "nil") then
+      return pointer_pair(pointer_item(l), pointer_item(r), "equality")
+    end
+    return "requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers"
+  else
+    if comparison(op) then
+      if arithmetic then return nil end
+      if left == "pointer" and right == "pointer" then return pointer_pair(pointer_item(l), pointer_item(r), "ordering") end
+      return "requires arithmetic operands or qualification-compatible object pointers"
+    end
+    if not integers then return "requires C integer operands" end
+  end
+  return nil
+end
+
+-- A bit-field has no address and no type of its own to promote from.
+-- The C bit-field an expression reads directly.
+local function bit_field(input: Expression): cmodel.CField?
+  case input.kind when read(place) then
+    case place when c_field(_, field) then if field.bit_width then return field end end
+  end
+  return nil
+end
+
+local function State:bit_field_operand(input: Expression, token: source.Span): boolean
+  const field? = bit_field(input)
+  if not field then return false end
+  self:problem(input.span, "BitFieldOperand", "C operator '" .. token:text() .. "' cannot be applied directly to bit-field '" ..
+               field.name .. "'; cast the bit-field to an ordinary C or Titan integer type first")
+  return true
+end
+
+-- Pointer arithmetic steps by the size of a pointee the module can see.
+local function State:visible_pointee(input: Expression, pointer: cmodel.CType?, subject: string): boolean
+  const item? = pointer_item(pointer)
+  if not item then return true end
+  case cmodel.normalized(item) when tag(_, kind, complete) then
+    case kind when c_enum() then return true end
+    if not complete then
+      self:problem(input.span, "IncompleteType", subject .. " requires complete C " .. tag_kind(kind) .. " type '" ..
+                   types.Type.foreign(item):display() .. "', but its definition is incomplete or not yet visible")
+      return false
+    end
+  end
+  return true
+end
+
+-- A numeral, possibly signed, complemented or parenthesized.
+local function numeral(expr: syntax.Expr): boolean
+  case expr.kind
+  when literal(item) then
+    case item when integer() then return true when float() then return true end
+  when unary(op, operand) then
+    case op when negate() then return numeral(operand) when bit_not() then return numeral(operand) end
+  when group(inner) then return numeral(inner)
+  end
+  return false
+end
+
+-- A numeral written beside a C arithmetic operand is checked as raw C checks
+-- it: each literal takes its C99 type, and each sign or complement promotes
+-- and computes in C.
+local function Frame:c_numeral(expr: syntax.Expr): Expression?
+  case expr.kind
+  when literal(item) then return self:raw_literal(expr.span, item)
+  when unary(op, operand, token) then
+    const input? = self:c_numeral(operand)
+    if input then return self.state:unary(expr.span, op, input, token) end
+  when group(inner) then return self:c_numeral(inner)
+  end
+  return nil
+end
+
+local function literal_operator(op: syntax.BinaryOp): boolean
+  return not comparison(op)
+end
+
+local function Frame:c_binary(span: source.Span, left: syntax.Expr, op: syntax.BinaryOp, right: syntax.Expr,
+                              a: Expression, b: Expression, token: source.Span): Expression?
+  if self.state:bit_field_operand(a, token) or self.state:bit_field_operand(b, token) then return nil end
+  local l?, r? = self.state:operand_type(a), self.state:operand_type(b)
+  local x, y = a.ty, b.ty
+  -- An ordinary Titan numeral beside a C number is written C: it takes its own
+  -- C type first, and the usual conversions then apply with C semantics.
+  if literal_operator(op) then
+    if l and arithmetic_kind(operand_kind(l, x)) and not as_foreign(y) and numeral(right) then
+      const c? = self:c_numeral(right)
+      if not c then return nil end
+      b, r, y = c, self.state:operand_type(c), c.ty
+    elseif r and arithmetic_kind(operand_kind(r, y)) and not as_foreign(x) and numeral(left) then
+      const c? = self:c_numeral(left)
+      if not c then return nil end
+      a, l, x = c, self.state:operand_type(c), c.ty
+    end
+  end
+  const left_kind, right_kind = operand_kind(l, x), operand_kind(r, y)
+  case op
+  when add() then
+    if left_kind == "pointer" and right_kind == "integer" then
+      if not self.state:visible_pointee(a, l, "C operator '+' pointer arithmetic") then return nil end
+    elseif left_kind == "integer" and right_kind == "pointer" then
+      if not self.state:visible_pointee(b, r, "C operator '+' pointer arithmetic") then return nil end
+    end
+  when sub() then
+    if left_kind == "pointer" and right_kind == "integer" then
+      if not self.state:visible_pointee(a, l, "C operator '-' pointer arithmetic") then return nil end
+    elseif left_kind == "pointer" and right_kind == "pointer" then
+      if not self.state:visible_pointee(a, l, "C operator '-' pointer subtraction") or
+         not self.state:visible_pointee(b, r, "C operator '-' pointer subtraction") then return nil end
+    end
+  end
+  const problem? = shape_error(op, l, r, left_kind, right_kind)
+  if problem then
+    const label = comparison(op) and "Incomparable" or "COperator"
+    self.state:problem(span, label, "C binary operator '" .. token:text() .. "' " .. problem .. " (found '" ..
+                       x:display() .. "' and '" .. y:display() .. "')")
+    return nil
+  end
+  -- A non-literal Titan number enters as its operand type, so the usual
+  -- conversions then apply between C values, without a written cast's range check.
+  if l and not as_foreign(x) then a = as_c(a, l) end
+  if r and not as_foreign(y) then b = as_c(b, r) end
+  -- nil compares as a null pointer of the other operand's type.
+  const lc?, rc? = l or r, r or l
+  if not lc or not rc then return nil end
+  const p?, q? = pointer_item(lc), pointer_item(rc)
+  const item? = p or q
+  if comparison(op) then
+    local lhs, rhs = lc, rc
+    if not item then
+      lhs = arithmetic_result(self.state:promote(lc, token), self.state:promote(rc, token))
+      rhs = lhs
+    end
+    const ty = self.raw and types.Type.foreign(self.state:c_builtin("int", token)) or boolean_type
+    return Expression(ty, span, ExpressionKind.compare(op, as_c(a, lhs), as_c(b, rhs), types.Comparison.foreign()), token)
+  end
+  if item then
+    local result = lc
+    local difference = false
+    if q and not p then result = rc
+    elseif p and q then result, difference = self.state:c_builtin("ptrdiff_t", token), true end
+    self.state:need_layout(item, token)
+    const expr = Expression(types.Type.foreign(result), span, ExpressionKind.binary(op, as_c(a, lc), as_c(b, rc)), token)
+    if difference and not self.raw then
+      return Expression(integer_type, span, ExpressionKind.from_foreign(expr, integer_type), token)
+    end
+    return expr
+  end
+  const promoted_l, promoted_r = self.state:promote(lc, token), self.state:promote(rc, token)
+  local lhs, rhs = promoted_l, promoted_r
+  local shift = false
+  case op when shl() then shift = true when shr() then shift = true end
+  if not shift then lhs = arithmetic_result(promoted_l, promoted_r); rhs = lhs end
+  return Expression(types.Type.foreign(lhs), span, ExpressionKind.binary(op, as_c(a, lhs), as_c(b, rhs)), token)
+end
+
+local function Frame:condition_test(input: Expression): Expression?
+  if not self.raw then return self.state:condition(input) end
+  const c? = as_foreign(input.ty)
+  if c and (c_numeric(c) or c_element(c)) then return Expression(boolean_type, input.span, ExpressionKind.c_truth(input)) end
+  self.state:problem(input.span, "RawCondition", "a foreign function condition must have a C scalar type, found " .. input.ty:display())
+  return nil
+end

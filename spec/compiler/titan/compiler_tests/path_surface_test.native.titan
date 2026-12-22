@@ -1,0 +1,137 @@
+-- Native API surface regression for spec/path_spec.lua L30 (Batch 5A):
+-- Checks the real titan/path.titan source through resolver/checker under both
+-- TITAN_PATH_WINDOWS=0 (POSIX) and TITAN_PATH_WINDOWS=1 (Windows) and asserts
+-- it exports the exact 11-member frozen lexical API and nothing else.
+local fs = import "fs"
+local strings = import "string"
+local test = import "test"
+local analysis = import "titan-compiler.analysis"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local function issue_text(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label .. ": " .. problem.message
+  when external(_, code, msg) then return code .. ": " .. msg
+  end
+end
+
+local function expect_ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when failed(issues) then raise issue_text(issues[1])
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local record PathQueries
+  const spec: target.TargetSpec
+  const windows_flag: integer
+end
+
+function PathQueries:destination(): target.TargetSpec return self.spec end
+function PathQueries:close() end
+function PathQueries:resolve(_: target.TargetSpec, _: cmodel.Environment, questions: const {cmodel.Query},
+                             _: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  const decls: {cmodel.Declaration} = {}
+  for i = 1, #questions do
+    if questions[i].name == "TITAN_PATH_WINDOWS" then
+      decls[#decls + 1] = cmodel.Declaration(
+        cmodel.Origin("source:1", "path_platform.h", cmodel.Namespace.ordinary(), "macro", "TITAN_PATH_WINDOWS"),
+        cmodel.CType.integer(3, 32, true), nil, strings.pack("<i4", self.windows_flag),
+        cmodel.CValue.constant(), nil, nil)
+    end
+  end
+  return diagnostic.Result.ok(cmodel.Answer(decls as const {cmodel.Declaration}, {}))
+end
+
+local function make_spec(label: target.SourceLabel): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(label, "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("p", 32))
+end
+
+local function sort_strings(items: {string})
+  for i = 2, #items do
+    const cur = items[i]
+    local j = i - 1
+    while j >= 1 and items[j] > cur do
+      items[j + 1] = items[j]
+      j = j - 1
+    end
+    items[j + 1] = cur
+  end
+end
+
+local const string_stub = [[
+record Writer end
+function Writer:write(_: string) end
+function Writer:drain(): string return "" end
+function writer(): Writer return Writer() end
+function sub(_: string, _: integer, _: integer?): string return "" end
+function upper(_: string): string return "" end
+function find(_: string, _: string, _: integer?): integer? return nil end
+]]
+
+local const expected_exports: const {string} = {
+  "basename", "dirname", "extension", "from_slash", "is_absolute",
+  "join", "normalize", "separator", "split", "to_slash", "volume",
+}
+
+local function check_surface(path_src: string, label: target.SourceLabel, win_flag: integer)
+  const spec = make_spec(label)
+  const files = resolver.memory({
+    ["src/titan/string.titan"] = string_stub,
+    ["src/titan/path.titan"] = path_src,
+  })
+  const q: cmodel.Queries = PathQueries(spec, win_flag)
+  const opts = resolver.Options(checker.ForeignConfig({}, {}, strings.rep("f", 32)), nil, false)
+  const g = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"titan.path"}, {}), q, active, nil, opts))
+  test.assert(#g:diagnostics() == 0, "checking titan.path failed: " .. (#g:diagnostics() > 0 and issue_text(g:diagnostics()[1]) or ""))
+  local found: checker.CheckedModule? = nil
+  for i = 1, #g.ordered do
+    if g.ordered[i].unit.name == "titan.path" then found = g.ordered[i].checked end
+  end
+  test.assert(found ~= nil, "missing checked titan.path")
+  const exports = (found as checker.CheckedModule):declared_interface().exports
+  const names: {string} = {}
+  local saw_separator = false
+  local func_count = 0
+  for i = 1, #exports do
+    const ex = exports[i]
+    names[#names + 1] = ex:name()
+    case ex
+    when variable(vname, vty, is_const) then
+      test.assert(vname == "separator" and is_const and vty:same(types.Type.string():optional()),
+                  "separator must be const string?")
+      saw_separator = true
+    when func() then
+      func_count = func_count + 1
+    else
+      raise "unexpected non-function/variable export on titan.path: " .. ex:name()
+    end
+  end
+  sort_strings(names)
+  test.assert(saw_separator and func_count == 10, "expected 1 const variable + 10 functions")
+  test.assert(#names == #expected_exports, "export count mismatch: " .. #names)
+  for i = 1, #expected_exports do
+    test.assert(names[i] == expected_exports[i], "export mismatch at " .. i .. ": " .. names[i])
+  end
+end
+
+function test_titan_path_exports_exact_frozen_api_for_posix_and_windows(_: test.Context)
+  const path_src = fs.read_file("titan/path.titan")
+  check_surface(path_src, target.SourceLabel.linux(), 0)
+  check_surface(path_src, target.SourceLabel.windows(), 1)
+end

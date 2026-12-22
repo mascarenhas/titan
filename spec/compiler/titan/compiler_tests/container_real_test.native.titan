@@ -1,0 +1,145 @@
+local fs = import "fs"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+local backend = import "titan-compiler.backend"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+local const running = Running()
+
+local function issue_text(issue: diagnostic.Issue): string
+  case issue.reason
+  when external(_, _, text) then return text
+  when located(problem) then return problem:format()
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when failed(issues) then raise issue_text(issues[1])
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function make_spec(format: targets.ObjectFormat): targets.TargetSpec
+  local label, triple = targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu"
+  case format
+  when macho() then label, triple = targets.SourceLabel.darwin(), "arm64-apple-macosx14.0.0"
+  when coff() then label, triple = targets.SourceLabel.windows(), "x86_64-w64-windows-gnu"
+  else
+  end
+  const runtime = targets.RuntimeLayout("5.5.1", "", "", "c", "", "", {}, {})
+  return targets.TargetSpec(label, triple, "generic", {}, "e-p:64:64", format, 64, 64, true, 3,
+                            targets.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function run_cmd(program: string, args: {string})
+  const res = proc.spawn_capture(program, args)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+end
+
+local function c_bytes(data: string): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #data do
+    if i > 1 then w:write(",") end
+    w:write("" .. strings.byte(data, i))
+  end
+  return w:drain()
+end
+
+local function provider_c(section_attr: string, wire: string): string
+  const w = strings.writer()
+  defer w:close()
+  w:write("const unsigned char titan_meta_bytes[] __attribute__((section(\"" .. section_attr .. "\"), aligned(1), used)) = {\n  ")
+  w:write(c_bytes(wire))
+  w:write("\n};\n")
+  const names: const {string} = {
+    "pkg_mod_abi", "pkg_mod_abi_value", "pkg_mod_types", "pkg_mod_layouts",
+    "pkg_mod_runtime", "pkg_mod_init", "pkg_mod_symbols", "luaopen_pkg_mod",
+  }
+  for i = 1, #names do
+    w:write("int " .. names[i] .. "(void) { return " .. i .. "; }\n")
+  end
+  return w:drain()
+end
+
+local function make_wire(sp: targets.TargetSpec): string
+  const sig = types.Signature({types.Type.integer()}, nil, {types.Type.integer()}, nil)
+  const fn = types.Callable("pkg.mod", nil, "inc", {"x"}, nil, sig, sig)
+  const view = types.InterfaceSnapshot("pkg.mod", sp.abi_key, {types.Export.func(fn)}, {}, {}, {}, {})
+  return ok(metadata.encode_public(view, sp))
+end
+
+local function verify_object(bytes: string, sp: targets.TargetSpec, other: targets.TargetSpec)
+  case ok(objects.lookup(bytes, "pkg.mod", sp, running, metadata.reader()))
+  when public(wire) then
+    const view = ok(metadata.read_public(wire, "pkg.mod", sp, metadata.reader(), running))
+    test.assert(view.name == "pkg.mod" and #view.exports == 1)
+  else
+    raise "expected public metadata from real Clang object"
+  end
+  const report = ok(objects.check_provider({backend.ObjectFile("mod.o", bytes)}, sp, metadata.reader(), running))
+  test.assert(#report.modules == 1 and report.modules[1].name == "pkg.mod")
+  case objects.lookup(bytes, "pkg.mod", other, running, metadata.reader())
+  when failed() then
+  else raise "wrong target accepted real Clang object" end
+end
+
+function test_real_clang_elf_fat_lto_and_bitcode_rejection(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const elf_t = make_spec(targets.ObjectFormat.elf())
+  const macho_t = make_spec(targets.ObjectFormat.macho())
+  const wire = make_wire(elf_t)
+  const c_path = path.join(dir, "elf_fat.c")
+  const o_path = path.join(dir, "elf_fat.o")
+  const bc_path = path.join(dir, "elf_bc.o")
+  fs.write_file(c_path, provider_c(".titan.meta", wire))
+  const cc = proc.clang_bin()
+  -- Genuine Clang fat LTO object (-flto=full -ffat-lto-objects) embeds .llvm.lto alongside ELF .titan.meta.
+  run_cmd(cc, {"-target", "x86_64-unknown-linux-gnu", "-c", "-O2", "-flto=full", "-ffat-lto-objects",
+               "-ffreestanding", c_path, "-o", o_path})
+  const fat_bytes = fs.read_file(o_path)
+  test.assert(strings.find(fat_bytes, ".llvm.lto") ~= nil, "expected .llvm.lto section in fat LTO object")
+  verify_object(fat_bytes, elf_t, macho_t)
+
+  -- Pure LLVM bitcode (-flto=thin) has no ELF container and must be rejected explicitly.
+  run_cmd(cc, {"-target", "x86_64-unknown-linux-gnu", "-c", "-O2", "-flto=thin", "-ffreestanding", c_path, "-o", bc_path})
+  case objects.lookup(fs.read_file(bc_path), "pkg.mod", elf_t, running, metadata.reader())
+  when failed(issues) then test.assert(strings.find(issue_text(issues[1]), "ELF") ~= nil)
+  else raise "expected ThinLTO bitcode rejection" end
+end
+
+function test_real_clang_windows_coff_and_macos_macho_without_sdk(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const elf_t = make_spec(targets.ObjectFormat.elf())
+  const coff_t = make_spec(targets.ObjectFormat.coff())
+  const macho_t = make_spec(targets.ObjectFormat.macho())
+  const cc = proc.clang_bin()
+
+  -- Real Clang x86_64 Windows COFF object without any Windows SDK headers.
+  const coff_c = path.join(dir, "win.c")
+  const coff_o = path.join(dir, "win.o")
+  fs.write_file(coff_c, provider_c(".ttmeta", make_wire(coff_t)))
+  run_cmd(cc, {"-target", "x86_64-w64-mingw32", "-c", "-O2", "-ffreestanding", coff_c, "-o", coff_o})
+  verify_object(fs.read_file(coff_o), coff_t, elf_t)
+
+  -- Real Clang arm64 macOS Mach-O object without any macOS SDK headers.
+  const macho_c = path.join(dir, "mac.c")
+  const macho_o = path.join(dir, "mac.o")
+  fs.write_file(macho_c, provider_c("__TEXT,__titanmeta", make_wire(macho_t)))
+  run_cmd(cc, {"-target", "arm64-apple-darwin", "-c", "-O2", "-ffreestanding", macho_c, "-o", macho_o})
+  verify_object(fs.read_file(macho_o), macho_t, elf_t)
+end

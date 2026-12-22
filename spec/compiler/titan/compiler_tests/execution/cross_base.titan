@@ -1,0 +1,55 @@
+--- Base module for cross-module function, variable, dense-array, and record
+-- execution tests migrated from spec/coder/coder_spec.lua.
+a: integer = 1
+ma: integer = 1
+
+function answer(): integer
+  return 42
+end
+
+function make_array(): {value}
+  return {10, nil, 30}
+end
+
+function set_array(xs: {value}, i: integer, v: value)
+  xs[i] = v
+end
+
+function echo_array(xs: {value}): {value}
+  return xs
+end
+
+record Point
+  x: float
+  y: float
+end
+
+function Point:move(dx: float, dy: float): Point
+  self.x, self.y = self.x + dx, self.y + dy
+  return self
+end
+
+function get_point(): Point
+  return {x = 10.0, y = 20.0}
+end
+
+function px(p: Point): float
+  return p.x
+end
+
+record Box
+  local const hidden: integer
+  shown: integer
+end
+
+local function Box:secret(): integer
+  return self.hidden
+end
+
+function make_box(hidden: integer, shown: integer): Box
+  return Box(hidden, shown)
+end
+
+function reveal_box(b: Box): integer
+  return b.hidden + b:secret()
+end

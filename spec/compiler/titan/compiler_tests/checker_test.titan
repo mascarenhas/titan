@@ -1,0 +1,3232 @@
+local test = import "test"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local syntax = import "titan-compiler.syntax"
+local parser = import "titan-compiler.parser"
+local types = import "titan-compiler.types"
+local checker = import "titan-compiler.checker"
+local analysis = import "titan-compiler.analysis"
+local cmodel = import "titan-compiler.cmodel"
+
+local record After
+  remaining: integer?
+end
+
+function After:cancelled(): boolean
+  if self.remaining == nil then return false end
+  if self.remaining == 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function located(issue: diagnostic.Issue): diagnostic.Diagnostic
+  case issue.reason
+  when located(problem) then return problem
+  when external(_, _, message) then raise message
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then raise located(issues[1]):format()
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function file(name: string, text: string, revision: integer): source.SourceFile
+  return source.SourceFile(name .. ".titan", "/src/" .. name .. ".titan", text, revision)
+end
+
+local function parse(input: source.SourceFile): syntax.FileSyntax
+  return ok(parser.parse_request(input, After(nil)))
+end
+
+local function assemble(input: source.SourceFile): syntax.ModuleSyntax
+  return ok(checker.assemble("app", {parse(input)}))
+end
+
+local function inspect(module: syntax.ModuleSyntax, imports: const {checker.Imported}): checker.Check
+  return ok(checker.check(module, imports, destination(), nil, After(nil)))
+end
+
+local function checked(result: checker.Check): checker.CheckedModule
+  if #result.issues > 0 then raise located(result.issues[1]):format() end
+  test.assert(result.checked ~= nil)
+  return result.checked
+end
+
+local function program(text: string): checker.CheckedModule
+  return checked(inspect(assemble(file("app", text, 1)), {}))
+end
+
+local function expect_error(result: checker.Check, label: string): diagnostic.Diagnostic
+  test.assert(result.checked == nil and #result.facts == 0 and #result.issues > 0, "published invalid source: " .. label)
+  const problem = located(result.issues[1])
+  test.assert(problem.label == label, "wanted " .. label .. ", got " .. problem.label .. ": " .. problem:format())
+  return problem
+end
+
+local function reject(text: string, label: string): diagnostic.Diagnostic
+  return expect_error(inspect(assemble(file("app", text, 1)), {}), label)
+end
+
+local function returned(body: checker.Block): checker.Expression
+  case body.statements[#body.statements].kind
+  when return_values(values) then return values[1]
+  else raise "expected a returned scalar"
+  end
+end
+
+local function read_binding(expr: checker.Expression): checker.Binding
+  case expr.kind
+  when read(place) then case place when binding(binding) then return binding end
+  end
+  raise "expected a binding read"
+end
+
+local function call(expr: checker.Expression): checker.CallPlan
+  case expr.kind when call(plan) then return plan else raise "expected a checked call" end
+end
+
+local function as_closure(expr: checker.Expression): checker.Closure
+  case expr.kind when lambda(item) then return item else raise "not a closure" end
+end
+
+local function binding_value(stmt: checker.Statement): (checker.Binding, checker.Expression)
+  case stmt.kind when bind(names, values) then return names[1], values[1] else raise "not a local binding" end
+end
+
+function test_closure_cells_and_identity(_: test.Context)
+  const module = program([[function make(first:integer, second:integer):function():integer
+  local current = first
+  const read = function():integer return current + second end
+  const update = function() current = current + 1 end
+  first = 7
+  return function() update() return read() end
+end
+function after(initial:integer):function():integer
+  local get = function():integer return initial end
+  initial = 3
+  return get
+end
+function assigned():function():integer
+  local x:integer
+  x = 1
+  return function() return x end
+end]])
+  const make = module.functions[1]
+  const now, init = binding_value(make.body.statements[1])
+  test.assert(read_binding(init) == make.parameters[1])
+  const read, read_expr = binding_value(make.body.statements[2])
+  const update, update_expr = binding_value(make.body.statements[3])
+  const reader, writer = as_closure(read_expr), as_closure(update_expr)
+  test.assert(#reader.captures == 2 and reader.captures[1] == now and reader.captures[2] == make.parameters[2])
+  test.assert(#writer.captures == 1 and writer.captures[1] == now)
+  const run = as_closure(returned(make.body))
+  test.assert(#run.captures == 2 and run.captures[1] == update and run.captures[2] == read)
+  case module:storage(now) when captured_cell() then else raise "mutable current wasn't shared" end
+  for i = 1, 2 do
+    case module:storage(make.parameters[i]) when local_value() then else raise "unneeded parameter box" end
+  end
+  case module:storage(module.functions[2].parameters[1])
+  when captured_cell() then else raise "later assignment did not reach the first closure" end
+  const initialized = as_closure(returned(module.functions[3].body))
+  case module:storage(initialized.captures[1])
+  when captured_cell() then else raise "definite initialization did not assign to the cell" end
+end
+
+function test_transitive_and_immediate_closures(_: test.Context)
+  const module = program([[local offset=7
+function outer(base:integer):function(integer):function():integer
+  const delta=2
+  return function(k)
+    return function() base=base+delta return base+k+offset end
+  end
+end
+function inline(seed:integer):integer
+  return (function(k:integer):integer seed=seed+k return seed end)(5)
+end
+function loops():{function():integer}
+  local fs:{function():integer}={}
+  for i=1,3 do
+    fs[i]=function() return i end
+  end
+  return fs
+end]])
+  const fn = module.functions[1]
+  const middle = as_closure(returned(fn.body))
+  const nested = as_closure(returned(middle.body))
+  test.assert(#middle.captures == 2 and #nested.captures == 3)
+  test.assert(middle.captures[1] == fn.parameters[1] and middle.captures[2].name == "delta")
+  for i = 1, 2 do test.assert(middle.captures[i] == nested.captures[i]) end
+  test.assert(nested.captures[3] == middle.parameters[1] and middle.parameters[1].ty:same(types.Type.integer()))
+  case module:storage(nested.captures[1]) when captured_cell() then else raise "lost transitive cell" end
+  case call(returned(module.functions[2].body)).callee
+  when immediate(body) then
+    test.assert(#body.captures == 1 and body.captures[1] == module.functions[2].parameters[1])
+    case module:storage(body.captures[1]) when local_value() then else raise "boxed immediate-only capture" end
+    test.assert(module:immediate_capture(body.captures[1]) and not module:immediate_capture(body.parameters[1]))
+    test.assert(not module:immediate_capture(fn.parameters[1]))
+  else raise "immediate invocation escaped" end
+  case module.functions[3].body.statements[2].kind
+  when numeric_for(index, _, _, _, body) then
+    case body.statements[1].kind
+    when assign(_, values) then
+      case values[1].kind
+      when convert(input) then
+        test.assert(as_closure(input).captures[1] == index)
+        case module:storage(index) when loop_control() then else raise "captured hidden recurrence" end
+      else raise "unadjusted Array store" end
+    else raise "lost closure-producing store" end
+  else raise "lost loop" end
+end
+
+function test_inline_capture_lifetimes(_: test.Context)
+  const module = program([[function shared(x:integer):function():integer
+  local get = function():integer return x end;
+  (function() defer x=x+1 x=4 end)()
+  return get
+end
+function protected(n:integer):integer
+  for i=1,3 do
+    n=(function():integer return n+i catch return n end)()
+  end
+  return n
+end]])
+  const shared = module.functions[1].parameters[1]
+  test.assert(module:immediate_capture(shared))
+  case module:storage(shared) when captured_cell() then else raise "lost the escaping sibling's cell" end
+  const fn = module.functions[2]
+  test.assert(module:immediate_capture(fn.parameters[1]))
+  case fn.body.statements[1].kind
+  when numeric_for(index) then
+    test.assert(module:immediate_capture(index))
+    case module:storage(index) when loop_control() then else raise "boxed inline-only loop control" end
+  else raise "missing numeric loop" end
+end
+
+function test_lambda_context_and_errors(_: test.Context)
+  const module = program([[function apply(f:function(integer):integer):integer return f(2) end
+function add(n:integer):integer return apply(function(x) return x+n end) end
+function empty() local f=function(n: integer) return n end end]])
+  const fn = as_closure(call(returned(module.functions[2].body)).actuals[1].expr)
+  test.assert(fn.signature.inputs[1]:same(types.Type.integer()) and fn.signature.results[1]:same(types.Type.integer()))
+  const _, plain = binding_value(module.functions[3].body.statements[1])
+  test.assert(#as_closure(plain).signature.results == 0)
+  reject("function m() local g=function(x) return x end end", "LambdaParameter")
+  reject("function m() local g=function(x:integer,x:integer) end end", "DuplicateParameter")
+  reject("function m() local x:integer local g=function() x=2 end end", "UninitializedCapture")
+  reject("function m() local x:integer local g=function():integer return x end end", "UninitializedCapture")
+  reject("function m() local g=function():integer return g() end end", "UndeclaredVariable")
+  reject("function m() local g=function():integer end end", "MissingReturn")
+  reject("function m() for i=1,3 do local g=function() break end end end", "OutsideLoop")
+  reject("function m() const x=2 local g=function() x=4 end end", "ConstLocal")
+  const text = strings.writer()
+  defer text:close()
+  text:write("function m() ")
+  for i = 1, 251 do text:write("local x" .. i .. " = 1 ") end
+  text:write("local f=function() ")
+  for i = 1, 251 do text:write("local _ = x" .. i .. " ") end
+  text:write("end end")
+  reject(text:drain(), "CaptureLimit")
+end
+
+local function expansion(expr: checker.Expression): (checker.Expression, const {types.Projection}, types.OpenRun?)
+  case expr.kind
+  when expand(input, slots, tail) then return input, slots, tail
+  else raise "expected a single stabilized tail producer: " .. expr.span:text() end
+end
+
+function test_typed_variadic_input(_: test.Context)
+  const module = program([[function sum(x:integer,...:integer):integer return x+#... end
+function pass(...:integer):integer return sum(...) end
+function one(...:integer):integer? return (...) end
+function strict(...:integer):integer return ...[2] end
+function three():integer return sum(1,2,3) end
+function collect(...:integer):{float} return {1,...[2,4]} end
+function bind(...:integer):(integer,integer?)
+  local x:integer,y:integer?=...
+  return x,y
+end]])
+  const sum = module.functions[1]
+  test.assert(sum.symbol.declared.vararg:same(types.Type.integer()) and #sum.parameters == 1)
+  case returned(sum.body).kind
+  when add(_, n) then case n.kind when dots_count() then else raise "wrong count source" end
+  else raise "missing count" end
+  const pass = call(returned(module.functions[2].body))
+  test.assert(#pass.slots == 1 and pass.varargs.open_actual == 1 and #pass.varargs.fixed == 0)
+  const input, prefix, run? = expansion(pass.actuals[1].expr)
+  test.assert(#prefix == 1 and prefix[1].source_type:same(types.Type.integer()) and run.first == 2)
+  case input.kind
+  when spread(from) then case from when dots() then else raise "wrong forwarding source" end
+  else raise "no run marker" end
+  const _, scalar, single? = expansion(returned(module.functions[3].body))
+  test.assert(not single and #scalar == 1 and scalar[1].source_type:same(types.Type.integer():optional()))
+  case returned(module.functions[4].body).kind
+  when dots_index(key) then test.assert(key.span:text() == "2")
+  else raise "dense variadic index lost" end
+  const tail = call(returned(module.functions[5].body)).varargs
+  test.assert(#tail.fixed == 2 and tail.open_actual == nil)
+  case tail.fixed[2] when take(i,j) then test.assert(i == 3 and j == 1) else raise "missing tail argument" end
+  case returned(module.functions[6].body).kind
+  when array(items) then
+    const base, fixed, open? = expansion(items[2])
+    test.assert(#fixed == 0 and open.first == 1 and open.element.target_type:same(types.Type.float()))
+    case base.kind
+    when spread(_, _, a, b) then test.assert(a.span:text() == "2" and b.span:text() == "4")
+    else raise "lost ordered range" end
+  else raise "lost variadic Array" end
+  case module.functions[7].body.statements[1].kind
+  when bind(_, values) then
+    const _, finite, rest? = expansion(values[1])
+    test.assert(#values == 1 and #finite == 2 and not rest)
+    test.assert(finite[1].nil_fill == false and finite[2].nil_fill == true)
+    test.assert(finite[1].source_type:same(types.Type.integer()) and finite[2].source_type:same(types.Type.integer():optional()))
+  else raise "missing projections" end
+end
+
+function test_flexible_return_adjustment_boundary(_: test.Context)
+  const module = program([[function convert(x:value):(integer,...:integer)
+  return x, x, x as integer
+end
+function optional(x:integer?):(...:integer) return x end
+function fixed():(integer,integer) return 4,5 end
+function tail():(integer,...:integer) return fixed() end
+function widen(x:integer):(...:float) return x end]])
+  case module.functions[1].body.statements[1].kind
+  when return_values(values) then
+    case values[1].kind when convert(_, fixed) then
+      case fixed when strict() then else raise "fixed result lost strict guard" end
+    else raise "fixed result conversion became conditional" end
+    case values[2].kind when tail_value(input, slot) then
+      test.assert(read_binding(input) == module.functions[1].parameters[1] and slot.source_type:same(types.Type.value()))
+      case slot.adjustment when scalar(step) then
+        case step when strict() then else raise "implicit guard not budgeted" end
+      else raise "unexpected projection" end
+    else raise "implicit tail conversion evaluated at zero demand" end
+    case values[3].kind when tail_value(input, slot) then
+      case input.kind when convert(_, written) then
+        case written when dynamic() then else raise "lost written cast" end
+      else raise "written guard was hidden by the remaining budget" end
+      case slot.adjustment when scalar(step) then
+        case step when identity() then else raise "redundant tail adjustment" end
+      else raise "unexpected tail projection" end
+    else raise "missing written tail operand" end
+  else raise "missing flexible return" end
+  case returned(module.functions[2].body).kind when tail_value(input, slot) then
+    test.assert(input.ty:same(types.Type.integer():optional()))
+    case slot.adjustment when scalar(step) then case step when present() then else raise "missing force" end
+    else raise "bad optional projection" end
+  else raise "missing tail option guard" end
+  const source_expr, slots, open? = expansion(returned(module.functions[4].body))
+  test.assert(call(source_expr).results.lua_request == 2 and #slots == 2 and not open)
+  case returned(module.functions[5].body).kind when tail_value(input, slot) then
+    test.assert(input.ty:same(types.Type.integer()) and slot.target_type:same(types.Type.float()))
+  else raise "eagerly widened an unused tail" end
+end
+
+function test_flexible_demand_and_dynamic_calls(_: test.Context)
+  const module = program([[function many():(integer,string,...:integer) return 1,"two",3,4 end
+function fill():(integer,string,integer?) return many() end
+function send():(integer,string,integer,...:float) return many() end
+function pair():(integer,integer) return 1,2 end
+function project():(float,float) return pair() end
+function collect():{float} return {pair()} end
+function map(xs:{integer}):{integer:float} return {0,...xs[2,]} end
+function dynamic(fn:value):(integer,string) return fn(7) end
+function ignore(fn:value) fn(9) end
+function grouped():integer return (many()) end
+function echo(fn:value, xs:{integer}):(...:string) return fn(true,...xs) end]])
+  const fixed = call(returned(module.functions[2].body))
+  test.assert(fixed.results.lua_request == 3 and #fixed.results.fixed == 2)
+  test.assert(fixed.results.tail:same(types.Type.integer()))
+  const producer, prefix, run? = expansion(returned(module.functions[3].body))
+  const plan = call(producer)
+  test.assert(#prefix == 3 and plan.results.lua_request == -1 and run.first == 2)
+  test.assert(prefix[2].nil_fill == nil and prefix[3].nil_fill == true and run.element.nil_fill == nil)
+  case plan.results.demand when open(n) then test.assert(n == 3) else raise "lost open demand" end
+  test.assert(run.element.source_type:same(types.Type.integer()) and run.element.target_type:same(types.Type.float()))
+  case prefix[3].adjustment when scalar(action) then
+    case action when present() then else raise "projected flexible slot lacks nil guard" end
+  else raise "wrong finite conversion" end
+  const pair, slots, tail? = expansion(returned(module.functions[5].body))
+  test.assert(not tail and call(pair).results.lua_request == 2 and #slots == 2)
+  for i = 1, 2 do
+    case slots[i].adjustment when scalar(step) then
+      case step when int_to_float() then else raise "lost numeric projection" end
+    else raise "unexpected result adjustment" end
+  end
+  case returned(module.functions[6].body).kind
+  when array(items) then
+    const last, projections, rest? = expansion(items[1])
+    test.assert(#items == 1 and #projections == 2 and not rest and call(last).results.lua_request == 2)
+  else raise "lost positional expansion" end
+  case returned(module.functions[7].body).kind
+  when map(fields) then
+    const last, projections, rest? = expansion(fields[2].item)
+    test.assert(#projections == 0 and rest.first == 1 and rest.element.target_type:same(types.Type.float()))
+    case last.kind when spread(origin, _, first, limit) then
+      test.assert(first.span:text() == "2" and not limit)
+      case origin when array(base) then test.assert(base.span:text() == "xs") else raise "lost Array spread" end
+    else raise "expected spread" end
+  else raise "lost integer Map expansion" end
+  case call(returned(module.functions[8].body)).callee
+  when indirect(fn, sig) then
+    test.assert(fn.ty:same(types.Type.value()) and #sig.inputs == 1 and sig.inputs[1]:same(types.Type.integer()))
+    test.assert(sig.results[1]:same(types.Type.integer()) and sig.results[2]:same(types.Type.string()))
+  else raise "lost contextual call" end
+  case module.functions[9].body.statements[1].kind when evaluate(expr) then
+    test.assert(call(expr).results.lua_request == 0 and #call(expr).results.fixed == 0)
+  else raise "missing discard" end
+  test.assert(call(returned(module.functions[10].body)).results.lua_request == 1)
+  const dynamic, _, result_tail? = expansion(returned(module.functions[11].body))
+  test.assert(result_tail.element.target_type:same(types.Type.string()))
+  const input = call(dynamic)
+  test.assert(input.varargs.open_actual == 2)
+  case input.callee when indirect(_, sig) then
+    test.assert(#sig.inputs == 1 and sig.vararg:same(types.Type.integer()) and sig.flex:same(types.Type.string()))
+  else raise "missing contextual tail" end
+end
+
+function test_tail_context_and_diagnostics(_: test.Context)
+  const flow = program([[function select<|T|>(...:T):T return ...[1] end
+function from(xs:{string}):string return select(...xs) end
+function apply(f:function(...:integer):(...:integer)) end
+function run() apply(function(...) return ... end) end
+function iterator(m:{integer:string}):(string?,string?) return ...m[1,2] end]])
+  const use = call(returned(flow.functions[2].body))
+  test.assert(use.application.function_args[1]:same(types.Type.string()) and use.varargs.open_actual == 1)
+  case flow.functions[4].body.statements[1].kind
+  when evaluate(expr) then
+    const fn = as_closure(call(expr).actuals[1].expr)
+    test.assert(fn.signature.vararg:same(types.Type.integer()) and fn.signature.flex:same(types.Type.integer()))
+  else raise "missing variadic lambda" end
+  const carrier, parts, tail? = expansion(returned(flow.functions[5].body))
+  test.assert(not tail and #parts == 2 and parts[1].source_type:same(types.Type.string():optional()))
+  case carrier.kind when spread(origin) then
+    case origin when map(m) then test.assert(m.span:text() == "m") else raise "not a Map source" end
+  else raise "missing range projection" end
+  const discard = program("function effect() end function f():nil return (effect()) end")
+  case returned(discard.functions[2].body).kind
+  when nil_after(input) then test.assert(call(input).results.lua_request == 0)
+  else raise "grouped no-result call needs an effect followed by nil" end
+  const opt = program("function read(...:integer?):(integer,integer?) return ... end")
+  const _, projections = expansion(returned(opt.functions[1].body))
+  test.assert(projections[1].nil_fill == false and projections[2].nil_fill == true)
+  reject("function f() local x=#... end", "VarargScope")
+  reject("function f(...:integer) local g=function():integer return #... end end", "VarargScope")
+  reject("function f(...:nil) end", "InvalidTail")
+  reject("function f():(...:nil) end", "InvalidTail")
+  reject("function f(...:integer) local x=1 + ... end", "ExpansionPosition")
+  reject("function f(...:integer) local x={...,1} end", "ExpansionPosition")
+  reject("function f(x:{string:integer}) local y=...x end", "SpreadSubject")
+  reject("function f(x:{integer}) local y=x[1,3] end", "SubsetPosition")
+  reject("function f(...:integer) end function g(...:string) f(...) end", "VarargForward")
+  reject("function f(...:float) end function g(...:integer) f(...) end", "VarargForward")
+  reject("function f(...:integer) end function g() f{} end", "NamedVariadic")
+end
+
+function test_array_parameter_and_result(_: test.Context)
+  const entry = program("function main(args: {string}): integer return 0 end")
+  const main = entry.functions[1]
+  const argv = types.Type.array(types.Qualifier.mutable(), types.Type.string())
+  test.assert(main.symbol.name == "main" and main.parameters[1].ty:same(argv))
+  test.assert(main.symbol.declared.inputs[1]:same(argv) and main.symbol.declared.results[1]:same(types.Type.integer()))
+  const input = file("app", "function f(xs: { {string?} }?): {string}? return nil end", 2)
+  const tree = assemble(input)
+  case tree.declarations[1].kind
+  when func(_, params) then test.assert(params[1].annotation.span:text() == "{ {string?} }?")
+  else raise "expected an array annotation"
+  end
+  const sig = checked(inspect(tree, {})).functions[1].symbol.declared
+  test.assert(sig.inputs[1]:same(types.Type.array(types.Qualifier.mutable(), argv):optional()))
+  test.assert(sig.results[1]:same(argv:optional()))
+  reject("function f(x: {Missing}) end", "UnknownType")
+  const parsed?, problem? = parser.parse(file("app", "function f(x: {string) end", 3))
+  test.assert(not parsed and problem.label == "RCurlyType" and problem.span.first == 22)
+end
+
+local function assert_slot(slot: checker.Slot, actual: integer, projection: integer)
+  case slot
+  when take(index, result) then test.assert(index == actual and result == projection)
+  else raise "explicit slot was omitted"
+  end
+end
+
+local function assert_demand(plan: checker.CallPlan, n: integer)
+  case plan.results.demand
+  when finite(count) then test.assert(count == n and plan.results.lua_request == n)
+  else raise "expected finite result demand"
+  end
+end
+
+local function arm(block: checker.Block, dest: checker.Binding, param: checker.Binding, plus: boolean)
+  case block.statements[1].kind
+  when assign(places, values) then
+    case places[1] when binding(b) then test.assert(b == dest) else raise "expected local place" end
+    case values[1].kind
+    when add(a, b) then test.assert(plus and read_binding(a) == param and b.span:text() == "7")
+    when sub(a, b) then test.assert(not plus and read_binding(a) == param and b.span:text() == "7")
+    else raise "expected integer arithmetic"
+    end
+  else raise "expected assignment"
+  end
+end
+
+function test_adjust_diamond(_: test.Context)
+  const module = program([[function adjust(x: integer): integer
+  local y: integer
+  if x < 0 then
+    y = x + 7
+  else
+    y = x - 7
+  end
+  return y
+end
+]])
+  const fn = module.functions[1]
+  const param, body = fn.parameters[1], fn.body
+  test.assert(fn.symbol.name == "adjust" and fn.symbol.names[1] == "x" and param.ty:same(types.Type.integer()))
+  case body.statements[1].kind
+  when bind(names, values) then
+    const y = names[1]
+    test.assert(#values == 0 and y.name == "y" and read_binding(returned(body)) == y)
+    case body.statements[2].kind
+    when branch(condition, yes, no) then
+      case condition.kind
+      when less(a, b) then test.assert(read_binding(a) == param and b.span:text() == "0")
+      else raise "expected signed comparison"
+      end
+      arm(yes, y, param, true)
+      arm(no, y, param, false)
+    else raise "expected diamond"
+    end
+  else raise "expected local declaration"
+  end
+end
+
+function test_assignment_lattice(_: test.Context)
+  const head = "function f(x: integer): integer local y: integer "
+  const problem = reject(head .. "if x < 0 then y = 1 end return y end", "UninitializedLocal")
+  test.assert(problem:format() == "app.titan:1:81: type error: local variable 'y' may be uninitialized when used")
+  reject(head .. "y = y + 1 return y end", "UninitializedLocal")
+  reject(head .. "y, x = 1, y return y end", "UninitializedLocal")
+  reject(head .. "if x < 0 then local y = 2 else y = 1 end return y end", "UninitializedLocal")
+  reject(head .. "if x < 0 then return x end end", "MissingReturn")
+  const success = program(head .. "if x < 0 then y = 1 elseif x < 1 then y = 2 else return 3 end return y end")
+  test.assert(read_binding(returned(success.functions[1].body)).name == "y")
+  const swap = program("function f(a: integer, b: integer) a, b = b, a end").functions[1]
+  case swap.body.statements[1].kind
+  when assign(places, values) then
+    test.assert(#places == 2 and read_binding(values[1]) == swap.parameters[2] and read_binding(values[2]) == swap.parameters[1])
+  else raise "expected simultaneous assignment"
+  end
+end
+
+function test_scope_and_frontier(_: test.Context)
+  reject("function f() local x end", "MissingAnnotation")
+  reject("function f() local M = 1 end", "BuiltinShadow")
+  reject("function f(a: integer, a: integer) end", "DuplicateParameter")
+  reject("function f() const x = 1 x = 2 end", "ConstLocal")
+  reject("function f() local x = 1 x end", "ExpectedCall")
+  reject("function f() 1 = 2 end", "NotAssignable")
+  reject("x = y y = 2", "UndeclaredVariable")
+  reject("x = 1 y = x", "InitializerDependency")
+  reject("const x = 1 function f() x = 2 end", "ConstModuleVariable")
+  reject("x: integer", "ModuleInitializer")
+  const module = program("const x = 1 const y = x function f(): integer return later() end local function later(): integer return M.y end")
+  test.assert(#module.initializer.statements == 2 and #module:declared_interface().exports == 3)
+  case call(returned(module.functions[1].body)).callee
+  when direct(symbol) then test.assert(symbol == module.functions[2].symbol)
+  else raise "forward call lost declaration"
+  end
+end
+
+function test_callback_initialization_boundaries(_: test.Context)
+  const anonymous = reject("const x=(function():integer return 3 end)()", "InitializerDependency")
+  test.assert(anonymous.message == "type error: module variable initializer cannot expose an anonymous function to a call")
+  reject("const a=function():integer return 1 end const b=a const c=b()", "InitializerDependency")
+  const own = "record Row x:integer end function Row:get():integer return self.x end const row=Row(1) "
+  reject(own .. "const field=row:get()", "InitializerDependency")
+  const stored = program(own .. "const later=row:get const scalar=row.x")
+  test.assert(#stored.initializer.statements == 3)
+  const provider = library([[function apply(f:function():integer):integer return f() end
+function ignore(n:integer):integer return n end]])
+  const start = "local p=import 'utils' "
+  const invalid = {"p.apply(function():integer return 1 end)", "p.ignore(1,function() end)",
+                   "p.ignore(1, {function() end})", "p.ignore(1, {['key']=function() end})"}
+  for i = 1, #invalid do
+    const text = start .. "const result=" .. invalid[i]
+    expect_error(consumer(text, provider:source_view()), "InitializerDependency")
+  end
+  const safe = checked(consumer(start .. "const result=p.ignore(2)", provider:source_view()))
+  test.assert(#safe.initializer.statements == 1)
+  const dead = program("function run() raise 'stop' local x=missing end")
+  test.assert(#dead.functions[1].body.statements == 1)
+end
+
+function test_const_module_initialization(_: test.Context)
+  const initialized = reject("const x = 1; do x = 4 end", "ConstModuleVariable")
+  test.assert(initialized:format() == "app.titan:1:17: type error: cannot assign to const module variable 'x'")
+  reject("const x: integer? = nil; do M.x = 4 end", "ConstModuleVariable")
+  const outside = reject("const z: integer?; function f() z = 4 end", "ConstModuleVariable")
+  test.assert(outside.message == "type error: const module variable 'z' may only be assigned in its module initializer")
+  reject("const z: integer? const y = z", "InitializerDependency")
+  const module = program("const z: integer?; do z = 4 end")
+  case module.initializer.statements[2].kind
+  when assign(places, values) then
+    case places[1] when global(owner, name) then test.assert(owner == "app" and name == "z")
+    else raise "missing initializer store" end
+    test.assert(values[1].span:text() == "4" and values[1].ty:same(types.Type.integer():optional()))
+  else raise "expected initializer assignment"
+  end
+  const nested = program("const z: integer?; do if true then M.z = 4 end z = 5 end")
+  test.assert(#nested.initializer.statements == 3)
+end
+
+function test_folder_order_and_duplicates(_: test.Context)
+  const main = parse(file("pkg", "function f(): integer return other() end", 1))
+  const other = parse(file("part", "local function other(): integer return 7 end", 1))
+  const module = ok(checker.assemble("pkg", {main, other}))
+  test.assert(module.declarations[2] == other.declarations[1])
+  test.assert(#checked(inspect(module, {})):declared_interface().exports == 1)
+  const duplicate = parse(file("dup", "\nfunction f() end", 1))
+  const failed = inspect(ok(checker.assemble("pkg", {main, duplicate})), {})
+  const problem = expect_error(failed, "DuplicateDeclaration")
+  test.assert(problem:format() == "dup.titan:2:1: type error: duplicate declaration for f, previous one at pkg.titan:1:1")
+  case checker.assemble("pkg", {main, parse(file("part", "-- second\ndo end", 1))})
+  when failed(issues) then test.assert(located(issues[1]).span:text() == "do")
+  else raise "accepted a contributor initializer"
+  end
+end
+
+local const pair = "function combine(a: integer, b: integer, c: integer?): integer return a - b end "
+
+function test_named_call_order(_: test.Context)
+  const module = program(pair .. [[
+function logA(): integer return 3 end
+function logB(): integer return 2 end
+function run(): integer return combine { b = logB(); a = logA(), } end]])
+  const plan = call(returned(module.functions[4].body))
+  test.assert(#plan.actuals == 2 and #plan.slots == 3 and plan.receiver == nil)
+  test.assert(plan.actuals[1].expr.span:text() == "logB()" and plan.actuals[2].expr.span:text() == "logA()")
+  assert_slot(plan.slots[1], 2, 1)
+  assert_slot(plan.slots[2], 1, 1)
+  case plan.slots[3]
+  when omitted(conversion) then
+    case conversion when wrap(ty) then test.assert(ty:same(types.Type.option(types.Type.integer())))
+    else raise "missing checked nil conversion" end
+  else raise "missing omission"
+  end
+  assert_demand(plan, 1)
+end
+
+function test_named_call_authority(_: test.Context)
+  reject(pair .. "function f() local g = combine g{a=1,b=2} end", "NamedTarget")
+  reject(pair .. "function f() combine{a=1,b=2,a=3} end", "DuplicateArgument")
+  reject(pair .. "function f() combine{a=1} end", "MissingArgument")
+  reject(pair .. "function f() combine{a=1,b='bad'} end", "TypeMismatch")
+  reject("function f(_: integer) end function g() f{_=1} end", "UnknownArgument")
+  const bad = reject(pair .. "function f() combine{bad=1,b=2,a=3} end", "UnknownArgument")
+  test.assert(bad.span:text() == "bad" and bad.message == "type error: function 'combine' has no parameter named 'bad'; available parameters are a, b, c")
+  const indirect = program(pair .. "function run(): integer local f = combine return f(3, 2) end")
+  case call(returned(indirect.functions[2].body)).callee
+  when indirect(value, sig) then test.assert(read_binding(value).name == "f" and #sig.inputs == 3)
+  else raise "a local function value retained named-call authority"
+  end
+end
+
+function test_result_demand(_: test.Context)
+  const head = "function both(): (integer,integer) return 1,2 end " .. pair
+  const module = program(head .. "function run(): integer return combine(both()) end")
+  const plan = call(returned(module.functions[3].body))
+  test.assert(#plan.actuals == 1)
+  assert_demand(call(plan.actuals[1].expr), 3)
+  assert_slot(plan.slots[1], 1, 1)
+  assert_slot(plan.slots[2], 1, 2)
+  reject(head .. "function run() combine((both())) end", "TypeMismatch")
+  const void = program("function side() end function nil_result(): nil return nil end function sink() side() nil_result() end")
+  const stmts = void.functions[3].body.statements
+  for i = 1, 2 do
+    case stmts[i].kind
+    when evaluate(expr) then
+      const evaluated = call(expr)
+      test.assert(#evaluated.results.fixed == i - 1)
+      assert_demand(evaluated, 0)
+    else raise "expected a discarded call"
+    end
+  end
+  reject("function side() end function run() local x = side() end", "NoResults")
+end
+
+local function frozen(module: checker.CheckedModule, expression: checker.Expression): boolean
+  case expression.kind when adjust(_, plan) then
+    case plan when array_freeze() then return module:consumes_array(plan) end
+  end
+  raise "missing Array freeze plan"
+end
+
+function test_linear_array_and_shared_views(_: test.Context)
+  const module = program([[function builder(n:integer):const {integer}
+  local a:{integer}={}
+  for i=1,n do a[#a+1]=i end
+  return a as const {integer}
+end
+function exposed():const {integer}
+  local a={1}
+  local b=a
+  return a as const {integer}
+end
+function later():integer
+  local a={2}
+  local b=a as const {integer}
+  a[1]=3
+  return b[1]
+end
+function escaped():const {integer}
+  local a={1}
+  local f=function():integer return #a end
+  return a as const {integer}
+end
+function fresh():{integer} local items={4} items[2]=5 return items end
+function consumer():const {integer} return fresh() end
+function readonly():const? {integer} return {7} end]])
+  test.assert(frozen(module, returned(module.functions[1].body)))
+  test.assert(not frozen(module, returned(module.functions[2].body)))
+  case module.functions[3].body.statements[2].kind
+  when bind(_, values) then test.assert(not frozen(module, values[1]))
+  else raise "missing defensive copy" end
+  test.assert(not frozen(module, returned(module.functions[4].body)))
+  test.assert(frozen(module, returned(module.functions[6].body)))
+  case returned(module.functions[7].body).kind
+  when adjust(input, _) then
+    case input.ty when array(q) then case q when immutable() then else raise "wrong concrete tag" end
+    else raise "not a readonly Array" end
+  else raise "missing transparent view" end
+  reject("function no(x:{integer}):const {integer} return x end", "TypeMismatch")
+  reject([[function build():{integer} local values={1} local alias=values return values end
+function use():const {integer} return build() end]], "TypeMismatch")
+  reject([[function build():{integer} return {1} end
+function use():const {integer} local f=build return f() end]], "TypeMismatch")
+end
+
+function test_array_constructor_and_mutation(_: test.Context)
+  const module = program([[function f(xs:{integer}?,i:integer):integer
+  local target = xs or {}
+  target[i]=nil
+  target[i+1]=3
+  return #target
+end
+function fresh():const {string} return {"a","b"} end
+function empty() local a={} return #a end
+function map_len(x:{integer:string}):integer return #x end]])
+  const body = module.functions[1].body
+  case body.statements[1].kind
+  when bind(bindings, items) then
+    case items[1].kind
+    when logical(_, fallback, is_and, short_nil) then
+      test.assert(not is_and and not short_nil and fallback.ty:same(bindings[1].ty))
+      case fallback.kind when array(values) then test.assert(#values == 0) else raise "missing array fallback" end
+    else raise "lost short circuit" end
+  else raise "missing local" end
+  case body.statements[2].kind
+  when assign(places, values) then
+    case places[1] when index(_, index) then test.assert(read_binding(index).name == "i") else raise "not an index" end
+    test.assert(values[1].ty:same(types.Type.integer():optional()))
+  else raise "missing nil deletion" end
+  case returned(module.functions[2].body).kind
+  when array(items) then test.assert(#items == 2 and items[2].span:text() == "\"b\"")
+  else raise "literal was not built in the requested qualifier" end
+  case returned(module.functions[4].body).kind when length() then else raise "not an integer map length" end
+  reject("function f(xs:const? {integer}) xs[2]=1 end", "ConstArray")
+  reject("function f(xs:const {integer}) xs[2]=nil end", "ConstArray")
+  reject("function f() local xs:{integer}={1,nil} end", "TypeMismatch")
+  reject("function f() local xs:{integer}={a=1} end", "NamedArrayField")
+  reject("function f() local xs:{integer}={[1]=1} end", "ComputedArrayField")
+  reject("function f(x:{string:integer}) local y=#x end", "LengthType")
+end
+
+function test_operator_boundaries(_: test.Context)
+  const module = program([[function exact(i:integer, f:float):boolean return i >= f end
+function mix(i:integer?, f:float):float return (i + f) / 3 end
+function shift(n:float):integer return ~n & (1 << -3) end
+function boolean_context(x:value, y:string): boolean return x and y end
+function fallback(x:boolean, n:integer):integer return x and n or 2 end
+function tables(m:{string:integer},v:value):boolean return m==v end
+function raw(a:value,b:value):boolean return a~=b end
+function floor(a:integer,b:integer):integer return a // b % 7 end
+function compare(s:string,t:string):boolean return s<t end]])
+  case returned(module.functions[1].body).kind
+  when compare(_, i, f, mode) then
+    test.assert(i.ty:same(types.Type.integer()) and f.ty:same(types.Type.float()))
+    case mode when numeric() then else raise "mixed comparison rounded the integer" end
+  else raise "missing comparison" end
+  const mixed = returned(module.functions[2].body)
+  test.assert(mixed.operator_span:text() == "/" and mixed.ty:same(types.Type.float()))
+  case mixed.kind when binary(_, left, right) then
+    test.assert(left.operator_span:text() == "+" and right.ty:same(types.Type.float()))
+  else raise "missing real division" end
+  case returned(module.functions[3].body).kind
+  when binary(_, a, b) then
+    test.assert(a.ty:same(types.Type.integer()) and b.operator_span:text() == "<<")
+    case a.kind when unary(_, input) then
+      case input.kind when convert(_, plan) then case plan when strict() then else raise "missing integer guard" end
+      else raise "float bitwise unchecked" end
+    else raise "missing bitwise negation" end
+  else raise "missing shift" end
+  case returned(module.functions[4].body).kind
+  when logical(left, right, conjunction, short_nil) then
+    test.assert(conjunction and not short_nil and left.ty:same(types.Type.boolean()) and right.ty:same(types.Type.boolean()))
+  else raise "not a boolean conjunction" end
+  case returned(module.functions[5].body).kind
+  when logical(left, _, conjunction) then
+    test.assert(not conjunction)
+    case left.kind when logical(_, _, _, short_nil) then test.assert(short_nil) else raise "missing nil-shortening" end
+  else raise "not a fallback" end
+  case returned(module.functions[6].body).kind
+  when compare(_, _, _, mode) then case mode when map() then else raise "map comparison lost metamethods" end
+  else raise "not a map comparison" end
+  case returned(module.functions[7].body).kind
+  when compare(_, _, _, mode) then case mode when raw() then else raise "dynamic comparison gained metamethods" end
+  else raise "not dynamic equality" end
+  test.assert(returned(module.functions[8].body).operator_span:text() == "%")
+  case returned(module.functions[9].body).kind
+  when compare(_, _, _, mode) then case mode when bytes() then else raise "string order is not numeric" end
+  else raise "not string order" end
+  reject("function f(x:integer):boolean return x==nil end", "Incomparable")
+  reject("function f(x:integer?):string return x or 'bad' end", "LogicalType")
+  reject("function f(x:value):integer return x+1 end", "OperandType")
+  reject("function f<|T|>(x:T):T return x+1 end", "RigidOperator")
+end
+
+function test_operand_authority_and_escaping_initializer(_: test.Context)
+  const code = [[record Box<|T|> item:T end
+function eq(a:Box<|integer|>, b:Box<|value|>):boolean return a==b end
+function fallback(a:const? {integer}?):const? {integer} return a or {} end
+function close(it:function():integer?, closer:value)
+  for i in it,nil,nil,closer do break end
+end
+local earlier=7
+local delayed = function():integer return (function():integer return earlier end)() end]]
+  const module = program(code)
+  case returned(module.functions[2].body).kind
+  when compare(_, _, _, mode) then case mode when identity() then else raise "not identity" end
+  else raise "comparison missing" end
+  case returned(module.functions[3].body).kind
+  when logical(_, rhs) then
+    case rhs.kind when adjust(_, plan) then case plan when view() then else raise "expected widening" end
+    else raise "unadjusted fallback" end
+  else raise "lost defaulting or" end
+  case module.functions[4].body.statements[1].kind
+  when iterate(plan) then
+    test.assert(plan.close.optional and not plan.close.argument and #plan.close.signature.inputs == 0)
+  else raise "missing optional close plan" end
+  const final = module.initializer.statements[2]
+  case final.kind when assign(_, values) then
+    const body = as_closure(values[1]).body
+    case call(returned(body)).callee when immediate(inner) then
+      test.assert(returned(inner.body).span:text() == "earlier")
+    else raise "missing nested immediate" end
+  else raise "missing delayed initializer" end
+  reject("record Box<|T|> n:T end function f(a:Box<|integer|>,b:Box<|string|>):boolean return a==b end", "Incomparable")
+  reject("local x=2 local y=(function():integer return x end)()", "InitializerDependency")
+  reject("local f=function():integer return later end local later=7", "UndeclaredVariable")
+  const later = "local f=function() p.hidden() end local p=import 'utils.titan'"
+  expect_error(consumer(later, library("local function hidden() end"):source_view()), "UndeclaredVariable")
+end
+
+function test_cleanup_overrides_break(_: test.Context)
+  const module = program([[function run(flag:boolean):integer
+  local n:integer
+  while true do
+    if flag then n=1 break end
+    defer raise "never falls through"
+    break
+  end
+  return n
+end
+function nested():integer
+  repeat
+    defer do end
+    defer raise 1
+    while true do break end
+    break
+  until true
+end
+function replace_outer():integer
+  while true do defer raise "outer" defer do end break end
+end]])
+  const body = module.functions[1].body
+  case body.statements[1].kind
+  when bind(names) then test.assert(read_binding(returned(body)) == names[1])
+  else raise "lost loop exit binding" end
+  case module.functions[2].body.statements[1].kind
+  when repeat_loop(loop) then
+    case loop.statements[1].kind when protected(suffix) then
+      case suffix.statements[1].kind when protected(inner) then test.assert(#inner.statements == 2)
+      else raise "missing inner cleanup" end
+    else raise "missing outer cleanup" end
+  else raise "missing repeat" end
+  case module.functions[3].body.statements[1].kind
+  when while_loop(_, loop) then
+    case loop.statements[1].kind when protected(_, _, cleanup) then
+      test.assert(cleanup.statements[1].span:text() == 'raise "outer"')
+    else raise "lost replacing cleanup" end
+  else raise "lost while" end
+  reject("function f(x:boolean):integer while true do defer if x then raise 1 end break end end", "MissingReturn")
+  reject("function f():integer while true do if true then break else defer raise 1 break end end end", "MissingReturn")
+end
+
+function test_loop_exits_and_controls(_: test.Context)
+  const module = program([[function loop(flag:boolean):integer
+  local x:integer
+  while true do if flag then x=1 break end x=2 break end
+  return x
+end
+function inner():integer while true do while true do break end end end
+function repeated():integer local n:integer repeat n=4 local ready=true until ready return n end
+function count(i:integer)
+  for i=1,i do local x=i end
+  for a=3.0,1.0,-0.25 do break end
+  for j=1,2,0 do break end
+end
+function deferred() repeat defer do end local done=true until done end
+function after_cleanup():integer
+  local n=0
+  repeat defer n=n+10 n=n+1 until n>10
+  return n
+end
+function side():boolean return true end
+function raises() repeat defer raise 1 until side() end]])
+  const repeat_body = module.functions[3].body
+  case repeat_body.statements[2].kind
+  when repeat_loop(body, test_expr) then
+    case body.statements[2].kind when bind(bindings) then test.assert(read_binding(test_expr) == bindings[1])
+    else raise "lost repeat-local condition scope" end
+  else raise "missing repeat" end
+  const count = module.functions[4]
+  case count.body.statements[1].kind
+  when numeric_for(index, _, limit, step, body, mode) then
+    test.assert(index.is_const and index ~= count.parameters[1] and read_binding(limit) == count.parameters[1])
+    test.assert(step.ty:same(types.Type.integer()) and #body.statements == 1)
+    case mode when integer() then else raise "lost integer stepping plan" end
+  else raise "missing numeric loop" end
+  case count.body.statements[2].kind
+  when numeric_for(_, _, _, step, _, mode) then
+    test.assert(step.ty:same(types.Type.float()))
+    case mode when floating() then else raise "lost floating step" end
+  else raise "missing floating loop" end
+  case module.functions[5].body.statements[1].kind
+  when repeat_loop(body, condition) then
+    case body.statements[1].kind when protected(tail) then
+      test.assert(#tail.statements == 1)
+      case tail.statements[1].kind when bind(bindings) then test.assert(bindings[1] == read_binding(condition))
+      else raise "lost the body-local binding after cleanup" end
+    else raise "lost pending cleanup" end
+  else raise "lost deferred repeat" end
+  const mutation = module.functions[6].body
+  const n = read_binding(returned(mutation))
+  case mutation.statements[2].kind
+  when repeat_loop(body, condition) then
+    case condition.kind
+    when compare(_, current, limit) then test.assert(read_binding(current) == n and limit.span:text() == "10")
+    else raise "until must read the counter after the defer" end
+    case body.statements[1].kind
+    when protected(tail, _, cleanup) then
+      test.assert(#tail.statements == 1 and tail.statements[1].span:text() == "n=n+1")
+      test.assert(cleanup.statements[1].span:text() == "n=n+10")
+    else raise "missing deferred increment" end
+  else raise "lost loop with mutated counter" end
+  case module.functions[8].body.statements[1].kind
+  when repeat_loop(body, condition) then
+    test.assert(condition.span:text() == "side()")
+    case body.statements[1].kind when protected(tail) then test.assert(#tail.statements == 0)
+    else raise "side effect ran inside protected suffix" end
+  else raise "lost raising cleanup" end
+  reject("function f() break end", "OutsideLoop")
+  reject("function f() while true do defer do break end end end", "CleanupBreak")
+  reject("function f() for i=1,2 do i=3 end end", "ForAssignment")
+  reject("function f() for i=1,2.0 do end end", "ForBound")
+  reject("function f() for i=1,2,1.0 do end end", "ForBound")
+  reject("function f():integer repeat break until false end", "MissingReturn")
+  reject("function f() repeat local a=true catch raise until a end", "UndeclaredVariable")
+  reject("function f(x:boolean):integer local n:integer while x do n=3 break end return n end", "UninitializedLocal")
+  reject("function f(x:boolean):integer local n:integer while true do if x then break end n=3 break end return n end", "UninitializedLocal")
+end
+
+function test_iterator_tuple_and_close(_: test.Context)
+  const module = program([[function step(limit:integer, control:integer):(integer?,string?) return nil,nil end
+function close(limit:integer) end
+function factory():(function(integer,integer):(integer?,string?),integer,integer,function(integer))
+  return step,4,0,close
+end
+function consume()
+  for i, item? in factory() do if item then break end end
+end
+function dynamic(it:value,close:value)
+  for x:integer in it,nil,nil,close do break end
+end]])
+  case module.functions[4].body.statements[1].kind
+  when iterate(plan, body) then
+    test.assert(#plan.values == 1 and #plan.slots == 4 and #body.statements == 1)
+    test.assert(call(plan.values[1]).results.lua_request == 4 and plan.close ~= nil)
+    test.assert(plan.state ~= nil and plan.initial ~= nil and plan.next_control ~= nil)
+    test.assert(not plan.close.optional and plan.close.argument ~= nil and #plan.signature.results == 2)
+    test.assert(plan.bindings[1].binding.ty:same(types.Type.integer()) and plan.bindings[1].binding.is_const)
+    test.assert(plan.bindings[2].binding.ty:same(types.Type.string():optional()))
+  else raise "missing close protocol" end
+  case module.functions[5].body.statements[1].kind
+  when iterate(plan) then test.assert(plan.close.optional and plan.signature.results[1]:accepts_nil())
+  else raise "lost optional dynamic close" end
+  reject("function f() for x in 42 do end end", "IteratorType")
+  reject("function f(it:function():integer) for i in it do end end", "IteratorControl")
+  reject("function f(it:function():integer?) for i in it do i=2 end end", "ForAssignment")
+  reject("function f(it:function():integer?) for i,v in it do end end", "IteratorResult")
+  reject("function f(it:function():integer?) for i in it,nil,nil,3 do end end", "CloseType")
+  reject("function f(it:function():integer?, c:function(integer, integer)) for i in it,nil,nil,c do end end", "CloseArity")
+end
+
+function test_scalar_conversions(_: test.Context)
+  const fn = program("function f(x: integer?): float local y? = x local z = y return z end").functions[1]
+  case fn.body.statements[2].kind
+  when bind(bindings, values) then
+    test.assert(bindings[1].ty:same(types.Type.integer()))
+    case values[1].kind
+    when convert(expr, plan) then
+      case plan when present() then test.assert(read_binding(expr).name == "y") else raise "missing unwrap" end
+    else raise "expected option conversion"
+    end
+  else raise "expected inferred local"
+  end
+  case returned(fn.body).kind
+  when convert(expr, plan) then
+    case plan when int_to_float() then test.assert(read_binding(expr).name == "z") else raise "numeric conversion" end
+  else raise "missing return adjustment"
+  end
+  reject("function f(): integer return 'bad' end", "TypeMismatch")
+  reject("function f(): integer return 1 + true end", "OperandType")
+  reject("function f(): boolean return 1 < 'x' end", "OperandType")
+  const product = program("function f(n: integer): integer return n * 10 + 2 end").functions[1]
+  case returned(product.body).kind when add(lhs, rhs) then
+    test.assert(rhs.span:text() == "2")
+    case lhs.kind when mul(a, b) then test.assert(read_binding(a) == product.parameters[1] and b.span:text() == "10")
+    else raise "missing integer product" end
+  else raise "multiplication must bind before addition" end
+  const negated = program("function f(n: integer): integer return -n end").functions[1]
+  case returned(negated.body).kind when sub(zero, n) then
+    case zero.kind when constant(item) then
+      case item when integer(k) then test.assert(k == 0 and read_binding(n) == negated.parameters[1])
+      else raise "wrong integer zero" end
+    else raise "expected constant zero" end
+  else raise "expected wrapping negation" end
+end
+
+local function strict_boolean(expr: checker.Expression)
+  case expr.kind
+  when convert(source_expr, plan) then
+    test.assert(source_expr.ty:same(types.Type.value()) and expr.ty:same(types.Type.boolean()))
+    case plan when strict(ty) then test.assert(ty:same(types.Type.boolean()))
+    else raise "dynamic boolean sink lost its strict tag check" end
+  else raise "missing dynamic projection"
+  end
+end
+
+function test_boolean_sink_and_condition(_: test.Context)
+  const module = program([[function f(v: value): boolean
+  local b: boolean = v
+  if v then return b end
+  return v
+end
+function take(b: boolean) end
+function run(v: value) take(v) end]])
+  const cast = program("function f(v: value): boolean return v as boolean end").functions[1]
+  case returned(cast.body).kind when convert(expr, plan) then
+    case plan when dynamic(ty) then test.assert(ty:same(types.Type.boolean()) and read_binding(expr) == cast.parameters[1])
+    else raise "a written cast is dynamic, not a strict assignment" end
+  else raise "missing dynamic cast" end
+  const body = module.functions[1].body
+  strict_boolean(returned(body))
+  case body.statements[1].kind
+  when bind(_, values) then strict_boolean(values[1])
+  else raise "missing local projection"
+  end
+  case body.statements[2].kind
+  when branch(condition) then
+    case condition.kind
+    when convert(expr, plan) then
+      test.assert(read_binding(expr) == module.functions[1].parameters[1])
+      case plan when test(ty) then test.assert(ty:same(types.Type.boolean()))
+      else raise "dynamic condition requires truthiness" end
+    else raise "missing truthiness conversion"
+    end
+  else raise "missing branch"
+  end
+  case module.functions[3].body.statements[1].kind
+  when evaluate(expr) then
+    case call(expr).actuals[1].conversion
+    when strict(ty) then test.assert(ty:same(types.Type.boolean()))
+    else raise "dynamic boolean argument lost its strict tag check"
+    end
+  else raise "missing argument projection"
+  end
+end
+
+local function provider(): analysis.Module
+  const tree = ok(checker.assemble("utils", {parse(file("utils", [[local function hidden(): integer return 9 end
+function public_fn(a: integer): integer return a end]], 6))}))
+  return analysis.Module(tree, inspect(tree, {}))
+end
+
+local function consumer(text: string, imported: checker.Imported): checker.Check
+  return inspect(assemble(file("app", text, 1)), {imported})
+end
+
+local function library(text: string): checker.CheckedModule
+  const tree = ok(checker.assemble("utils", {parse(file("utils", text, 1))}))
+  return checked(inspect(tree, {}))
+end
+
+local function named_issues(result: checker.Check, fragment: string, count: integer)
+  test.assert(not result.checked and #result.facts == 0)
+  local matches = 0
+  for i = 1, #result.issues do
+    if strings.find(located(result.issues[i]).message, fragment, 1, true) then matches = matches + 1 end
+  end
+  test.assert(matches == count, "expected " .. count .. " occurrences of " .. fragment .. ", found " .. matches)
+end
+
+function test_named_duplicate_formals(_: test.Context)
+  const result = inspect(assemble(file("app", [[function bad(x: integer, x: integer) end
+record WithMembers end
+function WithMembers.make(x: integer, x: integer) end
+function WithMembers:apply(x: integer, x: integer) end
+record DuplicateFields x: integer x: integer end
+function use()
+  local receiver = WithMembers.new {}
+  bad { x = 1 }
+  WithMembers.make { x = 1 }
+  receiver:apply { x = 1 }
+  DuplicateFields.new { x = 1 }
+end]], 1)), {})
+  named_issues(result, "duplicate parameter 'x' in declaration", 3)
+  named_issues(result, "has duplicate parameter name 'x'; named arguments are unavailable", 4)
+end
+
+function test_named_normalization(_: test.Context)
+  const module = program([[local function local_pick(as_float: float, as_value: value, maybe: integer?, enabled: boolean): float
+  return as_float
+end
+function public_pick(first: integer, second: float): float return second end
+function run(): float
+  local a: float = local_pick { as_value = "boxed", as_float = 1 }
+  local b: float = public_pick { second = 2, first = 1 }
+  return a + b
+end]])
+  const body = module.functions[3].body
+  const _, first = binding_value(body.statements[1])
+  const _, second = binding_value(body.statements[2])
+  const local_call, public_call = call(first), call(second)
+  test.assert(#local_call.actuals == 2 and #local_call.slots == 4)
+  assert_slot(local_call.slots[1], 2, 1)
+  assert_slot(local_call.slots[2], 1, 1)
+  case local_call.actuals[1].conversion when wrap(ty) then test.assert(ty:same(types.Type.value()))
+  else raise "lost the value conversion" end
+  case local_call.actuals[2].conversion when int_to_float() then
+  else raise "lost the integer-to-float conversion" end
+  case local_call.slots[3] when omitted(step) then
+    case step when wrap(ty) then test.assert(ty:same(types.Type.integer():optional()))
+    else raise "lost the optional nil" end
+  else raise "unexpected third actual" end
+  case local_call.slots[4] when omitted(step) then
+    case step when test(ty) then test.assert(ty:same(types.Type.boolean()))
+    else raise "missing nil-to-boolean conversion" end
+  else raise "unexpected fourth actual" end
+  test.assert(#public_call.actuals == 2 and #public_call.slots == 2)
+  assert_slot(public_call.slots[1], 2, 1)
+  assert_slot(public_call.slots[2], 1, 1)
+end
+
+function test_named_imports(_: test.Context)
+  const lib = library([[record Empty end
+record Box amount: float? end
+function Box.make(amount: float?): Box return Box.new { amount = amount } end
+function Box:sum(delta: float, spare: float?): float return delta end
+function mix(left: integer, right: float): float return right end
+function zero(): integer return 0 end]])
+  const client = checked(consumer([[local p = import "utils"
+function run(box: p.Box?): float
+  local empty: p.Empty = p.Empty.new {}
+  local empty_literal: p.Empty = {}
+  local direct: p.Box = p.Box.new {}
+  local made: p.Box = p.Box.make {}
+  return p.mix { right = 2, left = 1 } + box:sum { delta = 3 }
+      + p.Box.make { amount = 1 }:sum { delta = 4 } + p.zero {}
+end]], lib:source_view()))
+  const _, made = binding_value(client.functions[1].body.statements[4])
+  case call(made).callee when direct(fn) then test.assert(fn.module == "utils" and fn:qualified_name() == "Box.make")
+  else raise "lost imported static declaration" end
+  test.assert(returned(client.functions[1].body).ty:same(types.Type.float()))
+end
+
+function test_named_one_result(_: test.Context)
+  const module = program([[function pair(): (integer, string) return 7, "extra" end
+function take(first: integer, second: string?): integer return first end
+function run(): integer return take { first = pair() } end]])
+  const plan = call(returned(module.functions[3].body))
+  test.assert(#plan.actuals == 1 and #plan.slots == 2)
+  assert_slot(plan.slots[1], 1, 1)
+  assert_demand(call(plan.actuals[1].expr), 1)
+  case plan.slots[2] when omitted() then else raise "named argument leaked a second result" end
+end
+
+function test_named_diagnostics(_: test.Context)
+  const prefix = [[function target(required: integer, optional: string?): integer return required end
+function run(): integer return target ]]
+  const missing = reject(prefix .. "{} end", "MissingArgument")
+  test.assert(missing.message == "type error: parameter 'required' of type integer cannot be omitted because it does not accept nil")
+  const unknown = reject(prefix .. "{required=1,unknown=2} end", "UnknownArgument")
+  test.assert(unknown.message == "type error: function 'target' has no parameter named 'unknown'; available parameters are required, optional")
+  const duplicate = reject(prefix .. "{required=1,required=2} end", "DuplicateArgument")
+  test.assert(duplicate.message == "type error: named argument 'required' is supplied more than once")
+  const mismatch = reject(prefix .. "{required='wrong'} end", "TypeMismatch")
+  test.assert(mismatch.message == "type error: types in named argument 'required' of function 'target' do not match, expected integer but found string")
+end
+
+function test_named_indirect_values(_: test.Context)
+  const direct = "function direct(x:integer):integer return x end "
+  const cases = {
+    direct .. "function run():integer local f:function(integer):integer=direct return f{x=1} end",
+    "function run():integer return (function(x:integer):integer return x end){x=1} end",
+    "record Box end function Box:add(x:integer):integer return x end function run(box:Box):integer local f=box:add return f{x=1} end",
+    direct .. "function run():integer local fs:{function(integer):integer}={direct} return fs[1]{x=1} end",
+  }
+  for i = 1, #cases do
+    const bad = reject(cases[i], "NamedTarget")
+    test.assert(strings.find(bad.message, "named arguments require a direct Titan module function", 1, true) ~= nil)
+  end
+end
+
+function test_named_variadic_declarations(_: test.Context)
+  const result = inspect(assemble(file("app", [[record Box end
+function variadic(fixed: integer, ...: integer): integer return fixed end
+function Box:variadic(fixed: integer, ...: integer): integer return fixed end
+function bad_function(): integer return variadic { fixed = 1 } end
+function bad_method(box: Box): integer return box:variadic { fixed = 1 } end]], 1)), {})
+  named_issues(result, "named arguments are not supported for variadic function 'variadic'", 1)
+  named_issues(result, "named arguments are not supported for variadic method 'app.Box:variadic'", 1)
+end
+
+function test_named_missing_fields(_: test.Context)
+  const result = inspect(assemble(file("app", [[record Required first: integer second: string end
+function make(): Required return {} end]], 1)), {})
+  named_issues(result, "field 'first' of record 'app.Required' cannot be omitted", 1)
+  named_issues(result, "field 'second' of record 'app.Required' cannot be omitted", 1)
+end
+
+function test_named_local_fields(_: test.Context)
+  const module = program([[record Secret local hidden: string? shown: boolean end
+function make(): Secret
+  local empty: Secret = {}
+  local partial: Secret = { shown = true }
+  return partial
+end]])
+  for i = 1, 2 do
+    const _, value = binding_value(module.functions[2].body.statements[i])
+    case value.kind when record_literal(_, actuals, slots) then
+      test.assert(#actuals == i - 1 and #slots == 2)
+      case slots[1] when omitted() then else raise "lost hidden field omission" end
+    else raise "not a local literal" end
+  end
+end
+
+function test_named_private_fields(_: test.Context)
+  const lib = library([[record Box local hidden: string? shown: boolean end
+function make(): Box return {} end]])
+  const head = "local p = import 'utils' "
+  const bad = consumer(head .. [[function empty(): p.Box return {} end
+function partial(): p.Box return {shown=true} end]], lib:source_view())
+  named_issues(bad, "cannot construct record type 'utils.Box' outside module 'utils' because it has local fields", 2)
+  const ctor = consumer(head .. "function bad():p.Box return p.Box.new {} end", lib:source_view())
+  named_issues(ctor, "trying to access invalid record function 'new'", 1)
+  const custom = library("record Box item:integer end function Box.new(item:integer):Box return {item=item+1} end")
+  named_issues(consumer(head .. "function bad():p.Box return {item=1} end", custom:source_view()),
+               "outside module 'utils' because it has a custom constructor", 1)
+end
+
+function test_named_public_fields(_: test.Context)
+  const lib = library("record Public label: string? enabled: boolean payload: value end")
+  const client = checked(consumer([[local p = import "utils"
+function empty(): p.Public return {} end
+function partial(): p.Public return { label = "set" } end
+function via_new(): p.Public return p.Public.new {} end]], lib:source_view()))
+  for i = 1, 2 do
+    case returned(client.functions[i].body).kind when record_literal(_, actuals, slots) then
+      test.assert(#actuals == i - 1 and #slots == 3)
+    else raise "not an imported record literal" end
+  end
+  const plan = call(returned(client.functions[3].body))
+  test.assert(#plan.actuals == 0 and #plan.slots == 3)
+  for i = 1, #plan.slots do case plan.slots[i] when omitted() then else raise "expected omission" end end
+end
+
+local function union_requirement(module: checker.CheckedModule, public_count: integer): integer?
+  for i = 1, #module.requirements do
+    case module.requirements[i]
+    when union_shape(owner, variants, total) then
+      test.assert(owner.module == "utils" and #variants == public_count)
+      for j = 1, #variants do test.assert(variants[j].tag == j - 1) end
+      return total
+    end
+  end
+  raise "missing union shape requirement"
+end
+
+function test_union_tags_and_constructors(_: test.Context)
+  const lib = library("union Token local hidden() lit(integer) local mark() pair(left:integer,right:string) end")
+  case lib:declared_interface().exports[1]
+  when union_type(owner, variants, count) then
+    test.assert(count == 4 and #variants == 2 and variants[1].name == "lit" and variants[2].name == "pair")
+    test.assert(variants[1].parts[1].name == "value" and variants[1].constructor == lib.functions[2].symbol)
+    const tags = {2, 0, 3, 1}
+    for i = 1, 4 do
+      const ctor = lib.functions[i]
+      case returned(ctor.body).kind
+      when construct_variant(own, variant, parts) then
+        test.assert(own == owner and variant.tag == tags[i] and ctor.symbol == variant.constructor)
+        for j = 1, #parts do
+          test.assert(read_binding(parts[j]) == ctor.parameters[j] and variant.parts[j].logical_index == j - 1)
+        end
+      else raise "missing synthesized union constructor" end
+    end
+  else raise "expected union projection" end
+  const view = lib:source_view()
+  const plain = "local lib = import 'utils' "
+  const rich = "local lib = import 'utils.titan' "
+  const producer = "function make(): lib.Token return lib.Token.hidden() end"
+  expect_error(consumer(plain .. producer, view), "UnknownStatic")
+  const direct = call(returned(checked(consumer(rich .. producer, view)).functions[1].body))
+  case direct.callee when direct(ctor) then test.assert(ctor == lib.functions[1].symbol)
+  else raise "private constructor lost its defining owner" end
+  const make = "function make(): lib.Token return lib.Token.pair {right='x',left=3} end"
+  const call_plan = call(returned(checked(consumer(plain .. make, view)).functions[1].body))
+  assert_slot(call_plan.slots[1], 2, 1)
+  assert_slot(call_plan.slots[2], 1, 1)
+  reject("union U end", "EmptyUnion")
+  reject("union U a() a(integer) end", "DuplicateVariant")
+  reject("union U a(x:integer,x:string) end", "DuplicatePart")
+end
+
+function test_case_flow_and_hidden_inventory(_: test.Context)
+  const full = library("union U a(x:integer,y:string) b() end"):source_view()
+  const hidden = library("union U a(x:integer,y:string) local other() b() end"):source_view()
+  const start = "local p = import 'utils' function f(v:p.U?): integer local n: integer case v "
+  const arms = "when a{z=x} then n=z catch n=z when b() then n=0 "
+  const tail = "end return n end"
+  const complete = checked(consumer(start .. arms .. tail, full))
+  test.assert(union_requirement(complete, 2) == 2)
+  case complete.functions[1].body.statements[2].kind
+  when case_of(subject, rows, alternative, exhaustive) then
+    test.assert(exhaustive and not alternative and rows[1].bindings[1].part.name == "x")
+    test.assert(rows[1].bindings[1].binding.name == "z" and rows[1].bindings[1].binding.ty:same(types.Type.integer()))
+    case subject.kind
+    when convert(_, plan) then case plan when present() then else raise "option not forced" end
+    else raise "case of option must force once" end
+  else raise "lost case" end
+  expect_error(consumer(start .. arms .. tail, hidden), "UninitializedLocal")
+  const fallback = checked(consumer(start .. arms .. "else n=7 " .. tail, hidden))
+  test.assert(union_requirement(fallback, 2) == nil)
+  const redundant = checked(consumer(start .. arms .. "else n=7 " .. tail, full))
+  test.assert(union_requirement(redundant, 2) == nil)
+  case redundant.functions[1].body.statements[2].kind
+  when case_of(_, _, alternative, exhaustive) then test.assert(exhaustive and alternative ~= nil)
+  else raise "discarded written else" end
+  const direct = "local p = import 'utils.titan' function f(v:p.U): integer case v "
+  const all = "when a(x) then return x when b() then return 0 when other() then return 1 end end"
+  test.assert(union_requirement(checked(consumer(direct .. all, hidden)), 2) == 3)
+  const partial = "function partial(v: p.U) case v when b() then return end end"
+  const open = checked(consumer("local p = import 'utils' " .. partial, full))
+  test.assert(union_requirement(open, 2) == nil)
+  const header = "union U a(x:integer,y:string) b() end function f(u:U) case u "
+  reject(header .. "when a(x,y,z) then end end", "PayloadArity")
+  reject(header .. "when missing() then end end", "UnknownVariant")
+  reject(header .. "when a{x=bad} then end end", "UnknownPart")
+  reject(header .. "when b(x) then end end", "EmptyPayload")
+  reject(header .. "when a() then when a() then end end", "DuplicateCase")
+  reject("function f() case 42 when a() then end end", "CaseType")
+end
+
+local record CapturedOwners
+  const view: types.InterfaceSnapshot
+  reads: integer
+end
+
+function CapturedOwners:public_view(name: string): types.InterfaceSnapshot?
+  self.reads = self.reads + 1
+  if name == self.view.name then return self.view end
+  return nil
+end
+
+function test_explicit_interface_unwrap(_: test.Context)
+  const types_text = [[interface I size:integer end
+record Other n:integer end
+union Result none() end
+]]
+  const module = program(types_text .. [[function as_record(x:I):Other return x as Other end
+function as_union(x:I?):Result return x as Result end
+function test(x:I?):boolean return x is Other end]])
+  test.assert(#module.witnesses == 0)
+  const outputs = {"app.Other", "app.Result"}
+  for i = 1, 2 do
+    const fn = module.functions[#module.functions - 3 + i]
+    const value = returned(fn.body)
+    case value.kind when adjust(input, plan) then
+      test.assert(read_binding(input) == fn.parameters[1])
+      case plan when unwrap(target) then
+        test.assert(target:same(value.ty) and target:display() == outputs[i])
+      else raise "downcast created a wrapper" end
+    else raise "missing checked interface projection" end
+  end
+  const predicate = module.functions[#module.functions]
+  case returned(predicate.body).kind when type_test(input, target, plan) then
+    test.assert(read_binding(input) == predicate.parameters[1] and input.ty:display() == "app.I?")
+    case plan when unwrap(concrete) then test.assert(target:same(concrete) and target:display() == "app.Other")
+    else raise "missing receiver test" end
+  else raise "an optional interface test must not raise on nil" end
+  reject(types_text .. "function f(x:I):Other return x end", "TypeMismatch")
+  reject(types_text .. "function f(x:I):Other? return x as Other? end", "InvalidCast")
+  reject(types_text .. "interface J size:integer end function f(x:I):J return x as J end", "InvalidCast")
+end
+
+function test_disjoint_type_and_value_imports(_: test.Context)
+  const provider = file("utils", [[View=3
+interface View size:integer end
+type Miles=integer
+function Miles():integer return 4 end]], 1)
+  const tree = ok(checker.assemble("utils", {parse(provider)}))
+  const producer = inspect(tree, {})
+  const input = file("app", [[local u=import "utils"
+function run(v:u.View):u.Miles return u.View + u.Miles() end]], 1)
+  const application = assemble(input)
+  const result = inspect(application, {checked(producer):source_view()})
+  const uses = checked(result).requirements
+  local view, miles, number, fn = false, false, false, false
+  for i = 1, #uses do
+    case uses[i]
+    when interface_shape(owner) then view = owner.name == "View"
+    when alias(_, name) then miles = name == "Miles"
+    when variable(_, name) then number = name == "View"
+    when callable(symbol) then fn = symbol.name == "Miles"
+    end
+  end
+  test.assert(view and miles and number and fn)
+  const snapshot = analysis.snapshot(2, {analysis.Module(tree, producer), analysis.Module(application, result)}, {})
+  const from = {"View", "Miles", "View", "Miles"}
+  const targets = {"View size", "Miles=integer", "View=3", "Miles()"}
+  local cursor = 1
+  for i = 1, #from do
+    const first = strings.find(input.bytes, from[i], cursor, true)
+    const definition = snapshot:definition(analysis.Point(input.canonical_path, input.revision, first))
+    test.assert(definition.canonical_path == provider.canonical_path)
+    test.assert(definition.first == strings.find(provider.bytes, targets[i], 1, true))
+    cursor = first + 1
+  end
+end
+
+function test_inferred_capture_requirements(_: test.Context)
+  const owner = library([[record Row n:integer end
+union Token known(integer) local hidden() end]])
+  const facade = ok(checker.assemble("facade", {parse(file("facade", [[local base=import "utils"
+function row():base.Row return base.Row(1) end
+function token():base.Token return base.Token.known(2) end
+function consume(row:base.Row, token:base.Token) end]], 1))}))
+  const api = checker.Imported.public(checked(inspect(facade, {owner:source_view()})):declared_interface())
+  const catalog = CapturedOwners(owner:declared_interface(), 0)
+  const prefix = [[local f=import "facade"
+function use()
+  const row=f.row()
+  local token=f.token();
+]]
+  const immediate = assemble(file("immediate", prefix .. [[
+  (function() f.consume(row,token) end)()
+end]], 1))
+  const light = checked(ok(checker.check(immediate, {api}, destination(), nil, After(nil), nil, catalog)))
+  test.assert(catalog.reads == 0 and #light:declared_interface().imports == 1)
+  const nested = assemble(file("nested", prefix .. [[
+  const outer=function() returner(function() f.consume(row,token) end) end
+  token=f.token()
+  outer()
+end
+local function returner(cb:function()) cb() end]], 1))
+  const module = checked(ok(checker.check(nested, {api}, destination(), nil, After(nil), nil, catalog)))
+  const deps = module:declared_interface().imports
+  test.assert(catalog.reads == 1 and #deps == 2 and deps[2].name == "utils" and not deps[2].source_required)
+  local rows, unions = 0, 0
+  for i = 1, #module.requirements do
+    case module.requirements[i]
+    when record_shape(id, fields, literal) then
+      test.assert(id.module == "utils" and id.name == "Row" and #fields == 1 and not literal)
+      rows = rows + 1
+    when union_shape(id, variants, total) then
+      test.assert(id.module == "utils" and id.name == "Token" and #variants == 1 and not total)
+      unions = unions + 1
+    end
+  end
+  test.assert(rows == 1 and unions == 1)
+  const _, value = binding_value(module.functions[1].body.statements[3])
+  const closure = as_closure(value)
+  test.assert(#closure.captures == 2 and closure.captures[1].name == "row" and closure.captures[2].name == "token")
+  case module:storage(closure.captures[2]) when captured_cell() then else raise "lost captured cell" end
+end
+
+local record SourceNames
+  const checked: checker.CheckedModule
+  queries: integer
+end
+
+function SourceNames:private_label(module: string, owner: string?, name: string): string?
+  self.queries = self.queries + 1
+  if module ~= self.checked.name then return nil end
+  return self.checked:private_label(owner, name)
+end
+
+function test_public_binder_constraints(_: test.Context)
+  const header = [[interface Show function render():string end
+record Printer text:string end
+interface Bound<|T:Show|> function fetch():T end
+]]
+  const render = "function Printer:render():string return self.text end\n"
+  const private = header .. "local " .. render
+  const public = header .. render
+  const declarations = {
+    "function use<|U:Bound<|Printer|>|>(u:U) end",
+    "function Printer:use<|U:Bound<|Printer|>|>(u:U) end",
+    "function Printer.create<|U:Bound<|Printer|>|>() end",
+    "record Holder<|U:Bound<|Printer|>|> item:U end",
+    "union Choice<|U:Bound<|Printer|>|> some(U) end",
+    "interface Fetch<|U:Bound<|Printer|>|> function get():U end",
+    "interface Factory function make<|U:Bound<|Printer|>|>():U end",
+  }
+  for i = 1, #declarations do
+    const issue = reject(private .. declarations[i], "PrivateConstraint")
+    test.assert(strings.find(issue.message, "does not satisfy constraint 'app.Show'", 1, true) ~= nil, issue.message)
+    program(public .. declarations[i])
+    if i <= 5 then program(private .. "local " .. declarations[i]) end
+  end
+  program(private .. "local record Hidden end function Hidden:use<|U:Bound<|Printer|>|>(u:U) end")
+end
+
+function test_public_constraint_visibility(_: test.Context)
+  const owner = library([[interface Show function render():string end
+record Printer text:string local const hidden:integer end
+local function Printer:render():string return self.text end]])
+  const labels = SourceNames(owner, 0)
+  test.assert(owner:private_label("Printer", "text") == nil and owner:private_label("Printer", "hidden") == "field")
+  test.assert(owner:private_label(nil, "Printer") == nil)
+  const prefix = [[local p=import "utils.titan"
+record Box<|T:p.Show|> item:T end
+local type Private = Box<|p.Printer|>
+local function use(b:Private):string return b.item:render() end
+]]
+  const direct = assemble(file("direct", prefix, 1))
+  const authorized = ok(checker.check(direct, {owner:source_view()}, destination(), nil, After(nil), nil, nil, labels))
+  test.assert(authorized.checked ~= nil and labels.queries == 0)
+  const leak = assemble(file("leak", prefix .. "type Exported = Private", 1))
+  const refused = expect_error(inspect(leak, {owner:source_view()}), "PrivateConstraint")
+  test.assert(strings.find(refused.message, "does not satisfy constraint 'utils.Show'", 1, true) ~= nil)
+  const client = assemble(file("ordinary", [[local p=import "utils"
+function use(x:p.Printer):string return x:render() end]], 1))
+  const plain = checker.Imported.public(owner:declared_interface())
+  const missing = expect_error(inspect(client, {plain}), "UnknownMethod")
+  test.assert(strings.find(missing.message, "not found", 1, true) ~= nil)
+  const reported = ok(checker.check(client, {plain}, destination(), nil, After(nil), nil, nil, labels))
+  const hidden = expect_error(reported, "UnknownMethod")
+  test.assert(labels.queries == 1 and hidden.message == "type error: method 'utils.Printer:render' is local to module 'utils'")
+  -- An inferred exported variable can expose an already-checked private
+  -- application without creating a single local witness in the consumer.
+  const source_owner = library([[interface Show function render():string end
+record Printer text:string end
+local function Printer:render():string return self.text end
+record Box<|T:Show|> item:T end
+local function secret():Box<|Printer|> raise "not constructed" end]])
+  const inferred = assemble(file("implicit", "local p=import 'utils.titan' exposed=p.secret()", 1))
+  expect_error(inspect(inferred, {source_owner:source_view()}), "PrivateConstraint")
+end
+
+function test_array_writer_requirements(_: test.Context)
+  const owner = checker.Imported.public(library("record Row text:string end"):declared_interface())
+  const uses = {"const rows={u.Row('a')}", "const row=u.Row('a')"}
+  for i = 1, #uses do
+    const input = assemble(file("probe", "local u=import 'utils' function use() " .. uses[i] .. " end", 1))
+    const module = checked(inspect(input, {owner}))
+    local shape = false
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id, _, literal) then shape = id.module == "utils" and id.name == "Row" and not literal
+      end
+    end
+    test.assert(shape == (i == 1), uses[i])
+  end
+end
+
+-- A closure value and a first-class instantiation have entries that check
+-- their whole signature, so they need the shapes of nominals the module
+-- never names.
+function test_callable_value_requirements(_: test.Context)
+  const owner = checker.Imported.public(library([[record Row text:string end
+union Shape circle(r: integer) end
+interface Named name: string end
+function apply(f: function(Row, ...: Shape): Named?): integer return 0 end
+function each(f: function(Row)) end
+function ident<|T|>(x: T): T return x end
+function feed(f: function(Row): Row): integer return 0 end]]):declared_interface())
+  const uses = {"return u.apply(function(_, ...) return nil end)",
+                "return u.feed(u.ident)", "u.each(function(_) end) return 0",
+                "return (function(r: integer): integer return r end)(1)"}
+  const wanted: const {const {string}} = {{"Row", "Shape", "Named"}, {"Row"}, {"Row"}, {}}
+  for i = 1, #uses do
+    const source = "local u=import 'utils' function use(): integer " .. uses[i] .. " end"
+    const module = checked(inspect(assemble(file("probe", source, 1)), {owner}))
+    const shapes: {string: boolean} = {}
+    local count = 0
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id) then shapes[id.name] = true; count = count + 1
+      when union_shape(id) then shapes[id.name] = true; count = count + 1
+      when interface_shape(id) then shapes[id.name] = true; count = count + 1
+      end
+    end
+    for j = 1, #wanted[i] do test.assert(shapes[wanted[i][j]], uses[i] .. " lost " .. wanted[i][j]) end
+    if #wanted[i] == 0 then test.assert(count == 0, uses[i]) end
+  end
+end
+
+-- Spread elements, witness snapshots and adapters, and Interface downcasts
+-- check values at run time against nominals the module may never name.
+function test_checked_nominal_requirements(_: test.Context)
+  const owner = checker.Imported.public(library([[record Row text:string end
+record Secret value:integer end
+record Tag const name:string end
+function Tag:handle(secret:Secret):integer return secret.value end
+function Tag:get():value return Secret(7) end
+interface Handles name:string function handle(secret:value):integer end
+interface Gets name:string function get():Secret end
+interface Plain name:string end
+record Box<|T|> const item:T end
+interface HasSecret item:Secret end
+function rows():{Row} return {} end
+function pair(a:Row?, b:Row?):integer return 0 end
+function tag():Tag return Tag("t") end
+function handled(x:Handles):integer return 0 end
+function got(x:Gets):integer return 0 end
+function plain():Plain return Tag("p") end
+function box():Box<|Secret|> return Box(Secret(1)) end
+function secret(x:HasSecret):integer return 0 end
+interface Base name:string end
+record Impl const name:string end
+record CBox<|T:Base|> const item:T end
+interface HasImpl item:Impl end
+interface GenTakes<|U:Base|> function take(x:U):integer end
+function cbox():CBox<|Impl|> return CBox(Impl("i")) end
+function impl(x:HasImpl):integer return 0 end
+function takes(x:GenTakes<|Impl|>):integer return 0 end]]):declared_interface())
+  -- A constrained field is stored as its Interface, and a local direct method
+  -- still needs an adapter when the required method's erased entry differs.
+  const uses = {"return u.pair(...u.rows())", "return u.handled(u.tag())", "return u.got(u.tag())",
+                "return u.secret(u.box())", "return u.plain() is LocalOnly and 1 or 0", "return u.impl(u.cbox())",
+                "return u.takes(Handler())", "return #u.rows()"}
+  const wanted = {"Row", "Secret", "Secret", "Secret", "Plain", "Base", "Base"}
+  for i = 1, #uses do
+    const source = "local u=import 'utils' local record LocalOnly const name:string end " ..
+                   "local record Handler end function Handler:take(x:u.Impl):integer return #x.name end " ..
+                   "function use():integer " .. uses[i] .. " end"
+    const module = checked(inspect(assemble(file("probe", source, 1)), {owner}))
+    const shapes: {string: boolean} = {}
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id) then shapes[id.name] = true
+      when interface_shape(id) then shapes[id.name] = true
+      end
+    end
+    if wanted[i] then test.assert(shapes[wanted[i]], uses[i] .. " lost " .. wanted[i])
+    else test.assert(not shapes["Row"], uses[i] .. " required an element it never checks") end
+  end
+end
+
+function test_spread_constructor_authority(_: test.Context)
+  const owner = checker.Imported.public(library([[record Holder item: function(): integer end
+record Scalar number: integer end
+record Outer item: Scalar end]]):declared_interface())
+  const callback = "function(): integer return seed end"
+  const delivered = {"u.Holder(...{" .. callback .. "})", "u.Holder(...{[1] = " .. callback .. "})",
+                     "u.Holder((...{" .. callback .. "}))", "u.Holder {item = (...{" .. callback .. "})}"}
+  const dropped = {"u.Scalar(1, " .. callback .. ")", "u.Scalar(1, ...{" .. callback .. "})",
+                   "u.Scalar(...{1 as value, (" .. callback .. ") as value})", "u.Scalar(#{" .. callback .. "})",
+                   "u.Outer(u.Scalar(1, ...{" .. callback .. "}))"}
+  for i = 1, #delivered + #dropped do
+    const init = delivered[i] or dropped[i - #delivered]
+    const input = assemble(file("probe", "local u=import 'utils'\nlocal seed: integer?\nlocal held = " .. init, 1))
+    const module = checked(inspect(input, {owner}))
+    local literal = false
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id, _, authority) then literal = literal or (id.module == "utils" and authority)
+      end
+    end
+    test.assert(literal == (i <= #delivered), init)
+  end
+end
+
+function test_expansion_owner_methods(_: test.Context)
+  const owner = checker.Imported.public(library([[function make_pair<|T|>(): (integer, T) raise "never" end
+function use(a: value): integer return 1 end
+function use2(a: value, b: value): integer return 2 end]]):declared_interface())
+  const own = "local u=import 'utils'\nrecord Own n: integer end\nfunction Own:get(): integer return self.n end\n"
+  -- The second slot widens an Own with methods of this module to value.
+  const problem = expect_error(inspect(assemble(file("app", own .. "local r = u.use2(u.make_pair<|Own|>())", 1)), {owner}),
+                               "InitializerDependency")
+  test.assert(problem:format() == "app.titan:4:11: type error: module variable initializer cannot reference this " ..
+              "module's variables, functions, or methods", problem:format())
+  checked(inspect(assemble(file("app", own .. "local r = u.use(u.make_pair<|Own|>())", 1)), {owner}))
+end
+
+function test_constrained_projection_requirements(_: test.Context)
+  const owner = library([[interface Show function render():string end
+record Printer text:string end
+local function Printer:render():string return self.text end]])
+  const tree = ok(checker.assemble("facade", {parse(file("facade", [[local p=import "utils.titan"
+record Box<|T:p.Show|> item:T end
+union Event<|T:p.Show|> delivered(seq:integer, body:T?) none() end
+local function box():Box<|p.Printer|> raise "no box" end
+local function event():Event<|p.Printer|> raise "no event" end]], 1))}))
+  const api = checked(inspect(tree, {owner:source_view()})):source_view()
+  const uses = {"f.box() f.event()", "const row=f.box().item",
+                "case f.event() when delivered{row=body} then when none() then end"}
+  for i = 1, #uses do
+    const catalog = CapturedOwners(owner:declared_interface(), 0)
+    const input = assemble(file("probe", "local f=import 'facade.titan' function use() " .. uses[i] .. " end", 1))
+    const module = checked(ok(checker.check(input, {api}, destination(), nil, After(nil), nil, catalog)))
+    local source_shape, applied_shape = 0, 0
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id, fields, literal) then
+        if id.module == "utils" then
+          test.assert(id.name == "Printer" and #fields == 1 and not literal)
+          applied_shape = applied_shape + 1
+        end
+      when interface_shape(id, _, methods) then
+        test.assert(id.module == "utils" and id.name == "Show" and methods[1].name == "render")
+        source_shape = source_shape + 1
+      when callable(fn) then test.assert(fn.module ~= "utils")
+      end
+    end
+    const wanted = i == 1 and 0 or 1
+    test.assert(catalog.reads == wanted and source_shape == wanted and applied_shape == wanted)
+    test.assert(#module.witnesses == 0 and #module:source_shapes() == 0)
+    const imports = module:declared_interface().imports
+    test.assert(#imports == 1 + wanted)
+    if wanted == 1 then test.assert(imports[2].name == "utils" and not imports[2].source_required) end
+  end
+end
+
+function test_applied_result_requirements(_: test.Context)
+  const owner = library([[record Row text:string end
+union Token present(integer) end]])
+  const tree = ok(checker.assemble("facade", {parse(file("facade", [[local p=import "utils"
+function row():p.Row raise "no row" end
+function token():p.Token raise "no token" end]], 1))}))
+  const api = checker.Imported.public(checked(inspect(tree, {owner:source_view()})):declared_interface())
+  const prefix = [[local f=import "facade"
+function pair<|A,B|>(a:A,b:B):(A,B) return a,b end
+function more<|A,B|>(a:A,b:B):(A,...:B) return a,b end
+function use(all:value) ]]
+  -- The dynamic sink requests all positions without imposing a `value`
+  -- result expectation that would select A and B before the arguments.
+  const fixed = "pair(f.row(), f.token())"
+  const flex = "more(f.row(), f.token())"
+  const uses = {fixed, flex, "const a=" .. fixed, "const a=" .. flex, "const a,b=" .. fixed,
+                "const a,b?=" .. flex, "all(" .. fixed .. ")", "all(" .. flex .. ")"}
+  for i = 1, #uses do
+    const catalog = CapturedOwners(owner:declared_interface(), 0)
+    const input = assemble(file("probe", prefix .. uses[i] .. " end", 1))
+    const module = checked(ok(checker.check(input, {api}, destination(), nil, After(nil), nil, catalog)))
+    local record_use, union_use = false, false
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id, _, literal) then record_use = id.module == "utils" and id.name == "Row" and not literal
+      when union_shape(id, _, closed) then union_use = id.module == "utils" and id.name == "Token" and not closed
+      end
+    end
+    test.assert(record_use == (i > 2) and union_use == (i > 4), uses[i])
+    test.assert(catalog.reads == (i > 2 and 1 or 0) and #module:declared_interface().imports == (i > 2 and 2 or 1))
+  end
+end
+
+function test_transitive_public_owners(_: test.Context)
+  const owner = library([[record Row local private_field:string n:integer end
+function Row:get():integer return self.n end
+local function Row:hidden():string return self.private_field end
+union Token known(integer) local missing() end]])
+  const module = ok(checker.assemble("facade", {parse(file("facade", [[local base=import "utils"
+function read(x:base.Row):base.Row return x end
+function id(v:base.Token):base.Token return v end
+function row():base.Row raise "no rows" end
+function token():base.Token raise "no tokens" end]], 2))}))
+  const api = checked(inspect(module, {owner:source_view()})):source_view()
+  const prefix = "local facade=import 'facade.titan' "
+  const catalog = CapturedOwners(owner:declared_interface(), 0)
+  const unused = assemble(file("unused", prefix .. "function ignore() facade.row() end", 1))
+  const light = checked(ok(checker.check(unused, {api}, destination(), nil, After(nil), nil, catalog)))
+  test.assert(#light:declared_interface().imports == 1 and catalog.reads == 0)
+  const text = prefix .. [[function run():integer
+  local row=facade.row()
+  case facade.token() when known(n) then return row:get()+row.n+n end
+  return 0
+end]]
+  const input = assemble(file("client", text, 3))
+  const client = checked(ok(checker.check(input, {api}, destination(), nil, After(nil), nil, catalog)))
+  const deps = client:declared_interface().imports
+  test.assert(catalog.reads == 1 and #deps == 2 and deps[1].name == "facade" and deps[1].source_required)
+  test.assert(deps[2].name == "utils" and not deps[2].source_required and #client:source_shapes() == 0)
+  local method, record_use, token = false, false, false
+  for i = 1, #client.requirements do
+    case client.requirements[i]
+    when callable(fn, private) then
+      if fn.module == "utils" then method = fn:qualified_name() == "Row.get" and private == false end
+    when record_shape(_, fields) then record_use = #fields == 1 and fields[1].name == "n"
+    when union_shape(_, variants) then token = #variants == 1 and variants[1].name == "known"
+    end
+  end
+  test.assert(method and record_use and token)
+  const invalid = {"facade.row().private_field", "facade.row():hidden()", "utils.row()"}
+  const labels = {"MissingField", "UnknownMethod", "UndeclaredVariable"}
+  for i = 1, #invalid do
+    const tree = assemble(file("bad", prefix .. "function f() local x=" .. invalid[i] .. " end", 4))
+    expect_error(ok(checker.check(tree, {api}, destination(), nil, After(nil), nil, catalog)), labels[i])
+  end
+  const with_hole = assemble(file("hole", prefix .. "function f() local x=facade.row().hole end", 5))
+  const src = with_hole.files[1].file
+  const first = strings.find(src.bytes, "hole")
+  const observation = ok(checker.observe(with_hole, {api}, destination(), source.Span(src, first, first + 4),
+                                         After(nil), nil, nil, catalog))
+  test.assert(#observation.suggestions == 1 and observation.suggestions[1].name == "n")
+end
+
+function test_source_only_requirements(_: test.Context)
+  const decls = [[local function secret() end
+function visible() end
+local private_number=3
+public_number=7
+record Hidden local n:integer end
+local function Hidden:read():integer return self.n end
+record Open local n:integer end
+function Open.new(n:integer):Open return {n=n} end
+union Token local hidden() present() end
+local union Internal mark() end]]
+  const lib = library(decls)
+  -- A paired provider can decode the two views into distinct descriptors.
+  local rich = lib:source_view()
+  case rich
+  when source(_, private, headers, raw) then
+    rich = checker.Imported.source(library(decls):declared_interface(), private, headers, raw)
+  end
+  const source_text = [[local u=import "utils.titan"
+local p=import "utils"
+function run():integer
+  u.secret()
+  u.visible()
+  p.visible()
+  local a=u.Hidden(2)
+  local b=u.Open(3)
+  local c=u.Token.hidden()
+  local d=u.Token.present()
+  local e=u.Internal.mark()
+  return a:read()+u.private_number+u.public_number
+end]]
+  const checked_module = checked(inspect(assemble(file("app", source_text, 1)), {rich, rich}))
+  const selected: {string:boolean} = {}
+  for i = 1, #checked_module.requirements do
+    case checked_module.requirements[i]
+    when callable(fn, private) then selected[fn:qualified_name()] = private == true
+    when variable(_, name, _, _, private) then selected[name] = private == true
+    end
+  end
+  test.assert(selected["secret"] and selected["Hidden.new"] and selected["Hidden.read"] and selected["private_number"])
+  test.assert(selected["Token.hidden"] and selected["Internal.mark"])
+  test.assert(selected["visible"] == false and selected["public_number"] == false)
+  test.assert(selected["Open.new"] == false and selected["Token.present"] == false)
+end
+
+function test_private_shape_authority(_: test.Context)
+  const lib = library([[record Row local key: integer name:string end
+local type Alias = Row
+union Result ok() local failed(string) end
+local function hidden() end]])
+  const rich = lib:source_view()
+  const plain = checked(consumer("local p = import 'utils'", rich))
+  test.assert(#plain:source_shapes() == 0)
+  const code = "local p = import 'utils' local u = import 'utils.titan' local v = import 'utils.titan'"
+  const client = checked(inspect(assemble(file("app", code, 1)), {rich, rich, rich}))
+  const shapes = client:source_shapes()
+  test.assert(#shapes == 2)
+  case shapes[1]
+  when record_type(owner, fields, literal_allowed) then
+    test.assert(literal_allowed and owner.name == "Row" and fields[1].name == "key" and fields[2].logical_index == 1)
+  else raise "private field inventory missing" end
+  case shapes[2]
+  when union_type(_, variants, count) then
+    test.assert(count == 2 and variants[2].name == "failed" and variants[2].tag == 1)
+  else raise "private union inventory missing" end
+  const tree = ok(checker.assemble("next", {parse(file("next", "local app = import 'app.titan'", 1))}))
+  const transitive = checked(inspect(tree, {client:source_view()}))
+  test.assert(#transitive:source_shapes() == 0 and #client:declared_interface().exports == 0)
+end
+
+function test_local_method_origins(_: test.Context)
+  const api = file("api", "interface Read\n function get(): integer\nend", 8)
+  const impl = file("impl", "record Row end\nfunction Row:get():integer return 3 end", 13)
+  const module = checked(inspect(ok(checker.assemble("utils", {parse(api), parse(impl)})), {}))
+  const concrete = module.functions[2].symbol
+  const occurrence = module:method_origin(concrete)
+  test.assert(occurrence.file == impl and occurrence:text() == "get" and occurrence.first == 29)
+  test.assert(not module:method_origin(module.functions[1].symbol))
+  case module:declared_interface().exports[1]
+  when interface_type(_, _, methods) then
+    const named = methods[1]
+    const at = module:method_origin(named)
+    test.assert(at.file == api and at:text() == "get" and at.first == 26)
+    const other = types.Callable(named.module, named.owner, named.name, named.names, named.receiver,
+                                 named.declared, named.erased, named.scheme)
+    test.assert(not module:method_origin(other))
+    const importer = checked(consumer("local u = import 'utils'", module:source_view()))
+    test.assert(not importer:method_origin(named) and not importer:method_origin(concrete))
+  else raise "missing local interface method" end
+end
+
+function test_interface_fields_and_dispatch(_: test.Context)
+  const module = program([[interface View
+  n: float
+  function read(i: integer): integer
+  label: string
+  function exact(): string
+end
+record Row const label: string const n: integer end
+function Row:exact(): string return self.label end
+function Row:read(key: value): value return key end
+function view(r: Row): View return r end
+function call(v: View): integer return v:read{i=3} end
+function maybe(r: Row?): View? return r end
+function tag(r: Row): boolean return r is View end]])
+  const witness = module.witnesses[1]
+  test.assert(#module.witnesses == 1 and witness.concrete:display() == "app.Row")
+  test.assert(witness.interface_type:display() == "app.View" and #witness.fields == 2 and #witness.methods == 2)
+  test.assert(witness.fields[1].source.logical_index == 1 and witness.fields[1].target.logical_index == 0)
+  test.assert(witness.fields[2].source.logical_index == 0 and witness.fields[2].target.logical_index == 1)
+  case witness.fields[1].adjustment
+  when scalar(plan) then case plan when int_to_float() then else raise "expected numeric snapshot" end
+  else raise "missing snapshot conversion" end
+  const slot = witness.methods[1]
+  test.assert(not slot.direct and slot.source.name == "read" and slot.target.names[1] == "i")
+  test.assert(slot.adapter ~= nil and #slot.adapter.inputs == 1 and #slot.adapter.outputs == 1)
+  case slot.adapter.inputs[1]
+  when slot(_, plan) then
+    case plan when scalar(step) then case step when wrap() then else raise "not injected" end
+    else raise "missing input injection" end
+  else raise "expected a fixed input" end
+  case slot.adapter.outputs[1]
+  when slot(_, plan) then
+    case plan when scalar(step) then case step when strict() then else raise "not projected" end
+    else raise "missing output projection" end
+  else raise "expected a fixed output" end
+  test.assert(witness.methods[2].direct and not witness.methods[2].adapter)
+  const invocation = call(returned(module.functions[5].body))
+  test.assert(read_binding(invocation.receiver) == module.functions[5].parameters[1])
+  case invocation.callee when direct(fn) then test.assert(fn == slot.target) else raise "missing interface method" end
+  case returned(module.functions[6].body).kind
+  when adjust(_, plan) then
+    case plan
+    when optional(absent, wrapped, inner) then
+      test.assert(wrapped)
+      case absent when keep_nil() then else raise "nil was not preserved" end
+      case inner when wrapper() then else raise "missing nested witness" end
+    else raise "expected option map" end
+  else raise "missing optional wrapper" end
+  case returned(module.functions[7].body).kind
+  when type_test(_, target, plan) then
+    test.assert(target:same(witness.interface_type))
+    case plan when wrapper() then else raise "missing nominal predicate" end
+  else raise "is allocated a wrapper" end
+  const tested = program("interface I x:integer end record R const x:integer end function f(r:R):boolean return r is I end")
+  test.assert(#tested.witnesses == 0)
+end
+
+function test_interface_authority_and_failures(_: test.Context)
+  const lib = library([[record Row local const key: integer end
+function Row:get(): integer return self.key end]])
+  const impl = [[interface Read function get(): integer end function convert(r: u.Row): Read return r end]]
+  const imported = checked(consumer("local u = import 'utils' " .. impl, lib:source_view()))
+  const mapping = imported.witnesses[1].methods[1]
+  test.assert(not mapping.direct and mapping.adapter ~= nil and mapping.source.module == "utils")
+  const private = "interface Key key:integer end function convert(r:u.Row):Key return r end"
+  expect_error(consumer("local u = import 'utils' " .. private, lib:source_view()), "InterfaceMismatch")
+  const visible = checked(consumer("local u = import 'utils.titan' " .. private, lib:source_view()))
+  test.assert(visible.witnesses[1].fields[1].source.name == "key")
+  reject("interface I end", "EmptyInterface")
+  reject("interface I x: integer x:string end", "DuplicateMember")
+  reject("interface I x: integer function x() end", "MemberConflict")
+  const header = "interface I x: integer end "
+  const tail = " function cast(r:R):I return r end"
+  const issue = reject(header .. "record R x: integer end" .. tail, "InterfaceMismatch")
+  test.assert(issue.message == "type error: record 'app.R' does not implement interface 'app.I': field 'x' is mutable; a const field is required")
+  reject(header .. "union R x(integer) end" .. tail, "InterfaceMismatch")
+  reject(header .. "interface R x:integer end" .. tail, "TypeMismatch")
+  reject(header .. "record R const x:integer end function f(r:{R}):{I} return r end", "TypeMismatch")
+  reject("interface I function m(x:integer) end record R end function R:m(x:float) end" .. tail, "InterfaceMismatch")
+  const recursive = program([[interface Tree next: Tree? end record Node const next: Node? end
+function project(node:Node):Tree return node end]])
+  test.assert(#recursive.witnesses == 1 and recursive.witnesses[1].fields[1].source.name == "next")
+end
+
+function test_variadic_callback_inputs(_: test.Context)
+  const module = program([[type Capture = function(value, ...:value):(...:value)
+function second(first:value, other:value):value return other end
+function capture():Capture return second end
+function rest(first:value, a:integer?, b:string?, ...:value):(...:value) return ... end
+function forward():Capture return rest end]])
+  for k = 1, 2 do
+    const result = returned(module.functions[2 * k].body)
+    case result.kind
+    when adjust(_, plan) then
+      case plan
+      when callable(adapter) then
+        const inputs = adapter.inputs
+        test.assert(#inputs == k + 2)
+        for i = 2, k + 1 do
+          case inputs[i]
+          when from_tail(position, component, absent) then
+            test.assert(position == i)
+            case absent when keep_nil() then else raise "empty input tail must supply nil" end
+            case component
+            when scalar(step) then
+              case step
+              when identity() then test.assert(k == 1)
+              when strict(ty) then test.assert(k == 2 and ty:same(adapter.source.inputs[i]))
+              else raise "wrong tail argument conversion" end
+            else raise "missing present argument conversion" end
+          else raise "ignored a supplied variadic argument" end
+        end
+        case inputs[#inputs]
+        when discard_tail() then test.assert(k == 1)
+        when tail() then test.assert(k == 2)
+        else raise "missing residual input-tail policy" end
+      else raise "expected a callback adapter" end
+    else raise "unadapted callback" end
+  end
+  reject("function bad(f:function(value,integer)):function(value,...:value) return f end", "TypeMismatch")
+  reject("function bad(f:function(value,string?)):function(value,...:integer) return f end", "TypeMismatch")
+  -- Unlike flexible output projection, an input component never lifts
+  -- an integer into an optional slot just because the tail may be empty.
+  reject("function bad(f:function(value,integer?)):function(value,...:integer) return f end", "TypeMismatch")
+end
+
+function test_directional_adapters_and_predicates(_: test.Context)
+  const module = program([[function ignore(x:value, y:string?):integer return 3 end
+function adapt():function(integer):(value, string?) return ignore end
+function check(x:value):boolean return x is integer end
+function cast(x:value):integer return x as integer end
+function strict(x:value):integer return x end
+function freeze(xs:{integer}):const {integer} return xs as const {integer} end
+function project(xs:const? {integer}):{integer} return xs as {integer} end]])
+  case returned(module.functions[2].body).kind
+  when adjust(_, plan) then
+    case plan
+    when callable(adapter) then
+      case adapter.inputs[2] when fill_nil(i, ty) then test.assert(i == 2 and ty:accepts_nil())
+      else raise "missing nil input" end
+      case adapter.outputs[2] when fill_nil(i, ty) then test.assert(i == 2 and ty:accepts_nil())
+      else raise "missing nil result" end
+    else raise "missing callable conversion" end
+  else raise "not an adapted function" end
+  case returned(module.functions[3].body).kind
+  when type_test(input, _, plan) then
+    test.assert(read_binding(input).name == "x")
+    case plan when scalar(step) then case step when dynamic() then else raise "missing dynamic acceptance" end
+    else raise "wrong predicate" end
+  else raise "expected nonthrowing predicate" end
+  case returned(module.functions[4].body).kind
+  when convert(_, plan) then case plan when dynamic() then else raise "missing dynamic cast" end
+  else raise "expected checked cast" end
+  case returned(module.functions[5].body).kind
+  when convert(_, plan) then case plan when strict() then else raise "implicit conversion used dynamic policy" end
+  else raise "expected strict assignment" end
+  case returned(module.functions[6].body).kind
+  when adjust(_, plan) then case plan when array_freeze() then else raise "missing array freeze" end
+  else raise "lost qualifier adjustment" end
+  case returned(module.functions[7].body).kind
+  when adjust(_, plan) then case plan when array_check() then else raise "missing qualifier check" end
+  else raise "lost checked qualifier" end
+  reject("function f(x:integer): boolean return x is string end", "InvalidCast")
+  reject("function f(x:integer): string return x as string(1) end", "CountedString")
+  reject("function f(x:const {integer}): {integer} return x as {integer} end", "InvalidCast")
+  reject("function f(x:function(integer)):function(float) return x end", "TypeMismatch")
+  reject("function f(x:function()):function():integer return x end", "TypeMismatch")
+end
+
+function test_erasure_shared_components(_: test.Context)
+  const owner = types.Owner("app", "Box", types.OwnerKind.record_type())
+  const owner_id = types.Binder("app", owner, types.BinderKind.nominal(), "Box", 1)
+  const method_id = types.Binder("app", owner, types.BinderKind.method(), "map", 1)
+  const iface = types.Owner("app", "Read", types.OwnerKind.interface_type())
+  const outer = types.Scheme(owner_id, {types.Parameter("A", nil)})
+  const rigid = types.Type.parameter(owner_id, 0)
+  const local_id = types.Type.parameter(method_id, 0)
+  const constraint = types.Type.nominal(iface, {rigid})
+  const own = types.Scheme(method_id, {types.Parameter("B", constraint)})
+  local pair = types.Type.map(rigid, local_id)
+  for _ = 1, 20 do pair = types.Type.map(pair, pair) end
+  const declared = types.Signature({pair, rigid:optional()}, local_id, {pair}, pair)
+  const erased = types.erase_signature(declared, outer, own)
+  test.assert(erased.inputs[1] == erased.results[1] and erased.flex == erased.results[1])
+  test.assert(erased.inputs[2]:same(types.Type.value()) and erased.vararg:same(types.Type.nominal(iface, {})))
+  const more = types.instantiate(outer, {local_id}):rewrite(rigid)
+  test.assert(more == local_id)
+  test.assert(types.erase(local_id, outer, own):same(types.Type.nominal(iface, {})))
+end
+
+local function applied(plan: checker.CallPlan): types.Application
+  if not plan.application then raise "generic call has no application" end
+  case plan.callee
+  when direct(fn) then
+    test.assert(fn == plan.application.declaration and fn.erased == plan.application.erased)
+  else raise "expected a declared generic call" end
+  return plan.application
+end
+
+local const generic_owner = [[record Box<|T|> const item:T end
+function Box:get(): T return self.item end
+function Box:choose<|U|>(x:U):U return x end
+union Maybe<|T|> none() some(item:T) end
+function id<|X|>(x:X):X return x end
+type Crate = Box
+type IntBox = Box<|integer|>
+]]
+
+function test_closed_nominal_applications(_: test.Context)
+  const module = program(generic_owner .. [[function f():integer return id<|integer|>(Box<|integer|>(9):get()) end
+function string_value():string return Box("hello"):choose<|string|>("other") end
+function empty():Maybe<|integer|> return Maybe.none() end
+function some():Maybe<|string|> return Maybe<|string|>.some{item="x"} end
+function read(input:Maybe<|integer|>):integer
+  case input when some(x) then return x when none() then return 0 end
+end
+function by_alias():integer return IntBox(1):get() end
+function by_forward():string return Crate<|string|>("hello"):get() end]])
+  const id = call(returned(module.functions[7].body))
+  const use = applied(id)
+  test.assert(#use.owner_args == 0 and use.function_args[1]:same(types.Type.integer()))
+  test.assert(use.applied.results[1]:same(types.Type.integer()) and use.erased.results[1]:same(types.Type.value()))
+  const get = call(id.actuals[1].expr)
+  test.assert(applied(get).owner_args[1]:same(types.Type.integer()))
+  const box = applied(call(get.receiver))
+  test.assert(box.owner_args[1]:same(types.Type.integer()) and #box.function_args == 0)
+  test.assert(box.applied.results[1]:display() == "app.Box<|integer|>" and box.erased.results[1]:display() == "app.Box")
+  const pick = applied(call(returned(module.functions[8].body)))
+  test.assert(pick.owner_args[1]:same(types.Type.string()) and pick.function_args[1]:same(types.Type.string()))
+  test.assert(applied(call(returned(module.functions[9].body))).owner_args[1]:same(types.Type.integer()))
+  test.assert(applied(call(returned(module.functions[10].body))).owner_args[1]:same(types.Type.string()))
+  case module.functions[11].body.statements[1].kind
+  when case_of(_, arms) then
+    const evidence = arms[1].bindings[1]
+    test.assert(evidence.binding.ty:same(types.Type.integer()) and evidence.part.ty:display() == "T")
+  else raise "missing applied union case" end
+  test.assert(returned(module.functions[12].body).ty:same(types.Type.integer()))
+  test.assert(returned(module.functions[13].body).ty:same(types.Type.string()))
+  reject(generic_owner .. "function f(x:IntBox<|string|>) end", "ClosedAlias")
+  reject(generic_owner .. "function f() local x = id<|string|> end", "TypeArgumentPlacement")
+  reject(generic_owner .. "function f() local x = id<|integer,string|>(1) end", "TypeArity")
+  reject("function f() end function g() f<|integer|>() end", "NotGeneric")
+  reject("function f<|T,T|>() end", "DuplicateTypeParameter")
+  reject("function f<|T,U|>(a:T):U return a end", "TypeMismatch")
+end
+
+function test_generic_constructor_shape_requirement(_: test.Context)
+  const lib = library([[record Box<|T|> local hidden:integer const item:T end
+function Box.new(item:T):Box<|T|> return {hidden=1,item=item} end]])
+  const rich = lib:source_view()
+  const make = "function f() local box = p.Box<|integer|>(9) end"
+  const plain = checked(consumer("local p=import 'utils' " .. make, rich))
+  const full = checked(consumer("local p=import 'utils.titan' " .. make, rich))
+  test.assert(#plain:source_shapes() == 0 and #full:source_shapes() == 1)
+  const consumers = {plain, full}
+  for i = 1, #consumers do
+    const rows = consumers[i].requirements
+    test.assert(#rows == 2)
+    case rows[1]
+    when record_shape(owner, fields, literal_allowed, scheme) then
+      test.assert(owner.name == "Box" and #fields == 1 and fields[1].logical_index == 1 and not literal_allowed)
+      test.assert(scheme.binder.owner:same(owner) and scheme.binder.arity == 1)
+    else raise "imported generic call lost its owner scheme" end
+    case rows[2]
+    when callable(ctor) then test.assert(ctor:qualified_name() == "Box.new")
+    else raise "constructor does not require literal permission" end
+  end
+  case full:source_shapes()[1]
+  when record_type(_, fields) then test.assert(#fields == 2 and fields[1].name == "hidden")
+  else raise "lost full private layout" end
+end
+
+function test_inference_order_and_reference(_: test.Context)
+  const module = program([[function pick<|T|>(left:T,right:T):T return left end
+function id<|T|>(x:T):T return x end
+function f()
+  local a = pick(1, 2.5)
+  local b = pick(1.0, 2)
+  local c:float = pick(1, 2)
+  local d = pick{right=2.5,left=1}
+  local fn:function(integer):integer = id
+  local loose = id
+end]])
+  const body, selected = module.functions[3].body, {types.Type.integer(), types.Type.float(), types.Type.float(), types.Type.float()}
+  for i = 1, 4 do
+    case body.statements[i].kind
+    when bind(_, values) then
+      const plan = call(values[1])
+      const app = applied(plan)
+      test.assert(app.function_args[1]:same(selected[i]) and app.declaration == module.functions[1].symbol)
+      if i == 4 then assert_slot(plan.slots[1], 2, 1); assert_slot(plan.slots[2], 1, 1) end
+    else raise "missing inferred binding" end
+  end
+  for i = 5, 6 do
+    case body.statements[i].kind
+    when bind(_, values) then
+      case values[1].kind
+      when instantiate(_, app) then
+        test.assert(app.function_args[1]:same(i == 5 and types.Type.integer() or types.Type.value()))
+      else raise "first-class generic did not close" end
+    else raise "missing first-class binding" end
+  end
+  const provider = library(generic_owner)
+  const remote = checked(consumer([[local lib = import "utils"
+function read():string return lib.Crate<|string|>("yes"):get() end
+function item():integer return lib.IntBox(4).item end]], checker.Imported.public(provider:declared_interface())))
+  const get = applied(call(returned(remote.functions[1].body)))
+  test.assert(get.owner_args[1]:same(types.Type.string()) and get.declaration.module == "utils")
+  test.assert(returned(remote.functions[2].body).ty:same(types.Type.integer()))
+end
+
+function test_forward_and_cyclic_constraints(_: test.Context)
+  const api = "interface Read<|T|> function get():T end "
+  const self = reject(api .. "record Bad<|T:Read<|T|>|> x:T end", "CyclicConstraint")
+  test.assert(self.span:text() == "Read<|T|>" and self.message == "type error: cyclic type parameter constraints involving 'T'")
+  const mutual = reject(api .. "function bad<|A:Read<|B|>, B:Read<|A|>|>() end", "CyclicConstraint")
+  test.assert(mutual.message == "type error: cyclic type parameter constraints involving 'A', 'B'")
+  reject(api .. "function bad<|A:Read<|{B}|>, B:Read<|function():A|>|>() end", "CyclicConstraint")
+  const module = program(api .. [[function f<|A:Read<|B|>,B:Read<|C|>,C:Read<|integer|>|>() end
+function call() f() end]])
+  case module.functions[2].body.statements[1].kind
+  when evaluate(expr) then
+    const args = applied(call(expr)).function_args
+    test.assert(args[1]:display() == "app.Read<|app.Read<|app.Read<|integer|>|>|>")
+    test.assert(args[2]:display() == "app.Read<|app.Read<|integer|>|>" and args[3]:display() == "app.Read<|integer|>")
+  else raise "missing closed call" end
+end
+
+function test_forward_aliased_owners(_: test.Context)
+  const module = program([[type Crate=Box
+type IntBox=Crate<|integer|>
+record Box<|T|> const item:T end
+type Reader=Read
+record Store<|S:Reader<|integer|>|> source:S end
+interface Read<|T|> function get():T end
+function produce():IntBox return Crate(7) end]])
+  test.assert(returned(module.functions[3].body).ty:display() == "app.Box<|integer|>")
+  const entries = module:declared_interface().exports
+  case entries[5] when record_type(_, _, _, _, scheme) then
+    test.assert(scheme.parameters[1].constraint:display() == "app.Read<|integer|>")
+  else raise "lost a constraint declared before its interface" end
+  const collision = "interface Foo function ping() end local Foo=1 "
+  reject(collision .. "function Foo:bar() end", "UnknownOwner")
+  reject(collision .. "function Foo.bar() end", "UnknownOwner")
+end
+
+function test_constrained_application(_: test.Context)
+  const api = [[interface Read<|T|> function get():T end
+record Box<|T|> const item:T end
+function Box:get():T return self.item end
+function unwrap<|T,C:Read<|T|>|>(input:C):T return input:get() end
+record Store<|S:Read<|integer|>|> source:S end
+]]
+  const module = program(api .. [[function use():integer return unwrap(Box(3)) end
+function infer() local text = unwrap(Box("hello")) end]])
+  const use = applied(call(returned(module.functions[5].body)))
+  test.assert(use.function_args[1]:same(types.Type.integer()) and use.function_args[2]:display() == "app.Box<|integer|>")
+  test.assert(use.erased.inputs[1]:display() == "app.Read" and use.applied.inputs[1]:display() == "app.Box<|integer|>")
+  case module.functions[6].body.statements[1].kind
+  when bind(bindings, values) then
+    test.assert(bindings[1].ty:same(types.Type.string()))
+    test.assert(applied(call(values[1])).function_args[1]:same(types.Type.string()))
+  else raise "constraint evidence did not reach the result" end
+  test.assert(#module.witnesses == 2)
+  reject(api .. "function f(x:Store<|integer|>) end", "Constraint")
+  reject(api .. "function f(x:Store) end", "Constraint")
+  reject(api .. "function f():integer return unwrap(1) end", "Constraint")
+  reject("function f<|T:integer|>(v:T) end", "InvalidConstraint")
+end
+
+function test_method_and_override_authority(_: test.Context)
+  const lib = library([[type Alias = Box
+record Box local x: integer end
+function Box.new(seed: integer): Box return {x=seed} end
+function Box:add(n: integer): integer return self.x + n end
+function Box.empty(): Alias return Alias(0) end]])
+  test.assert(#lib.functions == 3)
+  case lib:declared_interface().exports[2]
+  when record_type(_, fields, literal_allowed, ctor) then
+    test.assert(not literal_allowed and #fields == 0 and ctor == lib.functions[1].symbol and ctor.names[1] == "seed")
+  else raise "missing record" end
+  const public = checker.Imported.public(lib:declared_interface())
+  const use = "local p = import 'utils' function f(): integer return p.Box{seed=3}:add{n=1} end"
+  const plan = call(returned(checked(consumer(use, public)).functions[1].body))
+  test.assert(plan.receiver ~= nil and plan.receiver.span:text() == "p.Box{seed=3}")
+  case plan.callee when direct(method) then test.assert(method == lib.functions[2].symbol)
+  else raise "missing direct method" end
+  case call(plan.receiver).callee when direct(ctor) then test.assert(ctor == lib.functions[1].symbol)
+  else raise "lost override" end
+  const private = "local p = import 'utils.titan' function bad(): p.Box return {x=1} end"
+  expect_error(consumer(private, lib:source_view()), "LiteralAuthority")
+  const custom = program("record R x:integer end function R.new(): integer return 4 end function run():integer return R() end")
+  test.assert(#custom.functions == 2 and returned(custom.functions[2].body).ty:same(types.Type.integer()))
+  reject("record R end function R.new(): R return {} end x=R()", "InitializerDependency")
+  reject("record R new:integer end", "MemberConflict")
+  reject("record R end function R:new() end", "MemberConflict")
+  reject("union U none() end function U.none() end", "DuplicateMember")
+  reject("union U none() end function U:none() end", "MemberConflict")
+  reject("type A = B type B = A", "AliasCycle")
+  reject("type R = integer record R end", "DuplicateType")
+  const separate = program("type n = integer n = 9 function run(): n return n end")
+  test.assert(returned(separate.functions[1].body).ty:same(types.Type.integer()))
+end
+
+function test_module_value_diagnostics(_: test.Context)
+  const current = reject("function f() local m = M end", "ModuleAsValue")
+  test.assert(current:format() == "app.titan:1:24: type error: trying to access module 'M' as a first-class value")
+  const view = library("const n = 1"):source_view()
+  const imported = consumer("local alias = import 'utils' function f():value return alias end", view)
+  const problem = expect_error(imported, "ModuleAsValue")
+  test.assert(problem.message == "type error: trying to access module 'alias' as a first-class value")
+  const foreign_module = reject("function f() local m = ffi end", "ModuleAsValue")
+  test.assert(foreign_module.message == "type error: trying to access module 'ffi' as a first-class value")
+  reject("const bad = M", "UndeclaredVariable")
+  reject("function f() M = nil end", "ModuleAssignment")
+  reject("function f() L = nil end", "BuiltinAssignment")
+  expect_error(consumer("local u = import 'utils' function f() u = 2 end", view), "ModuleAssignment")
+  const shadow = program("function f(ffi:integer):integer return ffi end")
+  test.assert(read_binding(returned(shadow.functions[1].body)) == shadow.functions[1].parameters[1])
+end
+
+function test_import_authority_and_requirements(_: test.Context)
+  const checked_provider = checked(provider().result)
+  const rich = checked_provider:source_view()
+  const hidden = "function run(): integer return lib.hidden() end"
+  expect_error(consumer("local lib = import 'utils' " .. hidden, rich), "MissingMember")
+  expect_error(consumer("local lib = import 'utils.titan' " .. hidden,
+                        checker.Imported.public(checked_provider:declared_interface())), "SourceRequired")
+  const view = checked(consumer("local lib = import ('utils.titan') " .. hidden, rich))
+  test.assert(view:declared_interface().imports[1].source_required and #view.requirements == 1)
+  case view.requirements[1] when callable(fn) then test.assert(fn.module == "utils" and fn.name == "hidden")
+  else raise "missing per-consumer function requirement" end
+  const repeated = assemble(file("app", [[local a = import "utils"
+local b = import "utils.titan"
+function run(): integer return a.public_fn(1) + b.public_fn(2) end]], 1))
+  const checked_app = checked(inspect(repeated, {rich, rich}))
+  test.assert(#checked_app.requirements == 1 and #checked_app:declared_interface().imports == 2)
+  const key, required = syntax.normalize_import("string.titan")
+  test.assert(key == "titan.string" and required)
+  const bad_view = types.InterfaceSnapshot("utils", strings.rep("b", 32), {}, {}, {}, {}, {})
+  expect_error(consumer("local lib = import 'utils'", checker.Imported.public(bad_view)), "ImportMismatch")
+end
+
+local function binary_cell(module: string): types.InterfaceSnapshot
+  const owner = types.Owner(module, "Cell", types.OwnerKind.record_type())
+  const fields: const {types.Field} = {types.Field("count", types.Type.integer(), false, 0)}
+  const layout = types.Layout(owner, 0, 8, 8, {types.Storage.native(0, 8, 8)})
+  return types.InterfaceSnapshot(module, destination().abi_key,
+      {types.Export.record_type(owner, fields, false, nil)}, {}, {layout}, {}, {})
+end
+
+function test_imported_layout_order(_: test.Context)
+  const first = binary_cell("z")
+  const other = binary_cell("a")
+  const repeated = binary_cell("z")
+  const tree = assemble(file("app", [[local z = import "z"
+local a = import "a"
+local again = import "z"
+function count(c: a.Cell): integer return c.count end]], 1))
+  const module = checked(inspect(tree, {checker.Imported.public(first), checker.Imported.public(other),
+                                       checker.Imported.public(repeated)}))
+  const layouts = module:imported_layouts()
+  test.assert(#layouts == 2 and layouts[1] == first.layouts[1] and layouts[2] == other.layouts[1])
+  test.assert(#module:declared_interface().layouts == 0 and #module:declared_interface().imports == 3)
+end
+
+local const cell = "record Cell text: string; count: integer end "
+
+function test_record_constructor_and_fields(_: test.Context)
+  const module = program(cell .. [[
+function make(s: string, n: integer): Cell return Cell { count=n, text=s } end
+function extend(c: Cell, suffix: string): integer
+  c.text = c.text .. suffix
+  c.count = c.count + 1
+  return #c.text
+end]])
+  const ctor = module.functions[1]
+  const make = module.functions[2]
+  case module:declared_interface().exports[1]
+  when record_type(owner, fields, literal_allowed, constructor) then
+    test.assert(owner.name == "Cell" and owner.module == "app" and literal_allowed and constructor == ctor.symbol)
+    test.assert(fields[1].logical_index == 0 and fields[2].logical_index == 1)
+    test.assert(ctor.symbol.name == "new" and ctor.symbol.owner == owner and ctor.symbol.names[1] == "text")
+    case returned(ctor.body).kind
+    when construct(record_owner, values) then
+      test.assert(record_owner == owner and read_binding(values[1]) == ctor.parameters[1])
+      test.assert(read_binding(values[2]) == ctor.parameters[2] and values[2].ty:same(types.Type.integer()))
+    else raise "synthesized new lost direct construction"
+    end
+    const plan = call(returned(make.body))
+    case plan.callee when direct(symbol) then test.assert(symbol == ctor.symbol)
+    else raise "constructor call lost direct target" end
+    test.assert(read_binding(plan.actuals[1].expr) == make.parameters[2] and read_binding(plan.actuals[2].expr) == make.parameters[1])
+    assert_slot(plan.slots[1], 2, 1)
+    assert_slot(plan.slots[2], 1, 1)
+    const extend = module.functions[3]
+    case extend.body.statements[1].kind
+    when assign(places, values) then
+      case places[1] when field(receiver, target_field) then
+        test.assert(read_binding(receiver) == extend.parameters[1] and target_field == fields[1])
+      else raise "expected traced field place" end
+      case values[1].kind when concat(parts) then
+        test.assert(#parts == 2 and parts[1].span:text() == "c.text" and read_binding(parts[2]) == extend.parameters[2])
+      else raise "missing concatenation" end
+    else raise "missing assignment"
+    end
+    case returned(extend.body).kind
+    when string_length(input) then test.assert(input.span:text() == "c.text" and input.ty:same(types.Type.string()))
+    else raise "missing byte length"
+    end
+  else raise "missing nominal export"
+  end
+  const other = program("local first = Cell.new('ok', 0) " .. cell ..
+                        "function get(): Cell return M.Cell('set', 1) end")
+  test.assert(#other.initializer.statements == 1 and call(returned(other.functions[2].body)).results.fixed[1]:display() == "app.Cell")
+end
+
+function test_string_chain_adjustments(_: test.Context)
+  const fn = program([[function combine(text: string?, n: integer, x: float): string
+    return text .. n .. x .. ":" .. 3.0 .. 4
+  end]]).functions[1]
+  case returned(fn.body).kind
+  when concat(parts) then
+    test.assert(#parts == 4)
+    case parts[1].kind when convert(input, plan) then
+      case plan when present() then test.assert(read_binding(input) == fn.parameters[1])
+      else raise "optional text must be unwrapped" end
+    else raise "missing text check" end
+    for i = 2, 3 do
+      case parts[i].kind when number_text(input) then
+        test.assert(read_binding(input) == fn.parameters[i] and parts[i].ty:same(types.Type.string()))
+      else raise "missing ordered numeric formatting" end
+    end
+    case parts[4].kind when constant(item) then
+      case item when string(s) then test.assert(s == ":3.04") else raise "wrong literal type" end
+    else raise "constant suffix was not folded" end
+  else raise "missing flattened chain"
+  end
+  const wide = program("function f(s: string): string return s" .. strings.rep(" .. s", 256) .. " end")
+  case returned(wide.functions[1].body).kind when concat(parts) then test.assert(#parts == 257)
+  else raise "wide chain lost" end
+  reject("function f(v: value): string return 'v' .. v end", "ConcatType")
+end
+
+function test_record_literal_order(_: test.Context)
+  const module = program(cell .. [[
+function bump(n: integer): integer return n + 1 end
+function run(): Cell return {count=bump(1), text="x", count=bump(2)} end]])
+  case returned(module.functions[3].body).kind
+  when record_literal(owner, actuals, slots) then
+    test.assert(owner.name == "Cell" and #actuals == 3 and #slots == 2)
+    test.assert(actuals[1].expr.span:text() == "bump(1)" and actuals[3].expr.span:text() == "bump(2)")
+    assert_slot(slots[1], 2, 1)
+    assert_slot(slots[2], 3, 1)
+  else raise "expected literal evaluation plan"
+  end
+  const trees = program([[record Node label: string next: Node? end
+function wrap(): Node return {label="outer", next={label="inner"}} end]])
+  case returned(trees.functions[2].body).kind
+  when record_literal(_, actuals) then
+    case actuals[2].expr.kind
+    when record_literal(_, _, slots) then case slots[2] when omitted() then else raise "expected nil next" end
+    else raise "missing nested record"
+    end
+  else raise "expected outer record"
+  end
+  reject(cell .. "function f(): Cell return { count=2 } end", "MissingField")
+  reject(cell .. "function f(): Cell return { count=2, x='hi' } end", "UnknownField")
+  reject(cell .. "function f(): Cell return Cell {text='a',count=1,text='b'} end", "DuplicateArgument")
+  reject("record R const x: integer end function f(r: R) r.x=1 end", "ConstField")
+  reject("record R x: integer x: integer end", "DuplicateField")
+  reject("local record R end function f(): R return R() end", "PrivateType")
+  reject("function f(): string return 's' .. false end", "ConcatType")
+end
+
+function test_local_nominal_surface(_: test.Context)
+  const lib = library([[local record Point const x:integer end
+local record Mixed local key:integer const label:string end
+local union Event local internal() item(Point) local hidden(integer) done() end
+record Public local key:integer end
+local const secret=3]])
+  const exports = lib:declared_interface().exports
+  test.assert(#exports == 1 and exports[1]:name() == "Public")
+  const surface = lib:local_surface()
+  test.assert(#surface == 3)
+  case surface[1]
+  when record_type(owner, fields) then
+    test.assert(owner.name == "Point" and #fields == 1 and fields[1].name == "x" and fields[1].is_const)
+  else raise "missing local all-public record" end
+  case surface[2]
+  when record_type(owner, fields, literal, ctor) then
+    test.assert(owner.name == "Mixed" and #fields == 1 and fields[1].name == "label")
+    test.assert(fields[1].logical_index == 1 and not literal and not ctor)
+  else raise "missing local mixed record" end
+  case surface[3]
+  when union_type(owner, variants, total) then
+    test.assert(owner.name == "Event" and total == 4 and #variants == 2)
+    test.assert(variants[1].tag == 0 and variants[1].name == "item" and variants[1].parts[1].ty:display() == "utils.Point")
+    test.assert(variants[2].tag == 1 and variants[2].name == "done")
+  else raise "missing local union" end
+  case lib:source_view()
+  when source(_, entries) then
+    case entries[2] when record_type(_, fields, _, ctor) then
+      test.assert(#fields == 2 and fields[1].name == "key" and ctor ~= nil)
+    else raise "lost full record" end
+    case entries[3] when union_type(_, variants) then
+      test.assert(#variants == 4 and variants[1].name == "internal" and variants[1].tag == 2)
+    else raise "lost full union" end
+  else raise "missing source view" end
+end
+
+function test_record_provider_authority(_: test.Context)
+  const tree = ok(checker.assemble("utils", {parse(file("utils", cell .. [[
+record Box local key: integer text: string end
+function make(): Box return Box(4, "ok") end]], 4))}))
+  const lib = checked(inspect(tree, {}))
+  const public = checker.Imported.public(lib:declared_interface())
+  const source_view = lib:source_view()
+  case lib:declared_interface().exports[2]
+  when record_type(_, fields, allowed, ctor) then
+    test.assert(not allowed and ctor == nil and #fields == 1 and fields[1].logical_index == 1)
+  else raise "missing public projection"
+  end
+  const head = "local u = import 'utils' "
+  const via_source = "local u = import 'utils.titan' "
+  const secret = "function f(): integer return u.make().key end"
+  expect_error(consumer(head .. secret, source_view), "MissingField")
+  const source_edge = "local private = import 'utils.titan' "
+  const early = assemble(file("app", head .. "x = u.make().key " .. source_edge, 1))
+  expect_error(inspect(early, {public, source_view}), "MissingField")
+  const late = assemble(file("app", source_edge .. head .. secret, 2))
+  test.assert(returned(checked(inspect(late, {source_view, public})).functions[1].body).ty:same(types.Type.integer()))
+  test.assert(returned(checked(consumer(via_source .. secret, source_view)).functions[1].body).ty:same(types.Type.integer()))
+  expect_error(consumer(head .. "function f(): u.Box return u.Box(1,'x') end", public), "PrivateConstructor")
+  expect_error(consumer(head .. "function f(): u.Box return {text='x'} end", public), "LiteralAuthority")
+  const client = checked(consumer(head .. [[function f(c: u.Cell): string
+  local t = u.Cell.new(c.text, 1)
+  return t.text
+end]], public))
+  test.assert(#client.requirements == 2)
+  case client.requirements[1] when record_shape(owner, _, allocated) then test.assert(owner.name == "Cell" and not allocated)
+  else raise "missing public record shape" end
+  case client.requirements[2] when callable(ctor) then test.assert(ctor.owner.name == "Cell" and ctor.name == "new")
+  else raise "missing constructor signature" end
+  const literal = checked(consumer(head .. "function f(): u.Cell return {count=3,text='ok'} end", public))
+  case literal.requirements[1] when record_shape(_, _, allocated) then test.assert(allocated and #literal.requirements == 1)
+  else raise "raw allocation must require literal authority" end
+end
+
+function test_map_literals_and_reads(_: test.Context)
+  const module = program([[function key(): string return "x" end
+function run(k: string): integer
+  local m: {string: integer?} = { [key()] = 1, [k] = 2 }
+  m[k] = 4
+  m["unused"] = nil
+  return m[k]
+end]])
+  const body = module.functions[2].body
+  case body.statements[1].kind
+  when bind(names, values) then
+    test.assert(names[1].ty:same(types.Type.map(types.Type.string(), types.Type.integer())))
+    case values[1].kind
+    when map(entries) then
+      test.assert(#entries == 2 and entries[1].key.span:text() == "key()" and entries[2].item.span:text() == "2")
+      assert_demand(call(entries[1].key), 1)
+    else raise "missing ordered map construction"
+    end
+  else raise "missing map binding"
+  end
+  case body.statements[3].kind
+  when assign(places, values) then
+    case places[1] when index(_, key) then test.assert(key.span:text() == "\"unused\"")
+    else raise "expected Map index" end
+    test.assert(values[1].ty:same(types.Type.integer():optional()) and values[1].span:text() == "nil")
+  else raise "missing deletion"
+  end
+  case returned(body).kind
+  when convert(input, plan) then
+    case plan when present() then test.assert(input.ty:same(types.Type.integer():optional()))
+    else raise "missing nonnil read check" end
+  else raise "a Map hit bypassed the optional read"
+  end
+  const inferred = program([[function f(): {string: integer}
+    local x = { ["k"] = 4 }
+    return x
+  end]])
+  test.assert(returned(inferred.functions[1].body).ty:same(types.Type.map(types.Type.string(), types.Type.integer())))
+  reject("function f() local m: {nil: string} = {} end", "InvalidMapKey")
+  reject("function f() local m: {integer?: string} = {} end", "InvalidMapKey")
+  reject("function f() local m: {string: integer} = {name=1} end", "NamedMapField")
+  reject("function f() local m: {string: integer} = {[1]=1} end", "TypeMismatch")
+  reject("function f() local m: {string: integer} = {['k']=nil} end", "TypeMismatch")
+  reject("function f() local m: {string: integer} = {['k']=1, 2} end", "MixedConstructor")
+end
+
+function test_member_and_index_places(_: test.Context)
+  const owner = types.Owner("data", "Point", types.OwnerKind.record_type())
+  const field = types.Field("end", types.Type.integer(), false, 1)
+  const snapshot = types.InterfaceSnapshot("data", destination().abi_key, {
+    types.Export.record_type(owner, {field}, true, nil),
+    types.Export.variable("point", types.Type.nominal(owner, {}), false),
+    types.Export.variable("items", types.Type.array(types.Qualifier.mutable(), types.Type.integer()), false),
+  }, {}, {}, {}, {})
+  const input = [[local d = import "data"
+function key(): integer return 1 end
+function run(): integer d.point.end, d.items[key()] = 2, d.point.end return d.items[1] end]]
+  const module = checked(consumer(input, checker.Imported.public(snapshot)))
+  const body = module.functions[2].body
+  case body.statements[1].kind
+  when assign(places, values) then
+    case places[1] when field(receiver, selected) then test.assert(receiver.span:text() == "d.point" and selected == field)
+    else raise "expected one field receiver" end
+    case places[2] when index(receiver, key) then test.assert(receiver.span:text() == "d.items" and #call(key).actuals == 0)
+    else raise "expected one checked index key" end
+    test.assert(#values == 2 and values[2].span:text() == "d.point.end")
+  else raise "expected assignment"
+  end
+  test.assert(#module.requirements == 3)
+  reject("function f(x: integer) x.end = 1 end", "InvalidMember")
+  reject("function f(x: integer) local y = x[2] end", "InvalidIndex")
+  expect_error(consumer("local d = import 'data' function f() d.items['k'] = 1 end", checker.Imported.public(snapshot)), "TypeMismatch")
+end
+
+function test_raise_and_rethrow(_: test.Context)
+  const fn = program([[function f(): integer
+  raise nil
+catch
+  if error then raise error, traceback end
+  raise
+end]]).functions[1]
+  case fn.body.statements[1].kind
+  when protected(body, handler, cleanup) then
+    test.assert(cleanup == nil and handler.error_binding.is_const and handler.trace_binding.is_const)
+    test.assert(handler.error_binding.ty:same(types.Type.value()) and handler.trace_binding.ty:same(types.Type.string()))
+    test.assert(handler.trace_binding.span:text() == "catch")
+    case body.statements[1].kind
+    when raise_error(payload, trace) then
+      test.assert(payload ~= nil and payload.ty:same(types.Type.value()) and trace == nil)
+      case payload.kind when convert(source_expr) then test.assert(source_expr.ty:same(types.Type.nil_type()))
+      else raise "raise nil must box a real nil" end
+    else raise "missing raise"
+    end
+    case handler.body.statements[1].kind
+    when branch(_, yes) then
+      case yes.statements[1].kind
+      when raise_error(payload, trace) then
+        test.assert(read_binding(payload) == handler.error_binding and read_binding(trace) == handler.trace_binding)
+      else raise "missing pinned trace"
+      end
+    else raise "missing handler branch"
+    end
+    case handler.body.statements[2].kind
+    when raise_error(payload, trace) then test.assert(payload == nil and trace == nil)
+    else raise "missing bare rethrow"
+    end
+  else raise "missing handler"
+  end
+  reject("function f() raise end", "BareRaise")
+  reject("function f() raise 'bad', 3 end", "TypeMismatch")
+  reject("function f() raise 2 catch error = 3 end", "CatchAssignment")
+  reject("function f() raise 2 catch traceback = '' end", "CatchAssignment")
+  reject("function f() raise 2 catch defer raise end", "BareRaise")
+end
+
+function test_protected_scope_and_flow(_: test.Context)
+  const head = "function f(): integer local x: integer do "
+  const tail = " end return x end"
+  reject(head .. "x=4 catch" .. tail, "UninitializedLocal")
+  reject(head .. "x=1 raise 2 catch return x" .. tail, "UninitializedLocal")
+  reject(head .. "defer x=4" .. tail, "UninitializedLocal")
+  reject(head .. "defer raise x x=1" .. tail, "UninitializedLocal")
+  reject("function f() do local t=1 catch raise t end end", "UndeclaredVariable")
+  reject("function f() defer raise later local later = 1 end", "UndeclaredVariable")
+  reject("function f() defer do return end end", "CleanupReturn")
+  const both = program(head .. "x=4 catch x=1" .. tail)
+  test.assert(read_binding(returned(both.functions[1].body)).name == "x")
+  const one = program(head .. "raise 4 catch x=1" .. tail)
+  test.assert(read_binding(returned(one.functions[1].body)).name == "x")
+  const override = program("function f(): integer defer raise 'replacement' end")
+  case override.functions[1].body.statements[1].kind
+  when protected(body, handler, cleanup) then
+    test.assert(#body.statements == 0 and handler == nil and cleanup.statements[1].span:text() == "raise 'replacement'")
+  else raise "missing overriding cleanup"
+  end
+end
+
+function test_defer_multi_result_order(_: test.Context)
+  const module = program([[function pair(): (integer, string) return 1, "x" end
+function cleanup(i: integer) end
+function run(): (integer, string)
+  defer cleanup(1)
+  local v = 2
+  defer do cleanup(v) end
+  return pair()
+end]])
+  const run = module.functions[3]
+  case run.body.statements[1].kind
+  when protected(first, _, outer) then
+    test.assert(outer.statements[1].span:text() == "cleanup(1)" and #first.statements == 2)
+    case first.statements[2].kind
+    when protected(tail, handler, inner) then
+      test.assert(handler == nil and inner.statements[1].span:text() == "cleanup(v)")
+      const plan = call(returned(tail))
+      test.assert(#plan.results.fixed == 2 and plan.results.fixed[2]:same(types.Type.string()))
+      assert_demand(plan, 2)
+    else raise "expected second cleanup inside first"
+    end
+  else raise "missing cleanup"
+  end
+  const grouped = "function pair(): (integer, string) return 1, 'x' end "
+  reject(grouped .. "function f(): (integer, string) return (pair()) end", "ReturnCount")
+  const chain = program("function f() " .. strings.rep("defer raise 1; ", 220) .. "raise 2 end")
+  local body = chain.functions[1].body
+  for i = 1, 220 do
+    case body.statements[1].kind
+    when protected(next_body, _, cleanup) then
+      test.assert(cleanup.span:text() == "raise 1")
+      body = next_body
+    else raise "lost a cleanup at " .. i
+    end
+  end
+  test.assert(body.statements[1].span:text() == "raise 2")
+end
+
+function test_check_cancellation(_: test.Context)
+  const module = assemble(file("app", pair, 1))
+  for i = 0, 6 do
+    case checker.check(module, {}, destination(), nil, After(i))
+    when cancelled() then
+    else raise "published a cancelled check"
+    end
+  end
+  test.assert(checked(inspect(module, {})).functions[1].symbol.name == "combine")
+end
+
+function test_rigid_binder_identity(_: test.Context)
+  const record_owner = types.Owner("pkg", "Box", types.OwnerKind.record_type())
+  const other_owner = types.Owner("pkg", "Box", types.OwnerKind.union_type())
+  const binder = types.Binder("pkg", record_owner, types.BinderKind.nominal(), "Box", 2)
+  const detached = types.Binder("pkg", types.Owner("pkg", "Box", types.OwnerKind.record_type()),
+                                types.BinderKind.nominal(), "Box", 2)
+  const first = types.Type.parameter(binder, 0, "T")
+  const renamed = types.Type.parameter(detached, 0, "U")
+  test.assert(first:same(renamed) and first:display() == "T" and renamed:display() == "U")
+  test.assert(not first:same(types.Type.parameter(detached, 1, "T")))
+  test.assert(not first:same(types.Type.value()))
+  const scopes = {
+    types.Binder("pkg", other_owner, types.BinderKind.nominal(), "Box", 2),
+    types.Binder("pkg", record_owner, types.BinderKind.static(), "Box", 2),
+    types.Binder("pkg", record_owner, types.BinderKind.method(), "Box", 2),
+    types.Binder("pkg", nil, types.BinderKind.func(), "Box", 2),
+    types.Binder("pkg", record_owner, types.BinderKind.nominal(), "Box", 1),
+    types.Binder("other", nil, types.BinderKind.func(), "Box", 2),
+  }
+  for i = 1, #scopes do test.assert(not first:same(types.Type.parameter(scopes[i], 0))) end
+  const requirement = types.Type.nominal(types.Owner("pkg", "Show", types.OwnerKind.interface_type()), {first})
+  const scheme = types.Scheme(binder, {types.Parameter("T"), types.Parameter("V", requirement)})
+  test.assert(scheme:same(types.Scheme(detached, {types.Parameter("X"), types.Parameter("Y", requirement)})))
+  test.assert(not scheme:same(types.Scheme(detached, {types.Parameter("X"), types.Parameter("Y")})))
+  const tag = types.Type.nominal(record_owner, {first, types.Type.integer()})
+  test.assert(not tag:same(types.Type.nominal(record_owner, {})))
+  const storage = cmodel.CType.pointer(cmodel.CType.integer(3, 32, true))
+  test.assert(not types.Type.owned(storage):same(types.Type.foreign(storage)))
+  const declared = types.Signature({first}, nil, {tag}, nil)
+  const erased = types.Signature({types.Type.value()}, nil, {types.Type.nominal(record_owner, {})}, nil)
+  const constructor = types.Callable("pkg", record_owner, "new", {"item"}, nil, declared, erased)
+  test.assert(not declared:same(erased) and types.Export.func(constructor):name() == "Box.new")
+  test.assert(types.Export.record_type(record_owner, {}, true, constructor, scheme):scheme() == scheme)
+end
+
+function test_exact_type_identity(_: test.Context)
+  const owner = types.Owner("a", "Entry", types.OwnerKind.record_type())
+  const second = types.Owner("a", "Entry", types.OwnerKind.record_type())
+  const a = types.Type.nominal(owner, {types.Type.option(types.Type.integer())})
+  const b = types.Type.nominal(second, {types.Type.integer():optional()})
+  test.assert(a:same(b) and owner:same(second) and not owner:same(types.Owner("a", "Entry", types.OwnerKind.union_type())))
+  test.assert(not a:same(types.Type.nominal(second, {types.Type.float():optional()})))
+  const sig = types.Signature({a}, nil, {types.Type.string()}, nil)
+  test.assert(sig:same(types.Signature({b}, nil, {types.Type.string()}, nil)))
+  test.assert(not sig:same(types.Signature({b}, types.Type.value(), {types.Type.string()}, nil)))
+  test.assert(not types.Type.array(types.Qualifier.view(), a):same(types.Type.array(types.Qualifier.immutable(), b)))
+  const origin = cmodel.Origin("include:1", "x.h", cmodel.Namespace.ordinary(), "", "size")
+  const typedef = cmodel.CType.typedef(origin, cmodel.CType.integer(4, 64, false))
+  test.assert(types.Type.foreign(typedef):same(types.Type.foreign(cmodel.CType.integer(4, 64, false))))
+  test.assert(not types.Type.foreign(typedef):same(types.Type.foreign(cmodel.CType.integer(4, 64, true))))
+end
+
+local function point(input: source.SourceFile, needle: string, delta: integer): analysis.Point
+  const start = strings.find(input.bytes, needle)
+  return analysis.Point(input.canonical_path, input.revision, start + delta)
+end
+
+local function snapshot_for(input: source.SourceFile): analysis.Analysis
+  const tree = assemble(input)
+  return analysis.snapshot(input.revision, {analysis.Module(tree, inspect(tree, {}))}, {})
+end
+
+function test_detached_snapshots(_: test.Context)
+  const first = file("app", "function id(x: integer): integer return x end", 7)
+  const saved = snapshot_for(first)
+  const use = point(first, "x end", 0)
+  const definition = saved:definition(use)
+  const hover = saved:hover(use)
+  test.assert(definition.first == 13 and definition.revision == 7 and hover.detail == "x: integer")
+  test.assert(#saved:references(use) == 2 and saved:syntax(first.canonical_path).file == first)
+  const next_file = file("app", "function id(x: integer): integer return y end", 8)
+  const revised = assemble(next_file)
+  const sibling = provider()
+  const failed = inspect(revised, {})
+  const current = analysis.snapshot(8, {analysis.Module(revised, failed), sibling}, {})
+  test.assert(#current.issues == 1 and current:syntax(next_file.canonical_path).file == next_file)
+  test.assert(current:hover(point(next_file, "x:", 0)) == nil and current:definition(use) == nil)
+  test.assert(#current:references(use) == 0 and saved:hover(point(next_file, "y end", 0)) == nil)
+  test.assert(saved:definition(use).first == definition.first and saved:hover(use).range.revision == 7)
+  test.assert(ok(current:checked("utils")).name == "utils")
+  case current:checked("app")
+  when failed(issues) then test.assert(issues[1] == current.issues[1])
+  else raise "failed module retained a checked graph"
+  end
+  case current:checked("unselected")
+  when failed(issues) then test.assert(#issues > 0)
+  else raise "invented a module outside the generation"
+  end
+end
+
+function test_import_navigation(_: test.Context)
+  const lib = provider()
+  const src = file("app", [[local p = import "utils"
+function run(): integer return p.public_fn {a=3} end]], 4)
+  const tree = assemble(src)
+  const result = inspect(tree, {checker.Imported.public(checked(lib.result):declared_interface())})
+  const client = analysis.Module(tree, result)
+  const saved = analysis.snapshot(9, {client, lib}, {})
+  const name = point(src, "public_fn", 4)
+  const label = point(src, "a=3", 0)
+  const target_file = lib.syntax.files[1].file
+  test.assert(saved:definition(name).first == point(target_file, "public_fn", 0).offset)
+  test.assert(saved:definition(label).first == point(target_file, "a: integer", 0).offset)
+  test.assert(#saved:references(name) == 2 and #saved:references(label) == 3)
+  const binary = analysis.snapshot(10, {client}, {})
+  test.assert(binary:hover(name) ~= nil and binary:definition(name) == nil and #binary:references(name) == 0)
+  case tree.declarations[1].kind
+  when import_module(alias, path, literal) then
+    test.assert(alias.text == "p" and path == "utils" and literal:text() == "\"utils\"")
+  else raise "missing import declaration"
+  end
+end
+
+local function prepare(input: source.SourceFile, marker: string, delta: integer): analysis.Prepared
+  return ok(analysis.prepare(analysis.CompletionRequest(analysis.snapshot(1, {}, {}),
+      {analysis.Overlay.replace(input)}, point(input, marker, delta))))
+end
+
+local function complete(prepared: analysis.Prepared, imports: const {checker.Imported}): analysis.Completion
+  if not prepared.hole then return prepared:finish(nil) end
+  const tree = assemble(prepared.file)
+  const observation = ok(checker.observe(tree, imports, destination(), prepared.hole, After(nil)))
+  return prepared:finish(observation)
+end
+
+local function candidate(result: analysis.Completion, name: string): analysis.Candidate?
+  for i = 1, #result.candidates do
+    if result.candidates[i].name == name then return result.candidates[i] end
+  end
+  return nil
+end
+
+local function doc_at(docs: const {types.NamedDoc}, key: string): types.Document
+  for i = 1, #docs do if docs[i].key == key then return docs[i].document end end
+  raise "missing document " .. key
+end
+
+function test_documentation_visibility_and_origin(_: test.Context)
+  const main = file("utils", [==[--- Module docs. More information.
+-- @module utils
+
+--- A counter.
+type Count = integer
+--- Only on a source edge.
+local type Private = integer
+--- A generic box.
+-- @field item The stored number. Read it.
+-- @usage guide.md#box
+record Box item:Count end
+--- Get it.
+function Box:get():integer return self.item end
+interface View
+  --- Read the view.
+  function get():integer
+end
+--- Choose a value.
+union Choice
+  --- Success!
+  ok(integer)
+  empty()
+end
+local code=[=[--- False doc.]=]
+function plain() end]==], 4)
+  const part = file("part", [==[--- Contributor.
+-- @module ignored
+--[=[-- A question? A second paragraph.
+@param[opt] n One.
+    continued
+@return first
+@return second
+@custom arbitrary
+]=]
+function answer(n:integer):integer return n end]==], 6)
+  const tree = ok(checker.assemble("utils", {parse(main), parse(part)}))
+  const provider = checked(inspect(tree, {}))
+  const public = provider:declared_interface()
+  const docs = public.docs
+  test.assert(doc_at(docs, "\0module").summary == "Module docs." and doc_at(docs, "\0module").description == "More information.")
+  test.assert(doc_at(docs, "Count\0type").summary == "A counter.")
+  test.assert(doc_at(docs, "Box.item").description == "Read it." and doc_at(docs, "Box.item").tags[1].value == "guide.md#box")
+  test.assert(doc_at(docs, "Box.new").tags[1].value == "item The stored number.")
+  test.assert(doc_at(docs, "View.get").summary == "Read the view.")
+  test.assert(doc_at(docs, "Choice.ok").summary == "Success!")
+  test.assert(doc_at(docs, "Choice.ok\0constructor").tags[2].name == "return")
+  const answer = doc_at(docs, "answer")
+  test.assert(answer.summary == "A question?" and answer.description == "A second paragraph.")
+  test.assert(#answer.tags == 4 and answer.tags[1].value == "[opt] n One.\n    continued")
+  test.assert(answer.tags[3].value == "second" and answer.tags[4].name == "custom")
+  for i = 1, #docs do
+    const key = docs[i].key
+    test.assert(types.DocKey.unpack(key):pack() == key)
+    test.assert(key ~= "Private\0type" and key ~= "plain")
+  end
+  case provider:source_view() when source(_, _, _, _, private) then
+    test.assert(doc_at(private, "Private\0type").summary == "Only on a source edge.")
+  else raise "missing source docs" end
+  const client = file("app", "local u=import 'utils' function f(b:u.Box):integer return b:get()+b.item end", 7)
+  const imports: const {checker.Imported} = {checker.Imported.public(public)}
+  const app = assemble(client)
+  const snapshot = analysis.snapshot(8, {analysis.Module(app, inspect(app, imports))}, {})
+  test.assert(snapshot:hover(point(client, "get()", 1)).documentation.summary == "Get it.")
+  test.assert(snapshot:hover(point(client, "b.item", 3)).documentation.summary == "The stored number.")
+  const request = file("app", "local u=import 'utils' function f(b:u.Box) b.it end", 8)
+  const result = complete(prepare(request, "b.it", 4), imports)
+  test.assert(candidate(result, "item").documentation.summary == "The stored number.")
+  const method = file("app", "local u=import 'utils' function f(b:u.Box) b:ge end", 9)
+  const methods = complete(prepare(method, "b:ge", 4), imports)
+  test.assert(candidate(methods, "get").documentation.summary == "Get it.")
+  case methods.context when colon() then else raise "method completion lost its authority" end
+end
+
+function test_completion_flow(_: test.Context)
+  const input = file("app", [[function f(x: integer): integer
+  local pending: integer
+  local hidden = 1
+  if x < 0 then
+    local hidden = "near"
+    return unused
+  else
+    return 0
+  end
+end]], 2)
+  const transformed = prepare(input, "unused", 2)
+  const replacement = transformed.replacement
+  test.assert(replacement.first == point(input, "unused", 0).offset and replacement.limit - replacement.first == 6)
+  test.assert(transformed:original_byte(transformed.hole.first + 2) == replacement.first)
+  test.assert(transformed:original_byte(transformed.hole.limit + 1) == replacement.limit + 1)
+  const result = complete(transformed, {})
+  case result.quality when complete() then else raise "expected lexical observation" end
+  test.assert(candidate(result, "x") ~= nil and candidate(result, "pending") == nil)
+  test.assert(candidate(result, "hidden").detail == "hidden: string")
+  local hidden_count = 0
+  for i = 1, #result.candidates do if result.candidates[i].name == "hidden" then hidden_count = hidden_count + 1 end end
+  test.assert(hidden_count == 1)
+  const write = file("app", "function f() local pending: integer dest = 7 end", 3)
+  test.assert(candidate(complete(prepare(write, "dest", 1), {}), "pending") ~= nil)
+  const empty = file("app", "function f(x: integer): integer return  end", 4)
+  test.assert(candidate(complete(prepare(empty, "  end", 1), {}), "x") ~= nil)
+  const typed = file("app", "function f(x: intr) end", 5)
+  const types_here = complete(prepare(typed, "intr", 3), {})
+  case types_here.context when type_name() then test.assert(candidate(types_here, "integer") ~= nil)
+  else raise "expected an annotation observation" end
+end
+
+function test_completion_authority(_: test.Context)
+  const lib = checked(provider().result):source_view()
+  const pub = file("app", [[local u = import "utils" function f() u.zz end]], 1)
+  const observation = complete(prepare(pub, "zz", 1), {lib})
+  case observation.context
+  when dot() then test.assert(candidate(observation, "public_fn") ~= nil and candidate(observation, "hidden") == nil)
+  else raise "expected a dot completion"
+  end
+  const rich = file("app", [[local u = import "utils.titan" function f() u.zz end]], 2)
+  test.assert(candidate(complete(prepare(rich, "zz", 1), {lib}), "hidden") ~= nil)
+  const miss = complete(prepare(rich, "zz", 1), {})
+  case miss.quality when unresolved() then test.assert(#miss.candidates == 0) else raise "invented a missing catalog" end
+  const doc = types.Document("Counter.", "Counts submissions.", {types.Tag("since", "1")})
+  const snapshot = types.InterfaceSnapshot("utils", destination().abi_key,
+      {types.Export.variable("counter", types.Type.integer(), true), types.Export.alias("Count", types.Type.integer())},
+      {}, {}, {}, {types.NamedDoc("counter", doc)})
+  const result = complete(prepare(pub, "zz", 1), {checker.Imported.public(snapshot)})
+  const item = candidate(result, "counter")
+  test.assert(item.documentation.summary == "Counter." and item.documentation.tags[1].value == "1")
+  -- An alias to a non-nominal type is a type, not a value member.
+  test.assert(candidate(result, "Count") == nil)
+  const typed = file("app", [[local u = import "utils" function f(x: u.zz) end]], 3)
+  const alias = candidate(complete(prepare(typed, "zz", 1), {checker.Imported.public(snapshot)}), "Count")
+  case alias.kind when type_alias() then test.assert(alias.detail == "Count: integer")
+  else raise "imported alias lost its type" end
+end
+
+function test_completion_boundaries(_: test.Context)
+  const input = file("app", [==[-- first
+--[=[second]=]
+local p = import("utils")
+x = 'text'
+y = [=[other]=]
+z = 0x2A
+-- café]==], 5)
+  const excluded = {"first", "second", "text", "other", "0x2A", "café"}
+  for i = 1, #excluded do
+    const prepared = prepare(input, excluded[i], 1)
+    test.assert(prepared.hole == nil and prepared.file == input and #prepared:finish(nil).candidates == 0)
+  end
+  -- A caret at the start of a comment, string or number is inside it.
+  const next_tokens = {"-- first", "\"utils\"", "'text'", "[=[other", "0x2A"}
+  for i = 1, #next_tokens do
+    test.assert(prepare(input, next_tokens[i], 0).hole == nil, next_tokens[i])
+  end
+  const dotted = prepare(file("app", "function f() a . [1] end", 1), "[1]", 0)
+  case dotted.context when dot() then test.assert(dotted.hole ~= nil)
+  else raise "bracket after the caret hid the dot context" end
+  -- A reserved word at the caret stays; the name is inserted before it.
+  const leaf = prepare(input, "import", 0)
+  test.assert(leaf.hole ~= nil and leaf.replacement.limit == leaf.replacement.first)
+  test.assert(strings.find(leaf.file.bytes, "__titan_completion import", 1, true) ~= nil)
+  const input_import = prepare(input, "utils", 2)
+  case input_import.context
+  when import_name() then test.assert(input_import.hole == nil and input_import.replacement.limit - input_import.replacement.first == 5)
+  else raise "import-string context lost"
+  end
+  const base = analysis.snapshot(3, {}, {})
+  const overlay = analysis.Overlay.replace(input)
+  const split = point(input, "é", 1)
+  const invalid = {split, analysis.Point(input.canonical_path, 4, 1), analysis.Point(input.canonical_path, 5, 0)}
+  for i = 1, #invalid do
+    case analysis.prepare(analysis.CompletionRequest(base, {overlay}, invalid[i]))
+    when failed(issues) then test.assert(#issues == 1)
+    else raise "accepted a stale or split caret"
+    end
+  end
+  const removed = analysis.Overlay.remove(input.canonical_path)
+  test.assert(analysis.validate_overlays({overlay, removed}) ~= nil)
+  case analysis.prepare(analysis.CompletionRequest(snapshot_for(input), {removed}, point(input, "first", 0)))
+  when failed(issues) then test.assert(#issues == 1)
+  else raise "resurrected a removed file"
+  end
+end
+
+function test_named_and_import_diagnostics(_: test.Context)
+  const texts = {"local x = import (", "x = f{a}", "x = f{a = }", "x = f{2}"}
+  const labels = {"StringLParImport", "AssignNamedArg", "ExpNamedArg", "NameNamedArg"}
+  const columns = {19, 8, 11, 7}
+  for i = 1, #texts do
+    const tree?, problem? = parser.parse(file("app", texts[i], i))
+    test.assert(tree == nil and problem.label == labels[i] and problem.span.first == columns[i])
+  end
+end
+
+-- A definition query at the `nth` occurrence of `use` in file `from` lands
+-- on the first occurrence of `target` in file `into`.
+local record Binding
+  const from: integer
+  const use: string
+  const nth: integer
+  const into: integer
+  const target: string
+end
+
+local function occurrence(input: source.SourceFile, needle: string, nth: integer): integer
+  local at = 0
+  for _ = 1, nth do at = strings.find(input.bytes, needle, at + 1, true) end
+  return at
+end
+
+-- Check `files` in order, each importing the earlier ones through their
+-- public interface (or their source view when `sources` is set), then answer
+-- every binding from one snapshot.
+local function definitions(files: const {source.SourceFile}, sources: boolean, bindings: const {Binding})
+  const modules: {analysis.Module} = {}
+  const imports: {checker.Imported} = {}
+  for i = 1, #files do
+    const name = strings.sub(files[i].display_path, 1, -7)
+    const tree = ok(checker.assemble(name, {parse(files[i])}))
+    const result = inspect(tree, imports as const {checker.Imported})
+    modules[i] = analysis.Module(tree, result)
+    imports[i] = sources and checked(result):source_view() or checker.Imported.public(checked(result):declared_interface())
+  end
+  const snapshot = analysis.snapshot(1, modules as const {analysis.Module}, {})
+  local failures = ""
+  for i = 1, #bindings do
+    const b = bindings[i]
+    const at = occurrence(files[b.from], b.use, b.nth)
+    const range? = snapshot:definition(analysis.Point(files[b.from].canonical_path, files[b.from].revision, at))
+    const wanted = strings.find(files[b.into].bytes, b.target, 1, true)
+    if not range or range.canonical_path ~= files[b.into].canonical_path or range.first ~= wanted then
+      failures = failures .. b.use .. "#" .. b.nth .. " -> " .. b.target .. "\n"
+    end
+  end
+  test.assert(failures == "", failures)
+end
+
+-- S0 semantic_metadata_spec.lua@42, @69: source declarations, type
+-- parameters and the members selected by field reads, method references
+-- and calls, record initializers and case arms.
+function test_source_definitions(_: test.Context)
+  const input = file("test", [[interface Show
+  function show(): string
+end
+function identity<|T: Show|>(item: T): T
+  return item
+end
+record Box<|T|>
+  item: T
+end
+union Maybe
+  Some(Box<|integer|>)
+  None()
+end
+local type Alias = Box<|integer|>
+function Box:get(): T return self.item end
+function Box:replace<|U|>(item: U): T return self.item end
+function inspect<|T|>(box: Box<|T|>, alias: Alias, maybe: Maybe): T
+  local field = box.item
+  local bound = box:get
+  local got = box:get()
+  local replaced = box:replace{item = 1}
+  local made: Box<|T|> = { item = field }
+  case maybe
+  when Some(some) then
+  else
+  end
+  return field
+end]], 1)
+  definitions({input}, false, {
+    Binding(1, "Show|>", 1, 1, "Show\n"),
+    Binding(1, "T)", 1, 1, "T: Show"),
+    Binding(1, "Box<|T|>, alias", 1, 1, "Box<|T|>\n"),
+    Binding(1, "Alias, maybe", 1, 1, "Alias ="),
+    Binding(1, "Maybe): T", 1, 1, "Maybe\n"),
+    Binding(1, "T\n  local field", 1, 1, "T|>(box"),
+    Binding(1, "item\n  local bound", 1, 1, "item: T\nend\nunion"),
+    Binding(1, "get\n  local got", 1, 1, "get():"),
+    Binding(1, "get()\n", 1, 1, "get():"),
+    Binding(1, "replace{", 1, 1, "replace<|U|>"),
+    Binding(1, "item = field", 1, 1, "item: T\nend\nunion"),
+    Binding(1, "Some(some)", 1, 1, "Some(Box"),
+  })
+end
+
+-- S0 semantic_metadata_spec.lua@199, @240, @300: qualified type members of
+-- an imported module, its local and public aliases, and named arguments
+-- bound to imported parameters and fields.
+function test_imported_definitions(_: test.Context)
+  const library = file("library", [[record Item
+  data: integer
+end
+interface Reader
+  function read(): integer
+end
+type Alias = Item
+function choose(first: integer, second: integer): integer
+  return first + second
+end
+function Item:add(delta: integer): integer
+  return self.data + delta
+end]], 1)
+  const consumer = file("consumer", [[local lib = import "library"
+function use(item: lib.Item, alias: lib.Alias, reader: lib.Reader): lib.Item
+  local chosen = lib.choose { second = 2, first = 1 }
+  local added = item:add { delta = 3 }
+  local aliased: lib.Alias = lib.Alias.new { data = 4 }
+  return item
+end]], 1)
+  definitions({library, consumer}, false, {
+    Binding(2, "Item, alias", 1, 1, "Item\n"),
+    Binding(2, "Alias, reader", 1, 1, "Alias ="),
+    Binding(2, "Reader)", 1, 1, "Reader\n"),
+    Binding(2, "Item\n", 1, 1, "Item\n"),
+    Binding(2, "choose {", 1, 1, "choose("),
+    Binding(2, "second = 2", 1, 1, "second: integer"),
+    Binding(2, "first = 1", 1, 1, "first: integer"),
+    Binding(2, "add {", 1, 1, "add("),
+    Binding(2, "delta = 3", 1, 1, "delta: integer"),
+    Binding(2, "Alias.new", 1, 1, "Alias ="),
+    Binding(2, "data = 4", 1, 1, "data: integer"),
+  })
+  const provider = file("provider", [[record Box<|T|>
+  item: T
+end
+local type Hidden = integer
+type Public = Hidden
+local type HiddenBox = Box
+type PublicBox = HiddenBox]], 1)
+  const user = file("user", [[local provider = import "provider.titan"
+local type ForwardHiddenBox = provider.HiddenBox
+type ForwardPublicBox = provider.PublicBox
+function use(number: provider.Hidden): provider.Public
+  local hidden: provider.HiddenBox<|string|> = provider.HiddenBox<|string|>.new("hidden")
+  local public: provider.PublicBox<|string|> = hidden
+  if public.item == "" then return 0 end
+  return number
+end]], 1)
+  definitions({provider, user}, true, {
+    Binding(2, "HiddenBox\n", 1, 1, "HiddenBox ="),
+    Binding(2, "PublicBox\n", 1, 1, "PublicBox ="),
+    Binding(2, "Hidden)", 1, 1, "Hidden ="),
+    Binding(2, "Public\n", 1, 1, "Public ="),
+    Binding(2, "HiddenBox<|string|> =", 1, 1, "HiddenBox ="),
+    Binding(2, "HiddenBox<|string|>.new", 1, 1, "HiddenBox ="),
+    Binding(2, "PublicBox<|string|> =", 1, 1, "PublicBox ="),
+    Binding(2, "item ==", 1, 1, "item: T"),
+  })
+end

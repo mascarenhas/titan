@@ -1,0 +1,205 @@
+local test = import "test"
+local abi = import "titan-compiler.abi"
+local c = import "titan-compiler.cmodel"
+local types = import "titan-compiler.types"
+
+local function entry(name: string, receiver: types.Type?, sig: types.Signature): types.Callable
+  return types.Callable("m", nil, "f", {name}, receiver, sig, sig)
+end
+
+local function variable(ty: types.Type): string
+  return abi.export_key(types.Export.variable("v", ty, false))
+end
+
+function test_binary_callable_and_declaration_keys(_: test.Context)
+  const int = types.Type.integer()
+  const sig = types.Signature({int}, nil, {int}, nil)
+  const a = entry("amount", nil, sig)
+  const b = entry("x", nil, types.Signature({types.Type.integer()}, nil, {types.Type.integer()}, nil))
+  const zero = "\0\0\0\0"
+  const one = "\1\0\0\0"
+  -- One interned integer row, no receiver, one fixed input and one result.
+  const golden = "TAK\1F" .. one .. one .. "i" .. zero .. one .. one .. zero .. one .. one .. zero
+  test.assert(abi.callable_key(a) == golden and abi.callable_key(b) == golden)
+  test.assert(abi.export_key(types.Export.func(a)) ~= abi.requirement_key(types.Requirement.callable(b)))
+  test.assert(abi.export_key(types.Export.func(a)) == abi.requirement_key(types.Requirement.callable(a)))
+  test.assert(abi.callable_key(entry("amount", types.Type.string(), sig)) ~= golden)
+  const tail_in = types.Signature({int}, int, {int}, nil)
+  const tail_out = types.Signature({int}, nil, {int}, int)
+  test.assert(abi.callable_key(entry("x", nil, tail_in)) ~= golden)
+  test.assert(abi.callable_key(entry("x", nil, tail_out)) ~= golden)
+  test.assert(abi.callable_key(entry("x", nil, tail_in)) ~= abi.callable_key(entry("x", nil, tail_out)))
+end
+
+function test_projection_ignores_private_gaps(_: test.Context)
+  const owner = types.Owner("m", "Cell", types.OwnerKind.record_type())
+  const tag = types.Field("tag", types.Type.integer(), true, 0)
+  const old = types.Field("name", types.Type.string(), false, 1)
+  const moved = types.Field("name", types.Type.string(), false, 4)
+  const changed = types.Field("name", types.Type.string(), true, 4)
+  const want = abi.requirement_key(types.Requirement.record_shape(owner, {tag, old}, false))
+  test.assert(abi.export_key(types.Export.record_type(owner, {tag, moved}, true, nil)) == want)
+  test.assert(abi.export_key(types.Export.record_type(owner, {moved, tag}, true, nil)) ~= want)
+  test.assert(abi.export_key(types.Export.record_type(owner, {tag, changed}, true, nil)) ~= want)
+end
+
+function test_nested_qualified_owner_identity(_: test.Context)
+  const a = types.Owner("one", "Value", types.OwnerKind.record_type())
+  const b = types.Owner("two", "Value", types.OwnerKind.record_type())
+  const left = types.Type.nominal(a, {types.Type.integer()})
+  const right = types.Type.nominal(b, {types.Type.integer()})
+  const view = types.Type.array(types.Qualifier.view(), left)
+  const other = types.Type.array(types.Qualifier.view(), right)
+  const immutable = types.Type.array(types.Qualifier.immutable(), left)
+  const key = abi.requirement_key(types.Requirement.variable("m", "v", view, false))
+  test.assert(variable(view) == key and variable(other) ~= key and variable(immutable) ~= key)
+  test.assert(abi.export_key(types.Export.alias("T", left)) == abi.requirement_key(types.Requirement.alias("m", "T", left)))
+  test.assert(abi.export_key(types.Export.alias("T", right)) ~= abi.requirement_key(types.Requirement.alias("m", "T", left)))
+end
+
+function test_foreign_key_normalization(_: test.Context)
+  const origin = c.Origin("p\0q", "a.h", c.Namespace.ordinary(), "file", "Word")
+  const word = c.CType.integer(4, 64, false)
+  const alias = c.CType.typedef(origin, c.CType.qualified(word, true, false))
+  const input = c.CType.pointer(c.CType.qualified(alias, false, true))
+  const same = c.CType.pointer(c.CType.qualified(word, true, true))
+  const moved = c.CType.qualified(c.CType.pointer(word), true, true)
+  test.assert(variable(types.Type.foreign(input)) == variable(types.Type.foreign(same)))
+  test.assert(variable(types.Type.foreign(input)) ~= variable(types.Type.foreign(moved)))
+  const tag1 = c.CType.tag(c.Origin("p\0q", "a.h", c.Namespace.tag(), "file", "X"), c.TagKind.c_struct(), false)
+  const tag2 = c.CType.tag(c.Origin("p\0r", "a.h", c.Namespace.tag(), "file", "X"), c.TagKind.c_struct(), false)
+  test.assert(variable(types.Type.foreign(tag1)) ~= variable(types.Type.foreign(tag2)))
+end
+
+function test_character_type_keys(_: test.Context)
+  const plain = variable(types.Type.foreign(c.CType.plain_char(true)))
+  const unsigned = variable(types.Type.foreign(c.CType.plain_char(false)))
+  test.assert(plain ~= unsigned and plain ~= variable(types.Type.foreign(c.CType.integer(1, 8, true))))
+  test.assert(unsigned ~= variable(types.Type.foreign(c.CType.integer(1, 8, false))))
+end
+
+function test_erased_compat_keys_and_declared_projection_keys(_: test.Context)
+  const owner = types.Owner("m", "C", types.OwnerKind.record_type())
+  const binder = types.Binder("m", owner, types.BinderKind.method(), "id", 1)
+  const bound = types.Type.nominal(types.Owner("m", "I", types.OwnerKind.interface_type()), {})
+  const method = function(name: string, constraint: types.Type?): types.Callable
+    const param = types.Type.parameter(binder, 0, name)
+    const scheme = types.Scheme(binder, {types.Parameter(name, constraint)})
+    const declared = types.Signature({param}, nil, {param}, nil)
+    const erased = types.erase_signature(declared, nil, scheme)
+    return types.Callable("m", owner, "id", {"x"}, types.Type.nominal(owner, {}), declared, erased, scheme)
+  end
+  const a, renamed, changed = method("V", nil), method("U", nil), method("U", bound)
+  const plain_sig = types.Signature({types.Type.value()}, nil, {types.Type.value()}, nil)
+  const plain = types.Callable("m", owner, "id", {"x"}, types.Type.nominal(owner, {}), plain_sig, plain_sig)
+  const renamed_param = types.Callable("m", owner, "id", {"y"}, types.Type.nominal(owner, {}), plain_sig, plain_sig)
+  const key = abi.export_key(types.Export.func(a))
+  test.assert(key == abi.requirement_key(types.Requirement.callable(renamed)))
+  test.assert(key == abi.export_key(types.Export.func(plain)))
+  test.assert(key == abi.requirement_key(types.Requirement.callable(plain)))
+  test.assert(key ~= abi.requirement_key(types.Requirement.callable(changed)))
+  test.assert(key ~= abi.requirement_key(types.Requirement.callable(renamed_param)))
+  test.assert(abi.declared_export_key(types.Export.func(a)) == abi.declared_export_key(types.Export.func(renamed)))
+  test.assert(abi.declared_export_key(types.Export.func(a)) ~= abi.declared_export_key(types.Export.func(plain)))
+  test.assert(abi.callable_key(a) == abi.callable_key(renamed))
+  test.assert(abi.callable_key(a) == abi.callable_key(plain))
+  test.assert(abi.callable_key(a) ~= abi.callable_key(changed))
+  -- Phantom type parameters share erased runtime compatibility keys while
+  -- remaining distinct in declared source-projection keys.
+  const phantom = types.Scheme(binder, {types.Parameter("T", nil)})
+  const concrete = types.Signature({}, nil, {types.Type.integer()}, nil)
+  const member = function(scheme: types.Scheme): types.Callable
+    return types.Callable("m", owner, "id", {}, types.Type.nominal(owner, {}), concrete, concrete, scheme)
+  end
+  const one, two = member(phantom), member(types.Scheme(binder, {types.Parameter("T", bound)}))
+  test.assert(abi.callable_key(one) == abi.callable_key(two))
+  test.assert(abi.export_key(types.Export.func(one)) == abi.requirement_key(types.Requirement.callable(two)))
+  test.assert(abi.declared_export_key(types.Export.func(one)) ~= abi.declared_export_key(types.Export.func(two)))
+  -- Variables, aliases, records, unions, and interfaces erase nominal type
+  -- arguments and generic parameters in runtime keys while preserving them in
+  -- declared keys.
+  const box = types.Owner("m", "Box", types.OwnerKind.record_type())
+  const box_b = types.Binder("m", box, types.BinderKind.nominal(), "Box", 1)
+  const box_t = types.Type.parameter(box_b, 0, "T")
+  const box_s = types.Scheme(box_b, {types.Parameter("T", nil)})
+  const box_cs = types.Scheme(box_b, {types.Parameter("T", bound)})
+  const gen_rec = types.Export.record_type(box, {types.Field("item", box_t, true, 0)}, true, nil, box_s)
+  const con_rec = types.Export.record_type(box, {types.Field("item", box_t, true, 0)}, true, nil, box_cs)
+  const plain_rec = types.Export.record_type(box, {types.Field("item", types.Type.value(), true, 0)}, true, nil)
+  test.assert(abi.export_key(gen_rec) == abi.export_key(plain_rec))
+  test.assert(abi.export_key(gen_rec) == abi.requirement_key(
+    types.Requirement.record_shape(box, {types.Field("item", types.Type.value(), true, 0)}, false)))
+  test.assert(abi.export_key(gen_rec) ~= abi.export_key(con_rec))
+  test.assert(abi.declared_export_key(gen_rec) ~= abi.declared_export_key(plain_rec))
+  const u_owner = types.Owner("m", "Opt", types.OwnerKind.union_type())
+  const u_b = types.Binder("m", u_owner, types.BinderKind.nominal(), "Opt", 1)
+  const u_t = types.Type.parameter(u_b, 0, "T")
+  const u_s = types.Scheme(u_b, {types.Parameter("T", nil)})
+  const u_sig = types.Signature({u_t}, nil, {types.Type.nominal(u_owner, {u_t})}, nil)
+  const u_esig = types.Signature({types.Type.value()}, nil, {types.Type.nominal(u_owner, {})}, nil)
+  const u_ctor = types.Callable("m", u_owner, "some", {"v"}, nil, u_sig, u_esig)
+  const u_pctor = types.Callable("m", u_owner, "some", {"v"}, nil, u_esig, u_esig)
+  const gen_union = types.Export.union_type(u_owner, {types.Variant("some", 0, {types.Field("v", u_t, true, 0)}, u_ctor)}, 1, u_s)
+  const plain_union = types.Export.union_type(u_owner, {types.Variant("some", 0, {types.Field("v", types.Type.value(), true, 0)}, u_pctor)}, 1)
+  test.assert(abi.export_key(gen_union) == abi.export_key(plain_union))
+  test.assert(abi.declared_export_key(gen_union) ~= abi.declared_export_key(plain_union))
+  const i_owner = types.Owner("m", "Getter", types.OwnerKind.interface_type())
+  const i_b = types.Binder("m", i_owner, types.BinderKind.nominal(), "Getter", 1)
+  const i_t = types.Type.parameter(i_b, 0, "A")
+  const i_s = types.Scheme(i_b, {types.Parameter("A", nil)})
+  const i_get_d = types.Signature({}, nil, {i_t}, nil)
+  const i_get_e = types.Signature({}, nil, {types.Type.value()}, nil)
+  const i_m = types.Callable("m", i_owner, "get", {}, types.Type.nominal(i_owner, {i_t}), i_get_d, i_get_e)
+  const i_pm = types.Callable("m", i_owner, "get", {}, types.Type.nominal(i_owner, {}), i_get_e, i_get_e)
+  const gen_iface = types.Export.interface_type(i_owner, {types.Field("tag", i_t, true, 0)}, {i_m}, i_s)
+  const plain_iface = types.Export.interface_type(i_owner, {types.Field("tag", types.Type.value(), true, 0)}, {i_pm})
+  test.assert(abi.export_key(gen_iface) == abi.export_key(plain_iface))
+  test.assert(abi.declared_export_key(gen_iface) ~= abi.declared_export_key(plain_iface))
+  const v_int = types.Export.variable("v", types.Type.nominal(box, {types.Type.integer()}), false)
+  const v_str = types.Export.variable("v", types.Type.nominal(box, {types.Type.string()}), false)
+  test.assert(abi.export_key(v_int) == abi.export_key(v_str))
+  test.assert(abi.declared_export_key(v_int) ~= abi.declared_export_key(v_str))
+  const a_int = types.Export.alias("A", types.Type.nominal(box, {types.Type.integer()}))
+  const a_plain = types.Export.alias("A", types.Type.nominal(box, {}))
+  test.assert(abi.export_key(a_int) == abi.export_key(a_plain))
+  test.assert(abi.declared_export_key(a_int) ~= abi.declared_export_key(a_plain))
+  const storage = c.CType.array(c.CType.integer(1, 8, false), nil)
+  test.assert(variable(types.Type.foreign(storage)) ~= variable(types.Type.owned(storage)))
+end
+
+function test_public_union_and_closed_coverage_keys(_: test.Context)
+  const owner = types.Owner("m", "Result", types.OwnerKind.union_type())
+  const payload = types.Field("body", types.Type.string(), true, 0)
+  const shape = types.Signature({types.Type.string()}, nil, {types.Type.nominal(owner, {})}, nil)
+  const make = types.Callable("m", owner, "some", {"body"}, nil, shape, shape)
+  const some = types.Variant("some", 0, {payload}, make)
+  const renamed = types.Variant("changed", 0, {payload}, make)
+  const retagged = types.Variant("some", 1, {payload}, make)
+  const wanted = abi.requirement_key(types.Requirement.union_shape(owner, {some}, 2))
+  test.assert(wanted == abi.export_key(types.Export.union_type(owner, {some}, 3)))
+  test.assert(wanted ~= abi.export_key(types.Export.union_type(owner, {renamed}, 2)))
+  test.assert(wanted ~= abi.export_key(types.Export.union_type(owner, {retagged}, 2)))
+  test.assert(wanted ~= abi.export_key(types.Export.union_type(owner, {}, 2)))
+  test.assert(abi.closed_count_key(3) ~= abi.closed_count_key(2))
+  test.assert(abi.closed_count_key(3) ~= wanted)
+end
+
+function test_ordered_interface_shape(_: test.Context)
+  const owner = types.Owner("m", "Stream", types.OwnerKind.interface_type())
+  const ty = types.Type.nominal(owner, {})
+  const shape = types.Signature({}, nil, {types.Type.string()}, nil)
+  const next = types.Callable("m", owner, "next", {}, ty, shape, shape)
+  const last = types.Callable("m", owner, "last", {}, ty, shape, shape)
+  const key = abi.export_key(types.Export.interface_type(owner, {}, {next, last}))
+  test.assert(key == abi.requirement_key(types.Requirement.interface_shape(owner, {}, {next, last})))
+  test.assert(key ~= abi.requirement_key(types.Requirement.interface_shape(owner, {}, {last, next})))
+  test.assert(key ~= abi.requirement_key(types.Requirement.interface_shape(owner, {}, {next})))
+end
+
+function test_shared_type_graph(_: test.Context)
+  local ty = types.Type.integer()
+  for _ = 1, 20 do ty = types.Type.map(ty, ty) end
+  -- A tree expansion has more than a million leaves; the key has 21 rows.
+  const key = variable(ty)
+  test.assert(#key < 300 and key == abi.requirement_key(types.Requirement.variable("m", "v", ty, false)))
+end

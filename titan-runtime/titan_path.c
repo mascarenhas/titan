@@ -1313,8 +1313,8 @@ void titan_module_preload(lua_State *L, const char *name, size_t length,
 
 /* Push this state's canonical module for a logical name and return 1, or
 ** return 0 with nothing pushed. Raises for a non-userdata registry entry. */
-static int titan_path_push_canonical_module(lua_State *L, const char *name,
-                                            size_t length) {
+int titan_path_push_canonical_module(lua_State *L, const char *name,
+                                     size_t length) {
     luaL_checkstack(L, 3, "looking up a canonical Titan module");
     lua_pushliteral(L, "Titan module ");
     lua_pushlstring(L, name, length);
@@ -1483,6 +1483,7 @@ void titan_check_abi_entry(lua_State *L, void *raw, const char *sym,
     int top = lua_gettop(L);
     int nresults;
     const char *actual;
+    size_t length;
     if (raw == NULL) {
         luaL_error(L,
             "Titan compiled module '%s' is missing ABI symbol '%s' "
@@ -1499,8 +1500,9 @@ void titan_check_abi_entry(lua_State *L, void *raw, const char *sym,
             "(expected ABI " TITAN_ABI_VERSION ")",
             file, sym);
     }
-    actual = lua_tostring(L, -1);
-    if (strcmp(actual, TITAN_ABI_VERSION) != 0) {
+    actual = lua_tolstring(L, -1, &length);
+    if (length != sizeof(TITAN_ABI_VERSION) - 1 ||
+        memcmp(actual, TITAN_ABI_VERSION, length) != 0) {
         luaL_error(L,
             "Titan compiled module '%s' ABI mismatch: expected "
             TITAN_ABI_VERSION
@@ -1567,39 +1569,204 @@ void *loadlib(lua_State *L, const char *file) {
 ** registry is the only common owner before any Titan module initializes.
 ** This uses one of the slots reserved by the preceding canonical lookup. */
 static TitanModuleProvider titan_path_find_linked_module(lua_State *L,
-                                                       const char *module) {
+    const char *module, int *has_catalog, const void **catalog_owner) {
     TitanModuleProvider result = { NULL, NULL };
     const TitanLinkedModules *linked = NULL;
+    *catalog_owner = NULL;
     lua_pushliteral(L, TITAN_LINKED_MODULES_KEY);
     if (lua_rawget(L, LUA_REGISTRYINDEX) == LUA_TLIGHTUSERDATA)
         linked = (const TitanLinkedModules *)lua_touserdata(L, -1);
+    *has_catalog = !lua_isnil(L, -1);
     lua_pop(L, 1);
     if (linked != NULL) {
         const TitanLinkedModule *begin = linked->begin;
         const TitanLinkedModule *end = linked->end;
-        while (begin < end) {
-            const TitanLinkedModule *entry = begin + (end - begin) / 2;
-            int order = strcmp(module, entry->name);
-            if (order == 0) {
-                result.symbols = entry->symbols;
+        /* Only immutable catalog entry storage (`begin`) establishes ownership;
+        ** a NULL-begin catalog (whether static, stack, or heap) stays closed. */
+        *catalog_owner = (const void *)begin;
+        if (begin != NULL && end != NULL) {
+            while (begin < end) {
+                const TitanLinkedModule *entry = begin + (end - begin) / 2;
+                int order = strcmp(module, entry->name);
+                if (order == 0) {
+                    result.symbols = entry->symbols;
 #if !defined(TITAN_TARGET_BROWSER)
-                if (entry->provider != NULL)
-                    result.handle = loadlib(L, entry->provider);
+                    if (entry->provider != NULL)
+                        result.handle = loadlib(L, entry->provider);
 #endif
-                break;
+                    break;
+                }
+                if (order < 0) end = entry;
+                else begin = entry + 1;
             }
-            if (order < 0) end = entry;
-            else begin = entry + 1;
         }
     }
     return result;
 }
 
-/* Implementation notes: doc/implementation/codegen-overview.md#static-vs-dynamic-dependency-wiring */
-TitanModuleProvider titan_module_provider(lua_State *L, const char *module,
-                                           const char *file) {
+#if !defined(TITAN_TARGET_BROWSER)
+static int titan_path_search_files(lua_State *L, const char *name,
+    size_t length, void **handle);
+#endif
+
+#if defined(TITAN_BUILD_ABI3) && !defined(TITAN_TARGET_BROWSER)
+/* Resolve a co-linked module's `<mangled>_symbols` resolver strictly inside
+** caller_addr's own dynamic shared image (never the main executable, a
+** DT_NEEDED library, or an RTLD_GLOBAL sibling). Preserves the Lua stack. */
+static TitanModuleSymbols titan_path_same_image_symbols(lua_State *L,
+    const char *abi_symbol, const void *caller_addr) {
+    TitanModuleSymbols result = NULL;
+    size_t abi_len, prefix_len, sym_len;
+    char fixed[256];
+    const char *sym_name;
+    int top;
+    if (caller_addr == NULL || abi_symbol == NULL) return NULL;
+    abi_len = strlen(abi_symbol);
+    if (abi_len < 5 || memcmp(abi_symbol + abi_len - 4, "_abi", 4) != 0)
+        return NULL;
+    prefix_len = abi_len - 4;
+    sym_len = prefix_len + 8;  /* "_symbols" */
+    top = lua_gettop(L);
+    if (sym_len < sizeof(fixed)) {
+        memcpy(fixed, abi_symbol, prefix_len);
+        memcpy(fixed + prefix_len, "_symbols", 9);
+        sym_name = fixed;
+    } else {
+        luaL_Buffer buf;
+        luaL_checkstack(L, 2, "building same-image symbol name");
+        luaL_buffinit(L, &buf);
+        luaL_addlstring(&buf, abi_symbol, prefix_len);
+        luaL_addlstring(&buf, "_symbols", 8);
+        luaL_pushresult(&buf);
+        sym_name = lua_tostring(L, -1);
+    }
+#if defined(_WIN32)
+    {
+        HMODULE caller_mod = NULL;
+        HMODULE exe_mod = GetModuleHandleA(NULL);
+        if (GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                (LPCSTR)caller_addr, &caller_mod) &&
+            caller_mod != NULL && caller_mod != exe_mod) {
+            FARPROC raw = GetProcAddress(caller_mod, sym_name);
+            HMODULE sym_mod = NULL;
+            if (raw != NULL &&
+                GetModuleHandleExA(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    (LPCSTR)(uintptr_t)raw, &sym_mod) &&
+                sym_mod == caller_mod) {
+                result = titan_cast_func(TitanModuleSymbols, raw);
+            }
+        }
+    }
+#else
+    {
+        Dl_info info;
+#if defined(__linux__) && defined(__GLIBC__)
+        struct link_map *caller_map = NULL;
+        if (dladdr1(caller_addr, &info, (void **)&caller_map, RTLD_DL_LINKMAP) != 0 &&
+            info.dli_fname != NULL && info.dli_fname[0] != '\0' &&
+            info.dli_fbase != NULL &&
+            caller_map != NULL && caller_map->l_prev != NULL) {
+#else
+        if (dladdr(caller_addr, &info) != 0 &&
+            info.dli_fname != NULL && info.dli_fname[0] != '\0' &&
+            info.dli_fbase != NULL) {
+#if defined(__APPLE__)
+            if (info.dli_fbase == (const void *)_dyld_get_image_header(0)) {
+                lua_settop(L, top);
+                return NULL;
+            }
+#endif
+#endif
+            void *handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+            if (handle != NULL) {
+                void *raw = dlsym(handle, sym_name);
+                if (raw != NULL) {
+                    Dl_info sym_info;
+                    if (dladdr(raw, &sym_info) != 0 &&
+                        sym_info.dli_fbase == info.dli_fbase) {
+                        result = titan_cast_func(TitanModuleSymbols, raw);
+                    }
+                }
+                dlclose(handle);
+            }
+        }
+    }
+#endif
+    lua_settop(L, top);
+    return result;
+}
+
+/* Return 1 only when caller_addr lives in a mapped dynamic DSO image distinct
+** from both the launcher catalog owner and the main executable. Returns 0
+** (keeping the catalog strictly closed) for NULL, stack/heap, main-executable,
+** or unidentifiable catalog owners. */
+static int titan_path_is_external_dso(const void *catalog_owner,
+    const void *caller_addr) {
+    if (caller_addr == NULL || catalog_owner == NULL) return 0;
+#if defined(_WIN32)
+    {
+        HMODULE caller_mod = NULL;
+        HMODULE exe_mod = GetModuleHandleA(NULL);
+        HMODULE cat_mod = NULL;
+        if (!GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                (LPCSTR)caller_addr, &caller_mod) ||
+            caller_mod == NULL || caller_mod == exe_mod)
+            return 0;
+        if (!GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                (LPCSTR)catalog_owner, &cat_mod) ||
+            cat_mod == NULL)
+            return 0;
+        return caller_mod != cat_mod;
+    }
+#else
+    {
+        Dl_info caller_info;
+        Dl_info cat_info;
+#if defined(__linux__) && defined(__GLIBC__)
+        struct link_map *caller_map = NULL;
+        if (dladdr1(caller_addr, &caller_info, (void **)&caller_map, RTLD_DL_LINKMAP) == 0 ||
+            caller_info.dli_fname == NULL || caller_info.dli_fname[0] == '\0' ||
+            caller_info.dli_fbase == NULL ||
+            caller_map == NULL || caller_map->l_prev == NULL)
+            return 0;
+#else
+        if (dladdr(caller_addr, &caller_info) == 0 ||
+            caller_info.dli_fname == NULL || caller_info.dli_fname[0] == '\0' ||
+            caller_info.dli_fbase == NULL)
+            return 0;
+#if defined(__APPLE__)
+        if (caller_info.dli_fbase == (const void *)_dyld_get_image_header(0))
+            return 0;
+#endif
+#endif
+        if (dladdr(catalog_owner, &cat_info) == 0 || cat_info.dli_fbase == NULL)
+            return 0;
+        return caller_info.dli_fbase != cat_info.dli_fbase;
+    }
+#endif
+}
+#endif
+
+static TitanModuleProvider titan_module_provider_resolve(lua_State *L,
+    const char *module, const char *file, const char *abi_symbol,
+    const void *caller_addr) {
     TitanModuleProvider provider = { NULL, NULL };
+    int has_catalog;
+    const void *catalog_owner = NULL;
     size_t length = strlen(module);
+#if !defined(TITAN_BUILD_ABI3) || defined(TITAN_TARGET_BROWSER)
+    (void)abi_symbol;
+    (void)caller_addr;
+    (void)catalog_owner;
+#endif
     if (titan_path_push_canonical_module(L, module, length)) {
         const TitanModuleData *data;
         if (lua_rawlen(L, -1) < sizeof(TitanModuleData)) {
@@ -1619,13 +1786,52 @@ TitanModuleProvider titan_module_provider(lua_State *L, const char *module,
         luaL_error(L, "Titan canonical module '%s' is unavailable", module);
     provider.symbols = titan_path_find_preload(L, module, length, NULL, NULL);
     if (provider.symbols != NULL) return provider;
-    provider = titan_path_find_linked_module(L, module);
+    provider = titan_path_find_linked_module(L, module, &has_catalog, &catalog_owner);
     if (provider.symbols != NULL || provider.handle != NULL) return provider;
-    if (*file == '\0')
+    if (*file == '\0') {
+#if defined(TITAN_BUILD_ABI3) && !defined(TITAN_TARGET_BROWSER)
+        /* Plain Lua has no launcher catalog; a dynamically loaded runtime
+        ** plugin DSO outside the launcher catalog's image (e.g. via require()
+        ** inside a --static executable) also falls through after canonical,
+        ** preload, and catalog misses to check its own co-linked image and
+        ** the installed Titan searcher, while the launcher image's own
+        ** catalog remains strictly closed. */
+        if (!has_catalog || titan_path_is_external_dso(catalog_owner, caller_addr)) {
+            provider.symbols = titan_path_same_image_symbols(L, abi_symbol, caller_addr);
+            if (provider.symbols != NULL) return provider;
+            {
+                int top = lua_gettop(L);
+                lua_pushliteral(L, TITAN_SEARCHER_KEY);
+                lua_rawget(L, LUA_REGISTRYINDEX);
+                if (lua_toboolean(L, -1)) {
+                    int results = titan_path_search_files(L, module, length, &provider.handle);
+                    if (results == 1)
+                        luaL_error(L, "cannot load Titan module '%s': %s",
+                            module, lua_tostring(L, -1));
+                }
+                lua_settop(L, top);
+                if (provider.handle != NULL) return provider;
+            }
+        }
+#endif
         luaL_error(L, "Titan module '%s' is not supplied by the application", module);
+    }
 
     provider.handle = loadlib(L, file);
     return provider;
+}
+
+#if defined(TITAN_BUILD_ABI3)
+TitanModuleProvider titan_module_provider_at(lua_State *L, const char *module,
+    const char *file, const char *abi_symbol, const void *caller_addr) {
+    return titan_module_provider_resolve(L, module, file, abi_symbol, caller_addr);
+}
+#endif
+
+/* Implementation notes: doc/implementation/codegen-overview.md#static-vs-dynamic-dependency-wiring */
+TitanModuleProvider titan_module_provider(lua_State *L, const char *module,
+                                           const char *file) {
+    return titan_module_provider_resolve(L, module, file, NULL, NULL);
 }
 
 /* ======================================================================== */
@@ -1689,7 +1895,7 @@ static void titan_path_add_miss(lua_State *L, int message, int filename) {
 ** marker is checked before any Lua opener is called (on Windows through the
 ** plain-C `_abi_value` query). */
 static int titan_path_try_candidate(lua_State *L, const char *filename,
-    const char *module, const char *prefix, int exact) {
+    const char *module, const char *prefix, int exact, void **handle) {
     int top = lua_gettop(L);
     const char *abi_name, *types_name, *opener_name, *provider;
     void *lib, *abi, *types;
@@ -1752,6 +1958,7 @@ static int titan_path_try_candidate(lua_State *L, const char *filename,
         }
     }
 #endif
+    if (handle != NULL) *handle = lib;
     lua_pushcfunction(L, opener);
     lua_pushvalue(L, top + 3);
     lua_replace(L, top + 2);
@@ -1763,7 +1970,7 @@ static int titan_path_try_candidate(lua_State *L, const char *filename,
 /* Search one directory's candidates not yet occupied in an earlier root. */
 static int titan_path_search_dir(lua_State *L, const char *dir,
     size_t dir_length, int candidates, int occupied, int message,
-    const char *module, const char *prefix, int count) {
+    const char *module, const char *prefix, int count, void **handle) {
     int top = lua_gettop(L);
     int index;
     for (index = 1; index <= count; index++) {
@@ -1786,7 +1993,7 @@ static int titan_path_search_dir(lua_State *L, const char *dir,
         lua_pushboolean(L, 1);
         lua_rawset(L, occupied);
         if (titan_path_try_candidate(L, filename, module, prefix,
-                index == count)) {
+                index == count, handle)) {
             lua_replace(L, top + 2);
             lua_replace(L, top + 1);
             lua_settop(L, top + 2);
@@ -1820,8 +2027,15 @@ static int titan_path_searcher(lua_State *L) {
     lua_pushliteral(L, "no Titan provider search: the browser target has no dynamic providers");
     return 1;
 #else
+    return titan_path_search_files(L, name, length, NULL);
+#endif
+}
+
+#if !defined(TITAN_TARGET_BROWSER)
+static int titan_path_search_files(lua_State *L, const char *name,
+    size_t length, void **handle) {
     size_t path_length, entry_length, index;
-    const char *path, *limit, *entry;
+    const char *path, *limit, *entry, *prefix;
     int count, candidates, occupied, message, path_index;
     luaL_Buffer buffer;
     count = titan_path_module_components(name, length);
@@ -1833,9 +2047,10 @@ static int titan_path_searcher(lua_State *L) {
     for (index = 0; index < length; index++)
         luaL_addchar(&buffer,
             name[index] == '.' || name[index] == '-' ? '_' : name[index]);
-    luaL_pushresult(&buffer);  /* 2 */
+    luaL_pushresult(&buffer);
+    prefix = lua_tostring(L, -1);
 
-    lua_createtable(L, count, 0);  /* 3: relative candidates */
+    lua_createtable(L, count, 0);  /* relative candidates */
     candidates = lua_gettop(L);
     for (index = 0; index <= length; index++) {
         if (index == length || name[index] == '.') {
@@ -1849,11 +2064,11 @@ static int titan_path_searcher(lua_State *L) {
             lua_rawseti(L, candidates, (lua_Integer)lua_rawlen(L, candidates) + 1);
         }
     }
-    lua_newtable(L);  /* 4: occupied relative names */
+    lua_newtable(L);  /* occupied relative names */
     occupied = lua_gettop(L);
-    lua_pushliteral(L, "");  /* 5: miss message */
+    lua_pushliteral(L, "");  /* miss message */
     message = lua_gettop(L);
-    titan_path_push_effective(L);  /* 6 */
+    titan_path_push_effective(L);
     path_index = lua_gettop(L);
 
     path = lua_tolstring(L, path_index, &path_length);
@@ -1861,7 +2076,7 @@ static int titan_path_searcher(lua_State *L) {
     entry = path;
     while ((entry = titan_path_next_entry(entry, limit, &entry_length)) != NULL) {
         if (titan_path_search_dir(L, entry, entry_length, candidates, occupied,
-                message, name, lua_tostring(L, 2), count))
+                message, name, prefix, count, handle))
             return 2;
         entry += entry_length;
     }
@@ -1870,7 +2085,7 @@ static int titan_path_searcher(lua_State *L) {
         size_t dir_length;
         const char *dir = lua_tolstring(L, -1, &dir_length);
         if (titan_path_search_dir(L, dir, dir_length, candidates, occupied,
-                message, name, lua_tostring(L, 2), count))
+                message, name, prefix, count, handle))
             return 2;
     } else if (lua_type(L, -1) == LUA_TSTRING) {
         lua_pushliteral(L, "\n\tno Titan SDK fallback: ");
@@ -1892,8 +2107,12 @@ static int titan_path_searcher(lua_State *L) {
     }
     lua_pushvalue(L, message);
     return 1;
-#endif
 }
+#endif
+
+#if defined(TITAN_TARGET_BROWSER) && defined(TITAN_BUILD_ABI3)
+extern void titan_browser_inherit_catalog(lua_State *L) __attribute__((weak));
+#endif
 
 void titan_install_searcher(lua_State *L) {
     int top = lua_gettop(L);
@@ -1916,6 +2135,10 @@ void titan_install_searcher(lua_State *L) {
     lua_pushboolean(L, 1);
     lua_rawset(L, LUA_REGISTRYINDEX);
     lua_settop(L, top);
+#if defined(TITAN_TARGET_BROWSER) && defined(TITAN_BUILD_ABI3)
+    if (titan_browser_inherit_catalog != NULL)
+        titan_browser_inherit_catalog(L);
+#endif
 }
 
 /* ======================================================================== */

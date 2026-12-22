@@ -1,0 +1,16 @@
+-- S0 c_ffi_operators_spec.lua@252: C FFI operator code generation emits lexer floating values without overflow warnings
+local foreign function foreign_infinity(): double
+    local untyped = 1e400
+    local typed: double = 1e400
+    return untyped + typed
+end
+local foreign function finite(): float
+    local fraction: float = -0x.8
+    local zero: float = 1e-400
+    return fraction + zero
+end
+function operator_infinity(input: foreign double): float
+    return input + 1e400
+end
+function foreign_value(): float return foreign_infinity() end
+function finite_value(): float return finite() end

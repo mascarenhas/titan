@@ -1,0 +1,62 @@
+-- Portable ABI 3 execution tests for spec/coder/foreign_functions_spec.lua
+-- (L85, L122, L150, L333, L378, L393, L479, L649, L676, L722, L826, L1050, L1075, L1139, L1179, L1216).
+local test = import "test"
+local ff = import "compiler_tests.execution.foreign_funcs_mod.titan"
+
+function test_foreign_functions_literals_macros_and_control_flow(_: test.Context)
+  -- L85: fitting foreign literals in every typed C context.
+  test.assert(ff.run_l85_contexts() == 40, "l85")
+  -- L122: contextual signed minima and C-rounded floating values.
+  test.assert(ff.run_l122_boundaries() == 0, "l122")
+  -- L150: explicit foreign for controls.
+  test.assert(ff.run_l150_controls() == 0, "l150")
+  -- L333: imported declarations without expanding same-name function macros.
+  test.assert(ff.run_l333_ordinary() == 41, "l333 ordinary")
+  test.assert(ff.run_l333_source_body() == 41, "l333 source_body")
+  test.assert(ff.run_l333_direct() == 9 and ff.run_l333_indirect() == 9, "l333 direct/indirect")
+  test.assert(ff.run_l333_alias() == 9, "l333 alias")
+  -- L378: string.h prototype under const-generic feature macros.
+  test.assert(not ff.run_l378_contains_nul("ordinary"), "l378 ordinary")
+  test.assert(not ff.run_l378_contains_nul(""), "l378 empty")
+  test.assert(ff.run_l378_contains_nul("before\0after"), "l378 nul")
+  -- L393: UCN entry family execution.
+  test.assert(ff.run_l393_exercise(4) == 29, "l393")
+end
+
+function test_foreign_functions_sequencing_operators_defer_and_casts(_: test.Context)
+  -- L479: raw C scalar conditions, pointer truth, evaluate-once calls, prepared targets.
+  test.assert(ff.run_l479_exercise() == 31, "l479 exercise")
+  test.assert(ff.run_l479_sequencing() == 123463, "l479 sequencing")
+  test.assert(ff.run_l479_prepared_targets() == 970, "l479 targets")
+  test.assert(ff.run_l479_forms() == 34, "l479 forms")
+  test.assert(ff.run_l479_indirect_callee() == 107, "l479 indirect")
+  test.assert(ff.run_l479_roundtrip() == 101, "l479 roundtrip")
+  -- L649: foreign floating numeric loops in both directions.
+  test.assert(ff.run_l649_float_loops() == 5.0, "l649")
+  -- L676: local pointer outputs and native sizeof/alignof.
+  test.assert(ff.run_l676_raw() == 127, "l676 raw")
+  test.assert(ff.run_l676_ordinary() == 127, "l676 ordinary")
+  -- L1050: foreign type alias and inline body share one lua_State tag.
+  test.assert(ff.run_l1050_lua_state_alias() == 17, "l1050")
+  -- L1075: C99 operator results in a foreign body.
+  test.assert(ff.run_l1075_operators() == 22, "l1075")
+  -- L1139: lazy foreign elseif conditions.
+  test.assert(ff.run_l1139_elseif(1) == 110, "l1139 1")
+  test.assert(ff.run_l1139_elseif(2) == 1220, "l1139 2")
+  test.assert(ff.run_l1139_elseif(3) == 12330, "l1139 3")
+  test.assert(ff.run_l1139_elseif(4) == 12340, "l1139 4")
+  -- L1179: C ABI for source foreign call statements and deferred calls.
+  test.assert(ff.run_l1179_exercise() == 3, "l1179 exercise")
+  test.assert(ff.run_l1179_current() == 23, "l1179 current")
+  -- L722: zeroes automatic foreign locals at their declaration (struct, arrays, FAM, union, loops).
+  const obj, arrs, flex, fresh = ff.run_l722_zeroes()
+  test.assert(obj == 7 + 3 + 99, "l722 object=" .. obj)
+  test.assert(arrs == 1111, "l722 arrays=" .. arrs)
+  test.assert(flex == 11, "l722 flexible=" .. flex)
+  test.assert(fresh == 0, "l722 fresh=" .. fresh)
+  -- L826: full foreign function lowering shape suite (test.run() == 75 + all helper shapes).
+  test.assert(ff.run_l826_shapes() == 75, "l826 shapes")
+  test.assert(ff.run_l826_extra_helpers() == 0, "l826 extra")
+  -- L1216: raw pointer carriers in written pointer casts.
+  test.assert(ff.run_l1216_pointer_cast() == 1, "l1216")
+end

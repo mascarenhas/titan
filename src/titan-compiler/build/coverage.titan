@@ -1,0 +1,399 @@
+-- Native source coverage selection, .coverage/ object path routing, and the
+-- single pure-Titan coverage runner/reporter emitter (gcov, LCOV, Cobertura,
+-- HTML). Uses ordinary Titan stdlib I/O (titan.fs, titan.os, titan.async,
+-- titan.path, titan.string); no gcov, gcovr, Lua chunk loading, or Python is
+-- ever invoked.
+
+local const coverage_runner_module = "titan.coverage.runner"
+local const coverage_preload_key = "titan:coverage/native"
+
+union CoverageFormat
+  html()
+  lcov()
+  cobertura()
+end
+
+record CoverageConfig
+  const modules: const {string}
+  const root: string
+  const output: string
+  const formats: const {CoverageFormat}
+end
+
+function validate_coverage_glob(glob: string): string?
+  if #glob == 0 then
+    return "invalid --coverage-module glob \"\"; use logical module names with * and ?"
+  end
+  for i = 1, #glob do
+    const b = strings.byte(glob, i)
+    const ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
+               b == 95 or b == 46 or b == 45 or b == 42 or b == 63
+    if not ok then
+      return "invalid --coverage-module glob \"" .. glob .. "\"; use logical module names with * and ?"
+    end
+  end
+  return nil
+end
+
+function parse_coverage_format(name: string): CoverageFormat?
+  if name == "html" then return CoverageFormat.html() end
+  if name == "lcov" then return CoverageFormat.lcov() end
+  if name == "cobertura" then return CoverageFormat.cobertura() end
+  return nil
+end
+
+local function format_name(fmt: CoverageFormat): string
+  case fmt
+  when html() then return "html"
+  when lcov() then return "lcov"
+  when cobertura() then return "cobertura"
+  end
+end
+
+-- Whole-name glob matcher where '*' matches zero or more bytes (including '.')
+-- and '?' matches any single byte. Linear space, worst-case O(n*m), no regex.
+function coverage_glob_matches(glob: string, text: string): boolean
+  local gi, ti = 1, 1
+  local star_g, star_t = 0, 0
+  const gn, tn = #glob, #text
+  while ti <= tn do
+    if gi <= gn and (strings.byte(glob, gi) == 63 or strings.byte(glob, gi) == strings.byte(text, ti)) then
+      gi, ti = gi + 1, ti + 1
+    elseif gi <= gn and strings.byte(glob, gi) == 42 then
+      star_g, star_t = gi, ti
+      gi = gi + 1
+    elseif star_g > 0 then
+      gi = star_g + 1
+      star_t = star_t + 1
+      ti = star_t
+    else
+      return false
+    end
+  end
+  while gi <= gn and strings.byte(glob, gi) == 42 do gi = gi + 1 end
+  return gi > gn
+end
+
+function coverage_object_stem(output_stem: string): string
+  const dir, base = path.split(output_stem)
+  if #dir == 0 then return raw_join(".coverage", base) end
+  return raw_join(raw_join(dir, ".coverage"), base)
+end
+
+local function object_filename(item: resolver.SourceModule, coverage: boolean): string
+  const stem = coverage and coverage_object_stem(item.unit.output_stem) or item.unit.output_stem
+  return stem .. ".o"
+end
+
+local function has_any_test_function(checked: checker.CheckedModule): boolean
+  for i = 1, #checked.functions do
+    const symbol = checked.functions[i].symbol
+    if not symbol.owner and strings.sub(symbol.name, 1, 5) == "test_" then return true end
+  end
+  return false
+end
+
+function coverage_selected(config: CoverageConfig, name: string, installed: boolean,
+                           has_tests: boolean, synthetic: boolean): boolean
+  if has_tests or synthetic then return false end
+  if #config.modules == 0 then return not installed end
+  for i = 1, #config.modules do
+    if coverage_glob_matches(config.modules[i], name) then return true end
+  end
+  return false
+end
+
+local function sort_strings(items: {string})
+  for i = 2, #items do
+    const cur = items[i]
+    local j = i - 1
+    while j >= 1 and compare_bytes(cur, items[j]) do
+      items[j + 1] = items[j]
+      j = j - 1
+    end
+    items[j + 1] = cur
+  end
+end
+
+local function select_coverage(graph: resolver.Graph, config: CoverageConfig,
+                               synthetic_name: string?): ({string: boolean}, const {string})
+  const selected: {string: boolean} = {}
+  const names: {string} = {}
+  for i = 1, #graph.ordered do
+    const item = graph.ordered[i]
+    const name = item.checked.name
+    const is_synth = name == test_runner_module or name == coverage_runner_module or
+                     (synthetic_name ~= nil and name == synthetic_name)
+    if coverage_selected(config, name, item.unit.installed, has_any_test_function(item.checked), is_synth) then
+      selected[name] = true
+      names[#names + 1] = name
+    end
+  end
+  sort_strings(names)
+  if #names == 0 then
+    fail("CoverageSelection", "coverage selection is empty: no matching source modules without test_ functions")
+  end
+  return selected, names as const {string}
+end
+
+-- Single pure-Titan implementation of the coverage reporter, emitted directly
+-- into `titan.test.runner` or `titan.coverage.runner`. Uses ordinary Titan I/O
+-- (`titan.fs`, `titan.os`, `titan.async`) and narrows dynamic access strictly
+-- to decoding the runtime-bound `titan:coverage/native` snapshot tables.
+local function emit_coverage_reporter_source(out: strings.StringWriter, config: CoverageConfig)
+  local want_html, want_lcov, want_cobertura = false, false, false
+  for i = 1, #config.formats do
+    case config.formats[i]
+    when html() then want_html = true
+    when lcov() then want_lcov = true
+    when cobertura() then want_cobertura = true
+    end
+  end
+  out:write("local _cov_async = import \"titan.async\"\n")
+  out:write("local _cov_fs = import \"titan.fs\"\n")
+  out:write("local _cov_lua = import \"titan.lua\"\n")
+  out:write("local _cov_os = import \"titan.os\"\n")
+  out:write("local _cov_path = import \"titan.path\"\n")
+  out:write("local _cov_str = import \"titan.string\"\n\n")
+  out:write("local record _CovLine\n  const line: integer\n  const count: integer\nend\n")
+  out:write("local record _CovFile\n  const filename: string\n  const lines: const {_CovLine}\nend\n\n")
+  out:write("local function _cov_less(a: string, b: string): boolean\n")
+  out:write("  const n = #a < #b and #a or #b\n")
+  out:write("  for i = 1, n do\n")
+  out:write("    const ba, bb = _cov_str.byte(a, i), (_cov_str.byte(b, i))\n")
+  out:write("    if ba ~= bb then return ba < bb end\n")
+  out:write("  end\n")
+  out:write("  return #a < #b\nend\n\n")
+  out:write("local function _cov_rel(filename: string, root: string): string\n")
+  out:write("  const f = _cov_path.to_slash(_cov_path.normalize(filename))\n")
+  out:write("  local r = _cov_path.to_slash(_cov_path.normalize(root))\n")
+  out:write("  while #r > 1 and _cov_str.sub(r, -1) == \"/\" do r = _cov_str.sub(r, 1, -2) end\n")
+  out:write("  if r == \"/\" then\n")
+  out:write("    if _cov_str.sub(f, 1, 1) == \"/\" then return _cov_str.sub(f, 2) end\n")
+  out:write("    return f\n")
+  out:write("  end\n")
+  out:write("  const pfx = r .. \"/\"\n")
+  out:write("  if _cov_str.sub(f, 1, #pfx) == pfx then return _cov_str.sub(f, #pfx + 1) end\n")
+  out:write("  return f\nend\n\n")
+  out:write("local function _cov_xml(text: string): string\n")
+  out:write("  const w = _cov_str.writer()\n  defer w:close()\n")
+  out:write("  for i = 1, #text do\n")
+  out:write("    const b = _cov_str.byte(text, i)\n")
+  out:write("    if b == 38 then w:write(\"&amp;\")\n")
+  out:write("    elseif b == 60 then w:write(\"&lt;\")\n")
+  out:write("    elseif b == 62 then w:write(\"&gt;\")\n")
+  out:write("    elseif b == 34 then w:write(\"&quot;\")\n")
+  out:write("    elseif b == 39 then w:write(\"&apos;\")\n")
+  out:write("    else w:write(_cov_str.sub(text, i, i)) end\n")
+  out:write("  end\n  return w:drain()\nend\n\n")
+  out:write("local function _cov_split_lines(text: string): const {string}\n")
+  out:write("  const rows: {string} = {}\n  if #text == 0 then return rows as const {string} end\n")
+  out:write("  local pos = 1\n  const n = #text\n  while pos <= n do\n")
+  out:write("    const nl? = _cov_str.find(text, \"\\n\", pos)\n")
+  out:write("    if nl then\n")
+  out:write("      local stop = nl - 1\n")
+  out:write("      if stop >= pos and _cov_str.byte(text, stop) == 13 then stop = stop - 1 end\n")
+  out:write("      rows[#rows + 1] = _cov_str.sub(text, pos, stop)\n      pos = nl + 1\n")
+  out:write("    else\n")
+  out:write("      local stop = n\n")
+  out:write("      if stop >= pos and _cov_str.byte(text, stop) == 13 then stop = stop - 1 end\n")
+  out:write("      rows[#rows + 1] = _cov_str.sub(text, pos, stop)\n      break\n")
+  out:write("    end\n  end\n  return rows as const {string}\nend\n\n")
+  out:write("local function _cov_ensure_dir(dir: string): string?\n")
+  out:write("  if #dir == 0 then return nil end\n")
+  out:write("  const info? = _cov_fs.stat(dir)\n")
+  out:write("  if info then\n")
+  out:write("    if info.kind == \"directory\" then return nil end\n")
+  out:write("    return \"not a directory\"\n")
+  out:write("  end\n")
+  out:write("  const missing: {string} = {dir}\n")
+  out:write("  local parent = _cov_path.dirname(dir)\n")
+  out:write("  while #parent > 0 and parent ~= missing[#missing] do\n")
+  out:write("    const pinfo? = _cov_fs.stat(parent)\n")
+  out:write("    if pinfo then\n")
+  out:write("      if pinfo.kind ~= \"directory\" then return \"not a directory\" end\n")
+  out:write("      break\n")
+  out:write("    end\n")
+  out:write("    missing[#missing + 1] = parent\n")
+  out:write("    parent = _cov_path.dirname(parent)\n")
+  out:write("  end\n")
+  out:write("  for i = #missing, 1, -1 do _cov_fs.mkdir(missing[i]) end\n")
+  out:write("  return nil\n")
+  out:write("catch\n")
+  out:write("  if error is _cov_async.OperationError then return (error as _cov_async.OperationError).message end\n")
+  out:write("  raise\nend\n\n")
+  out:write("local function _cov_read_source(filename: string): string?\n")
+  out:write("  return _cov_fs.read_file(filename)\n")
+  out:write("catch\n")
+  out:write("  if error is _cov_async.OperationError then return nil end\n")
+  out:write("  raise\nend\n\n")
+  out:write("local function _cov_write_file(filename: string, data: string): string?\n")
+  out:write("  _cov_fs.write_file(filename, data)\n")
+  out:write("  return nil\n")
+  out:write("catch\n")
+  out:write("  if error is _cov_async.OperationError then return (error as _cov_async.OperationError).message end\n")
+  out:write("  raise\nend\n\n")
+  out:write("local function _cov_collect(): const {_CovFile}\n")
+  out:write("  const readers: {integer: function(boolean?): ({string: value}?)} = _cov_lua.require(" ..
+            quote_titan(coverage_preload_key) .. ")\n")
+  out:write("  const by_file: {string: {integer: integer}} = {}\n")
+  out:write("  const file_lines: {string: {integer}} = {}\n")
+  out:write("  const file_order: {string} = {}\n")
+  out:write("  local ri = 1\n")
+  out:write("  while true do\n")
+  out:write("    const rd? = readers[ri]\n")
+  out:write("    if not rd then break end\n")
+  out:write("    ri = ri + 1\n")
+  out:write("    const snap? = rd(false)\n")
+  out:write("    if snap and snap[\"files\"] ~= nil then\n")
+  out:write("      const fs_list: {integer: string} = snap[\"files\"]\n")
+  out:write("      const fids: {integer: integer} = snap[\"file_ids\"]\n")
+  out:write("      const lns: {integer: integer} = snap[\"lines\"]\n")
+  out:write("      const cnts: {integer: integer} = snap[\"counts\"]\n")
+  out:write("      local si = 1\n")
+  out:write("      while true do\n")
+  out:write("        const fid? = fids[si]\n")
+  out:write("        if not fid then break end\n")
+  out:write("        const fname = fs_list[fid] as string\n")
+  out:write("        const ln = lns[si] as integer\n")
+  out:write("        const cnt = cnts[si] as integer\n")
+  out:write("        local map? = by_file[fname]\n")
+  out:write("        if not map then\n")
+  out:write("          map = {}\n          by_file[fname] = map\n          file_lines[fname] = {}\n          file_order[#file_order + 1] = fname\n")
+  out:write("        end\n")
+  out:write("        const prev? = map[ln]\n")
+  out:write("        if prev == nil then\n")
+  out:write("          map[ln] = cnt\n          const list = file_lines[fname] as {integer}\n          list[#list + 1] = ln\n")
+  out:write("        else map[ln] = prev + cnt end\n")
+  out:write("        si = si + 1\n")
+  out:write("      end\n")
+  out:write("    end\n")
+  out:write("  end\n")
+  out:write("  for i = 2, #file_order do\n    const cur = file_order[i]\n    local j = i - 1\n    while j >= 1 and _cov_less(cur, file_order[j]) do file_order[j + 1] = file_order[j]; j = j - 1 end\n    file_order[j + 1] = cur\n  end\n")
+  out:write("  const files: {_CovFile} = {}\n")
+  out:write("  for i = 1, #file_order do\n")
+  out:write("    const fname = file_order[i]\n    const list = file_lines[fname] as {integer}\n    const map = by_file[fname] as {integer: integer}\n")
+  out:write("    for a = 2, #list do\n      const cur = list[a]\n      local b = a - 1\n      while b >= 1 and cur < list[b] do list[b + 1] = list[b]; b = b - 1 end\n      list[b + 1] = cur\n    end\n")
+  out:write("    const rows: {_CovLine} = {}\n")
+  out:write("    for k = 1, #list do\n      const ln = list[k]\n      rows[k] = _CovLine(ln, map[ln] as integer)\n    end\n")
+  out:write("    files[i] = _CovFile(fname, rows as const {_CovLine})\n")
+  out:write("  end\n")
+  out:write("  return files as const {_CovFile}\nend\n\n")
+  out:write("local function _cov_emit_reports(): integer\n")
+  out:write("  const files = _cov_collect()\n")
+  out:write("  local covered, total = 0, 0\n")
+  out:write("  for i = 1, #files do\n    const lines = files[i].lines\n    for j = 1, #lines do\n      total = total + 1\n      if lines[j].count > 0 then covered = covered + 1 end\n    end\n  end\n")
+  out:write("  const pct = total > 0 and (100.0 * covered / total) or 0.0\n")
+  out:write("  const out_dir = " .. quote_titan(config.output) .. "\n")
+  out:write("  const root_dir = " .. quote_titan(config.root) .. "\n")
+  out:write("  const dir_err? = _cov_ensure_dir(out_dir)\n")
+  out:write("  if dir_err then _cov_os.stderr:write(\"coverage: \" .. out_dir .. \": \" .. dir_err .. \"\\n\"); return 1 end\n")
+  out:write("  const gcov_path = _cov_path.join(out_dir, \"coverage.gcov\")\n")
+  out:write("  const gw = _cov_str.writer()\n  defer gw:close()\n")
+  out:write("  const src_cache: {string: const {string}} = {}\n")
+  out:write("  for i = 1, #files do\n")
+  out:write("    const f = files[i]\n    gw:write(\"        -:    0:Source:\" .. f.filename .. \"\\n\")\n")
+  out:write("    const raw? = _cov_read_source(f.filename)\n")
+  out:write("    const text_lines = raw and _cov_split_lines(raw) or {}\n")
+  out:write("    src_cache[f.filename] = text_lines\n")
+  out:write("    const lmap: {integer: integer} = {}\n    local max_ln = #text_lines\n")
+  out:write("    for j = 1, #f.lines do\n      lmap[f.lines[j].line] = f.lines[j].count\n      if f.lines[j].line > max_ln then max_ln = f.lines[j].line end\n    end\n")
+  out:write("    for ln = 1, max_ln do\n      const body = ln <= #text_lines and text_lines[ln] or \"\"\n      const c? = lmap[ln]\n")
+  out:write("      if c == nil then gw:write(_cov_str.format(\"        -:%5d:%s\\n\", ln, body))\n")
+  out:write("      elseif c == 0 then gw:write(_cov_str.format(\"    #####:%5d:%s\\n\", ln, body))\n")
+  out:write("      else gw:write(_cov_str.format(\"%9d:%5d:%s\\n\", c, ln, body)) end\n")
+  out:write("    end\n  end\n")
+  out:write("  const gerr? = _cov_write_file(gcov_path, gw:drain())\n")
+  out:write("  if gerr then _cov_os.stderr:write(\"coverage: \" .. gcov_path .. \": \" .. gerr .. \"\\n\"); return 1 end\n")
+  out:write("  _cov_os.stdout:write(_cov_str.format(\"Titan executable lines: %d/%d (%.1f%%)\\nCoverage report: %s\\n\", covered, total, pct, gcov_path))\n")
+  if want_lcov then
+    out:write("  do\n    const lcov_path = _cov_path.join(out_dir, \"coverage.info\")\n")
+    out:write("    const lw = _cov_str.writer()\n    defer lw:close()\n")
+    out:write("    for i = 1, #files do\n      const f = files[i]\n      lw:write(\"TN:\\nSF:\" .. _cov_rel(f.filename, root_dir) .. \"\\n\")\n")
+    out:write("      local hit = 0\n      for j = 1, #f.lines do\n        lw:write(\"DA:\" .. f.lines[j].line .. \",\" .. f.lines[j].count .. \"\\n\")\n")
+    out:write("        if f.lines[j].count > 0 then hit = hit + 1 end\n      end\n")
+    out:write("      lw:write(\"LF:\" .. #f.lines .. \"\\nLH:\" .. hit .. \"\\nend_of_record\\n\")\n    end\n")
+    out:write("    const err? = _cov_write_file(lcov_path, lw:drain())\n")
+    out:write("    if err then _cov_os.stderr:write(\"coverage: \" .. lcov_path .. \": \" .. err .. \"\\n\"); return 1 end\n")
+    out:write("  end\n")
+  end
+  if want_cobertura then
+    out:write("  do\n    const xml_path = _cov_path.join(out_dir, \"coverage.xml\")\n")
+    out:write("    const xw = _cov_str.writer()\n    defer xw:close()\n")
+    out:write("    const rate = total > 0 and (1.0 * covered / total) or 0.0\n")
+    out:write("    xw:write(\"<?xml version=\\\"1.0\\\" encoding=\\\"UTF-8\\\"?>\\n\")\n")
+    out:write("    xw:write(_cov_str.format(\"<coverage line-rate=\\\"%.6f\\\" branch-rate=\\\"0\\\" lines-covered=\\\"%d\\\" lines-valid=\\\"%d\\\" branches-covered=\\\"0\\\" branches-valid=\\\"0\\\" complexity=\\\"0\\\" version=\\\"0.7\\\" timestamp=\\\"0\\\">\\n\", rate, covered, total))\n")
+    out:write("    xw:write(\"  <sources><source>\" .. _cov_xml(_cov_path.to_slash(_cov_path.normalize(root_dir))) .. \"</source></sources>\\n  <packages>\\n\")\n")
+    out:write("    xw:write(_cov_str.format(\"    <package name=\\\".\\\" line-rate=\\\"%.6f\\\" branch-rate=\\\"0\\\" complexity=\\\"0\\\">\\n      <classes>\\n\", rate))\n")
+    out:write("    for i = 1, #files do\n      const f = files[i]\n      const rel = _cov_xml(_cov_rel(f.filename, root_dir))\n")
+    out:write("      local fhit = 0\n      for j = 1, #f.lines do if f.lines[j].count > 0 then fhit = fhit + 1 end end\n")
+    out:write("      const frate = #f.lines > 0 and (1.0 * fhit / #f.lines) or 0.0\n")
+    out:write("      xw:write(_cov_str.format(\"        <class name=\\\"%s\\\" filename=\\\"%s\\\" line-rate=\\\"%.6f\\\" branch-rate=\\\"0\\\" complexity=\\\"0\\\">\\n          <methods/>\\n          <lines>\\n\", rel, rel, frate))\n")
+    out:write("      for j = 1, #f.lines do xw:write(_cov_str.format(\"            <line number=\\\"%d\\\" hits=\\\"%d\\\"/>\\n\", f.lines[j].line, f.lines[j].count)) end\n")
+    out:write("      xw:write(\"          </lines>\\n        </class>\\n\")\n    end\n")
+    out:write("    xw:write(\"      </classes>\\n    </package>\\n  </packages>\\n</coverage>\\n\")\n")
+    out:write("    const err? = _cov_write_file(xml_path, xw:drain())\n")
+    out:write("    if err then _cov_os.stderr:write(\"coverage: \" .. xml_path .. \": \" .. err .. \"\\n\"); return 1 end\n")
+    out:write("  end\n")
+  end
+  if want_html then
+    out:write("  do\n    const html_path = _cov_path.join(out_dir, \"coverage.html\")\n")
+    out:write("    const hw = _cov_str.writer()\n    defer hw:close()\n")
+    out:write("    hw:write(\"<!DOCTYPE html>\\n<html lang=\\\"en\\\"><head><meta charset=\\\"utf-8\\\"><title>Titan executable-line coverage</title><style>body{font-family:system-ui,sans-serif;margin:2rem;color:#222}table{border-collapse:collapse;width:100%;margin-bottom:1.5rem}th,td{border:1px solid #ddd;padding:0.25rem 0.5rem;text-align:left}th{background:#f5f5f5}pre{margin:0;font-family:monospace}.coveredLine{background:#dff6dd}.uncoveredLine{background:#fde7e9}</style></head><body>\\n\")\n")
+    out:write("    hw:write(\"<h1>Titan executable-line coverage</h1>\\n\")\n")
+    out:write("    hw:write(_cov_str.format(\"<p>%d of %d executable lines covered (%.1f%%).</p>\\n\", covered, total, pct))\n")
+    out:write("    hw:write(\"<table class=\\\"file-list\\\"><thead><tr><th>Source</th><th>Covered lines</th><th>Executable lines</th><th>Coverage</th></tr></thead><tbody>\\n\")\n")
+    out:write("    for i = 1, #files do\n      const f = files[i]\n      const rel = _cov_xml(_cov_rel(f.filename, root_dir))\n")
+    out:write("      local fhit = 0\n      for j = 1, #f.lines do if f.lines[j].count > 0 then fhit = fhit + 1 end end\n")
+    out:write("      const fpct = #f.lines > 0 and (100.0 * fhit / #f.lines) or 0.0\n")
+    out:write("      hw:write(_cov_str.format(\"<tr><td><a href=\\\"#f%d\\\">%s</a></td><td>%d</td><td>%d</td><td>%.1f%%</td></tr>\\n\", i, rel, fhit, #f.lines, fpct))\n")
+    out:write("    end\n    hw:write(\"</tbody></table>\\n\")\n")
+    out:write("    for i = 1, #files do\n      const f = files[i]\n      const rel = _cov_xml(_cov_rel(f.filename, root_dir))\n")
+    out:write("      const text_lines = src_cache[f.filename]\n")
+    out:write("      const lmap: {integer: integer} = {}\n")
+    out:write("      local max_ln, fhit = #text_lines, 0\n")
+    out:write("      for j = 1, #f.lines do\n        lmap[f.lines[j].line] = f.lines[j].count\n        if f.lines[j].count > 0 then fhit = fhit + 1 end\n        if f.lines[j].line > max_ln then max_ln = f.lines[j].line end\n      end\n")
+    out:write("      const fpct = #f.lines > 0 and (100.0 * fhit / #f.lines) or 0.0\n")
+    out:write("      hw:write(_cov_str.format(\"<section id=\\\"f%d\\\"><h2>%s</h2>\\n<p>%d of %d executable lines covered (%.1f%%).</p>\\n<table><thead><tr><th>Line</th><th>Count</th><th>Source</th></tr></thead><tbody>\\n\", i, rel, fhit, #f.lines, fpct))\n")
+    out:write("      for ln = 1, max_ln do\n        const body = ln <= #text_lines and text_lines[ln] or \"\"\n        const c? = lmap[ln]\n")
+    out:write("        local cls, ctxt = \"\", \"\"\n")
+    out:write("        if c ~= nil then cls = c > 0 and \" coveredLine\" or \" uncoveredLine\"; ctxt = _cov_str.format(\"%d\", c) end\n")
+    out:write("        hw:write(_cov_str.format(\"<tr class=\\\"source-line\\\"><td class=\\\"lineno\\\">%d</td><td class=\\\"linecount%s\\\">%s</td><td><pre>%s</pre></td></tr>\\n\", ln, cls, ctxt, _cov_xml(body)))\n")
+    out:write("      end\n      hw:write(\"</tbody></table></section>\\n\")\n    end\n")
+    out:write("    hw:write(\"</body></html>\\n\")\n")
+    out:write("    const err? = _cov_write_file(html_path, hw:drain())\n")
+    out:write("    if err then _cov_os.stderr:write(\"coverage: \" .. html_path .. \": \" .. err .. \"\\n\"); return 1 end\n")
+    out:write("  end\n")
+  end
+  out:write("  return 0\nend\n\n")
+  out:write("local function _cov_report(): integer\n")
+  out:write("  local running = false\n")
+  out:write("  do\n    local _ = _cov_async.running()\n    running = true\n  catch\n    running = false\n  end\n")
+  out:write("  if running then return _cov_emit_reports() end\n")
+  out:write("  local code = 0\n")
+  out:write("  const task = _cov_async.run<|nil, nil|>(function(): nil\n")
+  out:write("    code = _cov_emit_reports()\n    return nil\n  end)\n")
+  out:write("  _cov_async.loop()\n")
+  out:write("  case task:status()\n")
+  out:write("  when failed(err) then err:raise()\n")
+  out:write("  end\n")
+  out:write("  return code\nend\n")
+end
+
+local function render_standalone_coverage_runner(entry_module: string, config: CoverageConfig): string
+  const parsed, _ = syntax.normalize_import(entry_module)
+  if parsed ~= entry_module then
+    fail("ReservedCoverageOwner", "entry module '" .. entry_module ..
+         "' is reserved by standard-library import shorthand for '" .. parsed .. "'")
+  end
+  const out = strings.writer()
+  defer out:close()
+  out:write("local _cov_entry = import " .. quote_titan(entry_module .. ".titan") .. "\n")
+  emit_coverage_reporter_source(out, config)
+  out:write("\nfunction main(args: {string}): integer\n")
+  out:write("  const status = _cov_entry.main(args)\n")
+  out:write("  if status ~= 0 then return status end\n")
+  out:write("  return _cov_report()\n")
+  out:write("end\n")
+  return out:drain()
+end

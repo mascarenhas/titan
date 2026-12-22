@@ -1,0 +1,36 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.decl_order_mod"
+local _c = import "compiler_tests.execution.decl_order_consumer"
+local _a = import "compiler_tests.execution.decl_order_alias_mod"
+
+local const MOD = "compiler_tests.execution.decl_order_mod"
+local const CONS = "compiler_tests.execution.decl_order_consumer"
+local const ALIAS = "compiler_tests.execution.decl_order_alias_mod"
+
+function test_declaration_order_const_chains_gc_rooting_and_type_m(_: test.Context)
+  test.assert(_c.read() == "head-tail:six")
+  test.assert(_a.total() == 42)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local c = require("]] .. CONS .. [[")
+    local a = require("]] .. ALIAS .. [[")
+
+    -- L23
+    local diamond, total, label, unwrapped, fn_val = m.read_all()
+    assert(diamond == 42, tostring(diamond))
+    assert(total == (10 + 5 + 27 + 42), tostring(total))
+    assert(label == "val=ok", tostring(label))
+    assert(unwrapped == 42, tostring(unwrapped))
+    assert(fn_val == 50, tostring(fn_val))
+    assert(m.base == 10 and m["end"] == 3 and m.diamond == 42)
+    assert(not pcall(function() m.diamond = 0 end))
+
+    -- L73
+    assert(c.read() == "head-tail:six", tostring(c.read()))
+
+    -- L108
+    assert(a.total() == 42)
+  ]], "decl_order_test")
+  const _ = chunk()
+end

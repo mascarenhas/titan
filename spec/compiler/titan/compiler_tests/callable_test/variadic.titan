@@ -1,0 +1,308 @@
+-- Variadic parameters `...: T`: reads, collections, forwarding, finite
+-- adjustments, function values and lambdas.
+
+local function in_vararg(body: string, element: string?): string
+  return "function foo(...: " .. (element or "integer") .. "): nil\n  " .. body .. "\n  return nil\nend"
+end
+
+function test_vararg_reads(_: test.Context)
+  same(shapes(statement(program(in_vararg("local n = #...")), "foo", 1)), "#... : integer")
+  const indexed = program("function foo(...: {integer}): integer\n  return #...[1]\nend")
+  case returned(indexed, "foo").kind when length(input) then same(shape(input), "...[1]")
+  else raise "expected the length of the indexed value" end
+  -- An index reads the element type itself, not an Option of it.
+  same(shapes(statement(program(in_vararg("local x: integer = ...[1]")), "foo", 1)), "...[1] : integer")
+  same(shapes(statement(program(in_vararg("local x: value = ...[1]", "value")), "foo", 1)), "...[1] : value")
+  same(shapes(statement(program(in_vararg("local x: integer? = ...[1]", "integer?")), "foo", 1)), "...[1] : integer?")
+  same(shapes(statement(program("function foo(...: integer): integer\n  return ...[1]\nend"), "foo", 1)), "...[1] : integer")
+end
+
+function test_grouped_vararg(_: test.Context)
+  const module = program([[function foo(...: integer): integer?
+  local maybe: integer? = (...)
+  local required: integer = (...)
+  return maybe
+end]])
+  const one = "expand(spread(...:integer);identity:integer??fill)"
+  same(shapes(statement(module, "foo", 1)), one .. " : integer?")
+  same(shapes(statement(module, "foo", 2)), "present(" .. one .. ") : integer")
+  const generic = program([[function first<|T|>(...: T): T?
+  return (...)
+end
+function use(): integer?
+  return first(7, 8)
+end]])
+  same(shapes(statement(generic, "first", 1)), "expand(spread(...:T);identity:T??fill) : T?")
+  same(shapes(statement(generic, "use", 1)), "[call first(7,8) slots[] rest[take1.1,take2.1] -> (integer?) finite 1 lua 1] : integer?")
+end
+
+function test_vararg_arrays(_: test.Context)
+  same(shapes(statement(program("function foo(...: string): {string}\n  return {...}\nend"), "foo", 1)),
+       "{expand(spread(...:string);;tail@1 identity:string)} : { string }")
+  same(shapes(statement(program("function foo(...: integer): {integer}\n  return {1, 2, ...}\nend"), "foo", 1)),
+       "{1,2,expand(spread(...:integer);;tail@1 identity:integer)} : { integer }")
+  same(shapes(statement(program("function foo(...: integer): {float}\n  return {...}\nend"), "foo", 1)),
+       "{expand(spread(...:integer);;tail@1 int_to_float:float)} : { float }")
+  same(shapes(statement(program("function foo(...: integer): {value}\n  return {...}\nend"), "foo", 1)),
+       "{expand(spread(...:integer);;tail@1 wrap(value):value)} : { value }")
+  rejects("function foo(...: integer): {string}\n  return {...}\nend", "TypeMismatch",
+          "type error: '...' element type integer is not coerceable to array element type string")
+end
+
+function test_vararg_in_keyed_constructors(_: test.Context)
+  rejects(in_vararg("local x: {string:integer} = {a = 1, ...}"), "MixedConstructor",
+          "type error: cannot mix named, positional fields in a constructor")
+  rejects("record Point\n  x: integer\nend\n" .. in_vararg("local p: Point = { x = 1, ... }"), "MixedConstructor",
+          "type error: cannot mix named, positional fields in a constructor")
+end
+
+function test_vararg_option_sinks(_: test.Context)
+  rejects([[function f(...: integer): integer
+  local x: string? = ...
+  if x then return #x else return -1 end
+end]], "TypeMismatch",
+          "type error: types in declaration of local variable x do not match, expected string? but found integer?")
+  rejects([[function f(...: integer): integer
+  local x: string? = nil
+  x = ...
+  if x then return #x else return -1 end
+end]], "TypeMismatch", "type error: types in assignment do not match, expected string? but found integer?")
+  rejects("function f(...: integer): string?\n  return ...\nend", "TypeMismatch",
+          "type error: types in return do not match, expected string? but found integer?")
+  rejects([[function g(a: string?): integer
+  if a then return #a else return -1 end
+end
+function f(...: integer): integer
+  return g(...)
+end]], "TypeMismatch",
+          "type error: types in argument 1 of call to function 'g' do not match, expected string? but found integer?")
+end
+
+function test_vararg_forwarding(_: test.Context)
+  const tail = program([[function g(a: integer, ...: integer): integer
+  return a
+end
+function foo(...: integer): integer
+  return g(1, ...)
+end]])
+  same(shapes(statement(tail, "foo", 1)), "[call g(1,expand(spread(...:integer);;tail@1 identity:integer)) " ..
+       "slots[take1.1] rest[;open2] -> (integer) finite 1 lua 1] : integer")
+  const whole = program([[function g(...: integer): integer
+  return 0
+end
+function foo(...: integer): integer
+  return g(...)
+end]])
+  same(shapes(statement(whole, "foo", 1)), "[call g(expand(spread(...:integer);;tail@1 identity:integer)) slots[] " ..
+       "rest[;open1] -> (integer) finite 1 lua 1] : integer")
+  -- Required fixed parameters raise rather than nil-fill an absent element.
+  const fixed = program([[function g(a: integer, b: integer): integer
+  return a + b
+end
+function foo(...: integer): integer
+  return g(...)
+end]])
+  same(shapes(statement(fixed, "foo", 1)), "[call g(expand(spread(...:integer);identity:integer!present," ..
+       "identity:integer!present)) slots[take1.1,take1.2] -> (integer) finite 1 lua 1] : integer")
+  const surplus = program([[function g(a: integer): integer
+  return a
+end
+function foo(...: integer): integer
+  return g(1, 2, ...)
+end]])
+  same(shapes(statement(surplus, "foo", 1)), "[call g(1,2,expand(spread(...:integer);)) slots[take1.1] -> (integer) " ..
+       "finite 1 lua 1] : integer")
+end
+
+function test_gradual_vararg_forwarding(_: test.Context)
+  const boxed = program([[function gv(...: value): integer
+  return 0
+end
+function fi(...: integer): integer
+  return gv(...)
+end]])
+  same(shapes(statement(boxed, "fi", 1)), "[call gv(expand(spread(...:integer);;tail@1 wrap(value):value)) slots[] " ..
+       "rest[;open1] -> (integer) finite 1 lua 1] : integer")
+  const checked = program([[function gi(...: integer): integer
+  return 0
+end
+function fv(...: value): integer
+  return gi(...)
+end]])
+  same(shapes(statement(checked, "fv", 1)), "[call gi(expand(spread(...:value);;tail@1 strict(integer):integer)) " ..
+       "slots[] rest[;open1] -> (integer) finite 1 lua 1] : integer")
+  rejects([[function g(...: float): float
+  return 0.0
+end
+function f(...: integer): float
+  return g(...)
+end]], "VarargForward",
+          "type error: '...' element type integer is not compatible with the '...' element type float of function 'g'")
+  rejects([[function g(...: integer): integer
+  return 0
+end
+function f(...: float): integer
+  return g(...)
+end]], "VarargForward",
+          "type error: '...' element type float is not compatible with the '...' element type integer of function 'g'")
+end
+
+function test_vararg_returns(_: test.Context)
+  same(shapes(statement(program("function foo(...: integer): (integer, integer)\n  return ...\nend"), "foo", 1)),
+       "expand(spread(...:integer);identity:integer!present,identity:integer!present) : integer")
+  same(shapes(statement(program("function foo(...: integer): (integer, integer)\n  return 1, ...\nend"), "foo", 1)),
+       "1 : integer,expand(spread(...:integer);identity:integer!present) : integer")
+  -- A run with no remaining demand is evaluated and discarded.
+  same(shapes(statement(program("function foo(...: integer): integer\n  return 1, ...\nend"), "foo", 1)),
+       "1 : integer,expand(spread(...:integer);) : nil")
+  same(shapes(statement(program("function foo(...: integer): ()\n  return ...\nend"), "foo", 1)),
+       "expand(spread(...:integer);) : nil")
+  same(shapes(statement(program("function foo(...: integer): integer\n  return 1, 2, ...\nend"), "foo", 1)),
+       "1 : integer,2 : integer,expand(spread(...:integer);) : nil")
+end
+
+function test_vararg_declarations(_: test.Context)
+  const three = program("function foo(...: integer): integer\n  local a, b, c = ...\n  return a + b + c\nend")
+  same(shapes(statement(three, "foo", 1)), "expand(spread(...:integer);identity:integer!present," ..
+       "identity:integer!present,identity:integer!present) : integer")
+  same(shapes(statement(program(in_vararg("local a: integer? = ...")), "foo", 1)),
+       "expand(spread(...:integer);identity:integer??fill) : integer?")
+  same(shapes(statement(program(in_vararg("local a: integer, b: integer = 2, 3, 5, ...")), "foo", 1)),
+       "2 : integer,3 : integer,5 : integer,expand(spread(...:integer);) : nil")
+  const assigned = program([[function foo(...: integer): integer
+  local a: integer, b: integer = 0, 0
+  a, b = ...
+  return a + b
+end]])
+  same(shapes(statement(assigned, "foo", 2)),
+       "expand(spread(...:integer);identity:integer!present,identity:integer!present) : integer")
+end
+
+function test_variadic_function_values(_: test.Context)
+  const matching = program([[function g(a: integer, ...: integer): integer
+  return a
+end
+function foo(): integer
+  local f: function (integer, ...: integer): integer = g
+  return f(1)
+end]])
+  same(shapes(statement(matching, "foo", 1)), "test.g : function (integer, ...: integer): integer")
+  same(shapes(statement(matching, "foo", 2)), "[call indirect f as function (integer, ...: integer): integer(1) " ..
+       "slots[take1.1] rest[] -> (integer) finite 1 lua 1] : integer")
+  const gradual = program([[function g(...: integer): integer
+  return 0
+end
+function foo(): function (...: value): integer
+  return g
+end]])
+  same(shapes(statement(gradual, "foo", 1)),
+       "adjust callable(tail:strict(integer)->slot1:identity)(test.g) : function (...: value): integer")
+  const moved = program([[function g(...: integer): integer
+  return 0
+end
+function foo(): integer
+  local f: function (integer): integer = g
+  return f(1)
+end]])
+  same(shapes(statement(moved, "foo", 1)),
+       "adjust callable(into_tail1:identity->slot1:identity)(test.g) : function (integer): integer")
+end
+
+function test_vararg_scope_errors(_: test.Context)
+  rejects("function foo(...: nil): nil\nend", "InvalidTail", "type error: a variadic parameter cannot have type nil")
+  const outside = "type error: '...' can only be used inside a variadic function"
+  rejects("function foo(a: integer): integer\n  return ...[1]\nend", "VarargScope", outside)
+  const initializers = {"x = (...)", "x = ...[1]", "x = #...", "x = {...}", "x = {(...)}"}
+  for i = 1, #initializers do rejects(initializers[i], "VarargScope", outside) end
+  rejects([[function foo(...: integer): integer
+  local g = function(): integer return ...[1] end
+  return g()
+end]], "VarargScope", "type error: '...' is not visible inside an inner function")
+end
+
+function test_variadic_lambdas(_: test.Context)
+  const own = program([[function foo(): integer
+  local g = function(...: integer): integer return ...[1] end
+  return g(1, 2)
+end]])
+  same(shapes(statement(own, "foo", 1)), "lambda function (...: integer): integer : function (...: integer): integer")
+  same(shapes(statement(own, "foo", 2)), "[call indirect g as function (...: integer): integer(1,2) slots[] " ..
+       "rest[take1.1,take2.1] -> (integer) finite 1 lua 1] : integer")
+  const typed_local = program([[function foo(): integer
+  local f: function (...: integer): integer = function(...)
+    return ...[1]
+  end
+  return f(1, 2)
+end]])
+  same(shapes(statement(typed_local, "foo", 1)), "lambda function (...: integer): integer : function (...: integer): integer")
+  const argument = program([[function apply(f: function (...: integer): integer): integer
+  return f(1, 2, 3)
+end
+function foo(): integer
+  return apply(function(...) return ...[1] end)
+end]])
+  same(shapes(statement(argument, "foo", 1)), "[call apply(lambda function (...: integer): integer) slots[take1.1] -> " ..
+       "(integer) finite 1 lua 1] : integer")
+  const result = program([[function make(): function (...: string): integer
+  return function(...) return #... end
+end]])
+  same(shapes(statement(result, "make", 1)), "lambda function (...: string): integer : function (...: string): integer")
+  const explicit = program([[function apply(f: function (...: integer): integer): integer
+  return f(1, 2)
+end
+function foo(): integer
+  return apply(function(...: integer) return ...[1] end)
+end]])
+  same(shapes(statement(explicit, "foo", 1)), "[call apply(lambda function (...: integer): integer) slots[take1.1] -> " ..
+       "(integer) finite 1 lua 1] : integer")
+end
+
+local function first_problem(text: string, label: string, message: string)
+  const found = problems(text)
+  same(found[1].label, label)
+  same(found[1].message, message)
+end
+
+function test_variadic_lambda_errors(_: test.Context)
+  first_problem([[function foo(): integer
+  local f = function(...) return ...[1] end
+  return f(1)
+end]], "LambdaParameter",
+                "type error: cannot infer the type of '...'; annotate it or use the lambda where its type is known")
+  first_problem([[function foo(): integer
+  local f: function (integer): integer = function(a, ...)
+    return a + ...[1]
+  end
+  return f(1)
+end]], "LambdaParameter",
+                "type error: cannot infer the type of '...'; the lambda is variadic but the expected type is not")
+  first_problem([[function foo(): integer
+  local f = function(...: nil) return 1 end
+  return f()
+end]], "InvalidTail", "type error: a variadic parameter cannot have type nil")
+end
+
+function test_variadic_methods(_: test.Context)
+  const called = program([[record R
+  x: integer
+end
+function R:sum(...: integer): integer
+  return self.x + ...[1]
+end
+function foo(r: R): integer
+  return r:sum(1, 2, 3)
+end]])
+  same(shapes(statement(called, "foo", 1)), "[call R.sum(1,2,3) slots[] rest[take1.1,take2.1,take3.1] -> (integer) " ..
+       "finite 1 lua 1] : integer")
+  const forwarded = program([[record R
+  x: integer
+end
+function R:sum(...: integer): integer
+  return self.x
+end
+function R:fwd(...: integer): integer
+  return self:sum(...)
+end]])
+  same(shapes(statement(forwarded, "R.fwd", 1)), "[call R.sum(expand(spread(...:integer);;tail@1 identity:integer)) " ..
+       "slots[] rest[;open1] -> (integer) finite 1 lua 1] : integer")
+end

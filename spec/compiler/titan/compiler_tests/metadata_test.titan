@@ -1,0 +1,1019 @@
+local test = import "test"
+local strings = import "string"
+local protobuf = import "protobuf"
+local diagnostic = import "titan-compiler.diagnostic"
+local sha256 = import "titan-compiler.sha256"
+local metadata = import "titan-compiler.metadata"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local c = import "titan-compiler.cmodel"
+local abi = import "titan-compiler.abi"
+
+local record After
+  remaining: integer?
+end
+
+function After:cancelled(): boolean
+  if self.remaining == nil then return false end
+  if self.remaining == 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function destination(unsigned_char: boolean?): targets.TargetSpec
+  const runtime = targets.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+                                        {targets.Scalar("char", 8, 1, 1, not unsigned_char)}, {})
+  return targets.TargetSpec(targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", targets.ObjectFormat.elf(), 64, 64, true, 3, targets.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function message(issue: diagnostic.Issue): string
+  case issue.reason
+  when external(_, _, text) then return text
+  when located(problem) then return problem:format()
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then raise message(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function reject<|T|>(result: diagnostic.Result<|T|>, part: string)
+  case result
+  when failed(issues) then
+    const actual = message(issues[1])
+    test.assert(strings.find(actual, part) ~= nil, "expected " .. part .. ", got " .. actual)
+  else raise "accepted invalid metadata: " .. part end
+end
+
+local function hex(bytes: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #bytes do out:write(strings.format("%02x", (strings.byte(bytes, i)))) end
+  return out:drain()
+end
+
+local function snapshot(exports: const {types.Export}): types.InterfaceSnapshot
+  return types.InterfaceSnapshot("m", destination().abi_key, exports, {}, {}, {}, {})
+end
+
+local function read(bytes: string): types.InterfaceSnapshot
+  return ok(metadata.read_public(bytes, "m", destination(), metadata.reader(), After(nil)))
+end
+
+local function encoded(view: types.InterfaceSnapshot): string
+  return ok(metadata.encode_public(view, destination()))
+end
+
+local function exercise_goldens(generated: boolean)
+  const previous = protobuf.use_generated_codecs(generated)
+  defer protobuf.use_generated_codecs(previous)
+  -- Independently built little-endian frames with explicit protobuf tags.
+  const empty = encoded(snapshot({}))
+  test.assert(#empty == 120 and #read(empty).exports == 0)
+  test.assert(hex(sha256.digest(empty)) == "465a60191f349cded78de8655138549dab68f00ea67d0faf6ae38c5face85ba0")
+  const simple = encoded(snapshot({types.Export.variable("x", types.Type.integer(), true)}))
+  test.assert(#simple == 238, "unexpected scalar frame size: " .. #simple)
+  const candidate = ok(metadata.inspect_public(simple, destination(), metadata.reader(), After(nil)))
+  test.assert(candidate.name == "m" and #candidate.pages == 4 and candidate.pages[3].section == 5)
+  test.assert(ok(metadata.checksum(simple, false)) == strings.sub(simple, 17, 48))
+  test.assert(hex(sha256.digest(simple)) == "20213ae4a512b3838fb724e69e30696488d6bf5c9187850f3e6c509e9bec8b72")
+  case read(simple).exports[1]
+  when variable(name, ty, immutable) then
+    test.assert(name == "x" and immutable and ty:same(types.Type.integer()))
+  else raise "lost variable" end
+  -- An independent varint and counted-key writer encoded int id(int x).
+  const int = c.CType.integer(3, 32, true)
+  const proto = c.Prototype({int}, {"x"}, int, false, c.CallConv.c(), {})
+  const raw = encoded(snapshot({types.Export.raw(types.RawEntry("m", "id", proto))}))
+  test.assert(#raw == 362 and hex(sha256.digest(raw)) ==
+      "22cbba2815a70c528c1ac9392ae107377ad97c1052d24492bb3cb42943f31db2")
+  const public_digest = strings.sub(empty, 17, 48)
+  const object_digest = strings.rep("o", 32)
+  const source = metadata.SourceRecord("m", strings.rep("r", 32),
+      {metadata.Input("m.titan", strings.rep("s", 32))}, {}, {}, {}, {})
+  const private = ok(metadata.encode_source(source, destination(), public_digest, object_digest))
+  test.assert(#private == 303 and hex(sha256.digest(private)) ==
+      "ad3d33096f57435c089f473bfc0ce21ce6d3a415459d6b330cb7f509d64e3303")
+  const checked = ok(metadata.read_source(private, "m", destination(), public_digest, object_digest,
+                                         metadata.reader(), After(nil)))
+  test.assert(checked.recipe == source.recipe and checked.sources[1].path == "m.titan")
+  reject(metadata.read_source(private, "m", destination(), object_digest, public_digest,
+                              metadata.reader(), After(nil)), "binding mismatch")
+  reject(metadata.read_public(private, "m", destination(), metadata.reader(), After(nil)), "kind")
+  test.assert(ok(metadata.checksum(private, true)) == strings.sub(private, 17, 48))
+  reject(metadata.checksum(private, false), "kind")
+end
+
+function test_wire_goldens(_: test.Context)
+  exercise_goldens(false)
+  exercise_goldens(true)
+  -- Independent protobuf tags: zero-based ordinals are still present,
+  -- whereas an absent binder owner emits no field.
+  const binder = metadata.BinderRow(3, nil, types.BinderKind.func(), 2, 1)
+  test.assert(hex(protobuf.serialize(metadata.TypeRow.parameter(binder, 0, 1))) ==
+              "72100a0a08061a0212002004280210001802")
+  test.assert(hex(protobuf.serialize(metadata.TypeRow.owned(1))) == "7a020802")
+  test.assert(hex(protobuf.serialize(metadata.TypeRow.erased_nominal(1))) == "8201020802")
+  test.assert(hex(protobuf.serialize(metadata.CTypeRow.plain_char(true))) == "5a020801")
+  test.assert(hex(protobuf.serialize(metadata.Declaration.raw(2, 1, 2))) == "3a06080410021804")
+end
+
+-- Construct independent, checksummed frames so graph failures cannot be
+-- mistaken for checksum failures. The expected section IDs are wire constants.
+local function frame(directory: string, pages: string): string
+  const prefix = "TTMD" .. strings.pack("<BBI2I4I4", 1, 2, 3, 48 + #directory + #pages, #directory)
+  const checksum = sha256.digest(prefix .. directory .. pages)
+  return prefix .. checksum .. directory .. pages
+end
+
+local function packet(refs: const {metadata.PageRef}, data: string): string
+  const target = destination()
+  const directory = metadata.Directory("m", "0.7", target.triple, target.abi_key, nil, nil, refs)
+  return frame(protobuf.serialize(directory), data)
+end
+
+local function refuse(bytes: string, problem: string)
+  reject(metadata.read_public(bytes, "m", destination(), metadata.reader(), After(nil)), problem)
+end
+
+local function one(section: integer, count: integer, bytes: string): string
+  return packet({metadata.PageRef(section, 1, count, #bytes)}, bytes)
+end
+
+local function raw_export(proto: c.Prototype): types.Export
+  return types.Export.raw(types.RawEntry("m", "call", proto))
+end
+
+local function unary(input: c.CType, result: c.CType, label: string): c.Prototype
+  return c.Prototype({input}, {label}, result, false, c.CallConv.c(), {})
+end
+
+local function scope_origin(root: string, name: string): c.Origin
+  return c.Origin(root, "titan/scope.h", c.Namespace.tag(), "file", name)
+end
+
+function test_raw_declaration_identity(_: test.Context)
+  const key = destination().abi_key .. "pack:1"
+  const storage = c.CType.tag(scope_origin(key, "titan_scope"), c.TagKind.c_struct(), true, c.Builtin.scope_storage())
+  const token = c.CType.tag(scope_origin(key, "titan_scope_token"), c.TagKind.c_struct(), true, c.Builtin.scope_token())
+  const ptr = c.CType.pointer(storage)
+  const cb = c.CType.pointer(c.CType.function_type(unary(token, token, "ctx")))
+  const proto = c.Prototype({ptr, cb}, {"place", "callback"}, token, false, c.CallConv.sysv64(), {"regparm(1)"})
+  const symbol = raw_export(proto)
+  const alias = types.Export.alias("Handle", types.Type.owned(ptr))
+  const owner = types.Owner("m", "Box", types.OwnerKind.record_type())
+  const field = types.Field("place", types.Type.foreign(storage), false, 0)
+  const shape = types.Signature({field.ty}, nil, {types.Type.nominal(owner, {})}, nil)
+  const constructor = types.Callable("m", owner, "new", {"place"}, nil, shape, shape)
+  const box = types.Export.record_type(owner, {field}, true, constructor)
+  const result = read(encoded(snapshot({symbol, alias, box})))
+  case result.exports[1]
+  when raw(entry) then
+    test.assert(entry.module == "m" and entry.name == "call")
+    test.assert(c.CType.function_type(entry.prototype):same(c.CType.function_type(proto)))
+    test.assert(entry.prototype.names[1] == "place" and entry.prototype.names[2] == "callback")
+    const row = metadata.inventory(result)[4]
+    test.assert(row.name == "call" and row.kind == 5 and row.flags == 0 and row.callable_key == nil)
+    test.assert(row.key == abi.requirement_key(types.Requirement.raw(entry)))
+    const renamed = c.Prototype(proto.inputs, {"where", "callback"}, proto.result,
+                                false, proto.convention, proto.attributes)
+    test.assert(abi.raw_key(renamed) == abi.raw_key(entry.prototype) and abi.export_key(raw_export(renamed)) ~= row.key)
+  else raise "lost raw declaration" end
+  const bad = unary(storage, token, "x")
+  reject(metadata.encode_public(snapshot({raw_export(bad)}), destination()), "storage cannot be copied")
+  reject(metadata.encode_public(snapshot({raw_export(unary(ptr, storage, "slot"))}), destination()),
+         "storage cannot be copied")
+end
+
+function test_raw_declaration_rejections(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const void = c.CType.void_type()
+  const proto = unary(int, void, "x")
+  const raw = raw_export(proto)
+  const target = destination()
+  const d = target.abi_key
+  const invalid = function (p: c.Prototype, part: string)
+    reject(metadata.encode_public(snapshot({raw_export(p)}), target), part)
+  end
+  invalid(c.Prototype({int}, {}, void, false, c.CallConv.c(), {}), "name count")
+  invalid(c.Prototype({int, int}, {"x", "x"}, void, false, c.CallConv.c(), {}), "duplicate parameter")
+  invalid(c.Prototype({int}, {"x"}, void, true, c.CallConv.c(), {}), "variadic")
+  invalid(unary(void, int, "none"), "void raw parameter")
+  invalid(unary(c.CType.function_type(proto), void, "cb"), "unboxed function")
+  invalid(unary(int, c.CType.array(int, 3), "arg"), "array in raw signature")
+  const incomplete = c.CType.tag(c.Origin("a", "test.h", c.Namespace.tag(), "file", "Item"),
+                                 c.TagKind.c_struct(), false)
+  invalid(unary(incomplete, void, "item"), "incomplete public C aggregate")
+  test.assert(read(encoded(snapshot({raw_export(unary(c.CType.pointer(incomplete), void, "p"))}))).exports[1]:name() == "call")
+  reject(metadata.encode_public(snapshot({types.Export.raw(types.RawEntry("other", "call", proto))}), target),
+         "wrong raw declaration owner")
+  reject(metadata.encode_public(snapshot({raw, types.Export.variable("call", types.Type.integer(), true)}), target),
+         "duplicate metadata declaration")
+  const secret = metadata.SourceRecord("m", d, {}, {}, {raw}, {}, {})
+  reject(metadata.encode_source(secret, target, d, d), "raw declaration in private")
+  -- Bypass the writer with a complete private envelope and matching public
+  -- and object bindings. A source record still cannot grant a raw C address.
+  const pool = protobuf.serialize(metadata.StringPage({"call", "m", "x"}))
+  const signature = metadata.PrototypeRow({1}, {3}, 2, false, c.CallConv.c(), {})
+  const graph = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.c(metadata.CTypeRow.integer(3, 32, true)),
+    metadata.TypeRow.c(metadata.CTypeRow.void_type()),
+    metadata.TypeRow.c(metadata.CTypeRow.function_type(signature)),
+  }))
+  const claims = protobuf.serialize(metadata.PrivatePage({metadata.Declaration.raw(2, 1, 3)}))
+  const recipe = protobuf.serialize(metadata.RecipePage({d}))
+  const dir = protobuf.serialize(metadata.Directory("m", "0.7", target.triple, d, d, d, {
+    metadata.PageRef(2, 1, 3, #pool), metadata.PageRef(4, 1, 3, #graph),
+    metadata.PageRef(5, 1, 1, #claims), metadata.PageRef(6, 1, 1, #recipe),
+  }))
+  const body = dir .. pool .. graph .. claims .. recipe
+  const header = "TTMD" .. strings.pack("<BBI2I4I4", 2, 4, 3, #body + 48, #dir)
+  const forged = header .. sha256.digest(header .. body) .. body
+  reject(metadata.read_source(forged, "m", target, d, d, metadata.reader(), After(nil), snapshot({})),
+         "raw declaration in private")
+  -- In-range, reachable type IDs are not enough: a raw prototype must point
+  -- to a C function, not an ordinary Titan type or scalar C node.
+  const text = protobuf.serialize(metadata.StringPage({"call", "m"}))
+  const declarations = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.raw(2, 1, 1)}))
+  const nodes = {metadata.TypeRow.integer(), metadata.TypeRow.c(metadata.CTypeRow.c_bool())}
+  for i = 1, #nodes do
+    const rows = protobuf.serialize(metadata.TypePage({nodes[i]}))
+    refuse(packet({metadata.PageRef(2, 1, 2, #text), metadata.PageRef(4, 1, 1, #rows),
+                   metadata.PageRef(5, 1, 1, #declarations)}, text .. rows .. declarations),
+           i == 1 and "Titan row used as C" or "expected a C prototype")
+  end
+end
+
+function test_scope_builtin_authority(_: test.Context)
+  const key = destination().abi_key
+  const struct = c.TagKind.c_struct()
+  const token = c.Builtin.scope_token()
+  const function_type = function (ty: c.CType): types.InterfaceSnapshot
+    return snapshot({raw_export(unary(ty, c.CType.void_type(), "ticket"))})
+  end
+  const roots = {key .. "source:1", key .. "pack:0", key .. "pack:01", key .. "pack:1x",
+                 strings.rep("z", 32) .. "pack:1"}
+  for i = 1, #roots do
+    const origin = scope_origin(roots[i], "titan_scope_token")
+    reject(metadata.encode_public(function_type(c.CType.tag(origin, struct, true, token)), destination()),
+           (i == 1 or i == #roots) and "builtin origin" or "pack ordinal")
+  end
+  const origin = scope_origin(key .. "pack:1", "titan_scope_token")
+  const reject_tag = function (ty: c.CType, text: string)
+    reject(metadata.encode_public(function_type(c.CType.pointer(ty)), destination()), text)
+  end
+  reject_tag(c.CType.tag(origin, struct, true), "missing state-scope")
+  reject_tag(c.CType.tag(origin, struct, false, token), "builtin origin")
+  reject_tag(c.CType.tag(origin, struct, true, c.Builtin.scope_storage()), "wrong state-scope")
+  reject_tag(c.CType.tag(origin, c.TagKind.c_union(), true, token), "builtin kind")
+  const shadow = scope_origin(key .. "include:1", "titan_scope_token")
+  const ordinary = c.CType.tag(shadow, struct, true)
+  test.assert(not ordinary:same(c.CType.tag(origin, struct, true, token)))
+  test.assert(read(encoded(function_type(ordinary))).exports[1]:name() == "call")
+  -- Independent, checksummed page: even an untrusted row with the right
+  -- scope spelling and pack suffix cannot select another target's builtin.
+  const text = protobuf.serialize(metadata.StringPage({"file", "titan/scope.h", "titan_scope_token", roots[5]}))
+  const forged = metadata.OriginRow(4, 2, c.Namespace.tag(), 1, 3)
+  const row = metadata.CTypeRow.tag(forged, struct, true, token)
+  const rows = protobuf.serialize(metadata.TypePage({metadata.TypeRow.c(row)}))
+  refuse(packet({metadata.PageRef(2, 1, 4, #text), metadata.PageRef(4, 1, 1, #rows)}, text .. rows), "builtin origin")
+end
+
+function test_plain_char_identity_and_target_signedness(_: test.Context)
+  for index = 1, 2 do
+    const signed = index == 1
+    const target, opposite = destination(not signed), destination(signed)
+    const plain = c.CType.plain_char(signed)
+    const numeric = c.CType.integer(1, 8, signed)
+    const ptr = types.Type.foreign(c.CType.pointer(c.CType.qualified(plain, true, false)))
+    const bytes_ptr = types.Type.foreign(c.CType.pointer(c.CType.qualified(numeric, true, false)))
+    const view = snapshot({types.Export.alias("Text", ptr), types.Export.alias("Bytes", bytes_ptr)})
+    const bytes = ok(metadata.encode_public(view, target))
+    const restored = ok(metadata.read_public(bytes, "m", target, metadata.reader(), After(nil)))
+    case restored.exports[1]
+    when alias(_, ty) then test.assert(ty:same(ptr) and not ty:same(bytes_ptr))
+    else raise "expected a public C pointer alias" end
+    const members = metadata.inventory(restored)
+    test.assert(members[1].key ~= members[2].key)
+    -- Simulate an otherwise intact envelope which disagrees with the target
+    -- facts. The synthetic targets intentionally share their ABI digest.
+    reject(metadata.encode_public(view, opposite), "plain char signedness")
+    reject(metadata.read_public(bytes, "m", opposite, metadata.reader(), After(nil)), "plain char signedness")
+  end
+end
+
+function test_bounded_framing_and_normalization(_: test.Context)
+  const empty = encoded(snapshot({}))
+  local directory = strings.sub(empty, 49)
+  refuse("TTMD", "extent")
+  refuse("XXXX" .. strings.sub(empty, 5), "magic")
+  refuse(strings.sub(empty, 1, 5) .. "\3" .. strings.sub(empty, 7), "kind")
+  refuse(strings.sub(empty, 1, 6) .. "\2" .. strings.sub(empty, 8), "ABI")
+  refuse(strings.sub(empty, 1, 12) .. "\255\255\255\255" .. strings.sub(empty, 17), "lengths")
+  refuse(strings.sub(empty, 1, -2), "lengths")
+  refuse(strings.sub(empty, 1, 48) .. "\0" .. strings.sub(empty, 50), "checksum")
+  reject(metadata.read_public(empty, "wrong", destination(), metadata.reader(), After(nil)), "name mismatch")
+  refuse(packet({}, "orphan"), "exhaust")
+  refuse(packet({metadata.PageRef(5, 2, 1, 1)}, "x"), "row range")
+  refuse(packet({metadata.PageRef(5, 1, 1, 2)}, "x"), "page length")
+  refuse(packet({metadata.PageRef(5, 1, 1, 1), metadata.PageRef(4, 1, 1, 1)}, "xy"), "section order")
+  refuse(one(10, 1, "x"), "section order")
+  -- Unknown field, duplicate scalar (last wins), and redundant varint groups
+  -- are valid protobuf. No read-time byte-for-byte re-encode may reject them.
+  test.assert(read(frame(directory .. "\64\1", "")).name == "m")
+  test.assert(read(frame("\10\1x" .. directory, "")).name == "m")
+  directory = "\10\129\0" .. strings.sub(directory, 3)
+  test.assert(read(frame(directory, "")).name == "m")
+end
+
+function test_dangling_cycle_kind_and_density(_: test.Context)
+  refuse(one(2, 1, "\10\4\10\0\16\1"), "hole in metered Array")
+  refuse(one(2, 1, protobuf.serialize(metadata.StringPage({"a", "b"}))), "row count")
+  refuse(one(2, 2, protobuf.serialize(metadata.StringPage({"z", "a"}))), "unordered")
+  refuse(one(2, 2, protobuf.serialize(metadata.StringPage({"a", "a"}))), "duplicate")
+  refuse(one(4, 1, protobuf.serialize(metadata.TypePage({metadata.TypeRow.option(1)}))), "recursive")
+  refuse(one(4, 1, protobuf.serialize(metadata.TypePage({metadata.TypeRow.option(0)}))), "type reference")
+  refuse(one(4, 1, protobuf.serialize(metadata.TypePage({metadata.TypeRow.integer()}))), "unreachable")
+  refuse(one(4, 2, protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.c(metadata.CTypeRow.c_bool()), metadata.TypeRow.option(1),
+  }))), "C row used as Titan")
+  const text = protobuf.serialize(metadata.StringPage({"Cell", "m"}))
+  const owners = protobuf.serialize(metadata.OwnerPage({metadata.OwnerRow(2, 1, types.OwnerKind.record_type(), 1)}))
+  const ty = protobuf.serialize(metadata.TypePage({metadata.TypeRow.nominal(1, {})}))
+  refuse(packet({metadata.PageRef(2, 1, 2, #text), metadata.PageRef(3, 1, 1, #owners),
+                 metadata.PageRef(4, 1, 1, #ty)}, text .. owners .. ty), "arity")
+  const deep = {metadata.TypeRow.integer()}
+  for i = 1, 64 do deep[i + 1] = metadata.TypeRow.option(i) end
+  refuse(one(4, #deep, protobuf.serialize(metadata.TypePage(deep as const {metadata.TypeRow}))), "depth")
+end
+
+function test_budget_and_cancellation(_: test.Context)
+  const view = snapshot({types.Export.variable("x", types.Type.integer(), true)})
+  const data = encoded(view)
+  reject(metadata.read_public(data, "m", destination(), metadata.Reader(47, 100, 65536, 32), After(nil)),
+         "work limit")
+  reject(metadata.read_public(data, "m", destination(), metadata.Reader(10000, 100, 128, 32), After(nil)),
+         "allocation limit")
+  reject(metadata.read_public(data, "m", destination(), metadata.Reader(10000, 0, 65536, 32), After(nil)),
+         "element limit")
+  const shared = metadata.Reader(500, 1000, 1000000, 32)
+  const damaged = strings.sub(data, 1, -2) .. "\0"
+  reject(metadata.read_public(damaged, "m", destination(), shared, After(nil)), "checksum")
+  reject(metadata.read_public(data, "m", destination(), shared, After(nil)), "work limit")
+  for i = 0, 4 do
+    case metadata.read_public(data, "m", destination(), metadata.reader(), After(i))
+    when cancelled() then
+    else raise "ignored cancellation during frame or page traversal" end
+  end
+  -- A recomputed checksum does not make altered runtime keys authoritative.
+  const header = strings.sub(data, 1, 16)
+  const changed = strings.sub(data, 49, -4) .. "\1" .. strings.sub(data, -2)
+  refuse(header .. sha256.digest(header .. changed) .. changed, "inventory mismatch")
+end
+
+function test_page_bisection_and_oversize(_: test.Context)
+  const large = strings.rep("s", 70000)
+  const docs = {types.NamedDoc("one", types.Document("", large, {})),
+                types.NamedDoc("two", types.Document("", large, {}))}
+  const view = types.InterfaceSnapshot("m", destination().abi_key, {}, {}, {}, {}, docs as const {types.NamedDoc})
+  const bytes = encoded(view)
+  const directory = ok(metadata.inspect_public(bytes, destination(), metadata.reader(), After(nil)))
+  test.assert(#directory.pages == 2 and directory.pages[1].section == 9)
+  test.assert(directory.pages[1].count == 1 and directory.pages[2].first == 2 and #read(bytes).docs == 2)
+  const huge = types.NamedDoc("too_large", types.Document("", large .. large, {}))
+  const oversize = types.InterfaceSnapshot("m", destination().abi_key, {}, {}, {}, {}, {huge})
+  reject(metadata.encode_public(oversize, destination()), "row exceeds")
+end
+
+function test_layout_and_capability_rejection(_: test.Context)
+  const owner = types.Owner("m", "Cell", types.OwnerKind.record_type())
+  const f = types.Field("x", types.Type.integer(), true, 0)
+  const g = types.Field("y", types.Type.integer(), false, 1)
+  const entry = types.Export.record_type(owner, {f, g}, true, nil)
+  const overlapping = types.Layout(owner, 0, 16, 8, {types.Storage.native(0, 8, 8), types.Storage.native(4, 4, 4)})
+  const view = types.InterfaceSnapshot("m", destination().abi_key, {entry}, {}, {overlapping}, {}, {})
+  reject(metadata.encode_public(view, destination()), "native field extent")
+  reject(metadata.encode_public(snapshot({entry}), destination()), "missing generated record constructor")
+  const gap = types.Export.record_type(owner, {g}, true, nil)
+  reject(metadata.encode_public(snapshot({gap}), destination()), "hidden field")
+  const method = types.Callable("m", owner, "new", {}, nil, types.Signature({}, nil, {}, nil),
+                                types.Signature({}, nil, {}, nil))
+  reject(metadata.encode_public(snapshot({types.Export.record_type(owner, {}, true, method)}), destination()),
+         "constructor result")
+  const override = types.Export.record_type(owner, {}, false, method)
+  case read(encoded(snapshot({override}))).exports[1]
+  when record_type(_, _, literal, ctor) then test.assert(not literal and ctor ~= nil and #ctor.declared.results == 0)
+  else raise "lost constructor override" end
+end
+
+local function node_view(description: string): types.InterfaceSnapshot
+  const owner = types.Owner("m", "Node", types.OwnerKind.record_type())
+  const ty = types.Type.nominal(owner, {})
+  const next_node = types.Type.option(ty)
+  const field = types.Field("next", next_node, true, 0)
+  const sig = types.Signature({next_node}, nil, {ty}, nil)
+  const ctor = types.Callable("m", owner, "new", {"next"}, nil, sig, sig)
+  const item = types.Export.record_type(owner, {field}, true, ctor)
+  const layout = types.Layout(owner, 1, 0, 1, {types.Storage.traced(0)})
+  const docs = types.NamedDoc("Node", types.Document("public", description, {types.Tag("field", "next")}))
+  return types.InterfaceSnapshot("m", destination().abi_key, {item}, {types.Import("other", true)},
+                                 {layout}, {"hidden"}, {docs})
+end
+
+function test_recursive_owner_and_constructor(_: test.Context)
+  const view = node_view("one\0two")
+  const encoded_view = encoded(view)
+  const checked = read(encoded_view)
+  test.assert(encoded(checked) == encoded_view)
+  test.assert(checked.docs[1].document.description == "one\0two" and checked.docs[1].document.tags[1].value == "next")
+  test.assert(checked.imports[1].source_required and checked.obligations[1] == "hidden")
+  case checked.exports[1]
+  when record_type(owner, fields, literal, ctor) then
+    test.assert(literal and ctor ~= nil and ctor.owner == owner and checked.layouts[1].owner == owner)
+    test.assert(ctor.name == "new" and ctor.names[1] == "next" and ctor.declared == ctor.erased)
+    test.assert(fields[1].logical_index == 0 and fields[1].is_const)
+    case fields[1].ty
+    when option(base) then
+      case base
+      when nominal(other) then test.assert(other == owner)
+      else raise "lost nominal shell" end
+    else raise "lost optional field" end
+  else raise "lost declaration" end
+  const before, after = metadata.inventory(checked), metadata.inventory(read(encoded(node_view("changed"))))
+  test.assert(#before == 2 and before[1].name == "Node" and before[1].flags == 2)
+  test.assert(before[2].name == "Node.new" and before[2].kind == 1 and before[2].callable_key ~= nil)
+  test.assert(before[1].key == after[1].key and before[2].key == after[2].key)
+end
+
+function test_qualification_arity_and_graph_sharing(_: test.Context)
+  const int = types.Type.integer()
+  const option = types.Type.option(int)
+  const map = types.Type.map(types.Type.string(), option)
+  const shape = types.Signature({map, map}, option, {types.Type.boolean()}, types.Type.value())
+  const callable = types.Callable("m", nil, "collect", {"a", "b"}, nil, shape, shape)
+  const external = types.Owner("other", "Box", types.OwnerKind.record_type())
+  const box = types.Type.nominal(external, {types.Type.array(types.Qualifier.view(), int)})
+  const view = types.InterfaceSnapshot("m", destination().abi_key,
+      {types.Export.alias("Wrapped", box), types.Export.func(callable)},
+      {types.Import("other", false), types.Import("other", true)}, {}, {}, {})
+  const checked = read(encoded(view))
+  test.assert(#checked.imports == 2 and not checked.imports[1].source_required and checked.imports[2].source_required)
+  case checked.exports[1]
+  when alias(name, target) then test.assert(name == "Wrapped" and target:same(box))
+  else raise "lost alias" end
+  case checked.exports[2]
+  when func(symbol) then
+    test.assert(symbol.declared:same(shape) and symbol.declared.inputs[1] == symbol.declared.inputs[2])
+    test.assert(symbol.declared.flex:same(types.Type.value()))
+  else raise "lost callable" end
+end
+
+function test_shared_depth_is_checked_on_every_path(_: test.Context)
+  -- The second root reaches the memoized three-row subtree through 62
+  -- ancestors. Each path to a shared leaf must obey the same height limit.
+  const leaf = types.Type.array(types.Qualifier.view(), types.Type.option(types.Type.integer()))
+  local deep = leaf
+  for _ = 1, 61 do deep = types.Type.array(types.Qualifier.view(), deep) end
+  const first = types.Export.alias("First", leaf)
+  const allowed = read(encoded(snapshot({first, types.Export.alias("Second", deep)})))
+  test.assert(allowed.exports[2]:name() == "Second")
+  const overflow = types.Export.alias("Overflow", types.Type.option(deep))
+  reject(metadata.encode_public(snapshot({first, overflow}), destination()), "type depth")
+  reject(metadata.encode_public(snapshot({overflow, first}), destination()), "type depth")
+
+  const base = c.CType.pointer(c.CType.integer(3, 32, true))
+  local ptr = base
+  for _ = 1, 62 do ptr = c.CType.pointer(ptr) end
+  const small = types.Export.alias("A", types.Type.foreign(base))
+  const large = types.Export.alias("B", types.Type.foreign(ptr))
+  reject(metadata.encode_public(snapshot({small, large}), destination()), "type depth")
+end
+
+function test_producer_requires_explicit_owner_and_unique_constructor(_: test.Context)
+  const local_owner = types.Owner("m", "Missing", types.OwnerKind.record_type())
+  const detached = types.Export.alias("Detached", types.Type.nominal(local_owner, {}))
+  reject(metadata.encode_public(snapshot({detached}), destination()), "missing nominal definition")
+  const foreign_owner = types.Owner("other", "Item", types.OwnerKind.record_type())
+  const other = types.Export.alias("Other", types.Type.nominal(foreign_owner, {}))
+  reject(metadata.encode_public(snapshot({other}), destination()), "no declared dependency")
+  const digest = sha256.digest("public")
+  const reserved = types.InterfaceSnapshot("titan", destination().abi_key, {}, {}, {}, {}, {})
+  reject(metadata.encode_public(reserved, destination()), "invalid metadata name")
+  const private_view = metadata.SourceRecord("m", digest, {metadata.Input("titan/ffi.h", digest)}, {},
+                                              {detached}, {}, {})
+  const bytes = ok(metadata.encode_source(private_view, destination(), digest, digest))
+  const checked = ok(metadata.read_source(bytes, "m", destination(), digest, digest, metadata.reader(), After(nil)))
+  test.assert(checked.sources[1].path == "titan/ffi.h")
+  const undeclared = metadata.SourceRecord("m", digest, {}, {}, {other}, {}, {})
+  reject(metadata.encode_source(undeclared, destination(), digest, digest), "no declared dependency")
+  const entry = node_view("").exports[1]
+  case entry
+  when record_type(_, _, _, ctor) then
+    const collision = metadata.SourceRecord("m", digest, {}, {}, {entry, types.Export.func(ctor)}, {}, {})
+    reject(metadata.encode_source(collision, destination(), digest, digest), "duplicate metadata declaration")
+  else raise "expected a record constructor" end
+end
+
+local function generic_box(name: string): (types.Export, types.Owner, types.Type)
+  const owner = types.Owner("m", "Box", types.OwnerKind.record_type())
+  const binder = types.Binder("m", owner, types.BinderKind.nominal(), "Box", 1)
+  const scheme = types.Scheme(binder, {types.Parameter(name, nil)})
+  const param = types.Type.parameter(binder, 0, name)
+  const field = types.Field("item", param, true, 0)
+  const declared = types.Signature({param}, nil, {types.Type.nominal(owner, {param})}, nil)
+  const erased = types.Signature({types.Type.value()}, nil, {types.Type.nominal(owner, {})}, nil)
+  const ctor = types.Callable("m", owner, "new", {"item"}, nil, declared, erased)
+  return types.Export.record_type(owner, {field}, true, ctor, scheme), owner, param
+end
+
+function test_rigid_receiver_forwarding_and_phantom_owner(_: test.Context)
+  const box, owner, t = generic_box("T")
+  const binder = types.Binder("m", owner, types.BinderKind.method(), "apply", 1)
+  const scheme = types.Scheme(binder, {types.Parameter("U", nil)})
+  const u = types.Type.parameter(binder, 0, "U")
+  const receiver = types.Type.nominal(owner, {t})
+  const sig = types.Signature({u}, t, {types.Type.option(t)}, u)
+  const v = types.Type.value()
+  const erased = types.Signature({v}, v, {v}, v)
+  const method = types.Callable("m", owner, "apply", {"arg"}, receiver, sig, erased, scheme)
+  const phantom = types.Owner("m", "Empty", types.OwnerKind.record_type())
+  const unused = types.Scheme(types.Binder("m", phantom, types.BinderKind.nominal(), "Empty", 1),
+                              {types.Parameter("P", nil)})
+  const entry = types.Export.record_type(phantom, {}, false, nil, unused)
+  const single = types.Scheme(types.Binder("m", phantom, types.BinderKind.nominal(), "Empty", 1),
+                              {types.Parameter("T", nil)})
+  const golden = encoded(snapshot({types.Export.record_type(phantom, {}, false, nil, single)}))
+  test.assert(#golden == 287 and hex(sha256.digest(golden)) ==
+              "47592473046c475f87fb342e88ecbe55e120641158d6a90fa19a6d02753434ee")
+  const view = snapshot({types.Export.func(method), types.Export.alias("OtherBox", receiver), entry, box})
+  const bytes = encoded(view)
+  const restored = read(bytes)
+  test.assert(encoded(restored) == bytes)
+  test.assert(restored.exports[1]:name() == "Box.apply" and restored.exports[3]:scheme():same(unused))
+  case restored.exports[1]
+  when func(symbol) then
+    test.assert(symbol.scheme:same(scheme) and symbol.declared:same(sig) and symbol.erased:same(erased))
+    test.assert(symbol.receiver:same(receiver))
+  else raise "missing generic method" end
+  const renamed = generic_box("V")
+  test.assert(abi.export_key(renamed) == abi.export_key(box))
+  test.assert(abi.declared_export_key(renamed) == abi.declared_export_key(box))
+  const plain_box_sig = types.Signature({v}, nil, {types.Type.nominal(owner, {})}, nil)
+  const plain_box_ctor = types.Callable("m", owner, "new", {"item"}, nil, plain_box_sig, plain_box_sig)
+  const plain_box = types.Export.record_type(owner, {types.Field("item", v, true, 0)}, true, plain_box_ctor)
+  test.assert(abi.export_key(plain_box) == abi.export_key(box))
+  test.assert(abi.declared_export_key(plain_box) ~= abi.declared_export_key(box))
+  -- Private/public source pairing uses declared_export_key so a mismatched
+  -- scheme on the private record projection is still rejected.
+  const pair_d = sha256.digest("box-pair")
+  const box_pub_view = read(encoded(snapshot({box})))
+  const wrong_src = ok(metadata.encode_source(metadata.SourceRecord("m", pair_d, {}, {}, {plain_box}, {}, {}),
+                                              destination(), pair_d, pair_d))
+  reject(metadata.read_source(wrong_src, "m", destination(), pair_d, pair_d, metadata.reader(), After(nil),
+                              box_pub_view), "private record projection")
+  const missing = types.Export.alias("Bad", types.Type.nominal(phantom, {}))
+  reject(metadata.encode_public(snapshot({entry, missing}), destination()), "arity")
+  const crossed = types.Export.alias("Wrong", types.Type.nominal(phantom, {t}))
+  reject(metadata.encode_public(snapshot({entry, box, crossed}), destination()), "rigid")
+  const wrong = types.Callable("m", owner, "apply", {"arg"}, receiver, sig, sig, scheme)
+  reject(metadata.encode_public(snapshot({box, types.Export.func(wrong)}), destination()), "erased")
+  const static = types.Callable("m", owner, "apply", {"arg"}, nil, sig, erased, scheme)
+  reject(metadata.encode_public(snapshot({box, types.Export.func(static)}), destination()), "scheme binder")
+end
+
+function test_constraint_scope_and_dependent_carriers(_: test.Context)
+  const iface = types.Owner("m", "Reader", types.OwnerKind.interface_type())
+  const owner = types.Binder("m", iface, types.BinderKind.nominal(), "Reader", 1)
+  const current = types.Type.parameter(owner, 0, "A")
+  const read_sig = types.Signature({}, nil, {current}, nil)
+  const read_erased = types.Signature({}, nil, {types.Type.value()}, nil)
+  const get = types.Callable("m", iface, "get", {}, types.Type.nominal(iface, {current}), read_sig, read_erased)
+  const iface_entry = types.Export.interface_type(iface, {}, {get}, types.Scheme(owner, {types.Parameter("A", nil)}))
+  const local_binder = types.Binder("m", nil, types.BinderKind.func(), "read", 2)
+  const r = types.Type.parameter(local_binder, 0, "R")
+  const t = types.Type.parameter(local_binder, 1, "T")
+  const constraint = types.Type.nominal(iface, {t})
+  const fn = function (first: types.Type, second: types.Type?, arg: types.Type): types.Export
+    const scheme = types.Scheme(local_binder, {types.Parameter("R", first), types.Parameter("T", second)})
+    const declared = types.Signature({arg}, nil, {t}, nil)
+    const erased = types.Signature({types.Type.nominal(iface, {})}, nil, {types.Type.value()}, nil)
+    return types.Export.func(types.Callable("m", nil, "read", {"source"}, nil, declared, erased, scheme))
+  end
+  const view = snapshot({fn(constraint, nil, r), iface_entry})
+  const restored = read(encoded(view))
+  test.assert(restored.exports[1]:scheme().parameters[1].constraint:same(constraint))
+  const members = metadata.inventory(restored)
+  test.assert(#members == 2 and members[1].kind == 7 and members[1].name == "Reader")
+  test.assert(members[1].key == abi.requirement_key(types.Requirement.interface_shape(iface, {}, {get},
+                                                                                      iface_entry:scheme())))
+  const cyclic = fn(constraint, types.Type.nominal(iface, {r}), r)
+  reject(metadata.encode_public(snapshot({cyclic, iface_entry}), destination()), "cyclic")
+  reject(metadata.encode_public(snapshot({fn(constraint, nil, current), iface_entry}), destination()), "out-of-scope")
+  const bad = types.Type.parameter(local_binder, 2)
+  reject(metadata.encode_public(snapshot({fn(constraint, nil, bad), iface_entry}), destination()), "ordinal")
+  reject(metadata.encode_public(snapshot({fn(types.Type.string(), nil, r), iface_entry}), destination()), "Interface")
+  -- Type-only names can coincide with runtime values. Their two projections
+  -- must not overwrite one another when the nominal owner is resolved.
+  const same_name = types.Export.variable("Reader", types.Type.integer(), true)
+  const both = metadata.inventory(read(encoded(snapshot({iface_entry, same_name}))))
+  test.assert(#both == 2 and both[1].kind == 2 and both[2].kind == 7)
+  const duplicate = types.Export.interface_type(iface, {}, {get, get}, iface_entry:scheme())
+  reject(metadata.encode_public(snapshot({duplicate}), destination()), "duplicate interface member")
+end
+
+local function variant(owner: types.Owner, name: string, tag: integer): types.Variant
+  const sig = types.Signature({types.Type.integer()}, nil, {types.Type.nominal(owner, {})}, nil)
+  const ctor = types.Callable("m", owner, name, {"item"}, nil, sig, sig)
+  return types.Variant(name, tag, {types.Field("item", types.Type.integer(), false, 0)}, ctor)
+end
+
+function test_union_projection_and_closed_count(_: test.Context)
+  const owner = types.Owner("m", "Choice", types.OwnerKind.union_type())
+  const one, two = variant(owner, "first", 0), variant(owner, "second", 1)
+  const hidden = variant(owner, "hidden_variant", 2)
+  const original = types.Export.union_type(owner, {one, two}, 3)
+  const bytes = encoded(snapshot({original}))
+  const restored = read(bytes)
+  case restored.exports[1]
+  when union_type(actual, variants, total) then
+    test.assert(actual:same(owner) and #variants == 2 and total == 3 and variants[2].tag == 1)
+    test.assert(variants[2].parts[1].name == "item" and variants[2].constructor.name == "second")
+  else raise "lost union" end
+  const rows = metadata.inventory(restored)
+  test.assert(#rows == 4 and rows[1].kind == 6 and rows[2].kind == 8)
+  test.assert(rows[1].name == "Choice" and rows[2].name == "Choice" and rows[3].name == "Choice.first")
+  test.assert(rows[1].key == abi.requirement_key(types.Requirement.union_shape(owner, {one, two}, nil)))
+  test.assert(rows[2].key == abi.closed_count_key(3) and rows[3].callable_key == abi.callable_key(one.constructor))
+  const extra = metadata.inventory(read(encoded(snapshot({types.Export.union_type(owner, {one, two}, 4)}))))
+  test.assert(extra[1].key == rows[1].key and extra[2].key ~= rows[2].key)
+  const added = types.Export.union_type(owner, {one, two, hidden}, 3)
+  test.assert(abi.export_key(added) ~= rows[1].key)
+  const swapped = types.Export.union_type(owner, {two, one}, 3)
+  reject(metadata.encode_public(snapshot({swapped}), destination()), "variant tag")
+  const wrong = types.Variant("first", 0, {types.Field("other", types.Type.integer(), false, 0)}, one.constructor)
+  reject(metadata.encode_public(snapshot({types.Export.union_type(owner, {wrong}, 1)}), destination()), "match fields")
+  const private = types.Export.union_type(owner, {one, hidden, two}, 3)
+  const d = sha256.digest("identity")
+  const record_bytes = ok(metadata.encode_source(metadata.SourceRecord("m", d, {}, {}, {private}, {}, {}),
+                                                   destination(), d, d))
+  test.assert(strings.find(record_bytes, "hidden_variant") ~= nil and strings.find(bytes, "hidden_variant") == nil)
+  const checked = ok(metadata.read_source(record_bytes, "m", destination(), d, d, metadata.reader(), After(nil), restored))
+  const incompatible = snapshot({types.Export.union_type(owner, {one, two}, 4)})
+  reject(metadata.read_source(record_bytes, "m", destination(), d, d, metadata.reader(), After(nil), incompatible),
+         "private union projection")
+  case checked.private_entries[1]
+  when union_type(_, variants) then test.assert(variants[2].tag == 2 and variants[3].tag == 1)
+  else raise "lost private union projection" end
+end
+
+function test_private_method_requires_paired_binder(_: test.Context)
+  const box, owner, param = generic_box("T")
+  const sig = types.Signature({param}, nil, {}, nil)
+  const erased = types.Signature({types.Type.value()}, nil, {}, nil)
+  const method = types.Callable("m", owner, "put", {"item"}, types.Type.nominal(owner, {param}), sig, erased)
+  const d = sha256.digest("receipt")
+  const source = metadata.SourceRecord("m", d, {}, {}, {types.Export.func(method)}, {}, {})
+  const bytes = ok(metadata.encode_source(source, destination(), d, d))
+  const restored = ok(metadata.read_source(bytes, "m", destination(), d, d, metadata.reader(), After(nil),
+                                           read(encoded(snapshot({box})))))
+  test.assert(restored.private_entries[1]:name() == "Box.put")
+  reject(metadata.read_source(bytes, "m", destination(), d, d, metadata.reader(), After(nil)), "out-of-scope")
+  const rigid_owner = types.Binder("m", owner, types.BinderKind.nominal(), "Box", 1)
+  const local_schema = types.Scheme(rigid_owner, {types.Parameter("T", nil)})
+  const mismatched = types.Export.record_type(owner, {types.Field("secret", types.Type.string(), false, 0)},
+                                              false, nil, local_schema)
+  const swapped = metadata.SourceRecord("m", d, {}, {}, {mismatched}, {}, {})
+  const changed = ok(metadata.encode_source(swapped, destination(), d, d))
+  reject(metadata.read_source(changed, "m", destination(), d, d, metadata.reader(), After(nil), snapshot({box})),
+         "private record projection")
+  const nongeneric = types.Export.record_type(owner, {}, false, nil)
+  reject(metadata.read_source(bytes, "m", destination(), d, d, metadata.reader(), After(nil),
+                              snapshot({nongeneric})), "arity")
+end
+
+-- The negative frame is valid on its own. Neither a matching checksum nor
+-- a private type entry may substitute a different public declaration.
+local function shadow(public: types.InterfaceSnapshot, private: types.Export, message_part: string)
+  const bytes = encoded(public)
+  const restored = read(bytes)
+  const digest = ok(metadata.checksum(bytes, false))
+  const object = sha256.digest("owner")
+  const source = metadata.SourceRecord("m", object, {}, {}, {private}, {}, {})
+  reject(metadata.encode_source(source, destination(), digest, object, restored), message_part)
+  const forged = ok(metadata.encode_source(source, destination(), digest, object))
+  reject(metadata.read_source(forged, "m", destination(), digest, object, metadata.reader(), After(nil), restored),
+         message_part)
+end
+
+function test_paired_type_and_value_namespaces(_: test.Context)
+  const int = types.Type.integer()
+  const box, owner = generic_box("T")
+  const field = types.Field("evil", int, true, 0)
+  const name = types.Owner("m", "Box", types.OwnerKind.interface_type())
+  const imposter = types.Export.interface_type(name, {field}, {})
+  const read_owner = types.Owner("m", "Read", types.OwnerKind.interface_type())
+  const visible = types.Export.interface_type(read_owner, {types.Field("field", int, true, 0)}, {})
+  const altered = types.Export.interface_type(read_owner, {field}, {})
+  const alias = types.Export.alias("Box", int)
+  const value = types.Export.variable("Box", int, true)
+  shadow(snapshot({box}), imposter, "shadows a public type")
+  shadow(snapshot({box}), alias, "shadows a public type")
+  shadow(snapshot({box}), value, "shadows a public value")
+  shadow(snapshot({visible}), altered, "shadows a public type")
+  shadow(snapshot({alias}), imposter, "shadows a public type")
+  shadow(snapshot({alias}), box, "shadows a public type")
+  shadow(snapshot({value}), box, "shadows a public value")
+  const no_args = types.Signature({}, nil, {int}, nil)
+  const top = types.Export.func(types.Callable("m", nil, "Box", {}, nil, no_args, no_args))
+  shadow(snapshot({top}), value, "shadows a public value")
+  shadow(snapshot({value}), top, "shadows a public value")
+  const collision = types.Export.func(types.Callable("m", owner, "item", {}, nil, no_args, no_args))
+  shadow(snapshot({box}), collision, "member conflicts with field")
+  const variant_owner = types.Owner("m", "Choice", types.OwnerKind.union_type())
+  const arm = variant(variant_owner, "yes", 0)
+  const choice = types.Export.union_type(variant_owner, {arm}, 1)
+  shadow(snapshot({choice}), types.Export.func(arm.constructor), "shadows a public value")
+  -- Interface and value names inhabit separate namespaces in either direction.
+  const d = sha256.digest("separate")
+  const separate = function (exposed: types.Export, local_entry: types.Export)
+    const public = read(encoded(snapshot({exposed})))
+    const receipt = metadata.SourceRecord("m", d, {}, {}, {local_entry}, {}, {})
+    const data = ok(metadata.encode_source(receipt, destination(), d, d, public))
+    const pair = ok(metadata.read_source(data, "m", destination(), d, d, metadata.reader(), After(nil), public))
+    test.assert(pair.private_entries[1]:name() == "Box" and pair.private_entries[1]:name() == exposed:name())
+  end
+  separate(value, imposter)
+  separate(imposter, value)
+end
+
+function test_paired_hidden_field_and_unused_public_shell(_: test.Context)
+  const owner = types.Owner("m", "Data", types.OwnerKind.record_type())
+  const visible = types.Export.record_type(owner, {}, false, nil)
+  const sig = types.Signature({}, nil, {}, nil)
+  const stat = types.Export.func(types.Callable("m", owner, "reset", {}, nil, sig, sig))
+  const hidden = types.Export.record_type(owner, {types.Field("reset", types.Type.integer(), false, 0)}, false, nil)
+  shadow(snapshot({visible, stat}), hidden, "member conflicts with field")
+  const extra = generic_box("T")
+  const d = sha256.digest("private")
+  const receipt = metadata.SourceRecord("m", d, {}, {}, {stat}, {}, {})
+  const original = ok(metadata.encode_source(receipt, destination(), d, d, snapshot({visible})))
+  const with_extra = ok(metadata.encode_source(receipt, destination(), d, d, snapshot({visible, extra})))
+  test.assert(original == with_extra)
+end
+
+function test_owned_storage_and_invalid_wire_scope(_: test.Context)
+  const byte = c.CType.integer(1, 8, false)
+  const storage = c.CType.array(byte, nil)
+  const buffer = types.Type.owned(storage)
+  const view = read(encoded(snapshot({types.Export.alias("Buffer", buffer)})))
+  case view.exports[1]
+  when alias(_, ty) then test.assert(ty:same(buffer) and not ty:same(types.Type.foreign(storage)))
+  else raise "lost owned storage" end
+  reject(metadata.encode_public(snapshot({types.Export.alias("Bad", types.Type.owned(byte))}), destination()),
+         "pointer or counted array")
+  const origin = c.Origin("pack:1", "flags.h", c.Namespace.tag(), "file", "Flag")
+  const enumeration = c.CType.tag(origin, c.TagKind.c_enum(), true)
+  const unexportable = types.Type.owned(c.CType.array(enumeration, nil))
+  reject(metadata.encode_public(snapshot({types.Export.alias("Flags", unexportable)}), destination()),
+         "private C enum")
+  const box, owner = generic_box("T")
+  const borrowed = types.Type.foreign(c.CType.pointer(byte))
+  -- The same pointer node is legal in a parameter position before its
+  -- ineligible reuse through a generic callable argument.
+  const callback = types.Type.callable(types.Signature({}, nil, {borrowed}, nil))
+  const declared = types.Signature({borrowed, types.Type.nominal(owner, {callback})}, nil, {}, nil)
+  const erased = types.Signature({borrowed, types.Type.nominal(owner, {})}, nil, {}, nil)
+  const bad = types.Callable("m", nil, "store", {"p", "box"}, nil, declared, erased)
+  reject(metadata.encode_public(snapshot({box, types.Export.func(bad)}), destination()), "ineligible C type")
+  const safe = types.Export.alias("OwnedBox", types.Type.nominal(owner, {buffer}))
+  test.assert(read(encoded(snapshot({box, safe}))).exports[2]:name() == "OwnedBox")
+  const immutable = c.CType.qualified(c.CType.pointer(byte), true, false)
+  reject(metadata.encode_public(snapshot({types.Export.alias("Bad", types.Type.owned(immutable))}), destination()),
+         "qualified owned")
+  -- The outer checksum and all wire references are valid, but the rigid
+  -- parameter belongs to a function, not this variable's scope.
+  const strings_page = protobuf.serialize(metadata.StringPage({"T", "f", "m", "x"}))
+  const binder = metadata.BinderRow(3, nil, types.BinderKind.func(), 2, 1)
+  const types_page = protobuf.serialize(metadata.TypePage({metadata.TypeRow.parameter(binder, 0, 1)}))
+  const declarations = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(4, 1, true)}))
+  refuse(packet({metadata.PageRef(2, 1, 4, #strings_page), metadata.PageRef(4, 1, 1, #types_page),
+                 metadata.PageRef(5, 1, 1, #declarations)}, strings_page .. types_page .. declarations),
+         "out-of-scope")
+end
+
+function test_foreign_origin_and_private_recipes(_: test.Context)
+  const origin = c.Origin(strings.rep("K", 32) .. "pack:1", "lib/item.h", c.Namespace.tag(), "file", "Item")
+  const tag = c.CType.tag(origin, c.TagKind.c_struct(), true)
+  const pointee = c.CType.qualified(tag, true, false)
+  const ty = c.CType.pointer(pointee)
+  const sig = c.Prototype({ty, c.CType.array(c.CType.integer(3, 32, true), 3)}, {"self", "payload"},
+                          c.CType.floating(c.FloatKind.f64()), false, c.CallConv.c(), {"nothrow"})
+  const callback = types.Type.foreign(c.CType.pointer(c.CType.function_type(sig)))
+  const item = types.Export.variable("callback", callback, false)
+  const module = read(encoded(snapshot({item})))
+  case module.exports[1]
+  when variable(_, restored) then test.assert(restored:same(callback))
+  else raise "lost C storage" end
+  const a, b, d = strings.rep("a", 32), strings.rep("b", 32), strings.rep("\0", 32)
+  const dep = metadata.Dependency("other", true, a, b, d)
+  const source = metadata.SourceRecord("m", b, {metadata.Input("/src/m.titan", d)}, {dep}, {item},
+      {c.Observation("missing.h", nil, nil), c.Observation("other.h", "/src/other.h", d)},
+      {metadata.Input("m.part.o", a)})
+  const bytes = ok(metadata.encode_source(source, destination(), a, b))
+  const paths = ok(metadata.companion_inputs(bytes, "m", destination(), a, metadata.reader(), After(nil)))
+  test.assert(#paths == 1 and paths[1].path == "m.part.o" and paths[1].digest == a)
+  reject(metadata.companion_inputs(bytes, "m", destination(), b, metadata.reader(), After(nil)), "binding mismatch")
+  reject(metadata.read_source(bytes, "m", destination(), a, d, metadata.reader(), After(nil)), "binding mismatch")
+  const restored = ok(metadata.read_source(bytes, "m", destination(), a, b, metadata.reader(), After(nil)))
+  test.assert(restored.headers[1].resolved == nil and restored.headers[2].digest == d)
+  test.assert(restored.companions[1].path == "m.part.o" and restored.dependencies[1].copies_digest == b)
+  test.assert(ok(metadata.encode_source(restored, destination(), a, b)) == bytes)
+end
+
+function test_public_void_and_empty_qualifier_validation(_: test.Context)
+  const void_c = c.CType.void_type()
+  const int_c = c.CType.integer(3, 32, true)
+  const void_t = types.Type.foreign(void_c)
+  const vptr_t = types.Type.foreign(c.CType.pointer(void_c))
+
+  -- Allowed void positions: pointer(void), callback result, raw result, and direct type alias.
+  const ok_cb = c.CType.pointer(c.CType.function_type(c.Prototype({int_c}, {"x"}, void_c, false, c.CallConv.c(), {})))
+  const ok_raw = types.RawEntry("m", "noop", c.Prototype({int_c}, {"x"}, void_c, false, c.CallConv.c(), {}))
+  const v_origin = c.Origin(strings.rep("K", 32) .. "pack:1", "lib/v.h", c.Namespace.ordinary(), "file", "VoidAlias")
+  const ok_alias_void = types.Export.alias("Void", void_t)
+  const ok_alias_cvoid = types.Export.alias("CVoid", types.Type.foreign(c.CType.qualified(void_c, true, false)))
+  const ok_alias_td = types.Export.alias("TVoid", types.Type.foreign(c.CType.typedef(v_origin, void_c)))
+  const ok_var = types.Export.variable("vp", vptr_t, false)
+  const ok_cb_var = types.Export.variable("cb", types.Type.foreign(ok_cb), false)
+  const valid = read(encoded(snapshot({ok_alias_void, ok_alias_cvoid, ok_alias_td, ok_var, ok_cb_var,
+                                       types.Export.raw(ok_raw)})))
+  test.assert(#valid.exports == 6)
+
+  -- Rejected value-facing void positions.
+  reject(metadata.encode_public(snapshot({types.Export.variable("bad", void_t, false)}), destination()), "void public C type")
+  const bad_param = types.Signature({void_t}, nil, {}, nil)
+  reject(metadata.encode_public(snapshot({types.Export.func(types.Callable("m", nil, "f", {"x"}, nil, bad_param, bad_param))}),
+                                destination()), "void public C type")
+  const bad_ret = types.Signature({}, nil, {void_t}, nil)
+  reject(metadata.encode_public(snapshot({types.Export.func(types.Callable("m", nil, "g", {}, nil, bad_ret, bad_ret))}),
+                                destination()), "void public C type")
+  const bad_cb = c.CType.pointer(c.CType.function_type(c.Prototype({void_c}, {"x"}, int_c, false, c.CallConv.c(), {})))
+  reject(metadata.encode_public(snapshot({types.Export.variable("bad_cb", types.Type.foreign(bad_cb), false)}),
+                                destination()), "void public C type")
+  reject(metadata.encode_public(snapshot({types.Export.alias("BadArr", types.Type.array(types.Qualifier.mutable(), void_t))}),
+                                destination()), "void public C type")
+  reject(metadata.encode_public(snapshot({types.Export.alias("BadCArr", types.Type.foreign(c.CType.array(void_c, 2)))}),
+                                destination()), "void public C type")
+
+  -- Rejected noncanonical empty C qualifier (neither immutable nor volatile) on both encode and wire decode.
+  const empty_qual = c.CType.qualified(int_c, false, false)
+  reject(metadata.encode_public(snapshot({types.Export.variable("q", types.Type.foreign(empty_qual), false)}),
+                                destination()), "missing C qualifier")
+  reject(metadata.encode_public(snapshot({types.Export.alias("Q", types.Type.foreign(empty_qual))}),
+                                destination()), "missing C qualifier")
+  const strings_page = protobuf.serialize(metadata.StringPage({"q"}))
+  const types_page = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.c(metadata.CTypeRow.integer(3, 32, true)),
+    metadata.TypeRow.c(metadata.CTypeRow.qualified(1, false, false)),
+    metadata.TypeRow.foreign(2),
+  }))
+  const decls_page = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 3, false)}))
+  refuse(packet({metadata.PageRef(2, 1, 1, #strings_page), metadata.PageRef(4, 1, 3, #types_page),
+                 metadata.PageRef(5, 1, 1, #decls_page)},
+                strings_page .. types_page .. decls_page),
+         "missing C qualifier")
+  const void_types = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.c(metadata.CTypeRow.void_type()),
+    metadata.TypeRow.foreign(1),
+  }))
+  const void_decls = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 2, false)}))
+  refuse(packet({metadata.PageRef(2, 1, 1, #strings_page), metadata.PageRef(4, 1, 2, #void_types),
+                 metadata.PageRef(5, 1, 1, #void_decls)},
+                strings_page .. void_types .. void_decls),
+         "void public C type")
+end
+
+-- Item 47 (#2273/#2277, spec/union_interface_spec.lua L854, L1108): reject
+-- noncanonical option(option(T)) / option(value()) and mutable interface fields
+-- on both encode (public & source) and wire decode.
+function test_noncanonical_option_and_mutable_interface_field_rejection(_: test.Context)
+  const str = types.Type.string()
+  const opt_str = types.Type.option(str)
+  const opt_opt = types.Type.option(opt_str)
+  const opt_val = types.Type.option(types.Type.value())
+  const owner = types.Owner("m", "Named", types.OwnerKind.interface_type())
+  const const_field = types.Field("name", str, true, 0)
+  const mut_field = types.Field("name", str, false, 0)
+
+  -- Positive controls: canonical option(string) and const interface field round-trip cleanly.
+  const valid = read(encoded(snapshot({
+    types.Export.variable("ok_opt", opt_str, false),
+    types.Export.interface_type(owner, {const_field}, {}),
+  })))
+  test.assert(#valid.exports == 2)
+
+  -- Encode rejections (public + private source records): option(option(T)) and option(value()).
+  const d = sha256.digest("item47")
+  const bad_opts: const {types.Type} = {opt_opt, opt_val}
+  for i = 1, #bad_opts do
+    const bad_var = types.Export.variable("bad", bad_opts[i], false)
+    reject(metadata.encode_public(snapshot({bad_var}), destination()), "option type has an invalid schema")
+    const src_rec = metadata.SourceRecord("m", d, {}, {}, {bad_var}, {}, {})
+    reject(metadata.encode_source(src_rec, destination(), d, d), "option type has an invalid schema")
+    const bad_sig = types.Signature({bad_opts[i]}, nil, {}, nil)
+    const bad_method = types.Callable("m", owner, "read", {"x"}, types.Type.nominal(owner, {}), bad_sig, bad_sig)
+    reject(metadata.encode_public(snapshot({types.Export.interface_type(owner, {}, {bad_method})}), destination()),
+           "option type has an invalid schema")
+  end
+
+  -- Wire decode rejections: option(option(string)) and option(value()).
+  const opt_strings = protobuf.serialize(metadata.StringPage({"x"}))
+  const nested_opt_types = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.string(),
+    metadata.TypeRow.option(1),
+    metadata.TypeRow.option(2),
+  }))
+  const nested_opt_decls = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 3, false)}))
+  refuse(packet({metadata.PageRef(2, 1, 1, #opt_strings), metadata.PageRef(4, 1, 3, #nested_opt_types),
+                 metadata.PageRef(5, 1, 1, #nested_opt_decls)},
+                opt_strings .. nested_opt_types .. nested_opt_decls),
+         "option type has an invalid schema")
+
+  const val_opt_types = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.value(),
+    metadata.TypeRow.option(1),
+  }))
+  const val_opt_decls = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 2, false)}))
+  refuse(packet({metadata.PageRef(2, 1, 1, #opt_strings), metadata.PageRef(4, 1, 2, #val_opt_types),
+                 metadata.PageRef(5, 1, 1, #val_opt_decls)},
+                opt_strings .. val_opt_types .. val_opt_decls),
+         "option type has an invalid schema")
+
+  -- Encode rejections (public + private source records): mutable interface field.
+  const bad_iface = types.Export.interface_type(owner, {mut_field}, {})
+  reject(metadata.encode_public(snapshot({bad_iface}), destination()), "mutable interface field")
+  const bad_iface_src = metadata.SourceRecord("m", d, {}, {}, {bad_iface}, {}, {})
+  reject(metadata.encode_source(bad_iface_src, destination(), d, d), "mutable interface field")
+
+  -- Wire decode rejection: mutable interface field (FieldRow.is_const == false).
+  const iface_strings = protobuf.serialize(metadata.StringPage({"Named", "m", "name"}))
+  const iface_owners = protobuf.serialize(metadata.OwnerPage({
+    metadata.OwnerRow(2, 1, types.OwnerKind.interface_type(), 0),
+  }))
+  const iface_types = protobuf.serialize(metadata.TypePage({metadata.TypeRow.string()}))
+  const iface_decls = protobuf.serialize(metadata.DeclarationPage({
+    metadata.Declaration.interface_type(1, {metadata.FieldRow(3, 1, false, 0)}, {}, nil),
+  }))
+  refuse(packet({metadata.PageRef(2, 1, 3, #iface_strings), metadata.PageRef(3, 1, 1, #iface_owners),
+                 metadata.PageRef(4, 1, 1, #iface_types), metadata.PageRef(5, 1, 1, #iface_decls)},
+                iface_strings .. iface_owners .. iface_types .. iface_decls),
+         "mutable interface field")
+end
+
+function test_owned_typedef_const_element_and_qualifier_rules(_: test.Context)
+  const hdr_char_orig = c.Origin("pack:include", "cffi_owned.h", c.Namespace.ordinary(), "file", "ffi_const_char")
+  const hdr_ptr_orig = c.Origin("pack:include", "cffi_owned.h", c.Namespace.ordinary(), "file", "ConstIntPtr")
+  const mod_ptr_orig = c.Origin("module:m", "m.titan", c.Namespace.ordinary(), "file", "ModConstPtr")
+  const c_char = c.CType.plain_char(true)
+  const c_int = c.CType.integer(3, 32, true)
+  const const_char = c.CType.qualified(c_char, true, false)
+  const const_int = c.CType.qualified(c_int, true, false)
+  const ffi_const_char = c.CType.typedef(hdr_char_orig, const_char)
+  const hdr_const_ptr = c.CType.typedef(hdr_ptr_orig, c.CType.pointer(const_int))
+  const mod_const_ptr = c.CType.typedef(mod_ptr_orig, c.CType.pointer(const_int))
+  const spec = destination()
+  const ok_types: const {types.Type} = {
+    types.Type.owned(c.CType.array(ffi_const_char, nil)),
+    types.Type.owned(c.CType.pointer(ffi_const_char)),
+    types.Type.owned(hdr_const_ptr),
+  }
+  for i = 1, #ok_types do
+    const var_exp = types.Export.variable("ok_" .. i, ok_types[i], false)
+    case metadata.encode_public(snapshot({var_exp}), spec)
+    when ok(bytes) then
+      case metadata.read_public(bytes, "m", spec, metadata.reader(), After(nil))
+      when ok(decoded) then
+        case decoded.exports[1]
+        when variable(_, got_ty) then test.assert(got_ty:same(ok_types[i]))
+        else raise "expected owned variable export" end
+      else raise "failed to decode accepted owned typedef const storage" end
+    when failed(issues) then raise "unexpectedly rejected owned typedef const storage: " .. message(issues[1])
+    when cancelled() then raise "unexpected cancellation" end
+  end
+  -- Direct const/volatile qualifiers and module-aliased `const *T` stay rejected.
+  reject(metadata.encode_public(snapshot({types.Export.variable("b1",
+    types.Type.owned(c.CType.pointer(const_int)), false)}), spec), "const owned element")
+  reject(metadata.encode_public(snapshot({types.Export.variable("b2",
+    types.Type.owned(c.CType.array(const_char, nil)), false)}), spec), "const owned element")
+  reject(metadata.encode_public(snapshot({types.Export.variable("b3",
+    types.Type.owned(mod_const_ptr), false)}), spec), "const owned element")
+  reject(metadata.encode_public(snapshot({types.Export.variable("b4",
+    types.Type.owned(c.CType.pointer(c.CType.qualified(c_int, false, true))), false)}), spec), "qualified owned storage")
+  reject(metadata.encode_public(snapshot({types.Export.variable("b5",
+    types.Type.owned(c.CType.qualified(c.CType.pointer(c_int), true, false)), false)}), spec), "qualified owned storage")
+end

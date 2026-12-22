@@ -1,0 +1,1405 @@
+-- ABI 3 container, archive, universal Mach-O, and source-metadata tests
+-- covering every retained synthetic contract of spec/staticmetadata_spec.lua.
+local fs = import "fs"
+local path = import "path"
+local protobuf = import "protobuf"
+local strings = import "string"
+local test = import "test"
+local backend = import "titan-compiler.backend"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+local const running = Running()
+
+local function spec_for(format: targets.ObjectFormat, features: (const {string})?): targets.TargetSpec
+  local label, triple, bits = targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", 64
+  case format
+  when macho() then label, triple = targets.SourceLabel.darwin(), "arm64-apple-macosx14.0.0"
+  when coff() then label, triple = targets.SourceLabel.windows(), "x86_64-w64-windows-gnu"
+  when wasm() then label, triple, bits = targets.SourceLabel.browser(), "wasm32-unknown-wasip1", 32
+  end
+  const runtime = targets.RuntimeLayout("5.5.1", "", "", "c", "", "", {}, {})
+  return targets.TargetSpec(label, triple, "generic", features or {}, bits == 32 and "e-p:32:32" or "e-p:64:64",
+                            format, bits, bits, true, 3, targets.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local const wasm_features: const {string} = {"+bulk-memory", "+sign-ext"}
+local function elf_spec(): targets.TargetSpec return spec_for(targets.ObjectFormat.elf()) end
+local function macho_spec(): targets.TargetSpec return spec_for(targets.ObjectFormat.macho()) end
+local function coff_spec(): targets.TargetSpec return spec_for(targets.ObjectFormat.coff()) end
+local function wasm_spec(): targets.TargetSpec return spec_for(targets.ObjectFormat.wasm(), wasm_features) end
+
+local function message(issue: diagnostic.Issue): string
+  case issue.reason
+  when external(_, _, text) then return text
+  when located(problem) then return problem:format()
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise message(issues[1])
+  end
+end
+
+local function expect_fail<|T|>(result: diagnostic.Result<|T|>, fragment: string)
+  case result
+  when failed(issues) then
+    const text = message(issues[1])
+    test.assert(strings.find(text, fragment) ~= nil, "expected '" .. fragment .. "', got '" .. text .. "'")
+  else raise "accepted invalid input, expected: " .. fragment end
+end
+
+local function public_envelope(spec: targets.TargetSpec, name: string): string
+  const view = types.InterfaceSnapshot(name, spec.abi_key, {}, {}, {}, {}, {})
+  return ok(metadata.encode_public(view, spec))
+end
+
+local function protocol_names(stem: string): const {string}
+  return {
+    "luaopen_" .. stem,
+    stem .. "_abi", stem .. "_abi_value", stem .. "_types",
+    stem .. "_layouts", stem .. "_runtime", stem .. "_init", stem .. "_symbols",
+  }
+end
+
+local function pad_to(data: string, alignment: integer): string
+  const rem = #data % alignment
+  if rem == 0 then return data end
+  return data .. strings.rep("\0", alignment - rem)
+end
+
+-- =========================================================================
+-- Synthetic ELF64 little-endian builder
+-- =========================================================================
+
+local record ElfOpts
+  const e_type: integer?
+  const e_machine: integer?
+  const extended: boolean?
+  const duplicate: boolean?
+  const meta_type: integer?
+  const meta_flags: integer?
+  const meta_offset: integer?
+  const reloc_kind: integer? -- 4=RELA, 9=REL targeting .titan.meta
+  const meta_name: string?
+  const stem: string?
+  const big_endian: boolean?
+  const class32: boolean?
+  const omit_symbols: boolean?
+end
+
+local function elf_object(payload: string?, opts: ElfOpts): string
+  const shstr = strings.writer()
+  defer shstr:close()
+  shstr:write("\0")
+  local shstr_len = 1
+  const add_shstr = function(name: string): integer
+    const at = shstr_len
+    shstr:write(name .. "\0")
+    shstr_len = shstr_len + #name + 1
+    return at
+  end
+  const strtab = strings.writer()
+  defer strtab:close()
+  strtab:write("\0")
+  local strtab_len = 1
+  const add_str = function(name: string): integer
+    const at = strtab_len
+    strtab:write(name .. "\0")
+    strtab_len = strtab_len + #name + 1
+    return at
+  end
+
+  const text_name = add_shstr(".text")
+  const meta_name = add_shstr(opts.meta_name or ".titan.meta")
+  const sym_name = add_shstr(".symtab")
+  const str_name = add_shstr(".strtab")
+  const shstr_name = add_shstr(".shstrtab")
+  const rel_name = opts.reloc_kind and add_shstr(opts.reloc_kind == 4 and ".rela.meta" or ".rel.meta") or 0
+
+  -- Build symtab (1 null + 8 protocol symbols if payload and stem)
+  const syms = strings.writer()
+  defer syms:close()
+  syms:write(strings.rep("\0", 24))
+  if payload ~= nil and not opts.omit_symbols then
+    const names = protocol_names(opts.stem or "pkg_mod")
+    for i = 1, #names do
+      const off = add_str(names[i])
+      -- st_name(u32), st_info=STB_GLOBAL(1)<<4|STT_FUNC(2), st_other=0, st_shndx=1 (.text), st_value=0, st_size=4
+      syms:write(strings.pack("<I4BBI2I8I8", off, 0x12, 0, 1, 0, 4))
+    end
+  end
+  const sym_bytes = syms:drain()
+  const str_bytes = strtab:drain()
+  const shstr_bytes = shstr:drain()
+  const text_bytes = strings.rep("\144", 16)
+  const meta_bytes = payload or ""
+  const rel_bytes = opts.reloc_kind == 4 and strings.pack("<I8I8i8", 0, 1 << 32, 0) or
+                    (opts.reloc_kind == 9 and strings.pack("<I8I8", 0, 1 << 32) or "")
+
+  local body = strings.rep("\0", 64)
+  const text_off = #body
+  body = body .. text_bytes
+  const meta_off = #body
+  body = body .. meta_bytes
+  body = pad_to(body, 8)
+  const sym_off = #body
+  body = body .. sym_bytes
+  const str_off = #body
+  body = body .. str_bytes
+  const shstr_off = #body
+  body = body .. shstr_bytes
+  body = pad_to(body, 8)
+  const rel_off = #body
+  body = body .. rel_bytes
+  body = pad_to(body, 8)
+  const shoff = #body
+
+  -- Section indices: 0=null, 1=.text, [2=.titan.meta], [dup], symtab, strtab, shstrtab, [rel]
+  const sh = strings.writer()
+  defer sh:close()
+  const has_meta = payload ~= nil
+  const dup = has_meta and opts.duplicate == true
+  const sym_idx = 2 + (has_meta and 1 or 0) + (dup and 1 or 0)
+  const str_idx = sym_idx + 1
+  const shstr_idx = str_idx + 1
+  const total_sects = shstr_idx + 1 + (opts.reloc_kind and 1 or 0)
+
+  -- Section 0 (null; holds extended shnum / shstrndx when opts.extended)
+  sh:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", 0, 0, 0, 0, 0, opts.extended and total_sects or 0,
+                        opts.extended and shstr_idx or 0, 0, 0, 0))
+  -- Section 1 (.text)
+  sh:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", text_name, 1, 6, 0, text_off, #text_bytes, 0, 0, 16, 0))
+  if has_meta then
+    const mtype = opts.meta_type or 1
+    const mflags = opts.meta_flags or 0
+    const moff = opts.meta_offset or meta_off
+    sh:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", meta_name, mtype, mflags, 0, moff, #meta_bytes, 0, 0, 1, 0))
+    if dup then
+      sh:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", meta_name, mtype, mflags, 0, moff, #meta_bytes, 0, 0, 1, 0))
+    end
+  end
+  -- symtab
+  sh:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", sym_name, 2, 0, 0, sym_off, #sym_bytes, str_idx, 1, 8, 24))
+  -- strtab
+  sh:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", str_name, 3, 0, 0, str_off, #str_bytes, 0, 0, 1, 0))
+  -- shstrtab
+  sh:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", shstr_name, 3, 0, 0, shstr_off, #shstr_bytes, 0, 0, 1, 0))
+  if opts.reloc_kind then
+    const rwidth = opts.reloc_kind == 4 and 24 or 16
+    sh:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", rel_name, opts.reloc_kind, 0, 0, rel_off, #rel_bytes,
+                          sym_idx, 2, 8, rwidth))
+  end
+
+  const e_ident = "\127ELF" .. strings.char(opts.class32 and 1 or 2, opts.big_endian and 2 or 1, 1, 0) ..
+                  strings.rep("\0", 8)
+  const ehdr = e_ident .. strings.pack("<I2I2I4I8I8I8I4I2I2I2I2I2I2",
+    opts.e_type or 1, opts.e_machine or 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64,
+    opts.extended and 0 or total_sects, opts.extended and 0xffff or shstr_idx)
+  return ehdr .. strings.sub(body, 65) .. sh:drain()
+end
+
+-- =========================================================================
+-- Synthetic ARM64 Mach-O64 little-endian builder
+-- =========================================================================
+
+local record MachOpts
+  const filetype: integer?
+  const cputype: integer?
+  const duplicate: boolean?
+  const meta_flags: integer?
+  const meta_offset: integer?
+  const meta_nreloc: integer?
+  const meta_reloff: integer?
+  const text_nreloc: integer?
+  const text_reloff: integer?
+  const stem: string?
+end
+
+local function macho_object(payload: string?, opts: MachOpts): string
+  const has_meta = payload ~= nil
+  const dup = has_meta and opts.duplicate == true
+  const ftype = opts.filetype or 1
+  const shared = ftype == 6 or ftype == 8
+  const nsects = 1 + (has_meta and 1 or 0) + (dup and 1 or 0)
+  const seg_cmd_size = 72 + nsects * 80
+  const sym_cmd_size = 24
+  const trie_cmd_size = shared and 16 or 0
+  const ncmds = shared and 3 or 2
+  const sizeofcmds = seg_cmd_size + sym_cmd_size + trie_cmd_size
+  const seg_off = 32 + sizeofcmds
+  const text_bytes = strings.rep("\0", 16)
+  const meta_bytes = payload or ""
+  const meta_off = seg_off + #text_bytes
+  const seg_size = #text_bytes + #meta_bytes
+
+  const strtab = strings.writer()
+  defer strtab:close()
+  strtab:write("\0")
+  local strtab_len = 1
+  const nlists = strings.writer()
+  defer nlists:close()
+  local nsyms = 0
+  local trie_bytes = ""
+  if has_meta then
+    const names = protocol_names(opts.stem or "pkg_mod")
+    for i = 1, #names do
+      const strx = strtab_len
+      const s = "_" .. names[i] .. "\0"
+      strtab:write(s)
+      strtab_len = strtab_len + #s
+      -- n_strx(u32), n_type=0x0f (N_SECT|N_EXT), n_sect=1, n_desc=0, n_value=0
+      nlists:write(strings.pack("<I4BBI2I8", strx, 0x0f, 1, 0, 0))
+      nsyms = nsyms + 1
+    end
+    if shared then
+      local edge_bytes = 0
+      for i = 1, #names do edge_bytes = edge_bytes + #names[i] + 2 end
+      const leaves_start = 2 + edge_bytes + #names * 2
+      const tw = strings.writer()
+      defer tw:close()
+      tw:write(strings.char(0, #names))
+      for i = 1, #names do
+        const off = leaves_start + (i - 1) * 4
+        tw:write("_" .. names[i] .. "\0" .. strings.char((off & 0x7f) | 0x80, off >> 7))
+      end
+      for _ = 1, #names do tw:write("\2\0\0\0") end
+      trie_bytes = tw:drain()
+    end
+  end
+  const sym_bytes = nlists:drain()
+  const str_bytes = strtab:drain()
+  const reloc_bytes = (opts.meta_nreloc and opts.meta_nreloc > 0 and not opts.meta_reloff)
+                      and strings.pack("<I4I4", 0, 0) or ""
+  const after_seg = pad_to(text_bytes .. meta_bytes, 8)
+  const reloc_off = seg_off + #after_seg
+  const symoff = reloc_off + #reloc_bytes
+  const stroff = symoff + #sym_bytes
+  const trieoff = stroff + #str_bytes
+
+  const out = strings.writer()
+  defer out:close()
+  -- mach_header_64 (32 bytes)
+  out:write(strings.pack("<I4I4I4I4I4I4I4I4", 0xfeedfacf, opts.cputype or 0x0100000c, 0,
+                         ftype, ncmds, sizeofcmds, 0, 0))
+  -- LC_SEGMENT_64 (72 + nsects*80)
+  out:write(strings.pack("<I4I4c16I8I8I8I8I4I4I4I4", 0x19, seg_cmd_size, shared and "__TEXT" or "",
+                         0, seg_size, seg_off, seg_size, 7, 7, nsects, 0))
+  -- section 1: __TEXT,__text
+  out:write(strings.pack("<c16c16I8I8I4I4I4I4I4I4I4I4", "__text", "__TEXT", 0, #text_bytes, seg_off, 2,
+                         opts.text_reloff or 0, opts.text_nreloc or 0, 0x80000400, 0, 0, 0))
+  if has_meta then
+    const moff = opts.meta_offset or meta_off
+    const mreloff = opts.meta_reloff or (opts.meta_nreloc and opts.meta_nreloc > 0 and reloc_off or 0)
+    const mnreloc = opts.meta_nreloc or 0
+    const mflags = opts.meta_flags or 0
+    out:write(strings.pack("<c16c16I8I8I4I4I4I4I4I4I4I4", "__titanmeta", "__TEXT", #text_bytes, #meta_bytes,
+                           moff, 0, mreloff, mnreloc, mflags, 0, 0, 0))
+    if dup then
+      out:write(strings.pack("<c16c16I8I8I4I4I4I4I4I4I4I4", "__titanmeta", "__TEXT", #text_bytes, #meta_bytes,
+                             moff, 0, mreloff, mnreloc, mflags, 0, 0, 0))
+    end
+  end
+  -- LC_SYMTAB (24 bytes)
+  out:write(strings.pack("<I4I4I4I4I4I4", 2, 24, symoff, nsyms, stroff, #str_bytes))
+  if shared then
+    -- LC_DYLD_EXPORTS_TRIE (16 bytes)
+    out:write(strings.pack("<I4I4I4I4", 0x80000033, 16, trieoff, #trie_bytes))
+  end
+  out:write(after_seg .. reloc_bytes .. sym_bytes .. str_bytes .. trie_bytes)
+  return out:drain()
+end
+
+-- =========================================================================
+-- Synthetic COFF64 little-endian builder
+-- =========================================================================
+
+local record CoffOpts
+  const machine: integer?
+  const opt_size: integer?
+  const sect_count: integer?
+  const duplicate: boolean?
+  const meta_name: string?
+  const meta_flags: integer?
+  const meta_offset: integer?
+  const meta_size: integer?
+  const meta_nreloc: integer?
+  const meta_reloff: integer?
+  const text_flags: integer?
+  const text_nreloc: integer?
+  const text_reloc_data: string?
+  const line_count: integer?
+  const line_offset: integer?
+  const omit_strtab: boolean?
+  const bad_strtab: string?
+  const sym_offset: integer?
+  const sym_count: integer?
+  const stem: string?
+  const omit_symbols: boolean?
+  const force_strtab: boolean?
+end
+
+local function coff_object(payload: string?, opts: CoffOpts): string
+  const has_meta = payload ~= nil
+  const dup = has_meta and opts.duplicate == true
+  const actual_sects = 1 + (has_meta and 1 or 0) + (dup and 1 or 0)
+  const opt_size = opts.opt_size or 0
+  const hdr_end = 20 + opt_size + actual_sects * 40
+
+  const strtab = strings.writer()
+  defer strtab:close()
+  local str_offset = 4
+  const add_str = function(s: string): integer
+    const at = str_offset
+    strtab:write(s .. "\0")
+    str_offset = str_offset + #s + 1
+    return at
+  end
+
+  local meta_raw_name = opts.meta_name or ".ttmeta"
+  if (opts.force_strtab == true or #meta_raw_name > 8) and strings.sub(meta_raw_name, 1, 1) ~= "/" then
+    const off = add_str(meta_raw_name)
+    meta_raw_name = "/" .. off
+  end
+
+  const text_bytes = strings.rep("\144", 16)
+  const meta_bytes = payload or ""
+  const text_off = hdr_end
+  const meta_off = text_off + #text_bytes
+  const reloc_off = meta_off + #meta_bytes
+  const reloc_bytes = opts.text_reloc_data or ""
+  const sym_off_default = reloc_off + #reloc_bytes
+
+  const syms = strings.writer()
+  defer syms:close()
+  local nsyms = 0
+  if has_meta and not opts.omit_symbols then
+    const names = protocol_names(opts.stem or "pkg_mod")
+    for i = 1, #names do
+      const name = names[i]
+      if #name <= 8 then
+        syms:write(strings.pack("<c8I4I2I2BB", name, 0, 1, 0x20, 2, 0))
+      else
+        const off = add_str(name)
+        syms:write(strings.pack("<I4I4I4I2I2BB", 0, off, 0, 1, 0x20, 2, 0))
+      end
+      nsyms = nsyms + 1
+    end
+  end
+  -- Add one extra symbol if text_reloc_data needs symbol index 0
+  if #reloc_bytes > 0 and nsyms == 0 then
+    syms:write(strings.pack("<c8I4I2I2BB", "sym0", 0, 1, 0x20, 2, 0))
+    nsyms = 1
+  end
+  const sym_bytes = syms:drain()
+  const str_body = strtab:drain()
+  const str_bytes = opts.bad_strtab or (strings.pack("<I4", 4 + #str_body) .. str_body)
+
+  const out = strings.writer()
+  defer out:close()
+  const symoff = opts.omit_strtab and 0 or (opts.sym_offset or sym_off_default)
+  const scount = opts.sym_count or (opts.omit_strtab and 0 or nsyms)
+  out:write(strings.pack("<I2I2I4I4I4I2I2", opts.machine or 0x8664, opts.sect_count or actual_sects,
+                         0, symoff, scount, opt_size, 0))
+  if opt_size > 0 then out:write(strings.rep("\0", opt_size)) end
+  -- Section 1: .text
+  out:write(strings.pack("<c8I4I4I4I4I4I4I2I2I4", ".text", 0, 0, #text_bytes, text_off,
+                         #reloc_bytes > 0 and reloc_off or 0, opts.line_offset or 0,
+                         opts.text_nreloc or 0, opts.line_count or 0,
+                         opts.text_flags or 0x60000020))
+  if has_meta then
+    const mflags = opts.meta_flags or 0x40100040 -- INITIALIZED_DATA | ALIGN_1BYTES | MEM_READ
+    const moff = opts.meta_offset or meta_off
+    const msize = opts.meta_size or #meta_bytes
+    const mnrel = opts.meta_nreloc or 0
+    const mreloff = opts.meta_reloff or 0
+    out:write(strings.pack("<c8I4I4I4I4I4I4I2I2I4", meta_raw_name, 0, 0, msize, moff, mreloff, 0, mnrel, 0, mflags))
+    if dup then
+      out:write(strings.pack("<c8I4I4I4I4I4I4I2I2I4", meta_raw_name, 0, 0, msize, moff, mreloff, 0, mnrel, 0, mflags))
+    end
+  end
+  out:write(text_bytes .. meta_bytes .. reloc_bytes)
+  if not opts.omit_strtab then out:write(sym_bytes .. str_bytes) end
+  return out:drain()
+end
+
+-- =========================================================================
+-- Synthetic Wasm32 linking-v2 builder
+-- =========================================================================
+
+local function uleb(n: integer, pad: boolean?): string
+  if not pad then
+    local out = ""
+    while n >= 128 do out = out .. strings.char((n & 127) | 128); n = n >> 7 end
+    return out .. strings.char(n)
+  end
+  -- 5-byte padded unsigned LEB128 (valid for 32-bit Wasm operands)
+  const b0 = (n & 127) | 128
+  const b1 = ((n >> 7) & 127) | 128
+  const b2 = ((n >> 14) & 127) | 128
+  const b3 = ((n >> 21) & 127) | 128
+  const b4 = (n >> 28) & 15
+  return strings.char(b0, b1, b2, b3, b4)
+end
+
+local function wasm_name(s: string, pad: boolean?): string
+  return uleb(#s, pad) .. s
+end
+
+local function wasm_section(kind: integer, body: string, pad: boolean?): string
+  return strings.char(kind) .. uleb(#body, pad) .. body
+end
+
+local function wasm_custom(name: string, body: string, pad: boolean?): string
+  return wasm_section(0, wasm_name(name, pad) .. body, pad)
+end
+
+local record WasmOpts
+  const pad: boolean?
+  const stem: string?
+  const features: (const {string})?
+  const omit_features: boolean?
+  const linking_version: integer?
+  const dylink: boolean?
+  const got_import: string?
+  const mem_flags: integer?
+  const mem_max: integer?
+  const seg_mode: integer?
+  const seg_flags: integer?
+  const seg_align: integer?
+  const seg_offset_op: integer?
+  const duplicate_meta: boolean?
+  const bad_seg_info_count: integer?
+  const bad_datacount: integer?
+  const reloc_meta: boolean?
+  const reloc_target: integer?
+  const reloc_offset: integer?
+  const reloc_type: integer?
+  const addend: string?
+  const all_imports: boolean?
+  const extra_segments: boolean?
+  const raw_features: string?
+end
+
+local function wasm_object(payload: string?, opts: WasmOpts): string
+  const pad = opts.pad == true
+  const out = strings.writer()
+  defer out:close()
+  out:write("\0asm\1\0\0\0")
+
+  -- Section 0: Type (1 type: () -> ())
+  out:write(wasm_section(1, uleb(1, pad) .. "\x60\0\0", pad))
+
+  -- Section 1: Import
+  const imp = strings.writer()
+  defer imp:close()
+  local nimp = 0
+  local nimp_fn = 0
+  if opts.got_import then
+    imp:write(wasm_name(opts.got_import, pad) .. wasm_name("sym", pad) .. "\3\x7f\1")
+    nimp = nimp + 1
+  end
+  if opts.all_imports then
+    -- memory (kind=2), function (kind=0), table (kind=1), global (kind=3), tag (kind=4)
+    imp:write(wasm_name("env", pad) .. wasm_name("__linear_memory", pad) .. "\2" ..
+              uleb(opts.mem_flags or 0, pad) .. uleb(1, pad) ..
+              (opts.mem_max and uleb(opts.mem_max, pad) or ""))
+    imp:write(wasm_name("env", pad) .. wasm_name("imported_fn", pad) .. "\0" .. uleb(0, pad))
+    imp:write(wasm_name("env", pad) .. wasm_name("__indirect_function_table", pad) .. "\1\x70\0" .. uleb(1, pad))
+    imp:write(wasm_name("env", pad) .. wasm_name("__stack_pointer", pad) .. "\3\x7f\1")
+    imp:write(wasm_name("env", pad) .. wasm_name("c_longjmp", pad) .. "\4\0" .. uleb(0, pad))
+    nimp = nimp + 5
+    nimp_fn = 1
+  elseif opts.mem_flags then
+    imp:write(wasm_name("env", pad) .. wasm_name("mem", pad) .. "\2" .. uleb(opts.mem_flags, pad) .. uleb(1, pad) ..
+              (opts.mem_max and uleb(opts.mem_max, pad) or ""))
+    nimp = nimp + 1
+  end
+  if nimp > 0 then out:write(wasm_section(2, uleb(nimp, pad) .. imp:drain(), pad)) end
+
+  -- Prepare Function (3), DataCount (12), Code (10), Data (11) in exact Wasm binary order.
+  const protos = payload and protocol_names(opts.stem or "pkg_mod") or ({} as const {string})
+  const segs: {string} = {}
+  const seg_names: {string} = {}
+  const seg_aligns: {integer} = {}
+  const seg_flags_list: {integer} = {}
+  local meta_data_off = 0
+
+  if opts.extra_segments then
+    -- active aligned rodata, TLS segment, passive segment
+    segs[#segs + 1] = "\0\x41\0\x0b" .. uleb(8, pad) .. "12345678"
+    seg_names[#seg_names + 1], seg_aligns[#seg_aligns + 1], seg_flags_list[#seg_flags_list + 1] = ".rodata.aligned", 3, 0
+    segs[#segs + 1] = "\0\x41\8\x0b" .. uleb(4, pad) .. "tls!"
+    seg_names[#seg_names + 1], seg_aligns[#seg_aligns + 1], seg_flags_list[#seg_flags_list + 1] = ".tdata.local", 2, 2
+    segs[#segs + 1] = "\1" .. uleb(7, pad) .. "passive"
+    seg_names[#seg_names + 1], seg_aligns[#seg_aligns + 1], seg_flags_list[#seg_flags_list + 1] = ".passive.seg", 0, 0
+  end
+
+  if payload ~= nil then
+    const mode = opts.seg_mode or 0
+    const op = opts.seg_offset_op or 0x41
+    const prefix = mode == 1 and "\1" or
+                   (mode == 2 and ("\2\1" .. strings.char(op) .. "\0\x0b") or
+                    (mode == 3 and "\3" or ("\0" .. strings.char(op) .. "\0\x0b")))
+    const seg_hdr = prefix .. uleb(#payload, pad)
+    -- Track byte offset of payload inside DATA section (after count + prior segments + header)
+    const data_prefix = uleb(#segs + (opts.duplicate_meta and 2 or 1), pad)
+    local prior_len = #data_prefix
+    for i = 1, #segs do prior_len = prior_len + #segs[i] end
+    meta_data_off = prior_len + #seg_hdr
+    segs[#segs + 1] = seg_hdr .. payload
+    seg_names[#seg_names + 1] = ".titan.meta"
+    seg_aligns[#seg_aligns + 1] = opts.seg_align or 0
+    seg_flags_list[#seg_flags_list + 1] = opts.seg_flags or 0
+    if opts.duplicate_meta then
+      segs[#segs + 1] = seg_hdr .. payload
+      seg_names[#seg_names + 1] = ".titan.meta"
+      seg_aligns[#seg_aligns + 1] = opts.seg_align or 0
+      seg_flags_list[#seg_flags_list + 1] = opts.seg_flags or 0
+    end
+  end
+
+  local data_section_index = 1 + (nimp > 0 and 1 or 0)
+  if #protos > 0 then
+    const fn_body = strings.writer()
+    defer fn_body:close()
+    fn_body:write(uleb(#protos, pad))
+    for _ = 1, #protos do fn_body:write(uleb(0, pad)) end
+    out:write(wasm_section(3, fn_body:drain(), pad))
+    data_section_index = data_section_index + 1
+  end
+  if opts.bad_datacount or #segs > 0 then
+    out:write(wasm_section(12, uleb(opts.bad_datacount or #segs, pad), pad))
+    data_section_index = data_section_index + 1
+  end
+  if #protos > 0 then
+    const code_body = strings.writer()
+    defer code_body:close()
+    code_body:write(uleb(#protos, pad))
+    for _ = 1, #protos do code_body:write(uleb(2, pad) .. "\0\x0b") end
+    out:write(wasm_section(10, code_body:drain(), pad))
+    data_section_index = data_section_index + 1
+  end
+  if #segs > 0 then
+    const data_body = strings.writer()
+    defer data_body:close()
+    data_body:write(uleb(#segs, pad))
+    for i = 1, #segs do data_body:write(segs[i]) end
+    out:write(wasm_section(11, data_body:drain(), pad))
+  end
+
+  if opts.dylink then out:write(wasm_custom("dylink.0", "\0", pad)) end
+
+  -- Custom "linking" section
+  const link = strings.writer()
+  defer link:close()
+  link:write(uleb(opts.linking_version or 2, pad))
+  if #segs > 0 or opts.bad_seg_info_count then
+    const si = strings.writer()
+    defer si:close()
+    const count = opts.bad_seg_info_count or #segs
+    si:write(uleb(count, pad))
+    for i = 1, #segs do
+      si:write(wasm_name(seg_names[i], pad) .. uleb(seg_aligns[i], pad) .. uleb(seg_flags_list[i], pad))
+    end
+    const si_bytes = si:drain()
+    link:write("\5" .. uleb(#si_bytes, pad) .. si_bytes)
+  end
+  if #protos > 0 then
+    const st = strings.writer()
+    defer st:close()
+    st:write(uleb(#protos + (opts.all_imports and 1 or 0), pad))
+    if opts.all_imports then
+      -- undefined imported function symbol (kind=0, flags=0x10, index=0)
+      st:write("\0" .. uleb(0x10, pad) .. uleb(0, pad))
+    end
+    for i = 1, #protos do
+      st:write("\0" .. uleb(0, pad) .. uleb(nimp_fn + i - 1, pad) .. wasm_name(protos[i], pad))
+    end
+    const st_bytes = st:drain()
+    link:write("\8" .. uleb(#st_bytes, pad) .. st_bytes)
+  end
+  out:write(wasm_custom("linking", link:drain(), pad))
+
+  if opts.reloc_meta == true or opts.reloc_target ~= nil or opts.reloc_offset ~= nil or opts.reloc_type ~= nil then
+    const rel = strings.writer()
+    defer rel:close()
+    rel:write(uleb(opts.reloc_target or data_section_index, pad))
+    rel:write(uleb(1, pad))
+    const rtype = opts.reloc_type or 5 -- R_WASM_MEMORY_ADDR_I32 (has addend)
+    rel:write(strings.char(rtype) .. uleb(opts.reloc_offset or meta_data_off, pad) .. uleb(0, pad))
+    if rtype == 5 or rtype == 16 then rel:write(opts.addend or "\0") end
+    out:write(wasm_custom("reloc.DATA", rel:drain(), pad))
+  end
+
+  if not opts.omit_features then
+    if opts.raw_features then
+      out:write(wasm_custom("target_features", opts.raw_features, pad))
+    else
+      const feats = opts.features or wasm_features
+      const fb = strings.writer()
+      defer fb:close()
+      fb:write(uleb(#feats, pad))
+      for i = 1, #feats do
+        fb:write(strings.sub(feats[i], 1, 1) .. wasm_name(strings.sub(feats[i], 2), pad))
+      end
+      out:write(wasm_custom("target_features", fb:drain(), pad))
+    end
+  end
+  return out:drain()
+end
+
+-- =========================================================================
+-- Regular archive & Universal Fat Mach-O builders
+-- =========================================================================
+
+local function ar_member(name: string, data: string, bad_size: string?, bad_trailer: boolean?): string
+  const hdr = strings.format("%-16s%-12s%-6s%-6s%-8s%-10s", name, "0", "0", "0", "100644",
+                             bad_size or ("" .. #data)) .. (bad_trailer and "xx" or "`\n")
+  return hdr .. data .. (#data % 2 == 1 and "\n" or "")
+end
+
+local function make_archive(members: const {string}): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("!<arch>\n")
+  for i = 1, #members do out:write(members[i]) end
+  return out:drain()
+end
+
+local record FatSlice
+  const cputype: integer
+  const cpusubtype: integer
+  const bytes: string
+  const align_exp: integer?
+  const forced_offset: integer?
+  const forced_size: integer?
+end
+
+local function fat_container(slices: const {FatSlice}, width: integer, big: boolean): string
+  const endian = big and ">" or "<"
+  const magic = width == 64 and 0xcafebabf or 0xcafebabe
+  const entry_size = width == 64 and 32 or 20
+  const hdr_size = 8 + #slices * entry_size
+  const offsets: {integer} = {}
+  local pos = hdr_size
+  for i = 1, #slices do
+    const exp = slices[i].align_exp or 3
+    const align_val = 1 << exp
+    if slices[i].forced_offset then
+      offsets[i] = slices[i].forced_offset
+    else
+      const rem = pos % align_val
+      if rem ~= 0 then pos = pos + (align_val - rem) end
+      offsets[i] = pos
+      pos = pos + #slices[i].bytes
+    end
+  end
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack(endian .. "I4I4", magic, #slices))
+  local out_len = 8
+  for i = 1, #slices do
+    const s = slices[i]
+    const size = s.forced_size or #s.bytes
+    const exp = s.align_exp or 3
+    if width == 64 then
+      out:write(strings.pack(endian .. "I4I4I8I8I4I4", s.cputype, s.cpusubtype, offsets[i], size, exp, 0))
+      out_len = out_len + 32
+    else
+      out:write(strings.pack(endian .. "I4I4I4I4I4", s.cputype, s.cpusubtype, offsets[i], size, exp))
+      out_len = out_len + 20
+    end
+  end
+  for i = 1, #slices do
+    if offsets[i] > out_len then
+      out:write(strings.rep("\0", offsets[i] - out_len))
+      out_len = offsets[i]
+    end
+    out:write(slices[i].bytes)
+    out_len = out_len + #slices[i].bytes
+  end
+  return out:drain()
+end
+
+local function expect_public(bytes: string, mod_name: string, spec: targets.TargetSpec, archive: boolean?)
+  case ok(objects.lookup(bytes, mod_name, spec, running, metadata.reader(), archive))
+  when public(env) then
+    const view = ok(metadata.read_public(env, mod_name, spec, metadata.reader(), running))
+    test.assert(view.name == mod_name)
+  else raise "expected public claim for " .. mod_name end
+end
+
+local function expect_absent(bytes: string, mod_name: string, spec: targets.TargetSpec, archive: boolean?)
+  case ok(objects.lookup(bytes, mod_name, spec, running, metadata.reader(), archive))
+  when absent() then
+  else raise "expected absent nonclaim for " .. mod_name end
+end
+
+-- =========================================================================
+-- Tests
+-- =========================================================================
+
+function test_elf64_extended_sections_and_rejections(_: test.Context)
+  const elf_t, macho_t = elf_spec(), macho_spec()
+  const wire = public_envelope(elf_t, "pkg.mod")
+  expect_public(elf_object(wire, ElfOpts {}), "pkg.mod", elf_t)
+  -- Extended section count (e_shnum=0) and string-table index (e_shstrndx=0xffff).
+  expect_public(elf_object(wire, ElfOpts {extended = true}), "pkg.mod", elf_t)
+  expect_absent(elf_object(nil, ElfOpts {}), "pkg.mod", elf_t)
+  -- Reject ELF32, big-endian, wrong e_type, wrong e_machine, duplicate, NOBITS,
+  -- compressed, OOB offset, RELA/REL targeting metadata, truncated, archive as object.
+  const bad_cases: const {ElfOpts} = {
+    ElfOpts {class32 = true},
+    ElfOpts {big_endian = true},
+    ElfOpts {e_type = 2},
+    ElfOpts {e_machine = 0},
+    ElfOpts {e_machine = 183},
+    ElfOpts {duplicate = true},
+    ElfOpts {meta_type = 8},
+    ElfOpts {meta_flags = 0x800},
+    ElfOpts {meta_offset = 0xffff},
+    ElfOpts {reloc_kind = 4},
+    ElfOpts {reloc_kind = 9},
+  }
+  for i = 1, #bad_cases do
+    case objects.lookup(elf_object(wire, bad_cases[i]), "pkg.mod", elf_t, running, metadata.reader())
+    when failed() then
+    else raise "ELF accepted malformed case #" .. i end
+  end
+  expect_fail(objects.lookup(strings.sub(elf_object(wire, ElfOpts {}), 1, 20), "pkg.mod", elf_t, running, metadata.reader()), "extent")
+  expect_fail(objects.lookup("!<arch>\n", "pkg.mod", elf_t, running, metadata.reader(), false), "container kind")
+  expect_fail(objects.lookup(elf_object(wire, ElfOpts {}), "pkg.mod", macho_t, running, metadata.reader()), "Mach-O")
+end
+
+function test_macho64_metadata_and_rejections(_: test.Context)
+  const macho_t = macho_spec()
+  const wire = public_envelope(macho_t, "pkg.mod")
+  expect_public(macho_object(wire, MachOpts {}), "pkg.mod", macho_t)
+  expect_absent(macho_object(nil, MachOpts {}), "pkg.mod", macho_t)
+  const bad_cases: const {MachOpts} = {
+    MachOpts {filetype = 2},
+    MachOpts {cputype = 0x01000007},
+    MachOpts {duplicate = true},
+    MachOpts {meta_flags = 1},
+    MachOpts {meta_offset = 0xffff},
+    MachOpts {meta_nreloc = 1},
+    MachOpts {text_nreloc = 1, text_reloff = 0xffff},
+  }
+  for i = 1, #bad_cases do
+    case objects.lookup(macho_object(wire, bad_cases[i]), "pkg.mod", macho_t, running, metadata.reader())
+    when failed() then
+    else raise "Mach-O accepted malformed case #" .. i end
+  end
+  -- Relocatable provider check rejects MH_DYLIB (6) and MH_BUNDLE (8).
+  const non_obj: const {integer} = {6, 8}
+  for i = 1, #non_obj do
+    expect_fail(objects.check_provider({backend.ObjectFile("m.o", macho_object(wire, MachOpts {filetype = non_obj[i]}))},
+                                       macho_t, metadata.reader(), running), "relocatable")
+  end
+end
+
+function test_coff_long_section_names_and_relocation_overflow(_: test.Context)
+  const coff_t = coff_spec()
+  const wire = public_envelope(coff_t, "pkg.mod")
+  expect_public(coff_object(wire, CoffOpts {}), "pkg.mod", coff_t)
+  -- COFF /offset string-table indirection: extract public .ttmeta resolved through /4,
+  -- and confirm a long non-Titan section (.rodata.long.section > 8 bytes) yields clean absence.
+  expect_public(coff_object(wire, CoffOpts {force_strtab = true}), "pkg.mod", coff_t)
+  const long_sect = coff_object("non-titan", CoffOpts {meta_name = ".rodata.long.section", omit_symbols = true})
+  expect_absent(long_sect, "pkg.mod", coff_t)
+  -- Relocation overflow table (IMAGE_SCN_LNK_NRELOC_OVFL with count = 0x10000) in ordinary .text object.
+  const count = 0x10000
+  const rel_entry = strings.pack("<I4I4I2", 0, 0, 0)
+  const overflow_data = strings.pack("<I4", count) .. strings.rep("\0", 6) .. strings.rep(rel_entry, count - 1)
+  const overflow_obj = coff_object(nil, CoffOpts {
+    text_flags = 0x61000020, text_nreloc = 0xffff, text_reloc_data = overflow_data,
+  })
+  expect_absent(overflow_obj, "pkg.mod", coff_t)
+  -- Reject wrong machine (x86 0x14c, arm64 0xaa64), ELF against COFF, malformed headers/tables,
+  -- PE image, COFF import object, and BigObj.
+  const bad_cases: const {CoffOpts} = {
+    CoffOpts {machine = 0x14c},
+    CoffOpts {machine = 0xaa64},
+    CoffOpts {opt_size = 4},
+    CoffOpts {sect_count = 0},
+    CoffOpts {sect_count = 0xffff},
+    CoffOpts {duplicate = true},
+    CoffOpts {meta_name = "/bad"},
+    CoffOpts {meta_name = "/3"},
+    CoffOpts {meta_name = "/999999"},
+    CoffOpts {omit_strtab = true, meta_name = "/4"},
+    CoffOpts {omit_strtab = true, sym_count = 1},
+    CoffOpts {sym_offset = 0xffff},
+    CoffOpts {bad_strtab = strings.pack("<I4", 3)},
+    CoffOpts {bad_strtab = strings.pack("<I4", 1000)},
+    CoffOpts {meta_offset = 0xffff},
+    CoffOpts {meta_size = 0xffffffff},
+    CoffOpts {meta_flags = 0x80},
+    CoffOpts {meta_nreloc = 1, meta_reloff = 0xffff},
+    CoffOpts {text_flags = 0x61000020, text_nreloc = 0},
+    CoffOpts {line_count = 1, line_offset = 0xffff},
+  }
+  for i = 1, #bad_cases do
+    case objects.lookup(coff_object(wire, bad_cases[i]), "pkg.mod", coff_t, running, metadata.reader())
+    when failed() then
+    else raise "COFF accepted malformed case #" .. i end
+  end
+  expect_fail(objects.lookup("MZ" .. strings.rep("\0", 100), "pkg.mod", coff_t, running, metadata.reader()), "PE")
+  expect_fail(objects.lookup("\0\0\255\255" .. strings.rep("\0", 16), "pkg.mod", coff_t, running, metadata.reader()), "COFF")
+  const bigobj = "\0\0\255\255\2\0\100\134" .. strings.rep("\0", 4) ..
+                 "\199\161\186\209\238\186\169\75\175\32\250\246\106\164\220\184" .. strings.rep("\0", 28)
+  expect_fail(objects.lookup(bigobj, "pkg.mod", coff_t, running, metadata.reader()), "COFF")
+  expect_fail(objects.lookup(elf_object(wire, ElfOpts {}), "pkg.mod", coff_t, running, metadata.reader()), "COFF")
+end
+
+function test_wasm_padded_leb_imports_segments_symbols_and_rejections(_: test.Context)
+  const wasm_t, elf_t = wasm_spec(), elf_spec()
+  const wire = public_envelope(wasm_t, "pkg.mod")
+  const other_wire = public_envelope(wasm_t, "pkg.other")
+  -- Both compact and 5-byte padded LEB128 with all 5 import kinds, active/TLS/passive segments, and symbols.
+  const pads: const {boolean} = {false, true}
+  for i = 1, #pads do
+    const obj = wasm_object(wire, WasmOpts {pad = pads[i], all_imports = true, extra_segments = true})
+    expect_public(obj, "pkg.mod", wasm_t)
+  end
+  -- Reject linking v1, dylink.0, GOT.mem/GOT.func, memory64, shared memory, segment-info/DATACOUNT
+  -- mismatch, duplicate/passive/TLS/misaligned .titan.meta, relocations, bad features, bitcode,
+  -- asserting each specific diagnostic fragment.
+  const expect_wasm_fail = function(opts: WasmOpts, fragment: string)
+    expect_fail(objects.lookup(wasm_object(wire, opts), "pkg.mod", wasm_t, running, metadata.reader()), fragment)
+  end
+  expect_wasm_fail(WasmOpts {linking_version = 1}, "linking section")
+  expect_wasm_fail(WasmOpts {dylink = true}, "invalid Wasm object custom section")
+  expect_wasm_fail(WasmOpts {got_import = "GOT.mem"}, "GOT import")
+  expect_wasm_fail(WasmOpts {got_import = "GOT.func"}, "GOT import")
+  expect_wasm_fail(WasmOpts {mem_flags = 4}, "limits or memory model")
+  expect_wasm_fail(WasmOpts {seg_offset_op = 0x42}, "data offset")
+  expect_wasm_fail(WasmOpts {mem_flags = 2}, "limits or memory model")
+  expect_wasm_fail(WasmOpts {mem_flags = 3, mem_max = 2}, "limits or memory model")
+  expect_wasm_fail(WasmOpts {bad_seg_info_count = 2}, "segment-info count mismatch")
+  expect_wasm_fail(WasmOpts {bad_datacount = 2}, "DATA count mismatch")
+  expect_wasm_fail(WasmOpts {duplicate_meta = true}, "duplicate")
+  expect_wasm_fail(WasmOpts {seg_mode = 1}, "metadata segment")
+  expect_wasm_fail(WasmOpts {seg_mode = 2}, "memory index")
+  expect_wasm_fail(WasmOpts {seg_mode = 3}, "data segment mode")
+  expect_wasm_fail(WasmOpts {seg_flags = 2}, "metadata segment")
+  expect_wasm_fail(WasmOpts {seg_align = 2}, "metadata segment")
+  expect_wasm_fail(WasmOpts {reloc_meta = true}, "relocation targets metadata")
+  expect_wasm_fail(WasmOpts {reloc_target = 99}, "missing Wasm section")
+  expect_wasm_fail(WasmOpts {reloc_offset = 9999}, "extent")
+  expect_wasm_fail(WasmOpts {reloc_type = 99}, "unsupported Wasm relocation")
+  expect_wasm_fail(WasmOpts {features = {"+bulk-memory", "-bulk-memory"}}, "invalid or duplicate Wasm feature")
+  expect_wasm_fail(WasmOpts {features = {"+bulk-memory", "+bulk-memory"}}, "invalid or duplicate Wasm feature")
+  expect_wasm_fail(WasmOpts {features = {"+bulk-memory +sign-ext"}}, "target feature mismatch")
+  expect_wasm_fail(WasmOpts {features = {"+a\0b"}}, "target feature mismatch")
+  expect_wasm_fail(WasmOpts {omit_features = true}, "feature")
+  expect_wasm_fail(WasmOpts {features = {"+sign-ext"}}, "feature")
+  expect_fail(objects.lookup("BC\192\222bitcode", "pkg.mod", wasm_t, running, metadata.reader()), "Wasm")
+  expect_fail(objects.lookup("\222\192\023\011bitcode", "pkg.mod", wasm_t, running, metadata.reader()), "Wasm")
+
+  -- Signed i32 (reloc_type=5) and i64 (reloc_type=16) relocation addends:
+  -- valid padded min/max (5-byte / 10-byte) plus invalid sign extension, over-width, and truncation.
+  const object_with_addend = function(kind: integer, val: string): string
+    return wasm_object(wire, WasmOpts {extra_segments = true, reloc_type = kind, reloc_offset = 6, addend = val})
+  end
+  for i = 1, 2 do
+    const kind = i == 1 and 5 or 16
+    const k = i == 1 and 4 or 9
+    const pad_zero = strings.rep("\128", k)
+    expect_public(object_with_addend(kind, pad_zero .. "\0"), "pkg.mod", wasm_t)
+    expect_public(object_with_addend(kind, strings.rep("\255", k) .. "\127"), "pkg.mod", wasm_t)
+    expect_fail(objects.lookup(object_with_addend(kind, pad_zero .. (i == 1 and "\8" or "\1")),
+                               "pkg.mod", wasm_t, running, metadata.reader()), "extension")
+    expect_fail(objects.lookup(object_with_addend(kind, pad_zero .. "\128\0"),
+                               "pkg.mod", wasm_t, running, metadata.reader()), "exceeds width")
+    expect_fail(objects.lookup(object_with_addend(kind, "\128"),
+                               "pkg.mod", wasm_t, running, metadata.reader()), "extent")
+  end
+
+  -- Mixed archive rejections: ELF+Wasm, mismatched features, duplicate logical keys, bitcode member.
+  const w1 = wasm_object(wire, WasmOpts {})
+  const w2 = wasm_object(other_wire, WasmOpts {stem = "pkg_other"})
+  const w_bad_feat = wasm_object(other_wire, WasmOpts {stem = "pkg_other", features = {"+bulk-memory"}})
+  const e_obj = elf_object(public_envelope(elf_t, "pkg.other"), ElfOpts {stem = "pkg_other"})
+  expect_fail(objects.lookup(make_archive({ar_member("w.o/", w1), ar_member("e.o/", e_obj)}),
+                             "pkg.mod", wasm_t, running, metadata.reader(), true), "Wasm")
+  expect_fail(objects.lookup(make_archive({ar_member("a.o/", w1), ar_member("b.o/", w_bad_feat)}),
+                             "pkg.mod", wasm_t, running, metadata.reader(), true), "feature")
+  expect_fail(objects.lookup(make_archive({ar_member("a.o/", w1), ar_member("b.o/", w1)}),
+                             "pkg.mod", wasm_t, running, metadata.reader(), true), "duplicate")
+  expect_fail(objects.lookup(make_archive({ar_member("a.o/", w1), ar_member("lto.o/", "BC\192\222payload")}),
+                             "pkg.mod", wasm_t, running, metadata.reader(), true), "Wasm")
+
+  -- Non-threaded mixed archive with standalone -shared-mem succeeds in either order;
+  -- +atomics, =atomics, -atomics, +shared-mem, and =shared-mem are rejected;
+  -- marker-only {"-shared-mem"} vs empty {} target features succeed symmetrically in both directions.
+  const w_sjlj = wasm_object(wire, WasmOpts {features = {"+bulk-memory", "+sign-ext", "-shared-mem"}})
+  expect_public(make_archive({ar_member("sjlj.o/", w_sjlj), ar_member("plain.o/", w2)}),
+                "pkg.mod", wasm_t, true)
+  expect_public(make_archive({ar_member("plain.o/", w2), ar_member("sjlj.o/", w_sjlj)}),
+                "pkg.other", wasm_t, true)
+  const bad_mem_feats: const {string} = {"+atomics", "=atomics", "-atomics", "+shared-mem", "=shared-mem"}
+  for i = 1, #bad_mem_feats do
+    const w_bad = wasm_object(wire, WasmOpts {features = {"+bulk-memory", "+sign-ext", bad_mem_feats[i]}})
+    expect_fail(objects.lookup(make_archive({ar_member("bad.o/", w_bad), ar_member("plain.o/", w2)}),
+                               "pkg.mod", wasm_t, running, metadata.reader(), true), "memory profile")
+  end
+  const empty_t = spec_for(targets.ObjectFormat.wasm(), {})
+  const marker_only_t = spec_for(targets.ObjectFormat.wasm(), {"-shared-mem"})
+  const wire_empty = public_envelope(empty_t, "pkg.mod")
+  const wire_marker = public_envelope(marker_only_t, "pkg.mod")
+  expect_public(wasm_object(wire_empty, WasmOpts {features = {"-shared-mem"}}), "pkg.mod", empty_t)
+  expect_public(wasm_object(wire_marker, WasmOpts {features = {}}), "pkg.mod", marker_only_t)
+  expect_public(wasm_object(wire_marker, WasmOpts {features = {"-shared-mem"}}), "pkg.mod", marker_only_t)
+end
+
+function test_regular_archives_names_indices_and_rejections(_: test.Context)
+  const elf_t, coff_t = elf_spec(), coff_spec()
+  const wire = public_envelope(elf_t, "pkg.mod")
+  const plain_elf = elf_object(nil, ElfOpts {})
+  const mod_elf = elf_object(wire, ElfOpts {})
+  -- Short, GNU long (// + /0), and BSD extended (#1/N) member names.
+  const long_table = "path/to/very-long-object-name.o/\n"
+  const bsd_name = "another long object.o\0\0"
+  const mixed_names = make_archive({
+    ar_member("//", long_table),
+    ar_member("short.o/", plain_elf),
+    ar_member("/0", mod_elf),
+    ar_member("#1/" .. #bsd_name, bsd_name .. plain_elf),
+  })
+  expect_public(mixed_names, "pkg.mod", elf_t, true)
+
+  -- Skips GNU (/ and /SYM64/) and all 4 Darwin index names during lookup/index.
+  const idx_members: {string} = {
+    ar_member("/", "index"),
+    ar_member("/SYM64/", "index"),
+  }
+  const symdefs: const {string} = {"__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED"}
+  for i = 1, #symdefs do
+    const attached = symdefs[i] .. "\0"
+    idx_members[#idx_members + 1] = ar_member("#1/" .. #attached, attached .. "index")
+  end
+  idx_members[#idx_members + 1] = ar_member("mod.o/", mod_elf)
+  expect_public(make_archive(idx_members as const {string}), "pkg.mod", elf_t, true)
+
+  -- Keeps duplicate leaf names in exact physical order with distinct bytes so a swap is observable.
+  const plain_elf_a = elf_object("alpha-member", ElfOpts {meta_name = ".rodata.alpha", omit_symbols = true})
+  const plain_elf_b = elf_object("beta-member-longer", ElfOpts {meta_name = ".rodata.beta", omit_symbols = true})
+  test.assert(plain_elf_a ~= plain_elf_b)
+  const dup_leaf = make_archive({ar_member("same.o/", plain_elf_a), ar_member("same.o/", plain_elf_b)})
+  const plan: const {backend.ObjectFile} = {
+    backend.ObjectFile("a/same.o", plain_elf_a),
+    backend.ObjectFile("b/same.o", plain_elf_b),
+  }
+  const swapped_plan: const {backend.ObjectFile} = {
+    backend.ObjectFile("a/same.o", plain_elf_b),
+    backend.ObjectFile("b/same.o", plain_elf_a),
+  }
+  const rep = ok(objects.check_provider({backend.ObjectFile("dup.a", dup_leaf)}, elf_t,
+                                        metadata.reader(), running, objects.ProviderPolicy.support(), plan))
+  test.assert(#rep.modules == 0)
+  expect_fail(objects.check_provider({backend.ObjectFile("dup.a", dup_leaf)}, elf_t,
+                                     metadata.reader(), running, objects.ProviderPolicy.support(), swapped_plan),
+              "mismatch")
+
+  -- Inspects ordinary COFF members without accepting import objects.
+  const coff_wire = public_envelope(coff_t, "pkg.mod")
+  const coff_mod = coff_object(coff_wire, CoffOpts {})
+  const coff_aux = coff_object(nil, CoffOpts {})
+  expect_public(make_archive({ar_member("module.o/", coff_mod), ar_member("native.o/", coff_aux)}),
+                "pkg.mod", coff_t, true)
+  expect_fail(objects.lookup(make_archive({ar_member("import.o/", "\0\0\255\255" .. strings.rep("\0", 16))}),
+                             "pkg.mod", coff_t, running, metadata.reader(), true), "COFF")
+
+  -- Rejects duplicate logical keys across members.
+  expect_fail(objects.lookup(make_archive({ar_member("a.o/", mod_elf), ar_member("b.o/", mod_elf)}),
+                             "pkg.mod", elf_t, running, metadata.reader(), true), "duplicate")
+
+  -- Rejects thin, nested, raw text, truncated header, bad size, bad trailer.
+  expect_fail(objects.lookup("!<thin>\n", "pkg.mod", elf_t, running, metadata.reader(), true), "container kind")
+  expect_fail(objects.lookup(make_archive({ar_member("nested.a/", make_archive({}))}),
+                             "pkg.mod", elf_t, running, metadata.reader(), true), "ELF")
+  expect_fail(objects.lookup(make_archive({ar_member("raw.txt/", "plain")}),
+                             "pkg.mod", elf_t, running, metadata.reader(), true), "ELF")
+  expect_fail(objects.lookup("!<arch>\nshort", "pkg.mod", elf_t, running, metadata.reader(), true), "extent")
+  expect_fail(objects.lookup("!<arch>\n" .. ar_member("bad.o/", plain_elf, "bad       "),
+                             "pkg.mod", elf_t, running, metadata.reader(), true), "decimal")
+  expect_fail(objects.lookup("!<arch>\n" .. ar_member("bad.o/", plain_elf, nil, true),
+                             "pkg.mod", elf_t, running, metadata.reader(), true), "trailer")
+
+  -- Invalidates whole provider when an unused member has malformed ABI metadata.
+  const other_wire = public_envelope(elf_t, "pkg.other")
+  const bad_abi = strings.sub(other_wire, 1, 6) .. "\2" .. strings.sub(other_wire, 8)
+  const bad_member = elf_object(bad_abi, ElfOpts {stem = "pkg_other"})
+  expect_fail(objects.lookup(make_archive({ar_member("wanted.o/", mod_elf), ar_member("unused.o/", bad_member)}),
+                             "pkg.mod", elf_t, running, metadata.reader(), true), "ABI")
+end
+
+function test_streaming_archive_manifest_chunked_verification(_: test.Context)
+  const elf_t = elf_spec()
+  -- First member exceeds the 64 KiB chunk size in Carrier:check_member.
+  const big_pad = strings.rep("0123456789abcdef", 5000) -- 80,000 bytes
+  const first = elf_object(nil, ElfOpts {meta_name = ".pad", omit_symbols = true})
+  const big = elf_object(big_pad, ElfOpts {meta_name = ".rodata.big", omit_symbols = true})
+  test.assert(#big > 65536)
+  const darwin_idx = "__.SYMDEF_64 SORTED\0\0"
+  const bsd_name = "same long object.o\0"
+  const ok_ar = make_archive({
+    ar_member("#1/" .. #darwin_idx, darwin_idx .. strings.pack("<I8I8", 0, 0)),
+    ar_member("same.o/", big),
+    ar_member("#1/" .. #bsd_name, bsd_name .. first),
+  })
+  const plan: const {backend.ObjectFile} = {
+    backend.ObjectFile("stage/same.o", big),
+    backend.ObjectFile("stage/same long object.o", first),
+  }
+  const rep = ok(objects.check_provider({backend.ObjectFile("stream.a", ok_ar)}, elf_t,
+                                        metadata.reader(), running, objects.ProviderPolicy.support(), plan))
+  test.assert(#rep.modules == 0)
+  -- Reordered, byte-changed (past 64 KiB boundary!), extra, and missing planned members all fail.
+  const reordered = make_archive({ar_member("#1/" .. #bsd_name, bsd_name .. first), ar_member("same.o/", big)})
+  expect_fail(objects.check_provider({backend.ObjectFile("stream.a", reordered)}, elf_t,
+                                     metadata.reader(), running, objects.ProviderPolicy.support(), plan), "order")
+  const mutated = strings.sub(big, 1, 70000) .. "X" .. strings.sub(big, 70002)
+  const changed = make_archive({ar_member("same.o/", mutated), ar_member("#1/" .. #bsd_name, bsd_name .. first)})
+  expect_fail(objects.check_provider({backend.ObjectFile("stream.a", changed)}, elf_t,
+                                     metadata.reader(), running, objects.ProviderPolicy.support(), plan), "bytes mismatch")
+  const extra = make_archive({ar_member("same.o/", big), ar_member("#1/" .. #bsd_name, bsd_name .. first),
+                              ar_member("extra.o/", first)})
+  expect_fail(objects.check_provider({backend.ObjectFile("stream.a", extra)}, elf_t,
+                                     metadata.reader(), running, objects.ProviderPolicy.support(), plan), "unplanned")
+  const missing = make_archive({ar_member("same.o/", big)})
+  expect_fail(objects.check_provider({backend.ObjectFile("stream.a", missing)}, elf_t,
+                                     metadata.reader(), running, objects.ProviderPolicy.support(), plan), "missing planned")
+end
+
+function test_universal_macho_fat_containers(_: test.Context)
+  const macho_t, elf_t = macho_spec(), elf_spec()
+  const wire = public_envelope(macho_t, "pkg.mod")
+  const arm_obj = macho_object(wire, MachOpts {})
+  const x86_obj = macho_object(wire, MachOpts {cputype = 0x01000007})
+  const arm_ar = make_archive({ar_member("module.o/", arm_obj)})
+  const x86_ar = make_archive({ar_member("module.o/", x86_obj)})
+  const x86_slice = FatSlice {cputype = 0x01000007, cpusubtype = 3, bytes = x86_ar}
+  const arm_slice = FatSlice {cputype = 0x0100000c, cpusubtype = 0, bytes = arm_ar}
+
+  -- All 4 fat headers: fat32/fat64 x big/little endian!
+  const widths: const {integer} = {32, 64}
+  const endians: const {boolean} = {true, false}
+  for wi = 1, #widths do
+    for ei = 1, #endians do
+      const fat = fat_container({x86_slice, arm_slice}, widths[wi], endians[ei])
+      expect_public(fat, "pkg.mod", macho_t, true)
+    end
+  end
+  -- Missing arm64 slice is rejected; wrong target (ELF) rejects universal Mach-O.
+  expect_fail(objects.lookup(fat_container({x86_slice}, 32, true), "pkg.mod", macho_t, running, metadata.reader(), true),
+              "no matching Mach-O architecture")
+  expect_fail(objects.lookup(fat_container({arm_slice}, 32, true), "pkg.mod", elf_t, running, metadata.reader(), true),
+              "universal provider target mismatch")
+
+  -- Direct top-level fat objects (relocatable) and fat shared libraries (MH_DYLIB=6).
+  const fat_obj = fat_container({
+    FatSlice {cputype = 0x01000007, cpusubtype = 3, bytes = x86_obj},
+    FatSlice {cputype = 0x0100000c, cpusubtype = 0, bytes = arm_obj},
+  }, 32, true)
+  expect_public(fat_obj, "pkg.mod", macho_t)
+  const fat_dylib = fat_container({
+    FatSlice {cputype = 0x01000007, cpusubtype = 3, bytes = macho_object(wire, MachOpts {cputype = 0x01000007, filetype = 6})},
+    FatSlice {cputype = 0x0100000c, cpusubtype = 0, bytes = macho_object(wire, MachOpts {filetype = 6})},
+  }, 32, true)
+  expect_public(fat_dylib, "pkg.mod", macho_t, false)
+
+  -- Rejects fat objects inside regular archives.
+  expect_fail(objects.lookup(make_archive({ar_member("fat.o/", fat_obj)}),
+                             "pkg.mod", macho_t, running, metadata.reader(), true), "Mach-O")
+
+  -- Rejects duplicate architectures, alignment violation, out-of-bounds size, and overlapping slices.
+  expect_fail(objects.lookup(fat_container({arm_slice, arm_slice}, 32, true),
+                             "pkg.mod", macho_t, running, metadata.reader(), true), "duplicate Mach-O architecture")
+  expect_fail(objects.lookup(fat_container({
+    FatSlice {cputype = 0x0100000c, cpusubtype = 0, bytes = arm_ar, align_exp = 2, forced_offset = 29},
+  }, 32, true), "pkg.mod", macho_t, running, metadata.reader(), true), "slice extent")
+  expect_fail(objects.lookup(fat_container({
+    FatSlice {cputype = 0x0100000c, cpusubtype = 0, bytes = arm_ar, forced_size = #arm_ar + 100},
+  }, 32, true), "pkg.mod", macho_t, running, metadata.reader(), true), "extent")
+  expect_fail(objects.lookup(fat_container({
+    FatSlice {cputype = 0x01000007, cpusubtype = 3, bytes = x86_ar, align_exp = 0, forced_offset = 48},
+    FatSlice {cputype = 0x0100000c, cpusubtype = 0, bytes = arm_ar, align_exp = 0, forced_offset = 48},
+  }, 32, true), "pkg.mod", macho_t, running, metadata.reader(), true), "overlapping")
+end
+
+function test_source_metadata_cycles_layouts_and_envelopes(_: test.Context)
+  const elf_t, macho_t, coff_t, wasm_t = elf_spec(), macho_spec(), coff_spec(), wasm_spec()
+  -- Shared generic declarations, private owners, C struct tag, independent layout,
+  -- and 4-format sealing/restoring without interpreting source records as public metadata.
+  const pub_owner = types.Owner("pkg.mod", "Cell", types.OwnerKind.record_type())
+  const cell_field = types.Field("x", types.Type.integer(), true, 0)
+  const cell_sig = types.Signature({types.Type.integer()}, nil, {types.Type.nominal(pub_owner, {})}, nil)
+  const cell_ctor = types.Callable("pkg.mod", pub_owner, "new", {"x"}, nil, cell_sig, cell_sig)
+  const pub_rec = types.Export.record_type(pub_owner, {cell_field}, true, cell_ctor)
+  const pub_layout = types.Layout(pub_owner, 0, 8, 8, {types.Storage.native(0, 8, 8)})
+
+  const hidden_owner = types.Owner("pkg.mod", "Hidden", types.OwnerKind.record_type())
+  const binder = types.Binder("pkg.mod", nil, types.BinderKind.func(), "identity", 1)
+  const param = types.Type.parameter(binder, 0, "T")
+  const scheme = types.Scheme(binder, {types.Parameter("T", nil)})
+  const declared = types.Signature({param}, nil, {param}, nil)
+  const erased = types.Signature({types.Type.value()}, nil, {types.Type.value()}, nil)
+  const pub_fn = types.Callable("pkg.mod", nil, "identity", {"item"}, nil, declared, erased, scheme)
+  const secret_binder = types.Binder("pkg.mod", nil, types.BinderKind.func(), "secret", 1)
+  const secret_param = types.Type.parameter(secret_binder, 0, "T")
+  const secret_scheme = types.Scheme(secret_binder, {types.Parameter("T", nil)})
+  const secret_decl = types.Signature({secret_param}, nil, {secret_param}, nil)
+  const priv_fn = types.Callable("pkg.mod", nil, "secret", {"item"}, nil, secret_decl, erased, secret_scheme)
+  const node_origin = c.Origin(elf_t.abi_key .. "source:1", "node.h", c.Namespace.tag(), "file", "Node")
+  const node_tag = c.CType.tag(node_origin, c.TagKind.c_struct(), true)
+  const node_ptr = c.CType.pointer(node_tag)
+  const head_var = types.Export.variable("head", types.Type.foreign(node_ptr), false)
+  const hidden_rec = types.Export.record_type(hidden_owner, {}, false, nil)
+
+  const pub_view = types.InterfaceSnapshot("pkg.mod", elf_t.abi_key,
+    {types.Export.func(pub_fn), pub_rec}, {types.Import("a.dep", false), types.Import("z.dep", false)},
+    {pub_layout}, {"a.source", "z.source"}, {})
+  const pub_bytes = ok(metadata.encode_public(pub_view, elf_t))
+  -- Semantic directory inspect reads framing without decoding layouts; full read restores layouts.
+  const dir_info = ok(metadata.inspect_public(pub_bytes, elf_t, metadata.reader(), running))
+  test.assert(dir_info.name == "pkg.mod")
+  const pub_read = ok(metadata.read_public(pub_bytes, "pkg.mod", elf_t, metadata.reader(), running))
+  test.assert(#pub_read.imports == 2 and pub_read.imports[1].name == "a.dep" and pub_read.imports[2].name == "z.dep")
+  test.assert(#pub_read.obligations == 2 and pub_read.obligations[1] == "a.source" and pub_read.obligations[2] == "z.source")
+  test.assert(#pub_read.layouts == 1 and pub_read.layouts[1].owner:same(pub_owner))
+  -- Reject invalid import inventories (self-import, invalid module name).
+  expect_fail(metadata.encode_public(types.InterfaceSnapshot("pkg.mod", elf_t.abi_key, {},
+                                     {types.Import("pkg.mod", false)}, {}, {}, {}), elf_t), "import")
+  expect_fail(metadata.encode_public(types.InterfaceSnapshot("pkg.mod", elf_t.abi_key, {},
+                                     {types.Import("a/dep.so", false)}, {}, {}, {}), elf_t), "name")
+  -- Portable logical module names reject terminal "titan", while provider prefixes accept "titan" and "pkg.titan".
+  test.assert(not resolver.valid_name("pkg.titan") and not resolver.valid_name("titan"))
+  test.assert(ok(metadata.check_link_group(types.LinkGroup("titan", {types.LinkInput.library("m")}), elf_t)))
+  test.assert(ok(metadata.check_link_group(types.LinkGroup("pkg.titan", {types.LinkInput.library("m")}), elf_t)))
+
+  -- Source record round-trip across all 4 formats without interpreting private records as public.
+  const recipe = sha256.digest("recipe-v1")
+  const hdrs: const {c.Header} = {c.Header("pkg/mod.titan", "node.h", true)}
+  const src_rec = metadata.SourceRecord("pkg.mod", recipe,
+    {metadata.Input("pkg/mod.titan", sha256.digest("src"))}, {},
+    {hidden_rec, types.Export.func(priv_fn), head_var}, {}, {}, nil, nil, hdrs)
+  const specs: const {targets.TargetSpec} = {elf_t, macho_t, coff_t, wasm_t}
+  for i = 1, #specs do
+    const sp = specs[i]
+    const pv = types.InterfaceSnapshot("pkg.mod", sp.abi_key, {types.Export.func(pub_fn), pub_rec}, {}, {pub_layout}, {}, {})
+    const pb = ok(metadata.encode_public(pv, sp))
+    local raw_obj = ""
+    case sp.object_format
+    when elf() then raw_obj = elf_object(pb, ElfOpts {})
+    when macho() then raw_obj = macho_object(pb, MachOpts {})
+    when coff() then raw_obj = coff_object(pb, CoffOpts {})
+    when wasm() then raw_obj = wasm_object(pb, WasmOpts {})
+    end
+    const set = backend.ObjectSet(backend.ObjectFile("mod.o", raw_obj), {})
+    const sealed = ok(objects.seal(set, src_rec, sp, pv))
+    -- Sealed object with private metadata is rejected by public lookup.
+    expect_fail(objects.lookup(sealed.primary.bytes, "pkg.mod", sp, running, metadata.reader()), "private metadata")
+    -- Restoring source metadata succeeds and preserves private owners, generic binder/parameter sharing,
+    -- C tag pointer reference, layouts, and inherited headers.
+    const restored = ok(objects.restore(sealed, "pkg.mod", sp, metadata.reader(), running))
+    test.assert(restored.view.name == "pkg.mod" and restored.source_record.recipe == recipe)
+    test.assert(#restored.source_record.private_entries == 3 and #restored.view.layouts == 1)
+    case restored.source_record.private_entries[1]
+    when record_type(owner, _, literal) then
+      test.assert(owner:same(hidden_owner) and not literal)
+    else raise "expected restored private record_type Hidden" end
+    case restored.source_record.private_entries[2]
+    when func(sym) then
+      test.assert(sym.name == "secret" and sym.scheme ~= nil and sym.scheme:same(secret_scheme))
+      test.assert(#sym.declared.inputs == 1 and #sym.declared.results == 1)
+      test.assert(sym.declared.inputs[1]:same(sym.declared.results[1]))
+      case sym.declared.inputs[1]
+      when parameter(b, ord) then test.assert(b:same(secret_binder) and ord == 0)
+      else raise "expected shared generic type parameter on restored private func" end
+    else raise "expected restored private generic func secret" end
+    case restored.source_record.private_entries[3]
+    when variable(vname, vty, is_const) then
+      test.assert(vname == "head" and not is_const)
+      case vty
+      when foreign(ct) then
+        case ct
+        when pointer(pt) then
+          case pt
+          when tag(orig, kind) then
+            test.assert(orig.name == "Node" and orig.relative_path == "node.h")
+            case kind when c_struct() then else raise "expected c_struct tag" end
+          else raise "expected C tag pointee" end
+        else raise "expected C pointer" end
+      else raise "expected foreign variable type" end
+    else raise "expected restored private variable head" end
+    const got_hdrs? = restored.source_record.inherited_headers
+    test.assert(got_hdrs ~= nil and #got_hdrs == 1 and got_hdrs[1].spelling == "node.h" and got_hdrs[1].quoted)
+    -- Stripping for link restores a clean public object accepted by lookup.
+    const stripped = ok(objects.for_link(sealed, sp))
+    expect_public(stripped.primary.bytes, "pkg.mod", sp)
+  end
+
+  -- Reject absent source metadata on restore, mismatched public/object digest, and old ABI=2 source record.
+  const unsealed = backend.ObjectSet(backend.ObjectFile("mod.o", elf_object(pub_bytes, ElfOpts {})), {})
+  expect_fail(objects.restore(unsealed, "pkg.mod", elf_t, metadata.reader(), running), "missing source record")
+  const pub_hash = ok(metadata.checksum(pub_bytes, false))
+  const obj_hash = sha256.digest("obj")
+  const wrong_hash = sha256.digest("wrong")
+  const encoded_src = ok(metadata.encode_source(metadata.SourceRecord("pkg.mod", recipe, {}, {}, {}, {}, {}),
+                                                elf_t, pub_hash, obj_hash, pub_view))
+  expect_fail(metadata.read_source(encoded_src, "pkg.mod", elf_t, wrong_hash, obj_hash,
+                                   metadata.reader(), running, pub_view), "source record binding mismatch")
+  expect_fail(metadata.read_source(encoded_src, "pkg.mod", elf_t, pub_hash, wrong_hash,
+                                   metadata.reader(), running, pub_view), "source record binding mismatch")
+  const old_abi_prefix = "TTMD" .. strings.pack("<BBI2I4I4", 2, 4, 2, #encoded_src, strings.unpack("<I4", encoded_src, 13))
+  const old_abi_body = strings.sub(encoded_src, 49)
+  const old_abi_src = old_abi_prefix .. sha256.digest(old_abi_prefix .. old_abi_body) .. old_abi_body
+  expect_fail(metadata.read_source(old_abi_src, "pkg.mod", elf_t, pub_hash, obj_hash,
+                                   metadata.reader(), running, pub_view), "ABI")
+
+  -- Forward-compatible unknown Proto3 field in a valid checksummed source envelope.
+  const dir_len: integer = strings.unpack("<I4", encoded_src, 13)
+  const dir_bytes = strings.sub(encoded_src, 49, 48 + dir_len) .. "\x78\x01"
+  const pages = strings.sub(encoded_src, 49 + dir_len)
+  const prefix = "TTMD" .. strings.pack("<BBI2I4I4", 2, 4, 3, 48 + #dir_bytes + #pages, #dir_bytes)
+  const extended = prefix .. sha256.digest(prefix .. dir_bytes .. pages) .. dir_bytes .. pages
+  const decoded_ext = ok(metadata.read_source(extended, "pkg.mod", elf_t, pub_hash, obj_hash,
+                                              metadata.reader(), running, pub_view))
+  test.assert(decoded_ext.recipe == recipe)
+end
+
+function test_disk_read_rejects_nonfiles_missing_and_oversized(_: test.Context)
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  defer fs.rmdir(dir)
+  const files = resolver.filesystem()
+  -- Directory (non-file) and nonexistent path are rejected as FileAccess.
+  expect_fail(files:read(dir, 1024), "regular file")
+  expect_fail(files:read(path.join(dir, "absent.a"), 1024), "regular file")
+  -- Oversized regular file is rejected before allocating beyond limit.
+  const file_path = path.join(dir, "payload.a")
+  fs.write_file(file_path, "abcdef")
+  defer fs.unlink(file_path)
+  expect_fail(files:read(file_path, 5), "exceeds")
+  test.assert(ok(files:read(file_path, 6)) == "abcdef")
+  -- Empty and multi-chunk (>64 KiB) regular reads preserve exact byte counts and boundaries.
+  const big_path = path.join(dir, "big.a")
+  const big_bytes = strings.rep("0123456789abcdef", 5000) -- 80,000 bytes (> 65536 chunk)
+  fs.write_file(big_path, big_bytes)
+  defer fs.unlink(big_path)
+  expect_fail(files:read(big_path, #big_bytes - 1), "exceeds")
+  test.assert(ok(files:read(big_path, #big_bytes)) == big_bytes)
+  fs.write_file(big_path, "")
+  test.assert(ok(files:read(big_path, 16)) == "")
+end
+
+-- Helper building an indexed BSD/Mach-O archive for a single module with all required protocol symbols.
+local function indexed_macho_archive(obj: string, stem: string): string
+  const names = protocol_names(stem)
+  const sym_names = strings.writer()
+  defer sym_names:close()
+  const offs: {integer} = {}
+  local str_pos = 0
+  for i = 1, #names do
+    offs[i] = str_pos
+    const s = "_" .. names[i] .. "\0"
+    sym_names:write(s)
+    str_pos = str_pos + #s
+  end
+  const names_bytes = pad_to(sym_names:drain(), 8)
+  const ranlib_len = #names * 16
+  const idx_name = "__.SYMDEF_64 SORTED\0\0"
+  const idx_body_size = #idx_name + 8 + ranlib_len + 8 + #names_bytes
+  const obj_offset = 8 + 60 + idx_body_size + (idx_body_size % 2)
+  const tw = strings.writer()
+  defer tw:close()
+  tw:write(idx_name)
+  tw:write(strings.pack("<I8", ranlib_len))
+  for i = 1, #names do tw:write(strings.pack("<I8I8", offs[i], obj_offset)) end
+  tw:write(strings.pack("<I8", #names_bytes))
+  tw:write(names_bytes)
+  return make_archive({
+    ar_member("#1/" .. #idx_name, tw:drain()),
+    ar_member("mod.o/", obj),
+  })
+end
+
+-- linked_provider_composition L1238, coder/static_compiled_modules L1111, staticmetadata L2789:
+-- compares archive vs DSO logical protocols and exported link streams, rejects browser link inputs,
+-- and rejects staged planned-member size/byte changes after manifest creation.
+function test_provider_pair_link_streams_and_staged_mutation(_: test.Context)
+  const macho_t, wasm_t = macho_spec(), wasm_spec()
+  const pair_files = function(ar_view: types.InterfaceSnapshot, so_view: types.InterfaceSnapshot): const {backend.ObjectFile}
+    const ar_env = ok(metadata.encode_public(ar_view, macho_t))
+    const so_env = ok(metadata.encode_public(so_view, macho_t))
+    const ar_bytes = indexed_macho_archive(macho_object(ar_env, MachOpts {}), "pkg_mod")
+    const so_bytes = macho_object(so_env, MachOpts {filetype = 6})
+    return {backend.ObjectFile("pkg.a", ar_bytes), backend.ObjectFile("pkg.so", so_bytes)}
+  end
+
+  -- 1. coder/static_compiled_modules L1111: matching logical protocol passes; differing type metadata fails.
+  const v_empty = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key, {}, {}, {}, {}, {}, nil)
+  const v_var = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key,
+      {types.Export.variable("x", types.Type.integer(), true)}, {}, {}, {}, {}, nil)
+  const rep_eq = ok(objects.check_provider(pair_files(v_empty, v_empty), macho_t, metadata.reader(), running))
+  test.assert(#rep_eq.modules == 1 and rep_eq.modules[1].name == "pkg.mod")
+  expect_fail(objects.check_provider(pair_files(v_empty, v_var), macho_t, metadata.reader(), running),
+              "provider pair mismatch")
+
+  -- 2. linked_provider_composition L1238: exported link stream equality across provider pair
+  --    (exact order, count, kind, and presence) plus refusal on browser (wasm) providers.
+  const la, lb, fa = types.LinkInput.library("a"), types.LinkInput.library("b"), types.LinkInput.framework("a")
+  const base_stream = types.LinkGroup("pkg", {la, lb, la})
+  const v_base = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key, {}, {}, {}, {}, {}, base_stream)
+  const rep_stream = ok(objects.check_provider(pair_files(v_base, v_base), macho_t, metadata.reader(), running))
+  test.assert(#rep_stream.modules == 1)
+  const diffs: const {types.LinkGroup} = {
+    types.LinkGroup("pkg", {lb, la, la}),
+    types.LinkGroup("pkg", {la, lb}),
+    types.LinkGroup("pkg", {la, lb, la, la}),
+    types.LinkGroup("pkg", {fa, lb, la}),
+  }
+  for i = 1, #diffs do
+    const v_other = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key, {}, {}, {}, {}, {}, diffs[i])
+    expect_fail(objects.check_provider(pair_files(v_base, v_other), macho_t, metadata.reader(), running),
+                "provider pair mismatch")
+  end
+  const v_none = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key, {}, {}, {}, {}, {}, nil)
+  expect_fail(objects.check_provider(pair_files(v_base, v_none), macho_t, metadata.reader(), running),
+              "provider pair mismatch")
+  -- Browser providers refuse native exported link inputs (both check_link_group and encoded TTMD).
+  expect_fail(metadata.check_link_group(types.LinkGroup("pkg", {types.LinkInput.library("z")}), wasm_t),
+              "exported link inputs require a Unix native target")
+  const v_wasm_ok = types.InterfaceSnapshot("pkg.mod", wasm_t.abi_key, {}, {}, {}, {}, {}, nil)
+  const v_wasm_bad = types.InterfaceSnapshot("pkg.mod", wasm_t.abi_key, {}, {}, {}, {}, {},
+                                             types.LinkGroup("pkg", {types.LinkInput.library("z")}))
+  test.assert(#ok(metadata.encode_public(v_wasm_ok, wasm_t)) > 48)
+  expect_fail(metadata.encode_public(v_wasm_bad, wasm_t), "exported link inputs require a Unix native target")
+
+  -- 3. staticmetadata L2789: staged file mutated (size grew by 1 byte) after manifest/plan creation fails!
+  const wire = public_envelope(macho_t, "pkg.mod")
+  const orig_obj = macho_object(wire, MachOpts {})
+  const ar_ok = indexed_macho_archive(orig_obj, "pkg_mod")
+  const orig_plan: const {backend.ObjectFile} = {backend.ObjectFile("mod.o", orig_obj)}
+  const rep_planned = ok(objects.check_provider({backend.ObjectFile("pkg.a", ar_ok)}, macho_t,
+                                                metadata.reader(), running, nil, orig_plan))
+  test.assert(#rep_planned.modules == 1)
+  const mutated_plan: const {backend.ObjectFile} = {backend.ObjectFile("mod.o", orig_obj .. "!")}
+  expect_fail(objects.check_provider({backend.ObjectFile("pkg.a", ar_ok)}, macho_t,
+                                     metadata.reader(), running, nil, mutated_plan), "size mismatch")
+end

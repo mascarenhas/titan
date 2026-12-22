@@ -23,7 +23,7 @@ titanc -o out counter
 ```
 
 ```lua
--- Lua host (run with TITAN_PATH_0_6='out;;')
+-- Lua host (run with TITAN_PATH_0_7='out;;')
 require "titan"
 local counter = require "counter"
 
@@ -33,7 +33,7 @@ counter.count = 100
 print(counter.bump(1))     --> 101
 ```
 
-Standalone Titan executables, isolated [`lua.new()`](standard-library-lua.md#independent-lua-states) states, and [`thread`](standard-library-thread.md) workers already have Titan's package searcher installed. For `TITAN_PATH_0_6` and stock-Lua setup details, see [Appendix B](toolchain.md).
+Standalone Titan executables, isolated [`lua.new()`](standard-library-lua.md#independent-lua-states) states, and [`thread`](standard-library-thread.md) workers already have Titan's package searcher installed. For `TITAN_PATH_0_7` and stock-Lua setup details, see [Appendix B](toolchain.md).
 
 `require` returns a **module userdata** (`type(m) == "userdata"`) with a protected metatable (`getmetatable(m)` returns `"Titan module <name>"`; `setmetatable` fails). Its visible members are:
 

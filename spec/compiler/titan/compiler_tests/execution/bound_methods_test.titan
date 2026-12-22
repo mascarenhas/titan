@@ -1,0 +1,67 @@
+-- Portable ABI 3 execution suite for spec/coder/bound_methods_spec.lua (9/9).
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.bound_methods_mod"
+local _b = import "compiler_tests.execution.bound_mod_b"
+
+local const DEPTH_PROBE = [[
+local function depth()
+  local n = 1
+  while debug.getinfo(n, "n") do n = n + 1 end
+  return n
+end
+local function slow_g(p) local r = p() return r end
+]]
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=bound_methods_test", nil)
+  const _ = fn()
+end
+
+function test_bound_methods_local_fast_slow_mutation_and_lua(_: test.Context)
+  -- @20, @36, @71, @94, @134, @151
+  test.assert(_m.run_adder() == 212)
+  test.assert(_m.run_pair() == 34)
+  test.assert(_m.run_void() == 99)
+  run_lua(DEPTH_PROBE .. [[
+    local m = require "compiler_tests.execution.bound_methods_mod"
+    assert(m.run_fast(function () return 7 end) == 7)
+    local fastd = m.run_fast(depth)
+    local slowd = m.run_slow(slow_g, depth)
+    assert(slowd > fastd, "fast=" .. fastd .. " slow=" .. slowd)
+
+    local f = m.make_counter()
+    assert(f() == 1 and f() == 2 and f() == 3)
+    local g = m.make_counter()
+    assert(g() == 1 and f() == 4)
+
+    local greet = m.make_greeter("hi ")
+    assert(greet("bob") == "hi bob")
+    assert(greet("ann") == "hi ann")
+  ]])
+end
+
+function test_bound_methods_gc_stress_and_cross_module_fast_path(_: test.Context)
+  -- @111, @168, @195
+  test.assert(_b.run_bump() == 23)
+  run_lua(DEPTH_PROBE .. [[
+    local m = require "compiler_tests.execution.bound_methods_mod"
+    local b = require "compiler_tests.execution.bound_mod_b"
+
+    local f = m.make_counter()
+    collectgarbage()
+    collectgarbage()
+    assert(f() == 1)
+    collectgarbage()
+    assert(f() == 2)
+    collectgarbage("collect")
+    assert(f() == 3)
+
+    assert(b.run_bump() == 23)
+    assert(b.run_fast(function () return 7 end) == 7)
+    local fastd = b.run_fast(depth)
+    local slowd = b.run_slow(slow_g, depth)
+    assert(slowd > fastd, "cross-module fast=" .. fastd .. " slow=" .. slowd)
+  ]])
+end

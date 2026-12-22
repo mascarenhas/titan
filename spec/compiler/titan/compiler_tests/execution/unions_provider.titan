@@ -1,0 +1,28 @@
+-- Cross-module union provider for unions_spec.lua@1576 and @1644.
+
+seed: integer = 40
+
+function increment(n: integer): integer return n + 1 end
+
+record Pair
+  first: integer
+  second: integer
+end
+
+union Message
+  local hidden(integer)
+  count(integer)
+  quit()
+  pair(first: integer, second: integer)
+end
+
+function Message:measure(): integer
+  case self
+  when count(n) then return n
+  when quit() then return 0
+  else return -1
+  end
+end
+
+function Message.bump(n: integer): Message return Message.count(n + 1) end
+function hidden_message(): Message return Message.hidden(99) end

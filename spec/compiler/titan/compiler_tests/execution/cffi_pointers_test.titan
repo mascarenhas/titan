@@ -1,0 +1,81 @@
+-- Execution cases migrated from spec/coder/c_ffi_pointer_conversions_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _pointers_128 = import "compiler_tests.execution.cffi_pointers_128"
+local _pointers_193 = import "compiler_tests.execution.cffi_pointers_193"
+local _pointers_242 = import "compiler_tests.execution.cffi_pointers_242"
+local _pointers_31 = import "compiler_tests.execution.cffi_pointers_31"
+local _pointers_356 = import "compiler_tests.execution.cffi_pointers_356"
+local _pointers_75 = import "compiler_tests.execution.cffi_pointers_75"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_pointers_test", nil)
+  chunk()
+end
+
+-- S0 c_ffi_pointer_conversions_spec.lua@31: unsafe C object-pointer conversion code generation emits one target cast and composes local aggregate address-taking
+function test_emits_one_target_cast_and_composes_local_aggregate_address_taking(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_pointers_31"
+local ok, err = pcall(function()
+assert(test.local_address() == 77)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_pointer_conversions_spec.lua@75: unsafe C object-pointer conversion code generation decays qualified and unrelated arrays without taking array addresses
+function test_decays_qualified_and_unrelated_arrays_without_taking_array_addresses(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_pointers_75"
+local ok, err = pcall(function()
+assert(test.arrays() == 121)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_pointer_conversions_spec.lua@128: unsafe C object-pointer conversion code generation emits one cast for explicit and typed-vararg conversions
+function test_emits_one_cast_for_explicit_and_typed_vararg_conversions(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_pointers_128"
+local ok, err = pcall(function()
+assert(test.explicit() == 53)
+assert(test.vararg() == 59)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_pointer_conversions_spec.lua@193: unsafe C object-pointer conversion code generation preserves the nested callback-pointer unsafe fallback
+function test_preserves_the_nested_callback_pointer_unsafe_fallback(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_pointers_193"
+local ok, err = pcall(function()
+assert(test.nested_callback_pointer() == 1)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_pointer_conversions_spec.lua@242: unsafe C object-pointer conversion code generation reanchors GC out-values written through an unsafe local address
+function test_reanchors_gc_out_values_written_through_an_unsafe_local_address(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_pointers_242"
+local ok, err = pcall(function()
+assert(test.survives_unsafe_gc_write() == 1)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_pointer_conversions_spec.lua@356: unsafe C object-pointer conversion code generation emits representative nominal-prefix casts for direct C calls
+function test_emits_representative_nominal_prefix_casts_for_direct_c_calls(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_pointers_356"
+local ok, err = pcall(function()
+assert(test ~= nil, type(test))
+end)
+assert(ok, err)
+]])
+end

@@ -1,9 +1,11 @@
 # Folder modules
 
-Folder modules are a source-discovery and compilation-unit feature in
-`driver.lua`. They let one logical module be assembled from several sibling
-`.titan` files without changing Titan's AST, type model, checker scopes,
-generated module protocol, or runtime loader.
+Folder modules are a source-discovery and compilation-unit feature owned in
+Titan 0.7.0 by `src/titan-compiler/resolver/sources.titan` and
+`src/titan-compiler/checker/modules.titan` (`checker.assemble`). They let one
+logical module be assembled from several sibling `.titan` files without
+changing Titan's syntax/type model, checker scopes, ABI 3 module protocol, or
+runtime loader.
 
 For logical module `M`, the driver derives the slash path `P` and final
 component `B`. A flat source is `P.titan`; a folder source has the required
@@ -43,7 +45,7 @@ returned separately as a hard error. These distinctions matter because a
 selected or blocked result must not silently fall through to a flat candidate
 or a later source root.
 
-For each source-root entry, resolution (`driver.lua` `source_resolution_in_root`):
+For each source-root entry, resolution (`src/titan-compiler/resolver/sources.titan`):
 
 1. probes the folder main family (`P/B.<label>.titan` for each label of the
    target's row, then `P/B.titan`) for a regular file;
@@ -89,7 +91,7 @@ or comment boundaries from flowing between files. Sequential calls also
 preserve the parser's non-reentrant `THIS_FILENAME` contract: one
 parse finishes completely before the next begins.
 
-Assembly order (`driver.lua` `parse_source_inner`) is:
+Assembly order (`src/titan-compiler/checker/modules.titan`, `checker.assemble`) is:
 
 1. main-source roots in their parser order, temporarily excluding its final
    parser-marked module initializer when present;
@@ -157,8 +159,7 @@ coverage, but no per-file AST wrapper. Source filenames survive on each node's
 later declaration and the full `filename:line:column` location of the earlier
 one.
 
-The checker annotates this unchanged list with `_toplevel_order`
-(`checker/declarations.lua`) and premarks ordinary duplicate winners in
+The checker records declaration order in `checker/declarations.titan` and resolves duplicate winners in
 combined order. It then precollects aliases before reserving surviving ordinary
 names and visiting imports, alias targets, records/unions and their synthesized
 constructors, callable signatures, and nominal members in dependency order.
@@ -171,9 +172,10 @@ therefore supplies the order but no new visibility mechanism.
 
 ## One code-generation pass
 
-`coder.generate` receives the same AST shape and emits one generated module:
-one translation unit, or several [parts](codegen-overview.md#translation-unit-parts)
-partitioned by size, never one unit per contributor.
+The LLVM backend receives the assembled `CheckedModule` and emits one compiled
+[object](codegen-overview.md#anatomy-of-a-generated-object) (plus optional
+C-ABI adapter companions), never one unit per contributor.
+
 Whole-root-list allocation and emission passes use `ipairs`, making the
 declared composition order explicit. Internal maps and sets whose order is
 immaterial may use `pairs`.
@@ -189,15 +191,15 @@ from logical name `M`, never a contributor basename. Public declarations from
 contributors therefore occupy the same module member space and module
 `Udata` as declarations from the main source.
 
-Because statements from several files are interleaved in the module's
-generated C, per-node `#line` directives name each contributor's own file; see
+Because declarations from several files compile into one module object, per-node
+DWARF `DISubprogram` / `DILocation` records name each contributor's own file; see
 [Mixed-source `#line`
 attribution](codegen-overview.md#mixed-source-line-attribution).
 
 ## C, library, and program paths
 
-`driver.compile` derives its `.c` and `.o` paths from the entry's
-`native_output` stem, which is the canonical main's logical path even when a
+`build/plan.titan` derives its `.o` path from `unit.output_stem`,
+which is the canonical main's logical path even when a
 main variant is selected. With `-o` that stem
 is rerooted under the output directory (see [output-directory
 routing](output-directory.md)); the table shows paths relative to the source
@@ -230,8 +232,9 @@ depends on the form (`source_resolution_in_root` sets `program_output`):
 
 `titanc` passes that cached `program_output` to `driver.compile_program` (see
 [Linking a standalone
-program](driver.md#linking-a-standalone-program-drivercompile_program)); when it
-is absent the dotted-name mapping applies. The `__main` sibling avoids
+program](driver.md#linking-a-standalone-program)); when it
+is absent the dotted-name mapping applies.
+ The `__main` sibling avoids
 colliding with the folder `foo/bar/`, including when `--tree` is outside the
 current directory.
 
@@ -266,12 +269,13 @@ standard-library
 image](multi-module-libraries.md#reserved-titan-and-the-standard-library-image),
 which also owns the root list, payload order, and provider counts. Each follows
 the rules above: one canonical main, immediate contributors sharing
-module-private scope, one generated C/object pair, and one logical Lua entry.
+module-private scope, one primary object file, and one logical Lua entry.
+
 Contributor filenames never become modules or archive metadata keys.
 
 `titan.uv` is the largest. Its sources are enumerated explicitly by the
 Makefile's `UV_TITAN_SOURCES`, not by a wildcard. The list is the source
-inventory the Busted audits read; the compiler's own incremental build
+inventory the compiler test audits read; the compiler's own incremental build
 certifies the module graph, so no listed source is a Make prerequisite of the
 standard-library build. Its main exists only as the `native` variant
 `uv.native.titan`, with no default, so the family lists just that variant
@@ -282,18 +286,18 @@ logical module with contributors for callbacks, constants, data records,
 addresses, descriptors, streams, TCP/UDP, DNS, processes, threading,
 synchronization, dynamic libraries, startup, and utilities. Exported records
 and functions live in their semantic contributors, so member order follows
-contributor order; `spec/fixtures/libuv/titan_uv_types.lua` pins the resulting
-public interface. Moving private records or constants among contributors
+contributor order. Moving private records or constants among contributors
 changes private initialization order without changing the public schema. The
-one `titan.uv` object owns the callback-bearing `titan/uv/uv.titan.h`
-companion; consumers such as `titan.async` and `titan.fs` use its public
-declarations through ordinary imports, without explicit source imports.
+one `titan.uv` compiled object carries its embedded `TTMD` interface metadata
+and compiled foreign callbacks directly inside the standard provider; consumers
+such as `titan.async` and `titan.fs` use its public declarations through
+ordinary imports, without explicit source imports.
 
 `titan.http`, like `titan.uv`, keeps public declarations with their semantic
-contributors and owns one callback-bearing `titan/http/http.titan.h`
-companion. The `titan.peg` and `titan.string` mains instead own their complete
-public APIs, and their contributors have only module-local top-level
-declarations; neither needs a foreign companion.
+contributors and carries its public interface and foreign callbacks in the
+compiled provider. The `titan.peg` and `titan.string` mains instead own their
+complete public APIs, and their contributors have only module-local top-level
+declarations.
 
 `titan.async` is the standard library's first folder with per-target
 contributors. Its shared main `async.titan` keeps the scheduling core and the
@@ -301,14 +305,14 @@ Task, wait, combinator, channel, and subscription API. Natively the
 contributors keep the libuv backend (`runtime.native.titan`), external waits
 and retirement barriers (`external.native.titan`), cross-state receivers
 (`receiver.native.titan`), and worker-pool offload (`foreign.native.titan`),
-each with its public declarations, so member order follows contributor order;
-`spec/fixtures/stdlib/titan_stdlib_types.lua` pins the resulting native
-interface. On the browser target the `runtime` and `external` families select
-their `.browser` members (the browser driver and the type-only
-`ExternalWait`), and the `receiver` and `foreign` families, which have no
-browser member, are dropped;
-`spec/fixtures/stdlib/titan_stdlib_browser_types.lua` pins that browser
-interface. The one object owns the `titan/async/async.titan.h` companion. The
+each with its public declarations, so member order follows contributor order
+in the emitted `TTMD` public interface. On the browser target the `runtime`
+and `external` families select their `.browser` members (the browser driver
+and the type-only `ExternalWait`), and the `receiver` and `foreign` families,
+which have no browser member, are dropped (audited against
+`scripts/browser_stdlib_inventory.lua` by
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`).
+The
 private C headers `async_receiver_native.h` and `async_signal_platform.h` sit
 beside the main, because quoted headers resolve relative to the selected
 main's directory; only native contributors import them.

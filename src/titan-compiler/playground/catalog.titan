@@ -1,0 +1,467 @@
+-- Authenticated binary provider catalogs (TPG\1), format-2 lock validation,
+-- relative package archive naming, and order-independent bundle identities.
+
+local const catalog_magic = "TPG\1"
+local const max_catalog_bytes = 64 * 1024 * 1024
+
+record ProviderLock
+  const format: string
+  const name: string
+  const archive_sha256: string
+  const catalog_sha256: string
+  const sdk_sha256: string
+  const abi_key: string
+  const members_sha256: string
+end
+
+record ProviderAsset
+  const lock: ProviderLock
+  const catalog: string
+end
+
+record DecodedCatalog
+  const abi_revision: integer
+  const abi_key: string
+  const provider_sha256: string
+  const names: const {string}
+  const envelopes: {string: string}
+end
+
+record AuthenticatedProvider
+  const name: string
+  const prefix: string
+  const archive_sha256: string
+  const catalog_sha256: string
+  const lock_canonical: string
+  const catalog: DecodedCatalog
+  const index: objects.Index
+end
+
+record Bundle
+  const target: target.TargetSpec
+  const sdk_sha256: string
+  const sdk_catalog_sha256: string
+  const sdk_catalog: DecodedCatalog
+  const sdk_index: objects.Index
+  const absent_modules: const {string}
+  const providers: const {AuthenticatedProvider}
+  const identity: string
+end
+
+local function is_hex(text: string, length: integer): boolean
+  if #text ~= length then return false end
+  for i = 1, length do
+    const b = strings.byte(text, i)
+    const ok = (b >= 48 and b <= 57) or (b >= 97 and b <= 102)
+    if not ok then return false end
+  end
+  return true
+end
+
+local function hex_bytes(bytes: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #bytes do out:write(strings.format("%02x", (strings.byte(bytes, i)))) end
+  return out:drain()
+end
+
+local function sha256_hex(bytes: string): string
+  return hex_bytes(sha256.digest(bytes))
+end
+
+local function byte_less(left: string, right: string): boolean
+  const n = #left < #right and #left or #right
+  for i = 1, n do
+    const a, b = strings.byte(left, i), (strings.byte(right, i))
+    if a ~= b then return a < b end
+  end
+  return #left < #right
+end
+
+local function sort_strings(items: {string})
+  for i = 2, #items do
+    const cur = items[i]
+    local j = i - 1
+    while j >= 1 and byte_less(cur, items[j]) do
+      items[j + 1] = items[j]
+      j = j - 1
+    end
+    items[j + 1] = cur
+  end
+end
+
+local function valid_segment(segment: string): boolean
+  if #segment == 0 then return false end
+  const first = strings.byte(segment, 1)
+  if not ((first >= 65 and first <= 90) or (first >= 97 and first <= 122) or first == 95) then return false end
+  for i = 2, #segment do
+    const b = strings.byte(segment, i)
+    const ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 45
+    if not ok then return false end
+  end
+  return true
+end
+
+--- Validate a package archive relative name outside the SDK `titan` namespace.
+-- Returns the dotted logical package prefix on success, or nil on rejection.
+function valid_relative_archive(name: string): string?
+  if #name < 3 or strings.sub(name, -2) ~= ".a" then return nil end
+  const stem = strings.sub(name, 1, -3)
+  if #stem == 0 or strings.sub(stem, 1, 1) == "/" or strings.sub(stem, -1) == "/" then return nil end
+  if strings.find(stem, "\\") ~= nil or strings.find(stem, "//") ~= nil or strings.find(stem, "\0") ~= nil then
+    return nil
+  end
+  const parts: {string} = {}
+  local pos = 1
+  while pos <= #stem do
+    const slash? = strings.find(stem, "/", pos)
+    const seg = slash and strings.sub(stem, pos, slash - 1) or strings.sub(stem, pos)
+    if not valid_segment(seg) then return nil end
+    parts[#parts + 1] = seg
+    if not slash then break end
+    pos = slash + 1
+  end
+  if #parts == 0 then return nil end
+  -- Reject the SDK namespace root ("titan.a", "titan/json.a") and terminal "titan.a" ("pkg/titan.a").
+  if parts[1] == "titan" or parts[#parts] == "titan" then return nil end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #parts do
+    if i > 1 then out:write(".") end
+    out:write(parts[i])
+  end
+  return out:drain()
+end
+
+--- Separate dynamic shared-library provider carrier rule (`.so` / `.dll` / `.dylib`).
+function valid_relative_provider(name: string): boolean
+  local suffix_len = 0
+  if strings.sub(name, -3) == ".so" then suffix_len = 3
+  elseif strings.sub(name, -4) == ".dll" then suffix_len = 4
+  elseif strings.sub(name, -6) == ".dylib" then suffix_len = 6
+  else return false end
+  const stem = strings.sub(name, 1, #name - suffix_len)
+  if #stem == 0 or strings.sub(stem, 1, 1) == "/" or strings.sub(stem, -1) == "/" then return false end
+  if strings.find(stem, "\\") ~= nil or strings.find(stem, "//") ~= nil or strings.find(stem, "\0") ~= nil then
+    return false
+  end
+  local pos = 1
+  while pos <= #stem do
+    const slash? = strings.find(stem, "/", pos)
+    const seg = slash and strings.sub(stem, pos, slash - 1) or strings.sub(stem, pos)
+    if not valid_segment(seg) then return false end
+    if not slash then break end
+    pos = slash + 1
+  end
+  return true
+end
+
+--- Deterministically encode a validated provider catalog (`TPG\1`) with trailing SHA-256.
+function encode_catalog(spec: target.TargetSpec, provider_sha256: string,
+                        envelopes: {string: string}): diagnostic.Result<|string|>
+  if spec.abi_revision ~= 3 or #spec.abi_key ~= 32 then
+    return pg_failed("CatalogTarget", "expected an ABI 3 target specification")
+  end
+  if not is_hex(provider_sha256, 64) then
+    return pg_failed("CatalogDigest", "provider_sha256 must be a 64-character lowercase hex digest")
+  end
+  const names: {string} = {}
+  for name in iteration.pairs(envelopes) do names[#names + 1] = name end
+  sort_strings(names)
+  const out = strings.writer()
+  defer out:close()
+  out:write(catalog_magic)
+  out:write(strings.pack("<I4", spec.abi_revision))
+  out:write(spec.abi_key)
+  out:write(provider_sha256)
+  out:write(strings.pack("<I4", #names))
+  for i = 1, #names do
+    const name = names[i]
+    const env = envelopes[name]
+    out:write(strings.pack("<I4", #name))
+    out:write(name)
+    out:write(strings.pack("<I4", #env))
+    out:write(env)
+  end
+  const body = out:drain()
+  return diagnostic.Result.ok(body .. sha256.digest(body))
+end
+
+local function read_u32(bytes: string, offset: integer): (integer?, integer)
+  if offset + 3 > #bytes then return nil, offset end
+  const b1 = strings.byte(bytes, offset)
+  const b2 = strings.byte(bytes, offset + 1)
+  const b3 = strings.byte(bytes, offset + 2)
+  const b4 = strings.byte(bytes, offset + 3)
+  return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216, offset + 4
+end
+
+local record NoCancel end
+function NoCancel:cancelled(): boolean return false end
+local const no_cancel = NoCancel()
+
+local function is_browser_wasm_target(spec: target.TargetSpec): boolean
+  if spec.abi_revision ~= 3 or #spec.abi_key ~= 32 then return false end
+  case spec.source_label
+  when browser() then
+    case spec.object_format
+    when wasm() then return true
+    end
+  end
+  return false
+end
+
+--- Compute the deterministic authenticated `members_sha256` digest over a
+-- catalog's sorted `(module_name, sha256(envelope))` pairs.
+function members_sha256(names: const {string}, envelopes: {string: string}): string
+  const h = sha256.Context()
+  const hdr = "titan.playground.members.3\0" .. strings.pack("<I4", #names)
+  h:write(hdr, 1, #hdr)
+  for i = 1, #names do
+    const name = names[i]
+    const nlen = strings.pack("<I4", #name)
+    h:write(nlen, 1, 4)
+    h:write(name, 1, #name)
+    const env = envelopes[name] or ""
+    const edig = sha256.digest(env)
+    h:write(edig, 1, #edig)
+  end
+  return hex_bytes(h:finish())
+end
+
+--- Decode and authenticate a `TPG\1` binary catalog, verifying its integrity checksum and target ABI.
+function decode_catalog(bytes: string, spec: target.TargetSpec): diagnostic.Result<|DecodedCatalog|>
+  if not is_browser_wasm_target(spec) then
+    return pg_failed("TargetABI", "expected an ABI 3 browser target")
+  end
+  if #bytes < 4 + 4 + 32 + 64 + 4 + 32 or #bytes > max_catalog_bytes then
+    return pg_failed("InvalidCatalog", "malformed catalog: invalid catalog size")
+  end
+  if strings.sub(bytes, 1, 4) ~= catalog_magic then
+    return pg_failed("InvalidCatalog", "malformed catalog: invalid catalog magic")
+  end
+  const payload = strings.sub(bytes, 1, #bytes - 32)
+  const checksum = strings.sub(bytes, #bytes - 31)
+  if sha256.digest(payload) ~= checksum then
+    return pg_failed("InvalidCatalog", "damaged catalog: catalog checksum mismatch")
+  end
+  const abi_rev?, p1 = read_u32(payload, 5)
+  if not abi_rev or abi_rev ~= 3 then
+    return pg_failed("InvalidCatalog", "catalog ABI revision mismatch")
+  end
+  const abi_key = strings.sub(payload, p1, p1 + 31)
+  if abi_key ~= spec.abi_key then
+    return pg_failed("InvalidCatalog", "catalog target abi_key mismatch")
+  end
+  const provider_sha = strings.sub(payload, p1 + 32, p1 + 95)
+  if not is_hex(provider_sha, 64) then
+    return pg_failed("InvalidCatalog", "catalog provider_sha256 is invalid")
+  end
+  const count?, p2 = read_u32(payload, p1 + 96)
+  if not count or count > 100000 then
+    return pg_failed("InvalidCatalog", "malformed catalog entry count")
+  end
+  local pos = p2
+  const names: {string} = {}
+  const envelopes: {string: string} = {}
+  local prev: string?
+  for i = 1, count do
+    const nlen?, p3 = read_u32(payload, pos)
+    if not nlen or nlen == 0 or p3 + nlen - 1 > #payload then
+      return pg_failed("InvalidCatalog", "truncated catalog module name")
+    end
+    const name = strings.sub(payload, p3, p3 + nlen - 1)
+    if prev and not byte_less(prev, name) then
+      return pg_failed("InvalidCatalog", "catalog module names are not strictly sorted")
+    end
+    prev = name
+    const elen?, p4 = read_u32(payload, p3 + nlen)
+    if not elen or elen < 48 or p4 + elen - 1 > #payload then
+      return pg_failed("InvalidCatalog", "truncated catalog metadata envelope for " .. name)
+    end
+    const env = strings.sub(payload, p4, p4 + elen - 1)
+    names[i] = name
+    envelopes[name] = env
+    pos = p4 + elen
+  end
+  if pos ~= #payload + 1 then
+    return pg_failed("InvalidCatalog", "trailing bytes in catalog")
+  end
+  return diagnostic.Result.ok(DecodedCatalog(abi_rev, abi_key, provider_sha, names as const {string}, envelopes))
+end
+
+local function json_quote(text: string): string
+  const out = strings.writer()
+  defer out:close()
+  out:write('"')
+  for i = 1, #text do
+    const b = strings.byte(text, i)
+    if b == 34 then out:write('\\"')
+    elseif b == 92 then out:write('\\\\')
+    elseif b == 8 then out:write('\\b')
+    elseif b == 12 then out:write('\\f')
+    elseif b == 10 then out:write('\\n')
+    elseif b == 13 then out:write('\\r')
+    elseif b == 9 then out:write('\\t')
+    elseif b < 32 then out:write(strings.format('\\u%04x', b))
+    else out:write(strings.sub(text, i, i)) end
+  end
+  out:write('"')
+  return out:drain()
+end
+
+function canonical_lock_json(lock: ProviderLock): string
+  return '{"abi_key":' .. json_quote(lock.abi_key) ..
+         ',"archive_sha256":' .. json_quote(lock.archive_sha256) ..
+         ',"catalog_sha256":' .. json_quote(lock.catalog_sha256) ..
+         ',"format":' .. json_quote(lock.format) ..
+         ',"members_sha256":' .. json_quote(lock.members_sha256) ..
+         ',"name":' .. json_quote(lock.name) ..
+         ',"sdk_sha256":' .. json_quote(lock.sdk_sha256) .. '}'
+end
+
+local function module_matches_prefix(modname: string, prefix: string): boolean
+  if modname == prefix then return true end
+  const head = prefix .. "."
+  return strings.sub(modname, 1, #head) == head
+end
+
+--- Open and authenticate an SDK catalog plus zero or more format-2 extra
+-- provider catalogs before any handle exists, naming any mismatched field.
+function open_bundle(spec: target.TargetSpec, sdk_catalog_bytes: string, expected_sdk_sha256: string,
+                     absent_modules: const {string},
+                     extra_providers: (const {ProviderAsset})?): diagnostic.Result<|Bundle|>
+  if not is_browser_wasm_target(spec) then
+    return pg_failed("TargetABI", "expected an ABI 3 browser target")
+  end
+  if not is_hex(expected_sdk_sha256, 64) then
+    return pg_failed("ProviderLock", "sdk_sha256 must be a 64-character lowercase hex digest")
+  end
+  const sdk_cat_res = decode_catalog(sdk_catalog_bytes, spec)
+  local sdk_cat: DecodedCatalog
+  case sdk_cat_res
+  when ok(decoded) then sdk_cat = decoded
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+  if sdk_cat.provider_sha256 ~= expected_sdk_sha256 then
+    return pg_failed("InvalidCatalog", "SDK catalog provider_sha256 does not match analysis-target")
+  end
+  const reader = metadata.reader()
+  const sdk_idx_res = objects.index_from_envelopes(sdk_cat.names, sdk_cat.envelopes, spec, reader, no_cancel)
+  local sdk_idx: objects.Index
+  case sdk_idx_res
+  when ok(idx) then sdk_idx = idx
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+  const sdk_cat_sha = sha256_hex(sdk_catalog_bytes)
+  const spec_abi_hex = hex_bytes(spec.abi_key)
+  const seen_archive: {string: boolean} = {}
+  const owner_of: {string: string} = {}
+  for i = 1, #sdk_cat.names do owner_of[sdk_cat.names[i]] = "titan.a" end
+
+  const authenticated: {AuthenticatedProvider} = {}
+  if extra_providers then
+    for i = 1, #extra_providers do
+      const item = extra_providers[i]
+      const lock = item.lock
+      if lock.format ~= "2" then
+        return pg_failed("ProviderLock", "unsupported provider lock format '" .. lock.format .. "' (expected '2')")
+      end
+      const prefix? = valid_relative_archive(lock.name)
+      if not prefix then
+        return pg_failed("ProviderLock", "invalid provider lock name '" .. lock.name .. "'")
+      end
+      if seen_archive[lock.name] then
+        return pg_failed("ProviderLock", "browser providers name '" .. lock.name .. "' twice")
+      end
+      seen_archive[lock.name] = true
+      if not is_hex(lock.archive_sha256, 64) then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' archive_sha256 is invalid")
+      end
+      if not is_hex(lock.catalog_sha256, 64) then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' catalog_sha256 is invalid")
+      end
+      if not is_hex(lock.members_sha256, 64) then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' members_sha256 is invalid")
+      end
+      if lock.sdk_sha256 ~= expected_sdk_sha256 then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' sdk_sha256 does not match the active SDK")
+      end
+      if lock.abi_key ~= spec_abi_hex then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' abi_key does not match the active target")
+      end
+      const actual_cat_sha = sha256_hex(item.catalog)
+      if actual_cat_sha ~= lock.catalog_sha256 then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' catalog digest does not match its lock")
+      end
+      const cat_res = decode_catalog(item.catalog, spec)
+      local cat: DecodedCatalog
+      case cat_res
+      when ok(decoded) then cat = decoded
+      when failed(issues) then return diagnostic.Result.failed(issues)
+      when cancelled() then return diagnostic.Result.cancelled()
+      end
+      if cat.provider_sha256 ~= lock.archive_sha256 then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' archive_sha256 does not match its catalog")
+      end
+      if members_sha256(cat.names, cat.envelopes) ~= lock.members_sha256 then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' members_sha256 does not match its catalog")
+      end
+      for j = 1, #cat.names do
+        const modname = cat.names[j]
+        if not module_matches_prefix(modname, prefix) then
+          return pg_failed("ProviderLock", "provider '" .. lock.name .. "' contains module '" .. modname ..
+                           "' outside its package prefix '" .. prefix .. "'")
+        end
+        const prior? = owner_of[modname]
+        if prior then
+          const first = byte_less(prior, lock.name) and prior or lock.name
+          const second = byte_less(prior, lock.name) and lock.name or prior
+          return pg_failed("ProviderLock", "providers '" .. first .. "' and '" .. second ..
+                           "' both contain module '" .. modname .. "'")
+        end
+        owner_of[modname] = lock.name
+      end
+      const idx_res = objects.index_from_envelopes(cat.names, cat.envelopes, spec, reader, no_cancel)
+      local idx: objects.Index
+      case idx_res
+      when ok(built) then idx = built
+      when failed(issues) then return diagnostic.Result.failed(issues)
+      when cancelled() then return diagnostic.Result.cancelled()
+      end
+      authenticated[#authenticated + 1] = AuthenticatedProvider(
+          lock.name, prefix, lock.archive_sha256, actual_cat_sha, canonical_lock_json(lock), cat, idx)
+    end
+  end
+
+  -- Sort authenticated providers by archive name so Bundle.identity is order-independent.
+  for i = 2, #authenticated do
+    const cur = authenticated[i]
+    local j = i - 1
+    while j >= 1 and byte_less(cur.name, authenticated[j].name) do
+      authenticated[j + 1] = authenticated[j]
+      j = j - 1
+    end
+    authenticated[j + 1] = cur
+  end
+
+  const id_hash = sha256.Context()
+  id_hash:write("titan.playground.bundle.3\0", 1, 26)
+  id_hash:write(spec.abi_key, 1, #spec.abi_key)
+  id_hash:write(expected_sdk_sha256, 1, #expected_sdk_sha256)
+  id_hash:write(sdk_cat_sha, 1, #sdk_cat_sha)
+  for i = 1, #authenticated do
+    const p = authenticated[i]
+    id_hash:write("\0", 1, 1)
+    id_hash:write(p.name, 1, #p.name)
+    id_hash:write("\0", 1, 1)
+    id_hash:write(p.lock_canonical, 1, #p.lock_canonical)
+    id_hash:write("\0", 1, 1)
+    id_hash:write(p.catalog_sha256, 1, #p.catalog_sha256)
+  end
+  const identity = hex_bytes(id_hash:finish())
+  return diagnostic.Result.ok(Bundle(spec, expected_sdk_sha256, sdk_cat_sha, sdk_cat, sdk_idx,
+                                     absent_modules, authenticated as const {AuthenticatedProvider}, identity))
+end

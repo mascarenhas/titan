@@ -1,72 +1,91 @@
 name: Windows
 
 on:
-  push:
-    branches: ["**"]
+  workflow_call:
+    inputs:
+      seed_artifact:
+        type: string
+        required: true
+      seed_sha256:
+        type: string
+        required: true
   workflow_dispatch:
+    inputs:
+      seed_sha256:
+        description: "Verified ABI 3 seed manifest SHA-256 (requires bootstrap/verified)"
+        type: string
+        required: true
 
-permissions:
-  contents: read
+concurrency:
+  group: titan-windows-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   TITAN_BUILD_PROFILE: validation
-  TITAN_ABI_VERSION: "2"
+  TITAN_JOBS: "4"
+  TITAN_NODE_VERSION: "26.15.0"
+  TITAN_WASI_SDK_VERSION: "34.0"
+  TITAN_WASI_SDK_SHA256: "cccb5c323a9b34f0349a9b09e8804a0a7632c68c3310f4b5f437ed57d7e71d8f"
+  TITAN_BINARYEN_VERSION: "133"
+  TITAN_BINARYEN_SHA256: "17a2cbeac6b5693c5fbafab3838d3c65fd9c1eb38b05f5baec6c657e8c84995b"
 
 jobs:
-  test-windows:
-    name: Windows x64 CLANG64 (${{ matrix.suite }})
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suite: native-aggregate
-          - suite: native-retained
-            group: retained
-          - suite: compiler-1
-            group: windows-compiler-shard-1
-          - suite: compiler-2
-            group: windows-compiler-shard-2
+  windows-clang64:
+    name: Native 5-DLL + Browser ABI 3 SDK & suites (Windows x64 CLANG64)
+    runs-on: windows-latest
+    timeout-minutes: 180
     defaults:
       run:
         shell: msys2 {0}
-        working-directory: C:/titan-ci
-    env:
-      PREFIX: C:/titan-ci/.lua
-      TITAN_PREFIX: C:/titan-ci/.lua
-      TITAN_TEST_BUILD_DIR: C:/titan-stdlib-tests
-      TITAN_JOBS: "4"
-      OPENSSL_MODE: ${{ matrix.suite == 'native-retained' && 'system' || 'bundled' }}
-      TITAN_NATIVE_CFLAGS: "-O0 -fno-lto"
-      LC_ALL: C.UTF-8
-      LANG: C.UTF-8
-
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         env:
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: core.autocrlf
           GIT_CONFIG_VALUE_0: "false"
         with:
-          submodules: true
+          submodules: recursive
           persist-credentials: false
 
-      - name: Install MSYS2 CLANG64 build and test tools
+      - name: Download verified ABI 3 seed artifact and distfiles
+        if: ${{ inputs.seed_artifact != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.seed_artifact }}
+          path: ${{ github.workspace }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Export Node 26 directory for MSYS2 CLANG64
+        shell: pwsh
+        run: |
+          $nodeDir = Split-Path -Parent (Get-Command node).Source
+          "TITAN_NODE_WIN_DIR=$nodeDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Setup MSYS2 CLANG64 toolchain
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
-          location: C:/titan-msys2
-          cache: true
+          update: true
           install: >-
-            git make perl curl tar unzip
+            git
+            make
+            diffutils
+            perl
+            curl
+            tar
+            unzip
+            zip
             mingw-w64-clang-x86_64-clang
-            mingw-w64-clang-x86_64-clang-tools-extra
+            mingw-w64-clang-x86_64-lld
             mingw-w64-clang-x86_64-llvm
-            mingw-w64-clang-x86_64-make
             mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-make
             mingw-w64-clang-x86_64-ninja
             mingw-w64-clang-x86_64-openssl
+            mingw-w64-clang-x86_64-pkgconf
 
       # The native suite requires a fixed NTFS volume. Do not use D:, which
       # runner images may format as ReFS. A short physical path also leaves
@@ -76,173 +95,117 @@ jobs:
         run: |
           set -euo pipefail
           git config --global core.autocrlf false
-          git config --global protocol.file.allow always
+          git config --global --add safe.directory C:/titan-ci
+          git config --global --add safe.directory /c/titan-ci
           test ! -e /c/titan-ci
           cp -a . /c/titan-ci
           test -f /c/titan-ci/lua-5.5.1/src/lua.h
           df -h /c
 
-      - name: Identify Lua and CLANG64 toolchain inputs
-        id: toolchain
+      - name: Verify CLANG64 toolchain and Node 26 JSPI visibility
+        working-directory: C:/titan-ci
         run: |
           set -euo pipefail
-          export PATH="/clang64/bin:$PATH"
-          unset LD
-          mingw32-make -f Makefile.win toolchain-check
-          gitlink=$(git rev-parse HEAD:lua-5.5.1)
-          digest=$({
-            cygpath -m "$PWD"
-            cygpath -m "$PREFIX"
-            cygpath -m /clang64
-            uname -r
-            pacman -Q
-          } | tee /tmp/titan-windows-toolchain | sha256sum | cut -d' ' -f1)
-          cat /tmp/titan-windows-toolchain
-          native_flags=$(printf '%s\n' "$TITAN_NATIVE_CFLAGS" | sha256sum | cut -d' ' -f1)
-          echo "identity=windows-2025-vs2026-${RUNNER_ARCH}-CLANG64-${TITAN_BUILD_PROFILE}-${digest}-${gitlink}" >> "$(cygpath -u "$GITHUB_OUTPUT")"
-          echo "native-flags=$native_flags" >> "$(cygpath -u "$GITHUB_OUTPUT")"
+          node_msys="$(cygpath -u "$TITAN_NODE_WIN_DIR")"
+          export PATH="$node_msys:$PATH"
+          echo "TITAN_NODE=$(cygpath -m "$TITAN_NODE_WIN_DIR")/node.exe" >> "$GITHUB_ENV"
+          clang --version
+          llvm-config --version
+          command -v node
+          node --version
+          node -e "if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function') process.exit(1)"
 
-      # The three component DLLs share a CMake tree, and the source manifest
-      # pins those libraries and OpenSSL. Cache the native trees as one unit.
-      # Bump layout-v1 only when the cache path list changes.
-      - name: Restore the Lua SDK and pinned Windows native dependency builds
-        id: native-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &windows-native-paths |
-            C:/titan-ci/.lua/bin/lua.exe
-            C:/titan-ci/.lua/bin/luac.exe
-            C:/titan-ci/.lua/bin/lua55.dll
-            C:/titan-ci/.lua/include/lua*.h
-            C:/titan-ci/.lua/include/lauxlib.h
-            C:/titan-ci/.lua/include/lualib.h
-            C:/titan-ci/.lua/include/lua.hpp
-            C:/titan-ci/.lua/lib/liblua55.a
-            C:/titan-ci/.lua/share/man
-            C:/titan-ci/.lua/src/lua-5.5.1
-            C:/titan-ci/out/windows-validation/lua-5.5.1
-            C:/titan-ci/out/windows-validation/native-src
-            C:/titan-ci/out/windows-validation/native
-          key: ${{ steps.toolchain.outputs.identity }}-native-layout-v1-${{ env.OPENSSL_MODE }}-${{ steps.toolchain.outputs.native-flags }}-${{ hashFiles('Makefile.win', 'scripts/prepare_windows_native.pl', 'scripts/build_windows_native.sh', 'scripts/windows_openssl.sh', 'scripts/build_windows_libbacktrace.sh', 'scripts/windows_build_profile.sh', 'vendor/windows-native/CMakeLists.txt', 'vendor/windows-native/dependencies.tsv', 'vendor/libbacktrace/dependencies.tsv', 'vendor/libbacktrace/*.patch', 'vendor/libuv/*-windows-*.patch', 'vendor/lua/*.manifest', 'vendor/lua/*.rc') }}
-
-      # Bump layout-v1 only when the cache path list changes.
-      - name: Restore standalone-prefix LuaRocks dependencies
-        id: rocks-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &windows-rocks-paths |
-            C:/titan-ci/.lua/bin/busted*
-            C:/titan-ci/.lua/bin/cluacov*
-            C:/titan-ci/.lua/bin/luacov*
-            C:/titan-ci/.lua/bin/luarocks*.exe
-            C:/titan-ci/.lua/etc/luarocks
-            C:/titan-ci/.lua/lib/lua/5.5
-            C:/titan-ci/.lua/lib/luarocks
-            C:/titan-ci/.lua/share/lua/5.5
-          key: ${{ steps.toolchain.outputs.identity }}-rocks-layout-v1-abi-${{ env.TITAN_ABI_VERSION }}-3.13.0-${{ hashFiles('Makefile.win', 'scripts/install_windows_luarocks.sh', 'titan-0.6.7-1.rockspec') }}
-
-      # Bump layout-v1 in both keys only when the cache path list changes.
-      - name: Restore Windows C-probe results
-        id: probe-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &windows-probe-path C:/titan-ci/.lua/var/cache/titan-probes/2
-          key: titan-probes-2-layout-v1-${{ steps.toolchain.outputs.identity }}-${{ env.OPENSSL_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            titan-probes-2-layout-v1-${{ steps.toolchain.outputs.identity }}-${{ env.OPENSSL_MODE }}-
-
-      - name: Report Windows cache hits
+      - name: Install verified wasi-sdk 34 and Binaryen 133 (Windows x64, keep host clang first)
+        working-directory: C:/titan-ci
         run: |
-          echo "Lua/native dependencies: ${{ steps.native-cache.outputs.cache-hit || 'false' }}"
-          echo "LuaRocks: ${{ steps.rocks-cache.outputs.cache-hit || 'false' }}"
-          echo "C-probe restore: ${{ steps.probe-cache.outputs.cache-matched-key != '' }}"
+          set -euo pipefail
+          wasi_dir="C:/titan-wasi-sdk"
+          bin_dir="C:/titan-binaryen"
+          temp_unix="$(cygpath -u "$RUNNER_TEMP")"
+          wasi_unix="$(cygpath -u "$wasi_dir")"
+          bin_unix="$(cygpath -u "$bin_dir")"
+          if [ ! -f "$wasi_unix/bin/clang.exe" ]; then
+            archive_win="$RUNNER_TEMP/wasi-sdk-win.tar.gz"
+            archive_unix="$temp_unix/wasi-sdk-win.tar.gz"
+            curl -fsSL -o "$archive_win" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${TITAN_WASI_SDK_VERSION%%.*}/wasi-sdk-${TITAN_WASI_SDK_VERSION}-x86_64-windows.tar.gz"
+            echo "$TITAN_WASI_SDK_SHA256  $archive_unix" | sha256sum -c --strict -
+            rm -rf "$wasi_unix" && mkdir -p "$wasi_unix"
+            tar -xzf "$archive_unix" -C "$wasi_unix" --strip-components=1
+          fi
+          if ! "$bin_unix/bin/wasm-opt.exe" --version >/dev/null 2>&1; then
+            archive_win="$RUNNER_TEMP/binaryen-win.tar.gz"
+            archive_unix="$temp_unix/binaryen-win.tar.gz"
+            curl -fsSL -o "$archive_win" \
+              "https://github.com/WebAssembly/binaryen/releases/download/version_${TITAN_BINARYEN_VERSION}/binaryen-version_${TITAN_BINARYEN_VERSION}-x86_64-windows.tar.gz"
+            echo "$TITAN_BINARYEN_SHA256  $archive_unix" | sha256sum -c --strict -
+            rm -rf "$bin_unix" && mkdir -p "$bin_unix"
+            tar -xzf "$archive_unix" -C "$bin_unix" --strip-components=1
+          fi
+          "$bin_unix/bin/wasm-opt.exe" --version
+          echo "WASI_SDK_PATH=$wasi_dir" >> "$GITHUB_ENV"
+          echo "WASM_OPT=$bin_dir/bin/wasm-opt.exe" >> "$GITHUB_ENV"
+          echo "PREFIX=C:/titan-sdk" >> "$GITHUB_ENV"
+          echo "WINDOWS_BUILD_ROOT=C:/titan-build" >> "$GITHUB_ENV"
+          echo "DISTFILES=C:/titan-ci/distfiles" >> "$GITHUB_ENV"
 
-      - name: Build Lua, LuaRocks and the pinned native dependencies
-        # Keep the native dependency flags identical outside and inside
-        # LuaRocks' nested Make without overriding the specs' Make defaults.
+      - name: Prepare Lua 5.5.1, LuaRocks, pinned external rocks, and verified distfiles
+        working-directory: C:/titan-ci
+        run: |
+          set -euo pipefail
+          mingw32-make -f Makefile.win lua luarocks compiler-deps browser-deps distfiles \
+            PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT" DISTFILES="$DISTFILES"
+
+      - name: Build and publish Windows 5-DLL native + browser ABI 3 SDKs sequentially
+        working-directory: C:/titan-ci
         env:
-          NATIVE_CFLAGS: &windows-native-cflags ${{ env.TITAN_NATIVE_CFLAGS }}
+          SEED_SHA256: ${{ inputs.seed_sha256 }}
         run: |
           set -euo pipefail
+          export PATH="$(cygpath -u "$TITAN_NODE_WIN_DIR"):$PATH"
           unset LD
-          export PATH="/clang64/bin:$PATH"
-          mingw32-make -f Makefile.win lua luarocks libbacktrace native
-          # A cached interpreter skips Lua installation. Verify the public
-          # headers before preparing rocks or invoking a native fixture.
-          for header in lua.h luaconf.h lauxlib.h lualib.h lua.hpp; do
-            test -f "$PREFIX/include/$header"
-          done
-          export LUAROCKS_CONFIG="$PREFIX/etc/luarocks/config-5.5.lua"
-          mingw32-make -f Makefile.win compiler-deps
-          "$PREFIX/bin/luarocks.exe" --lua-version=5.5 --tree="$PREFIX" test --prepare titan-0.6.7-1.rockspec
-
-      # The aggregate and retained cells write their separate bundled and
-      # system native caches. Neither includes Titan-generated objects or the
-      # installed Titan rock.
-      - name: Save the Lua SDK and pinned Windows native dependency builds
-        if: (matrix.suite == 'native-aggregate' || matrix.suite == 'native-retained') && steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: *windows-native-paths
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-
-      - name: Save standalone-prefix LuaRocks dependencies
-        if: matrix.suite == 'native-aggregate' && steps.rocks-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: *windows-rocks-paths
-          key: ${{ steps.rocks-cache.outputs.cache-primary-key }}
-
-      - name: Build and install the Windows rock
-        id: install-rock
-        env:
-          NATIVE_CFLAGS: *windows-native-cflags
-        run: |
-          set -euo pipefail
-          unset LD
-          export PATH="/clang64/bin:$PATH"
-          mingw32-make -f Makefile.win compiler
+          node scripts/seed_integrity.mjs verify bootstrap/verified/bundle bootstrap/verified/manifest.json "$SEED_SHA256"
+          mingw32-make -f Makefile.win all \
+            PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT" DISTFILES="$DISTFILES" SEED_SHA256="$SEED_SHA256"
+          mingw32-make -f Makefile.win install \
+            PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
+          mingw32-make -f Makefile.win browser-sdk \
+            PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT" DISTFILES="$DISTFILES" SEED_SHA256="$SEED_SHA256"
+          mingw32-make -f Makefile.win install-browser-sdk \
+            PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
           "$PREFIX/bin/titanc.exe" --print-root
-          test -f "$PREFIX/lib/lua/5.5/titan.dll"
-          test -f "$PREFIX/lib/titan/0.6/titan.dll"
 
-      - name: Check the system OpenSSL runtime and stdlib provider
-        if: matrix.suite == 'native-retained'
+      - name: Run Windows compiler, native stdlib, browser stdlib, runner, and VFS suites
+        working-directory: C:/titan-ci
         env:
-          NATIVE_CFLAGS: *windows-native-cflags
+          TITAN_REQUIRE_BROWSER_TOOLCHAIN: "1"
         run: |
           set -euo pipefail
+          export PATH="$(cygpath -u "$TITAN_NODE_WIN_DIR"):$PATH"
           unset LD
-          export PATH="/clang64/bin:$PATH"
-          mingw32-make -f Makefile.win native-check stdlib-check
-
-      - name: Save Windows C-probe results
-        if: matrix.suite == 'native-aggregate' || matrix.suite == 'native-retained'
-        uses: actions/cache/save@v4
-        with:
-          path: *windows-probe-path
-          key: ${{ steps.probe-cache.outputs.cache-primary-key }}
-
-      - name: Build and run the complete Windows native stdlib aggregate
-        if: matrix.suite == 'native-aggregate'
-        run: |
-          set -euo pipefail
-          unset LD
-          export PATH="/clang64/bin:$PATH"
-          mingw32-make -f Makefile.win titan-stdlib-test
-
-      - name: Run retained or compiler and language specs without coverage
-        if: ${{ !cancelled() && steps.install-rock.outcome == 'success' && matrix.group != '' }}
-        env:
-          TITAN_ROCK_TEST_JOBS: "4"
-          TITAN_COMPILER_GROUP: ${{ matrix.group }}
-        run: |
-          set -euo pipefail
-          unset LD
-          export PATH="/clang64/bin:$PATH"
-          export LUAROCKS_CONFIG="$PREFIX/etc/luarocks/config-5.5.lua"
-          supervisor=$(cygpath -m /tmp/titan-compiler-supervisor.exe)
-          clang.exe -std=c99 -Wall -Wextra -Werror -municode \
-            spec/fixtures/stdlib/native/windows_test_supervisor.c -o "$supervisor"
-          export TITAN_ROCK_TEST_SUPERVISOR="$supervisor"
-          bash spec/support/run_parallel_compiler_tests.sh "$TITAN_COMPILER_GROUP"
+          mingw32-make -f Makefile.win compiler-lint PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
+          mingw32-make -f Makefile.win compiler-browser-lint PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
+          mingw32-make -f Makefile.win compiler-test PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
+          mingw32-make -f Makefile.win titan-stdlib-test PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
+          mingw32-make -f Makefile.win titan-stdlib-browser-lint PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
+          mingw32-make -f Makefile.win titan-stdlib-browser-test PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT" TITAN_BROWSER_TEST_ENGINES=node
+          runner="$PREFIX/lib/titan-browser/0.7/titan-browser-run"
+          out="$WINDOWS_BUILD_ROOT/browser-runner"
+          loader="$WINDOWS_BUILD_ROOT/browser-loader"
+          mkdir -p "$out" "$loader/program"
+          "$PREFIX/bin/titanc.exe" -q --target browser --test --tree spec/browser \
+            -o "$out/obj-image" --exe "$out/runner_image.mjs" runner_image
+          "$PREFIX/bin/titanc.exe" -q --target browser --tree spec/browser \
+            -o "$out/obj-status" --exe "$out/runner_status.mjs" runner_status
+          "$PREFIX/bin/titanc.exe" -q --target browser --no-uv-bootstrap \
+            --tree spec/fixtures/browser_loader -I spec/fixtures/browser_runtime \
+            -o "$loader/obj-fidelity" --exe "$loader/program/fidelity.mjs" \
+            --c-source spec/fixtures/browser_loader/loader.c fidelity
+          TITAN_REQUIRE_BROWSER_TOOLCHAIN=0 \
+          TITAN_BROWSER_RUNNER="$runner" \
+          TITAN_BROWSER_RUNNER_IMAGE="$out/runner_image.mjs" \
+          TITAN_BROWSER_RUNNER_STATUS_IMAGE="$out/runner_status.mjs" \
+          TITAN_BROWSER_LOADER_IMAGE="$loader/program/fidelity.mjs" \
+            node --test spec/browser/runner.test.mjs
+          mingw32-make -f Makefile.win sqlite3-sources PREFIX="$PREFIX" DISTFILES="$DISTFILES"
+          node --test spec/browser/vfs-unit.test.mjs

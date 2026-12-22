@@ -1,0 +1,38 @@
+-- S0 ffi_bool_spec.lua@948: C bool and Titan boolean agrees with the same lines in a foreign function body
+foreign import "cffi_bool_1.h"
+            foreign function raw_logic(x: int, y: int): int
+                local on: bool = ffi.fb_is_pos(x)
+                local other: QB = ffi.fb_q_is_pos(y)
+                local n: int = 0
+                if on then n = n + 1 end
+                if other then n = n + 10 end
+                while ffi.fb_is_pos(x) do
+                    x = x - 1
+                    n = n + 100
+                end
+                repeat
+                    y = y + 1
+                until ffi.fb_q_is_pos(y)
+                return n + y * 10000
+            end
+
+            function titan_logic(x0: integer, y0: integer): integer
+                local x, y = x0 as foreign int, y0 as foreign int
+                const on: foreign bool = ffi.fb_is_pos(x)
+                const other: foreign QB = ffi.fb_q_is_pos(y)
+                local n: foreign int = 0
+                if on then n = n + 1 end
+                if other then n = n + 10 end
+                while ffi.fb_is_pos(x) do
+                    x = x - 1
+                    n = n + 100
+                end
+                repeat
+                    y = y + 1
+                until ffi.fb_q_is_pos(y)
+                return (n + y * 10000) as integer
+            end
+
+            function c_logic(x: integer, y: integer): integer
+                return raw_logic(x as foreign int, y as foreign int) as integer
+            end

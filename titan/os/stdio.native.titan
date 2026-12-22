@@ -1,5 +1,6 @@
 local uv = import "uv"
 local async = import "async"
+local gc = import "gc"
 local protobuf = import "protobuf"
 
 foreign import "os_platform.h"
@@ -37,6 +38,12 @@ local function input_handle(stream: InputStream): Stdio
     -- this Runtime; a later Runtime gets a fresh wrapper and empty excess.
     if previous.loop == async.current_loop() then return previous end
   end
+  async.running()
+  const loop = async.current_loop()
+  if cached_parent_handle(loop, stream.parent_descriptor) == nil and
+     not try_register_parent_close_listener(loop) then
+    async.checkpoint()
+  end
   const handle = parent_stdio(stream.parent_descriptor)
   if not previous or previous ~= handle then
     stream.excess = ""
@@ -50,6 +57,12 @@ local function output_handle(stream: OutputStream): Stdio
     const captured? = stream.handle
     if not captured then raise "OutputStream is closed" end
     return captured as Stdio
+  end
+  async.running()
+  const loop = async.current_loop()
+  if cached_parent_handle(loop, stream.parent_descriptor) == nil and
+     not try_register_parent_close_listener(loop) then
+    async.checkpoint()
   end
   const handle = parent_stdio(stream.parent_descriptor)
   stream.handle = handle
@@ -94,13 +107,16 @@ end
 -- @return True for a TTY endpoint.
 -- @usage standard-library-os.md
 function OutputStream:is_tty(): boolean
-  return os_stdio_is_tty(output_handle(self))
+  return self:kind() == "tty"
 end
 
 --- Return the writable stream's descriptor backing kind.
 -- @return "tty", "pipe", "file", or "tcp".
 -- @usage standard-library-os.md
 function OutputStream:kind(): string
+  if self.parent_descriptor >= 0 then
+    return parent_kind_name(nil, self.parent_descriptor)
+  end
   return os_stdio_kind(output_handle(self))
 end
 
@@ -137,13 +153,16 @@ end
 -- @return True for a TTY endpoint.
 -- @usage standard-library-os.md
 function InputStream:is_tty(): boolean
-  return os_stdio_is_tty(input_handle(self))
+  return self:kind() == "tty"
 end
 
 --- Return the readable stream's descriptor backing kind.
 -- @return "tty", "pipe", "file", or "tcp".
 -- @usage standard-library-os.md
 function InputStream:kind(): string
+  if self.parent_descriptor >= 0 then
+    return parent_kind_name(self.handle, self.parent_descriptor)
+  end
   return os_stdio_kind(input_handle(self))
 end
 
@@ -221,8 +240,59 @@ local record FileWriteOperation
   failure_trace: string?
 end
 
+local record ParentBlockingGuard
+  active: boolean
+end
+
 local parent_loop: uv.loop_t? = nil
 local cached_parent_stdio: {Stdio} = {}
+local parent_restore_blocking: {boolean} = {false, false, false}
+local parent_close_registered: boolean = false
+local parent_blocking_guard: ParentBlockingGuard? = nil
+
+local function restore_parent_stdio_blocking()
+  for descriptor = 0, 2 do
+    if parent_restore_blocking[descriptor + 1] then
+      ffi.titan_restore_parent_stdio_blocking(descriptor as foreign int)
+    end
+    parent_restore_blocking[descriptor + 1] = false
+    cached_parent_stdio[descriptor + 1] = nil
+  end
+  parent_loop = nil
+  parent_close_registered = false
+  const guard? = parent_blocking_guard
+  if guard ~= nil then
+    guard.active = false
+    parent_blocking_guard = nil
+  end
+end
+
+local function finalize_parent_blocking_guard(guard: ParentBlockingGuard)
+  if guard.active then restore_parent_stdio_blocking() end
+end
+
+local function cached_parent_handle(loop: uv.loop_t, descriptor: integer): Stdio?
+  if parent_loop ~= loop then return nil end
+  const cached? = cached_parent_stdio[descriptor + 1]
+  if cached ~= nil and not cached:is_closed() then return cached end
+  return nil
+end
+
+local function try_register_parent_close_listener(loop: uv.loop_t): boolean
+  if parent_loop ~= loop then
+    restore_parent_stdio_blocking()
+    parent_loop = loop
+  end
+  if parent_close_registered then return true end
+  async.add_close_listener(restore_parent_stdio_blocking)
+  parent_close_registered = true
+  return true
+catch
+  if error ~= "cannot register a close listener while async Runtime is shutting down" then
+    raise
+  end
+  return false
+end
 
 local function make_error(code: integer, operation: string): async.OperationError
   return async.OperationError(code, uv.err_name(code), uv.strerror(code), operation)
@@ -746,8 +816,28 @@ local function os_stdio_kind(stream: Stdio): string
   end
 end
 
-local function os_stdio_is_tty(stream: Stdio): boolean
-  return os_stdio_kind(stream) == "tty"
+local function parent_kind_name(stream_handle: Stdio?, descriptor: integer): string
+  async.running()
+  if descriptor < 0 or descriptor > 2 then
+    raise "internal parent stdio descriptor is invalid"
+  end
+  const loop = async.current_loop()
+  if stream_handle ~= nil and stream_handle.loop == loop then
+    return os_stdio_kind(stream_handle)
+  end
+  const cached? = cached_parent_handle(loop, descriptor)
+  if cached ~= nil then
+    return os_stdio_kind(cached)
+  end
+  if try_register_parent_close_listener(loop) then
+    return os_stdio_kind(initialize_parent_stdio(loop, descriptor))
+  end
+  case parent_stdio_kind(descriptor)
+  when tty() then return "tty"
+  when tcp() then return "tcp"
+  when file() then return "file"
+  else return "pipe"
+  end
 end
 
 local function new_file_stdio(loop: uv.loop_t, descriptor: integer): Stdio
@@ -908,7 +998,10 @@ end
 
 
 local function initialize_parent_stdio(loop: uv.loop_t, descriptor: integer): Stdio
-  if parent_loop ~= loop then parent_loop = loop; cached_parent_stdio = {} end
+  if parent_loop ~= loop then
+    restore_parent_stdio_blocking()
+    parent_loop = loop
+  end
   const cached? = cached_parent_stdio[descriptor + 1]
   if cached ~= nil and not cached:is_closed() then return cached end
   cached_parent_stdio[descriptor + 1] = nil
@@ -920,11 +1013,18 @@ local function initialize_parent_stdio(loop: uv.loop_t, descriptor: integer): St
     return file_stream
   else
   end
+  const was_blocking = (not parent_restore_blocking[descriptor + 1]) and
+    (ffi.titan_parent_stdio_was_blocking(descriptor as foreign int) ~= 0)
   local duplicate = duplicate_descriptor(descriptor as foreign int)
   defer ffi.titan_close_parent_duplicate(duplicate)
   local stream: Stdio? = nil
   local keep = false
-  defer if not keep then discard_unpublished_stdio(stream) end
+  defer if not keep then
+    discard_unpublished_stdio(stream)
+    if was_blocking then
+      ffi.titan_restore_parent_stdio_blocking(descriptor as foreign int)
+    end
+  end
   case kind
   when tty() then
     const native = uv.tty_t()
@@ -977,6 +1077,15 @@ local function initialize_parent_stdio(loop: uv.loop_t, descriptor: integer): St
       end
     end
     duplicate = -1 as foreign int
+  end
+  if was_blocking then
+    try_register_parent_close_listener(loop)
+    if parent_blocking_guard == nil then
+      const guard = ParentBlockingGuard { active = true }
+      gc.finalizable<|ParentBlockingGuard|>(guard, finalize_parent_blocking_guard)
+      parent_blocking_guard = guard
+    end
+    parent_restore_blocking[descriptor + 1] = true
   end
   cached_parent_stdio[descriptor + 1] = stream
   keep = true

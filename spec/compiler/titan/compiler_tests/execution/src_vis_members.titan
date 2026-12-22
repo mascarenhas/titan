@@ -1,0 +1,25 @@
+-- source_import_local_visibility_spec.lua@56 provider
+-- titan-lint: allow(unused-local-binding)
+local total: integer = 0
+-- titan-lint: allow(unused-local-binding)
+local messages: {string} = {""}
+
+-- titan-lint: allow(unused-local-binding)
+local function combine(left: integer, right: integer): integer
+  return left + right
+end
+
+record Counter
+  local current: integer
+end
+
+-- titan-lint: allow(unused-local-binding)
+local function Counter.from(initial: integer): Counter
+  return Counter(initial)
+end
+
+-- titan-lint: allow(unused-local-binding)
+local function Counter:bump(delta: integer): integer
+  self.current = self.current + delta
+  return self.current
+end

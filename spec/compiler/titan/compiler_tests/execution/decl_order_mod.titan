@@ -1,0 +1,39 @@
+-- L23: const chains, diamond DAGs, M.name, keyword members, and GC values
+record Box
+  n: integer
+  label: string
+end
+
+union Choice
+  item(integer)
+end
+
+const base = 10
+local const half = base // 2
+const end = 3
+const scaled = M.base + M.half + M.end * 4
+const diamond = base + half + scaled
+const greeting = "val="
+local const joined = M.greeting .. "ok"
+const items: const {integer} = {base, half, scaled, diamond}
+const box: M.Box = M.Box(diamond, joined)
+const copied_n = box.n
+const choice = Choice.item(copied_n)
+
+function later(): integer
+  return 8
+end
+
+const delayed_fn = function (): integer
+  return later() + diamond
+end
+const forwarded_fn = delayed_fn
+
+function read_all(): (integer, integer, string, integer, integer)
+  const total = items[1] + items[2] + items[3] + items[4]
+  local unwrapped: integer
+  case choice
+  when item(v) then unwrapped = v
+  end
+  return diamond, total, box.label, unwrapped, forwarded_fn()
+end

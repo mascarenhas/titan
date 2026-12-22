@@ -1,0 +1,8 @@
+-- Only S0 → S1 can install a job's independently approved envelope digests.
+local reader = import "titan-compiler.metaread"
+local cli = import "titanc"
+local transport = import "titanc_transport"
+
+function main(args: {string}): integer
+  return transport.run(args, cli.run, reader.install_manifest)
+end

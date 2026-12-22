@@ -1,0 +1,119 @@
+local fs = import "fs"
+local path = import "path"
+local exec = import "compiler_tests.execution.native_exec_support"
+local proc = import "compiler_tests.process_support"
+local strings = import "string"
+local test = import "test"
+
+function test_definite_assignment_dso_const_member_and_closed_union_compatibility(_: test.Context)
+  const root = proc.temp_dir()
+  defer proc.remove_tree(root)
+  const suffix = exec.shared_suffix()
+
+  -- L569: preserves C aggregate has_const_member across compiled shared provider interfaces
+  do
+    const s = path.join(root, "c569_src")
+    const o = path.join(root, "c569_out")
+    proc.mkdir_p(s)
+    proc.mkdir_p(o)
+    fs.write_file(path.join(s, "da_const.h"),
+      "typedef struct da_inline_const_so { const int n; } da_inline_const_so;\n")
+    fs.write_file(path.join(s, "da_const_prov.titan"),
+      "foreign import \"da_const.h\"\nrecord Holder\n  const item: foreign da_inline_const_so\nend\n")
+    const b1 = exec.compile_dso(s, o, "da_const_prov", s)
+    test.assert(b1.code == 0 and b1.signal_number == 0, "compile da_const_prov failed: " .. b1.stdout .. b1.stderr)
+    -- Remove producer .titan source so consumer must resolve against compiled shared provider.
+    fs.unlink(path.join(s, "da_const_prov.titan"))
+    fs.write_file(path.join(s, "da_const_cons.titan"),
+      "foreign import \"da_const.h\"\nlocal p = import \"da_const_prov\"\n" ..
+      "function bad(holder: p.Holder)\n  local x: foreign da_inline_const_so\n  const _ = holder.item.n\nend\n")
+    const b2 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-I", s, "-o", o, "--binary-root", o, "da_const_cons"}, nil, nil)
+    const msg = b2.stdout .. b2.stderr
+    test.assert(b2.code ~= 0, "expected uninitialized const-member C aggregate to fail across compiled provider")
+    test.assert(strings.find(msg, "local variable 'x' of non-assignable C aggregate type", 1, true) ~= nil,
+                "unexpected diagnostic: " .. msg)
+  end
+
+  -- Helper for L602, L628, L655, L702 DSO closed-union compatibility under DA
+  const check_dso_case = function(tag: string, prov1: string, cons: string, ok_lua: string,
+                                  prov2: string, expect_reject: boolean, post_lua: string?)
+    const sp = path.join(root, tag .. "_prov_src")
+    const sc = path.join(root, tag .. "_cons_src")
+    const o = path.join(root, tag .. "_out")
+    proc.mkdir_p(sp)
+    proc.mkdir_p(sc)
+    proc.mkdir_p(o)
+    const p_name = "da463_" .. tag .. "_prov"
+    const c_name = "da463_" .. tag .. "_cons"
+    fs.write_file(path.join(sp, p_name .. ".titan"), prov1)
+    const replaced, _ = strings.gsub(cons, "PROV_NAME", function (_: string): string return p_name end)
+    fs.write_file(path.join(sc, c_name .. ".titan"), replaced)
+    const bp = exec.compile_dso(sp, o, p_name, nil)
+    test.assert(bp.code == 0 and bp.signal_number == 0, tag .. " prov1 failed: " .. bp.stdout .. bp.stderr)
+    const bc = proc.spawn_capture(exec.titanc_bin(), {"-t", sc, "-o", o, "--binary-root", o, c_name}, nil, nil)
+    test.assert(bc.code == 0 and bc.signal_number == 0, tag .. " cons failed: " .. bc.stdout .. bc.stderr)
+    const cons_so = path.join(o, c_name .. suffix)
+    const cons_before = fs.read_file(cons_so)
+
+    const r1 = exec.run_lua_with_dir(o, "local consumer = require('" .. c_name .. "')\n" .. ok_lua)
+    test.assert(r1.code == 0 and r1.signal_number == 0, tag .. " initial run failed: " .. r1.stdout .. r1.stderr)
+
+    -- Replace provider DSO alone; consumer binary must stay byte-identical.
+    fs.write_file(path.join(sp, p_name .. ".titan"), prov2)
+    const bp2 = exec.compile_dso(sp, o, p_name, nil)
+    test.assert(bp2.code == 0 and bp2.signal_number == 0, tag .. " prov2 failed: " .. bp2.stdout .. bp2.stderr)
+    test.assert(fs.read_file(cons_so) == cons_before, tag .. " consumer binary changed")
+
+    if expect_reject then
+      const r2 = exec.run_lua_with_dir(o,
+        "local ok, err = pcall(require, '" .. c_name .. "')\n" ..
+        "assert(not ok, 'expected incompatibility error')\n" ..
+        "assert(tostring(err):find('incompatible', 1, true), tostring(err))\n" ..
+        "assert(tostring(err):find('Choice', 1, true), tostring(err))\n")
+      test.assert(r2.code == 0 and r2.signal_number == 0, tag .. " reject check failed: " .. r2.stdout .. r2.stderr)
+    else
+      const r2 = exec.run_lua_with_dir(o, "local consumer = require('" .. c_name .. "')\n" .. (post_lua or ""))
+      test.assert(r2.code == 0 and r2.signal_number == 0, tag .. " accept check failed: " .. r2.stdout .. r2.stderr)
+    end
+  end
+
+  -- L602: rejects private variant additions when exhaustive case establishes DA
+  check_dso_case("l602",
+    "union Choice first(); second() end\nfunction make(n: integer): Choice if n == 1 then return Choice.first() end return Choice.second() end\n",
+    "local p = import \"PROV_NAME\"\nfunction run(n: integer): integer local x: integer case p.make(n) when first() then x = 10 when second() then x = 20 end return x end\n",
+    "assert(consumer.run(1) == 10 and consumer.run(2) == 20)",
+    "union Choice local hidden(); first(); second() end\nfunction make(n: integer): Choice const _ = n return Choice.hidden() end\n",
+    true, nil)
+
+  -- L628: rejects private variant additions when exhaustive case proves break reachability
+  check_dso_case("l628",
+    "union Choice only() end\nfunction make(): Choice return Choice.only() end\n",
+    "local p = import \"PROV_NAME\"\nfunction run(): integer local x: integer while true do case p.make() when only() then x = 42 break end break end return x end\n",
+    "assert(consumer.run() == 42)",
+    "union Choice local hidden(); only() end\nfunction make(): Choice return Choice.hidden() end\n",
+    true, nil)
+
+  -- L655a: rejects private additions on falling-through else that does not assign
+  check_dso_case("l655a",
+    "union Choice first(); second() end\nfunction make(): Choice return Choice.first() end\n",
+    "local p = import \"PROV_NAME\"\nfunction run(): integer local x: integer case p.make() when first() then x = 1 when second() then x = 2 else const _ = 0 end return x end\n",
+    "assert(consumer.run() == 1)",
+    "union Choice local hidden(); first(); second() end\nfunction make(): Choice return Choice.hidden() end\n",
+    true, nil)
+
+  -- L655b: accepts when else assigns
+  check_dso_case("l655b",
+    "union Choice first(); second() end\nfunction make(): Choice return Choice.first() end\n",
+    "local p = import \"PROV_NAME\"\nfunction run(): integer local x: integer case p.make() when first() then x = 1 when second() then x = 2 else x = 99 end return x end\n",
+    "assert(consumer.run() == 1)",
+    "union Choice local hidden(); first(); second() end\nfunction make(): Choice return Choice.hidden() end\n",
+    false, "assert(consumer.run() == 99)")
+
+  -- L702: accepts private variant additions when exhaustive case only assigns arm-local uninitialized vars
+  check_dso_case("l702",
+    "union Choice only() end\nfunction make(): Choice return Choice.only() end\n",
+    "local p = import \"PROV_NAME\"\nlocal function consume(_: integer) end\nfunction run(): integer case p.make() when only() then local t: integer t = 1 consume(t) end return 0 end\n",
+    "assert(consumer.run() == 0)",
+    "union Choice local hidden(); only() end\nfunction make(): Choice return Choice.hidden() end\n",
+    false, "assert(consumer.run() == 0)")
+end

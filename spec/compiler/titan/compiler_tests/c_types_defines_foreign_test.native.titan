@@ -1,0 +1,1587 @@
+-- Native ABI 3 verification for Batch 6C Part 2:
+--   - spec/ctypes_spec.lua (self-referential struct, multi-typedef pointers,
+--     baseline ffi_overlapped nested anon struct-inside-union + enclosing
+--     ffi_request, bitfields, flexible array bytes.is_flexible, _Thread_local,
+--     TValue typedef/echo/array extent, parenthesized fn, fnptr typedefs,
+--     fn param adjustment, static / static inline / bare inline, old-style ()
+--     vs (void), consensus & permanent poisoning, reordered const volatile +
+--     both-order array completion, all 4 Clang nullability annotations on
+--     return/callback/nested-ptr/pointer, enum constants, tag scoping & conflicts)
+--   - spec/cdefines_spec.lua (floating literal ranks, all 12 __builtin_*
+--     constants + rejections, outer casts & bad casts, dereferenced accessor
+--     lvalue, direct dotted field projections vs non-dotted, bare fn/obj
+--     aliases & self-ref, unknown leaf rejection, full boundary/base/suffix
+--     integer macros, compound/logical exprs, outer-cast-on-cast-path)
+--   - spec/foreigntypes_spec.lua (cast-macro rejections, per-header origins,
+--     canonical spellings, qualifiers, _Complex double rejection, structural callback
+--     equality, prototype array view, compatible vs conflicting redeclarations,
+--     ordered tag completion & prototype-local Shadow definition, restored
+--     SourceRecord enumerator import, packed 200->uint8 enum_owner/carrier,
+--     and state-scope titan_scope/titan_scope_token builtins)
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local abi = import "titan-compiler.abi"
+local checker = import "titan-compiler.checker"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local types = import "titan-compiler.types"
+local parser = import "titan-compiler.parser"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local target = import "titan-compiler.target"
+local proc = import "compiler_tests.process_support"
+
+local record Cancel end
+function Cancel:cancelled(): boolean return false end
+local const running = Cancel()
+
+local function trim_right(s: string): string
+  local n = #s
+  while n > 0 do
+    const b = strings.byte(s, n)
+    if b == 10 or b == 13 or b == 32 or b == 9 then n = n - 1 else break end
+  end
+  return strings.sub(s, 1, n)
+end
+
+local function clang_resources(): string
+  const explicit? = os.getenv("TITAN_CLANG_RESOURCES")
+  if explicit and #explicit > 0 then return explicit end
+  const res = proc.spawn_capture(proc.clang_bin(), {"-print-resource-dir"}, proc.clean_env({}), ".")
+  test.assert(res.code == 0, "clang -print-resource-dir failed:\n" .. res.stderr)
+  return trim_right(res.stdout)
+end
+
+local function issue_msg(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(prob) then return prob:format()
+  when external(_, _, msg) then return msg
+  end
+end
+
+local function ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise issue_msg(issues[1])
+  end
+end
+
+local function load_pack(sdk: string, browser: boolean): target.TargetPack
+  const sub = browser and "titan-browser" or "titan"
+  const dir = path.join(sdk, "lib", sub, "0.7")
+  return ok(target.load(fs.read_file(path.join(dir, "target.tpk")), dir))
+end
+
+local function make_tools(sdk: string, browser: boolean): target.Toolchain
+  const worker? = os.getenv("TITAN_QUERY_WORKER")
+  const qbin = (worker and #worker > 0) and worker or path.join(sdk, "libexec", "titan", "0.7", "query")
+  local sys: const {string} = {}
+  if not browser then sys = {"/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include"} end
+  return target.Toolchain(proc.clang_bin(), qbin, "", "", "", clang_resources(), "23.1.7", sys)
+end
+
+local function mk_span(name: string): source.Span
+  const file = source.SourceFile("q.titan", "/q.titan", name, 1)
+  return source.Span(file, 1, #name + 1)
+end
+
+local function q_val(name: string): c.Query return c.Query.value_name(name, mk_span(name)) end
+local function q_type(name: string): c.Query return c.Query.type_name(name, mk_span(name)) end
+local function q_ord(name: string): c.Query return c.Query(name, c.Namespace.ordinary(), mk_span(name)) end
+local function q_tag(name: string): c.Query return c.Query(name, c.Namespace.tag(), mk_span(name)) end
+
+local function header_env(work: string, mod: string, fname: string): c.Environment
+  return c.Environment(mod, {c.Header(path.join(work, mod .. ".titan"), fname, true)}, {}, {work}, strings.rep("H", 32))
+end
+
+local function resolve_fail(client: c.Queries, p: target.TargetPack, env: c.Environment,
+                            questions: const {c.Query}, needle: string)
+  test.assert(#needle > 0, "resolve_fail requires a discriminating substring")
+  case client:resolve(p.spec, env, questions, running)
+  when ok(_) then raise "expected TCQ6 failure containing '" .. needle .. "', but succeeded"
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    const msg = issue_msg(issues[1])
+    test.assert(strings.find(msg, needle) ~= nil,
+      "expected diagnostic containing '" .. needle .. "', got:\n" .. msg)
+  end
+end
+
+local function parse_mod(name: string, filepath: string, text: string): syntax.ModuleSyntax
+  const file = source.SourceFile(name .. ".titan", filepath, text, 1)
+  const tree = ok(parser.parse_request(file, running))
+  return ok(checker.assemble(name, {tree}))
+end
+
+local function check_ok(spec: target.TargetSpec, client: c.Queries, cfg: checker.ForeignConfig,
+                        name: string, filepath: string, text: string,
+                        imports: const {checker.Imported}): checker.CheckedModule
+  const tree = parse_mod(name, filepath, text)
+  const res = ok(checker.check(tree, imports, spec, client, running, cfg))
+  if #res.issues > 0 then raise "check failed in " .. name .. ":\n" .. issue_msg(res.issues[1]) end
+  const mod? = res.checked
+  test.assert(mod ~= nil)
+  return mod
+end
+
+-- 1. spec/ctypes_spec.lua (declarations, prototypes, consensus/poisoning, enums, tag scoping & conflicts)
+local function run_ctypes_on_pack(sdk: string, browser: boolean)
+  const p = load_pack(sdk, browser)
+  const client = clang.open(p, make_tools(sdk, browser))
+  defer client:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+
+  fs.write_file(path.join(work, "ct_main.h"), [[
+#include "lobject.h"
+
+/* L96, L120, L153 (baseline ffi_overlapped + ffi_request), L183, L202 */
+struct CtNode { int value; struct CtNode *next; };
+typedef struct CtNode NodeAlias, *NodePtr, **NodePtrPtr;
+typedef unsigned long DWORD;
+typedef unsigned long long ULONG_PTR;
+typedef void *HANDLE;
+typedef struct ffi_overlapped {
+  ULONG_PTR Internal;
+  ULONG_PTR InternalHigh;
+  union {
+    struct { DWORD Offset; DWORD OffsetHigh; };
+    void *Pointer;
+  };
+  HANDLE hEvent;
+} ffi_overlapped;
+struct ffi_request { ffi_overlapped overlapped; int type; };
+struct Bits {
+  unsigned int a : 3;
+  unsigned int : 5;
+  unsigned int b : 4;
+};
+struct FlexBuf {
+  int len;
+  unsigned char bytes[];
+};
+
+/* L216, L229, L248 (TValue typedef, echo fn, array[2]) */
+typedef int FourInt[4];
+extern FourInt ext_four;
+extern int ext_dim[2][3];
+extern _Thread_local int tls_counter;
+extern int after_tls;
+extern TValue ffi_value_echo(TValue value);
+extern TValue ffi_value_array[2];
+
+/* L262, L298, L311, L326 (static, static inline, AND bare inline) */
+int (paren_fn)(int x);
+typedef int (*CallbackTd)(int a, double b);
+int adjust_fn_param(int fn(int));
+static int static_helper(int v) { return v + 1; }
+static inline int inline_helper(int v) { return v + 2; }
+inline int bare_inline_helper(int v) { return v + 3; }
+
+/* L352..L554: prototypes, reordered const/volatile, both-order array completion, full Clang nullability */
+int named_fn(int alpha, const char *beta);
+int old_zero();
+int true_zero(void);
+int old_then_proto();
+int old_then_proto(int count, const char *label);
+int unnamed_param(int, int second);
+int array_cb_names(int items[4], int (*cb)(int));
+int (*exact_path(int code))(int (*)[5]);
+int same_named(int a, int (*p)[3]);
+int same_unnamed(int, int (*)[3]);
+extern int * const volatile qual_reord;
+extern int * volatile const qual_reord;
+extern int arr_complete[];
+extern int arr_complete[6];
+extern int arr_rev[5];
+extern int arr_rev[];
+
+extern const char * plain_null_fn(void *, int (*)(void *), int **);
+extern const char * _Nonnull ann_nonnull_fn(void * _Nonnull, int (* _Nonnull)(void * _Nonnull), int * _Nonnull * _Nonnull);
+extern const char * _Nullable ann_nullable_fn(void * _Nullable, int (* _Nullable)(void * _Nullable), int * _Nullable * _Nullable);
+extern const char * _Null_unspecified ann_unspec_fn(void * _Null_unspecified, int (* _Null_unspecified)(void * _Null_unspecified), int * _Null_unspecified * _Null_unspecified);
+extern const char * _Nullable_result ann_res_fn(void * _Nonnull, int (* _Nonnull)(void * _Nonnull), int * _Nonnull * _Nonnull);
+extern int * const volatile plain_null_ptr;
+extern int * const _Nonnull volatile ann_nonnull_ptr;
+extern int * const _Nullable volatile ann_nullable_ptr;
+extern int * const _Null_unspecified volatile ann_unspec_ptr;
+extern int * const _Nullable_result volatile ann_res_ptr;
+
+/* L651 consensus & L669 permanent poisoning */
+extern int ffi_consensus(int);
+extern int ffi_consensus(int value);
+extern int ffi_consensus(int);
+extern int ffi_consensus(int value);
+extern int ffi_zero_consensus();
+extern int ffi_zero_consensus(void);
+extern int ffi_zero_consensus();
+extern int ffi_poison_xyx(int x);
+extern int ffi_poison_xyx(int y);
+extern int ffi_poison_xyx(int x);
+extern int ffi_poison_yxx(int y);
+extern int ffi_poison_yxx(int x);
+extern int ffi_poison_yxx(int x);
+extern int ffi_poison_xyy(int x);
+extern int ffi_poison_xyy(int y);
+extern int ffi_poison_xyy(int y);
+
+/* L692, L709, L724 enum constants */
+enum ffi_choice { FFI_A, FFI_B = 4, FFI_C, FFI_D = FFI_B + 3 };
+typedef enum { TDE_X = 10, TDE_Y = TDE_X + 5 } td_enum;
+enum neg_enum { NEG_ONE = (-1), NEG_PAREN = (-(2 + 3)) };
+
+/* L742, L762, L781, L800, L829, L895, L924 tag scoping */
+struct FileTag;
+typedef struct FileTag FileTagTd;
+extern struct FileTag *file_tag_var;
+struct OuterMemberTag { struct MemberTag *ptr; };
+struct MemberTag { int mval; };
+void proto_only_fn(struct ProtoOnly *p);
+void prior_file_ref(struct FileTag *p);
+void later_proto_ref(struct LaterTag *a, struct LaterTag *b);
+struct LaterTag { int lval; };
+void outer_nested_cb(struct OuterProto *a, void (*cb)(struct OuterProto *b));
+struct AggCb { void (*cb)(struct AggProto *p); };
+]])
+
+  const ans = ok(client:resolve(p.spec, header_env(work, "ct_main", "ct_main.h"), {
+    q_tag("CtNode"), q_type("NodePtr"), q_type("NodePtrPtr"),
+    q_tag("ffi_overlapped"), q_tag("ffi_request"), q_tag("Bits"), q_tag("FlexBuf"),
+    q_ord("ext_four"), q_ord("ext_dim"), q_ord("tls_counter"), q_ord("after_tls"),
+    q_type("TValue"), q_ord("ffi_value_echo"), q_ord("ffi_value_array"),
+    q_ord("paren_fn"), q_type("CallbackTd"), q_ord("adjust_fn_param"),
+    q_ord("static_helper"), q_ord("inline_helper"), q_ord("bare_inline_helper"),
+    q_ord("named_fn"), q_ord("old_zero"), q_ord("true_zero"), q_ord("old_then_proto"),
+    q_ord("unnamed_param"), q_ord("array_cb_names"), q_ord("exact_path"),
+    q_ord("same_named"), q_ord("same_unnamed"),
+    q_ord("qual_reord"), q_ord("arr_complete"), q_ord("arr_rev"),
+    q_ord("plain_null_fn"), q_ord("ann_nonnull_fn"), q_ord("ann_nullable_fn"), q_ord("ann_unspec_fn"), q_ord("ann_res_fn"),
+    q_ord("plain_null_ptr"), q_ord("ann_nonnull_ptr"), q_ord("ann_nullable_ptr"), q_ord("ann_unspec_ptr"), q_ord("ann_res_ptr"),
+    q_ord("ffi_consensus"), q_ord("ffi_zero_consensus"),
+    q_ord("ffi_poison_xyx"), q_ord("ffi_poison_yxx"), q_ord("ffi_poison_xyy"),
+    q_val("FFI_A"), q_val("FFI_D"), q_val("TDE_Y"), q_val("NEG_ONE"), q_val("NEG_PAREN"),
+    q_tag("FileTag"), q_type("FileTagTd"), q_ord("file_tag_var"), q_tag("OuterMemberTag"), q_tag("MemberTag"),
+    q_ord("proto_only_fn"), q_ord("prior_file_ref"), q_ord("later_proto_ref"), q_tag("LaterTag"),
+    q_ord("outer_nested_cb"), q_tag("AggCb"),
+  }, running)).declarations
+  const i32 = c.CType.integer(3, 32, true)
+
+  -- L96: self-referential CtNode.next has exact type pointer(CtNode)
+  const n_lay? = ans[1].layout
+  test.assert(n_lay ~= nil)
+  const n_next? = n_lay:lookup("next")
+  test.assert(n_next ~= nil and n_next.ty:same(c.CType.pointer(ans[1].ty)), "CtNode.next lost self-reference")
+  test.assert(c.normalized(ans[2].ty):same(c.CType.pointer(ans[1].ty)))
+  test.assert(c.normalized(ans[3].ty):same(c.CType.pointer(c.CType.pointer(ans[1].ty))))
+
+  -- L153: baseline ffi_overlapped nested anon struct inside anon union + enclosing ffi_request
+  const ov_lay? = ans[4].layout
+  test.assert(ov_lay ~= nil)
+  const f_off? = ov_lay:lookup("Offset")
+  const f_offh? = ov_lay:lookup("OffsetHigh")
+  const f_ptr? = ov_lay:lookup("Pointer")
+  test.assert(ov_lay:lookup("Internal") ~= nil and ov_lay:lookup("InternalHigh") ~= nil and ov_lay:lookup("hEvent") ~= nil)
+  test.assert(f_off ~= nil and f_offh ~= nil and f_ptr ~= nil)
+  case f_off.ty when typedef(orig) then test.assert(orig.name == "DWORD") else raise "Offset lost DWORD" end
+  test.assert(f_ptr.ty:same(c.CType.pointer(c.CType.void_type())))
+  const req_lay? = ans[5].layout
+  test.assert(req_lay ~= nil)
+  const r_ov? = req_lay:lookup("overlapped")
+  const r_ty? = req_lay:lookup("type")
+  test.assert(r_ov ~= nil and c.normalized(r_ov.ty):same(ans[4].ty) and r_ty ~= nil and r_ty.ty:same(i32))
+
+  -- L183 bitfields & L202 flexible array
+  const b_lay? = ans[6].layout
+  test.assert(b_lay ~= nil)
+  const bfa? = b_lay:lookup("a")
+  const bfb? = b_lay:lookup("b")
+  test.assert(bfa ~= nil and bfa.bit_width == 3 and bfb ~= nil and bfb.bit_width == 4 and bfb.bit_offset == 8)
+  const f_lay? = ans[7].layout
+  test.assert(f_lay ~= nil)
+  const f_bytes? = f_lay:lookup("bytes")
+  test.assert(f_bytes ~= nil and f_bytes.is_flexible)
+
+  -- L216, L229, L248: arrays, _Thread_local, TValue typedef/echo/array[2]
+  test.assert(c.normalized(ans[8].ty):same(c.CType.array(i32, 4)))
+  test.assert(ans[9].ty:same(c.CType.array(c.CType.array(i32, 3), 2)))
+  test.assert(ans[10].ty:same(i32) and ans[11].ty:same(i32))
+  test.assert(ans[12].origin.name == "TValue" and strings.find(ans[12].origin.relative_path, "lobject.h") ~= nil)
+  case ans[13].ty when function_type(pr) then
+    test.assert(#pr.inputs == 1 and pr.inputs[1]:same(ans[12].ty) and pr.result:same(ans[12].ty))
+  else raise "ffi_value_echo" end
+  test.assert(ans[14].ty:same(c.CType.array(ans[12].ty, 2)), "ffi_value_array must be TValue[2]")
+
+  -- L262, L298, L311, L326 (static, static inline, bare inline)
+  case ans[15].ty when function_type(pr) then test.assert(#pr.inputs == 1 and pr.result:same(i32)) else raise "paren_fn" end
+  case c.normalized(ans[16].ty) when pointer(ft) then
+    case ft when function_type(pr) then test.assert(#pr.inputs == 2) else raise "CallbackTd inner" end
+  else raise "CallbackTd" end
+  case ans[17].ty when function_type(pr) then
+    case pr.inputs[1] when pointer(ft) then
+      case ft when function_type(_) then else raise "adjust_fn_param inner" end
+    else raise "adjust_fn_param" end
+  else raise "adjust_fn_param" end
+  for idx = 18, 20 do
+    case ans[idx].ty when function_type(_) then else raise "static/inline helper" end
+  end
+
+  -- L352..L554: parameter names, old-style vs (void), reordered const/volatile, both-order array completion, nullability
+  case ans[21].ty when function_type(pr) then test.assert(pr.names[1] == "alpha" and pr.names[2] == "beta") else raise "named_fn" end
+  case ans[22].ty when function_type(pr) then test.assert(pr.variadic and #pr.inputs == 0) else raise "old_zero" end
+  case ans[23].ty when function_type(pr) then test.assert(not pr.variadic and #pr.inputs == 0) else raise "true_zero" end
+  case ans[24].ty when function_type(pr) then test.assert(not pr.variadic and #pr.inputs == 2 and pr.names[1] == "count" and pr.names[2] == "label") else raise "old_then_proto" end
+  case ans[25].ty when function_type(pr) then test.assert(pr.names[1] == "" and pr.names[2] == "") else raise "unnamed_param" end
+  case ans[26].ty when function_type(pr) then test.assert(pr.names[1] == "items" and pr.names[2] == "cb") else raise "array_cb_names" end
+  case ans[27].ty when function_type(pr) then
+    case pr.result when pointer(ft) then
+      case ft when function_type(ip) then test.assert(ip.inputs[1]:same(c.CType.pointer(c.CType.array(i32, 5))))
+      else raise "exact_path inner" end
+    else raise "exact_path result" end
+  else raise "exact_path" end
+  test.assert(ans[28].ty:same(ans[29].ty), "same_named and same_unnamed must have identical CType")
+  -- L530: reordered const volatile + both-order array completion
+  const q_base, q_imm, q_vol = c.normalized(ans[30].ty)
+  test.assert(q_imm and q_vol and q_base:same(c.CType.pointer(i32)), "qual_reord lost const/volatile")
+  test.assert(ans[31].ty:same(c.CType.array(i32, 6)), "arr_complete must complete to int[6]")
+  test.assert(ans[32].ty:same(c.CType.array(i32, 5)), "arr_rev must retain int[5]")
+  -- L554: all 4 Clang nullability qualifiers on return, pointer, callback, nested pointer, & const volatile ptr
+  for idx = 34, 37 do test.assert(ans[idx].ty:same(ans[33].ty), "nullability fn mismatch") end
+  for idx = 39, 42 do test.assert(ans[idx].ty:same(ans[38].ty), "nullability ptr mismatch") end
+
+  -- L651 consensus & L669 permanent poisoning
+  case ans[43].ty when function_type(pr) then test.assert(#pr.inputs == 1 and pr.names[1] == "value") else raise "ffi_consensus" end
+  case ans[44].ty when function_type(pr) then test.assert(not pr.variadic and #pr.inputs == 0) else raise "ffi_zero_consensus" end
+  for idx = 45, 47 do
+    case ans[idx].ty when function_type(pr) then test.assert(pr.names[1] == "", "poisoned fn must clear param name") else raise "poison" end
+  end
+
+  -- L692, L709, L724 enum constants
+  test.assert(ans[48].constant_bits == strings.pack("<i4", 0))
+  test.assert(ans[49].constant_bits == strings.pack("<i4", 7))
+  test.assert(ans[50].constant_bits == strings.pack("<i4", 15))
+  test.assert(ans[51].constant_bits == strings.pack("<i4", -1))
+  test.assert(ans[52].constant_bits == strings.pack("<i4", -5))
+
+  -- L742..L924 tag scoping
+  test.assert(c.normalized(ans[54].ty):same(ans[53].ty))
+  test.assert(ans[55].ty:same(c.CType.pointer(ans[53].ty)))
+  const omt_lay? = ans[56].layout
+  test.assert(omt_lay ~= nil)
+  const omt_ptr? = omt_lay:lookup("ptr")
+  test.assert(omt_ptr ~= nil and omt_ptr.ty:same(c.CType.pointer(ans[57].ty)) and ans[57].origin.scope == "file")
+  resolve_fail(client, p, header_env(work, "ct_main", "ct_main.h"), {q_tag("ProtoOnly")}, "unknown C declaration")
+  case ans[59].ty when function_type(pr) then test.assert(pr.inputs[1]:same(c.CType.pointer(ans[53].ty))) else raise "prior_file_ref" end
+  case ans[60].ty when function_type(pr) then
+    test.assert(pr.inputs[1]:same(pr.inputs[2]), "same-proto LaterTag params must agree")
+    test.assert(not pr.inputs[1]:same(c.CType.pointer(ans[61].ty)), "proto LaterTag must stay distinct from later file LaterTag")
+  else raise "later_proto_ref" end
+  case ans[62].ty when function_type(pr) then
+    case pr.inputs[2] when pointer(ft) then
+      case ft when function_type(cp) then test.assert(cp.inputs[1]:same(pr.inputs[1]), "nested callback must reuse OuterProto")
+      else raise "outer_nested_cb inner" end
+    else raise "outer_nested_cb ptr" end
+  else raise "outer_nested_cb" end
+  resolve_fail(client, p, header_env(work, "ct_main", "ct_main.h"), {q_tag("AggProto")}, "unknown C declaration")
+
+  -- Tag-kind conflict rejections (L858..L912)
+  const tag_err = "tag type that does not match previous declaration"
+  fs.write_file(path.join(work, "bad_t1.h"), "enum ConflictT { CT_1 }; struct ConflictT { int a; };\n")
+  resolve_fail(client, p, header_env(work, "bad_t1", "bad_t1.h"), {q_tag("ConflictT")}, tag_err)
+  fs.write_file(path.join(work, "bad_t2.h"), "struct ConflictSU { int a; }; union ConflictSU { int b; };\n")
+  resolve_fail(client, p, header_env(work, "bad_t2", "bad_t2.h"), {q_tag("ConflictSU")}, tag_err)
+  fs.write_file(path.join(work, "bad_t3.h"), "void f(struct SameP *a, union SameP *b);\n")
+  resolve_fail(client, p, header_env(work, "bad_t3", "bad_t3.h"), {q_ord("f")}, tag_err)
+  fs.write_file(path.join(work, "bad_t4.h"), "struct PriorF { int a; }; void g(union PriorF *p);\n")
+  resolve_fail(client, p, header_env(work, "bad_t4", "bad_t4.h"), {q_ord("g")}, tag_err)
+  fs.write_file(path.join(work, "bad_t5.h"), "void h(struct OutP *a, void (*cb)(union OutP *b));\n")
+  resolve_fail(client, p, header_env(work, "bad_t5", "bad_t5.h"), {q_ord("h")}, tag_err)
+end
+
+function test_ctypes_declarations_prototypes_consensus_and_tag_scoping(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  run_ctypes_on_pack(sdk, false)
+  run_ctypes_on_pack(sdk, true)
+end
+
+-- 2. spec/cdefines_spec.lua (object-like macro metadata: floats, builtins, casts, accessors,
+--    projections, identifier aliases/self-refs, full boundary/suffix/base integer macros,
+--    compound & logical expressions, and outer cast on cast path).
+function test_cdefines_macros_casts_accessors_projections_and_compounds(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const p = load_pack(sdk, false)
+  const client = clang.open(p, make_tools(sdk, false))
+  defer client:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+
+  fs.write_file(path.join(work, "cd_macros.h"), [[
+typedef void (*ffi_handler)(int);
+int *ffi_int_location(void);
+int target_fn(int x);
+extern int target_obj;
+extern int self_obj;
+
+/* L254: floating literal ranks & expressions */
+#define F_D1 12.
+#define F_D2 (-1e3)
+#define F_F1 (+1E-3F)
+#define F_F2 0x1.8p-2f
+#define F_LD 0X1P+2L
+#define F_MUL (3 * 1.5f)
+#define F_ADD_D (1.0f + 1.0)
+#define F_ADD_LD (1.0f + 1.0L)
+#define F_TERN (1 ? 1.0f : 1.0L)
+#define F_CMP (1.0f < 3)
+
+/* L274: compiler floating constants */
+#define B_INF __builtin_inf()
+#define B_INFF __builtin_inff()
+#define B_INFL __builtin_infl()
+#define B_HV __builtin_huge_val()
+#define B_HVF __builtin_huge_valf()
+#define B_HVL __builtin_huge_vall()
+#define B_NAN __builtin_nan("")
+#define B_NANF __builtin_nanf("")
+#define B_NANL __builtin_nanl("")
+#define B_NANS __builtin_nans("")
+#define B_NANSF __builtin_nansf("")
+#define B_NANSL __builtin_nansl("")
+#define B_BAD_UNKNOWN __builtin_unknown()
+#define B_BAD_ARITY __builtin_inff(1)
+#define B_BAD_NAN __builtin_nanf()
+
+/* L326, L356, foreigntypes L83: outer casts vs malformed/void casts */
+#define CAST_TD ((ffi_handler)(0))
+#define CAST_DIRECT ((void (*)(int))0)
+#define CAST_UL ((unsigned long)7)
+#define CAST_VOID ((void)0)
+#define CAST_BAD_MISSING ((missing_handler)0)
+#define CAST_BAD_TRAIL ((ffi_handler)0) trailing
+
+/* L372: dereferenced accessor macro */
+#define MY_ERRNO (*ffi_int_location())
+#define BAD_POSTFIX (*ffi_int_location()).missing_field
+
+/* L406, L425: pure dotted field projection vs non-dotted replacement shapes */
+struct Deep { int leaf; };
+struct Mid { struct Deep sub; };
+struct Top { struct Mid mid; };
+#define PROJ_DOT mid.sub.leaf
+#define PROJ_NON_DOT (mid.sub.leaf + 1)
+
+/* L475, L515, L577: bare identifier function/object aliases, self-ref, unknown leaf */
+#define ALIAS_FN target_fn
+#define ALIAS_OBJ target_obj
+#define self_obj self_obj
+#define UNKNOWN_LEAF nonexistent_c_ident
+
+/* L660, L765, L788: real C99 boundary/suffix/base classes, compound & logical/unary exprs */
+#define I_DEC_2G 2147483648
+#define I_HEX_2G 0x80000000
+#define I_OCT_4G 037777777777
+#define I_U 4294967295U
+#define I_UL 4294967296UL
+#define I_LL 9223372036854775807LL
+#define I_ULL 18446744073709551615ULL
+#define I_COMP ((1U + 02L) << 0x3ULL)
+#define I_WRAP (0xffffffffU + 1U)
+#define I_LOG (!0 && (1 || 0) && (~0 == -1))
+
+/* L862: outer cast stays on cast path */
+#define CL_CAST ((ffi_handler)((ffi_handler)0))
+]])
+
+  const env = header_env(work, "cd_macros", "cd_macros.h")
+  const ans = ok(client:resolve(p.spec, env, {
+    q_val("F_D1"), q_val("F_D2"), q_val("F_F1"), q_val("F_F2"), q_val("F_LD"),
+    q_val("F_MUL"), q_val("F_ADD_D"), q_val("F_ADD_LD"), q_val("F_TERN"), q_val("F_CMP"),
+    q_val("B_INF"), q_val("B_INFF"), q_val("B_INFL"),
+    q_val("B_HV"), q_val("B_HVF"), q_val("B_HVL"),
+    q_val("B_NAN"), q_val("B_NANF"), q_val("B_NANL"),
+    q_val("B_NANS"), q_val("B_NANSF"), q_val("B_NANSL"),
+    q_val("CAST_TD"), q_val("CAST_DIRECT"), q_val("CAST_UL"),
+    q_val("MY_ERRNO"), q_tag("Top"),
+    q_val("ALIAS_FN"), q_val("ALIAS_OBJ"), q_val("self_obj"),
+    q_val("I_DEC_2G"), q_val("I_HEX_2G"), q_val("I_OCT_4G"),
+    q_val("I_U"), q_val("I_UL"), q_val("I_LL"), q_val("I_ULL"),
+    q_val("I_COMP"), q_val("I_WRAP"), q_val("I_LOG"),
+    q_val("CL_CAST"),
+  }, running)).declarations
+
+  const f32 = c.CType.floating(c.FloatKind.f32())
+  const f64 = c.CType.floating(c.FloatKind.f64())
+  const fld = c.CType.floating(c.FloatKind.long_double())
+  const i32 = c.CType.integer(3, 32, true)
+  const u32 = c.CType.integer(3, 32, false)
+  const i64l = c.CType.integer(4, 64, true)
+  const u64l = c.CType.integer(4, 64, false)
+  const i64ll = c.CType.integer(5, 64, true)
+  const u64ll = c.CType.integer(5, 64, false)
+
+  test.assert(ans[1].ty:same(f64) and ans[2].ty:same(f64))
+  test.assert(ans[3].ty:same(f32) and ans[4].ty:same(f32) and ans[5].ty:same(fld))
+  test.assert(ans[6].ty:same(f32) and ans[7].ty:same(f64) and ans[8].ty:same(fld) and ans[9].ty:same(fld))
+  test.assert(ans[10].ty:same(i32))
+  for idx = 0, 3 do
+    test.assert(ans[11 + idx * 3].ty:same(f64))
+    test.assert(ans[12 + idx * 3].ty:same(f32))
+    test.assert(ans[13 + idx * 3].ty:same(fld))
+  end
+
+  -- Outer casts
+  case ans[23].ty when typedef(orig) then test.assert(orig.name == "ffi_handler") else raise "CAST_TD" end
+  case ans[24].ty when pointer(ft) then
+    case ft when function_type(pr) then test.assert(#pr.inputs == 1 and pr.inputs[1]:same(i32)) else raise "CAST_DIRECT fn" end
+  else raise "CAST_DIRECT" end
+  test.assert(ans[25].ty:same(u64l) and ans[25].constant_bits == strings.pack("<I8", 7))
+
+  -- Dereferenced accessor macro (*ffi_int_location()) is writable int lvalue
+  test.assert(ans[26].ty:same(i32))
+  const cat26? = ans[26].category
+  test.assert(cat26 ~= nil)
+  case cat26 when lvalue(ro) then test.assert(not ro, "MY_ERRNO must be writable lvalue") else raise "MY_ERRNO lvalue" end
+
+  -- Dotted field projection vs non-dotted
+  const topl? = ans[27].layout
+  test.assert(topl ~= nil and topl:lookup("PROJ_DOT") ~= nil and topl:lookup("PROJ_NON_DOT") == nil)
+
+  -- Function/object aliases & self-ref
+  case ans[28].ty when function_type(pr) then test.assert(#pr.inputs == 1 and pr.result:same(i32)) else raise "ALIAS_FN" end
+  test.assert(ans[29].ty:same(i32) and ans[30].ty:same(i32))
+
+  -- Real boundary/suffix/base transitions, compound crossing, unsigned wrap, & logical expr
+  test.assert(ans[31].ty:same(i64l) and ans[31].constant_bits == strings.pack("<i8", 2147483648))
+  test.assert(ans[32].ty:same(u32) and ans[32].constant_bits == strings.pack("<I4", 0x80000000))
+  test.assert(ans[33].ty:same(u32) and ans[33].constant_bits == strings.pack("<I4", 0xffffffff))
+  test.assert(ans[34].ty:same(u32) and ans[34].constant_bits == strings.pack("<I4", 0xffffffff))
+  test.assert(ans[35].ty:same(u64l) and ans[35].constant_bits == strings.pack("<I8", 4294967296))
+  test.assert(ans[36].ty:same(i64ll) and ans[36].constant_bits == strings.pack("<i8", 9223372036854775807))
+  test.assert(ans[37].ty:same(u64ll) and ans[37].constant_bits == strings.pack("<i8", -1))
+  test.assert(ans[38].ty:same(i64l) and ans[38].constant_bits == strings.pack("<i8", 24))
+  test.assert(ans[39].ty:same(u32) and ans[39].constant_bits == strings.pack("<I4", 0))
+  test.assert(ans[40].ty:same(i32) and ans[40].constant_bits == strings.pack("<i4", 1))
+  case ans[41].ty when typedef(orig) then test.assert(orig.name == "ffi_handler") else raise "CL_CAST" end
+
+  -- Negative rejections: bad builtins, CAST_VOID (Item 45 #7), bad casts, bad postfix, unknown leaf
+  resolve_fail(client, p, env, {q_val("B_BAD_UNKNOWN")}, "unknown builtin '__builtin_unknown'")
+  resolve_fail(client, p, env, {q_val("B_BAD_ARITY")}, "too many arguments")
+  resolve_fail(client, p, env, {q_val("B_BAD_NAN")}, "too few arguments")
+  resolve_fail(client, p, env, {q_val("CAST_VOID")}, "C macro 'CAST_VOID' has void type")
+  resolve_fail(client, p, env, {q_val("CAST_BAD_MISSING")}, "undeclared")
+  resolve_fail(client, p, env, {q_val("CAST_BAD_TRAIL")}, "expected ')'")
+  resolve_fail(client, p, env, {q_val("BAD_POSTFIX")}, "not a structure or union")
+  resolve_fail(client, p, env, {q_val("UNKNOWN_LEAF")}, "undeclared identifier 'nonexistent_c_ident'")
+  const cfg = checker.ForeignConfig({work}, {}, p.spec.abi_key)
+  const void_tree = parse_mod("bad_cast_void", path.join(work, "bad_cast_void.titan"), [[
+foreign import "cd_macros.h"
+function bad() local _ = ffi.CAST_VOID end
+]])
+  case checker.check(void_tree, {}, p.spec, client, running, cfg)
+  when ok(res) then
+    test.assert(res.checked == nil and #res.issues > 0, "CAST_VOID must fail checker")
+    test.assert(strings.find(issue_msg(res.issues[1]), "has void type") ~= nil, issue_msg(res.issues[1]))
+  when failed(issues) then
+    test.assert(strings.find(issue_msg(issues[1]), "has void type") ~= nil, issue_msg(issues[1]))
+  when cancelled() then raise "unexpected cancellation"
+  end
+
+  -- Item 45 #1 (cdriver L2959 / cdefines L599): active object-like type macro shadowing
+  fs.write_file(path.join(work, "type_macro.h"), [[
+typedef double cdriver_replacement_type;
+typedef int cdriver_public_type;
+typedef int cdriver_chain_type;
+typedef signed char cdriver_self_type;
+typedef short cdriver_cyc_a;
+typedef long cdriver_cyc_b;
+typedef unsigned int cdriver_non_td;
+#define cdriver_public_type cdriver_replacement_type
+#define cdriver_mid_alias cdriver_replacement_type
+#define cdriver_chain_type cdriver_mid_alias
+#define cdriver_macro_only_type cdriver_replacement_type
+#define cdriver_self_type cdriver_self_type
+#define cdriver_cyc_a cdriver_cyc_b
+#define cdriver_cyc_b cdriver_cyc_a
+#define cdriver_non_td 42
+]])
+  const tm_env = header_env(work, "type_macro", "type_macro.h")
+  const tm = ok(client:resolve(p.spec, tm_env, {
+    q_type("cdriver_replacement_type"), q_type("cdriver_public_type"), q_type("cdriver_chain_type"),
+    q_type("cdriver_self_type"), q_type("cdriver_cyc_a"), q_type("cdriver_non_td"),
+  }, running)).declarations
+  test.assert(c.normalized(tm[1].ty):same(f64))
+  test.assert(c.normalized(tm[2].ty):same(f64), "shadowed typedef cdriver_public_type must resolve to double")
+  test.assert(c.normalized(tm[3].ty):same(f64), "transitive shadowed typedef must resolve to double")
+  test.assert(c.normalized(tm[4].ty):same(c.CType.integer(1, 8, true)), "self-ref typedef must stay signed char")
+  test.assert(c.normalized(tm[5].ty):same(c.CType.integer(2, 16, true)), "2-cycle typedef must stay short")
+  test.assert(c.normalized(tm[6].ty):same(u32), "non-typedef macro replacement must leave typedef intact")
+  resolve_fail(client, p, tm_env, {q_type("cdriver_macro_only_type")}, "unknown C declaration: cdriver_macro_only_type")
+
+  -- Item 45 #2 (cdriver L2905 / ctypes L582): composite C99 array bounds in BOTH orders
+  fs.write_file(path.join(work, "comp_arr.h"), [[
+typedef int ta[];
+extern ta a_alias_first;
+extern int a_alias_first[7];
+extern int a_direct_first[7];
+extern ta a_direct_first;
+extern ta *p_alias_first;
+extern int (*p_alias_first)[7];
+extern int (*p_direct_first)[7];
+extern ta *p_direct_first;
+extern void f_alias_first(ta *values);
+extern void f_alias_first(int (*values)[7]);
+extern void f_direct_first(int (*values)[7]);
+extern void f_direct_first(ta *values);
+extern ta untouched_arr;
+]])
+  const ca_env = header_env(work, "comp_arr", "comp_arr.h")
+  const ca = ok(client:resolve(p.spec, ca_env, {
+    q_ord("a_alias_first"), q_ord("a_direct_first"),
+    q_ord("p_alias_first"), q_ord("p_direct_first"),
+    q_ord("f_alias_first"), q_ord("f_direct_first"),
+    q_ord("untouched_arr"),
+  }, running)).declarations
+  const arr7 = c.CType.array(i32, 7)
+  const parr7 = c.CType.pointer(arr7)
+  test.assert(c.normalized(ca[1].ty):same(arr7), "a_alias_first must composite to int[7]")
+  test.assert(c.normalized(ca[2].ty):same(arr7), "a_direct_first must composite to int[7]")
+  test.assert(c.normalized(ca[3].ty):same(parr7), "p_alias_first must composite to int(*)[7]")
+  test.assert(c.normalized(ca[4].ty):same(parr7), "p_direct_first must composite to int(*)[7]")
+  for idx = 5, 6 do
+    case ca[idx].ty
+    when function_type(pr) then
+      test.assert(#pr.inputs == 1 and c.normalized(pr.inputs[1]):same(parr7),
+        "function redeclaration #" .. idx .. " must composite param to int(*)[7]")
+    else raise "expected function_type for composite param" end
+  end
+  test.assert(c.normalized(ca[7].ty):same(c.CType.array(i32, nil)), "untouched_arr must remain incomplete")
+
+  -- Item 45 #4 (cdefines L441): transitive field-macro expansion & redefinition digest change
+  fs.write_file(path.join(work, "trans_field1.h"), [[
+struct Leaf { int leaf; int self; };
+struct Holder { struct Leaf nested; struct Leaf other; };
+#define alias nested
+#define projected alias.leaf
+#define mid_step alias
+#define deep_proj mid_step.leaf
+#define self self
+#define self_proj nested.self
+#define bad_num 42
+#define bad_proj bad_num.leaf
+]])
+  fs.write_file(path.join(work, "trans_field2.h"), [[
+struct Leaf { int leaf; int self; };
+struct Holder { struct Leaf nested; struct Leaf other; };
+#define alias other
+#define projected alias.leaf
+]])
+  const tf1_lay? = ok(client:resolve(p.spec, header_env(work, "tf1", "trans_field1.h"), {q_tag("Holder")}, running)).declarations[1].layout
+  const tf2_lay? = ok(client:resolve(p.spec, header_env(work, "tf2", "trans_field2.h"), {q_tag("Holder")}, running)).declarations[1].layout
+  test.assert(tf1_lay ~= nil and tf2_lay ~= nil)
+  const p1? = tf1_lay:lookup("projected")
+  const p2? = tf2_lay:lookup("projected")
+  const dp? = tf1_lay:lookup("deep_proj")
+  const sp? = tf1_lay:lookup("self_proj")
+  test.assert(p1 ~= nil and p2 ~= nil and dp ~= nil and sp ~= nil)
+  test.assert(tf1_lay:lookup("bad_proj") == nil, "non-identifier expanded field macro must be excluded")
+  test.assert(p1.bit_offset == 0 and p2.bit_offset == 64, "redefined alias must move projected from nested to other")
+  test.assert(p1.alias ~= nil and p2.alias ~= nil and p1.alias.digest ~= p2.alias.digest,
+    "expanded field-macro digest must change when transitive alias changes")
+
+  -- B3 bounded expandFieldTokens stress: 40-hop alias chain (>32 depth cap) and 20-level exponential
+  -- empty-macro bomb (>256 step cap) finish cleanly without crashing/hanging while valid alias works!
+  const stress = strings.writer()
+  defer stress:close()
+  stress:write("struct Leaf { int leaf; };\nstruct Holder { struct Leaf nested; };\n")
+  stress:write("#define ok_alias nested\n#define ok_proj ok_alias.leaf\n")
+  for k = 0, 39 do stress:write("#define CH_" .. k .. " CH_" .. (k + 1) .. "\n") end
+  stress:write("#define CH_40 nested.leaf\n")
+  stress:write("#define EMP_0\n")
+  for k = 1, 20 do stress:write("#define EMP_" .. k .. " EMP_" .. (k - 1) .. " EMP_" .. (k - 1) .. "\n") end
+  stress:write("#define EMP_BOMB EMP_20 nested.leaf\n")
+  fs.write_file(path.join(work, "trans_stress.h"), stress:drain())
+  const st_lay? = ok(client:resolve(p.spec, header_env(work, "tfs", "trans_stress.h"), {q_tag("Holder")}, running)).declarations[1].layout
+  test.assert(st_lay ~= nil and st_lay:lookup("ok_proj") ~= nil)
+  test.assert(st_lay:lookup("CH_0") == nil, "depth-40 chain must be conservatively excluded")
+  test.assert(st_lay:lookup("EMP_BOMB") == nil, "exponential empty-macro bomb must be conservatively excluded")
+
+  -- Item 45 #5 (ffi_macro_aggregate_spec / cdefines L836,L870 / foreigntypes L1003,L1032):
+  -- Full spec/fixtures/ffi_065/macro_aggregates.h published + rejected compound-literal matrix!
+  const agg_hdr = path.join(os.cwd(), "spec", "fixtures", "ffi_065", "macro_aggregates.h")
+  const agg_env = c.Environment("agg_mod", {c.Header(path.join(work, "agg.titan"), agg_hdr, true)}, {}, {work}, strings.rep("A", 32))
+  const pub_names: const {string} = {
+    "AGG_PLAIN", "AGG_PARENTHESIZED", "AGG_DESIGNATED", "AGG_ENUMERATOR_DESIGNATOR",
+    "AGG_RED", "AGG_UNION", "AGG_HOLDER", "AGG_OPERATORS", "AGG_SIZES", "AGG_CAST",
+    "AGG_TAG", "AGG_REDEFINED",
+  }
+  const pub_qs: {c.Query} = {}
+  for i = 1, #pub_names do pub_qs[i] = q_val(pub_names[i]) end
+  const pub_ans = ok(client:resolve(p.spec, agg_env, pub_qs as const {c.Query}, running)).declarations
+  for i = 1, #pub_ans do
+    const cat? = pub_ans[i].category
+    test.assert(cat ~= nil, pub_names[i] .. " missing category")
+    case cat when rvalue() then else raise pub_names[i] .. " must be Category::RValue, not lvalue" end
+  end
+  -- Checker accepts reads/copies/const-ref of compound-literal macros and rejects writes, mutable out-arg, & escape
+  const agg_cfg = checker.ForeignConfig({work}, {}, p.spec.abi_key)
+  const _ = check_ok(p.spec, client, agg_cfg, "agg_reads", path.join(work, "agg_reads.titan"),
+    'foreign import "' .. agg_hdr .. '"\n' .. [[
+local foreign function by_const(s: const *agg_size): int
+  return s[0].kind
+end
+local function sink_by_value(s: foreign agg_size): integer
+  return s.kind as integer
+end
+function reads(): integer
+  local w = ffi.AGG_PLAIN
+  w.kind = 2
+  local color: foreign agg_color = ffi.AGG_RED
+  local kind = ffi.AGG_DESIGNATED.kind
+  local held = ffi.AGG_HOLDER.values[1]
+  local fraction = ffi.AGG_UNION.fraction
+  return w.kind as integer + color.r as integer + kind as integer + held as integer +
+         sink_by_value(ffi.AGG_PARENTHESIZED) + by_const(ffi.AGG_PLAIN) as integer
+end
+]], {})
+  const bad_uses: const {const {string}} = {
+    {"function f() ffi.AGG_RED.r = 3 end\n", "cannot assign to C macro constant"},
+    {"function f() ffi.AGG_HOLDER.values[1] = 3 end\n", "cannot assign to C macro constant"},
+    {"function f(v: foreign agg_color) ffi.AGG_RED = v end\n", "cannot assign"},
+    {"local foreign function by_mut(s: *agg_size): int return s[0].kind end\nfunction f(): integer return by_mut(ffi.AGG_PLAIN) as integer end\n", "is a temporary; bind it to a local to pass it as a mutable"},
+    {"function f() local q: foreign const *int = ffi.AGG_HOLDER.values end\n", "points into a temporary"},
+    {"function f() local q: foreign const *agg_size = ffi.AGG_PLAIN end\n", "points into a temporary"},
+  }
+  for i = 1, #bad_uses do
+    const t = parse_mod("agg_bad_" .. i, path.join(work, "agg_bad_" .. i .. ".titan"),
+      'foreign import "' .. agg_hdr .. '"\n' .. bad_uses[i][1])
+    const r = ok(checker.check(t, {}, p.spec, client, running, agg_cfg))
+    test.assert(r.checked == nil and #r.issues > 0, "expected checker rejection for agg_bad_" .. i)
+    test.assert(strings.find(issue_msg(r.issues[1]), bad_uses[i][2]) ~= nil,
+      "agg_bad_" .. i .. " got: " .. issue_msg(r.issues[1]))
+  end
+  -- Every single rejected compound literal macro in macro_aggregates.h with exact S0 reason!
+  const rej_agg: const {const {string}} = {
+    {"AGG_CALL", "C macro 'AGG_CALL' is a compound literal that Titan does not import: calls a function"},
+    {"AGG_ADDRESS", "C macro 'AGG_ADDRESS' is a compound literal that Titan does not import: takes an address"},
+    {"AGG_STRING", "C macro 'AGG_STRING' is a compound literal that Titan does not import: contains a string"},
+    {"AGG_STRING_VALUE", "C macro 'AGG_STRING_VALUE' is a compound literal that Titan does not import: contains a string"},
+    {"AGG_OBJECT", "C macro 'AGG_OBJECT' is a compound literal that Titan does not import: names 'agg_global', which is not a C enumerator"},
+    {"AGG_INCREMENT", "C macro 'AGG_INCREMENT' is a compound literal that Titan does not import: has a side effect"},
+    {"AGG_ASSIGNMENT", "C macro 'AGG_ASSIGNMENT' is a compound literal that Titan does not import: has a side effect"},
+    {"AGG_COMMA", "C macro 'AGG_COMMA' is a compound literal that Titan does not import: uses the comma operator"},
+    {"AGG_SIZEOF_EXPRESSION", "C macro 'AGG_SIZEOF_EXPRESSION' is a compound literal that Titan does not import: takes the size of an expression"},
+    {"AGG_SIZEOF_VARIABLE", "C macro 'AGG_SIZEOF_VARIABLE' is a compound literal that Titan does not import: takes the size of a type whose size is not constant"},
+    {"AGG_POINTER_CAST", "C macro 'AGG_POINTER_CAST' is a compound literal that Titan does not import: casts to a non-arithmetic type"},
+    {"AGG_NESTED_CALL", "C macro 'AGG_NESTED_CALL' is a compound literal that Titan does not import: calls a function"},
+    {"AGG_SCALAR", "C macro 'AGG_SCALAR' is a compound literal that Titan does not import: scalar compound literal"},
+    {"AGG_ARRAY", "C macro 'AGG_ARRAY' is a compound literal that Titan does not import: array compound literal"},
+    {"AGG_ARRAY_TYPEDEF", "C macro 'AGG_ARRAY_TYPEDEF' is a compound literal that Titan does not import: array compound literal"},
+    {"AGG_INCOMPLETE", "C macro 'AGG_INCOMPLETE' is a compound literal that Titan does not import: incomplete type"},
+    {"AGG_FLEXIBLE", "C macro 'AGG_FLEXIBLE' is a compound literal that Titan does not import: flexible array member"},
+    {"AGG_POINTER", "C macro 'AGG_POINTER' is a compound literal that Titan does not import: contains a pointer"},
+    {"AGG_NESTED_POINTER", "C macro 'AGG_NESTED_POINTER' is a compound literal that Titan does not import: contains a pointer"},
+    {"AGG_FUNCTION_POINTER", "C macro 'AGG_FUNCTION_POINTER' is a compound literal that Titan does not import: contains a pointer"},
+    {"AGG_MEMBER", "member 'AGG_MEMBER' not found inside module 'ffi'"},
+    {"AGG_MEMBER_UNPARENTHESIZED", "member 'AGG_MEMBER_UNPARENTHESIZED' not found inside module 'ffi'"},
+  }
+  for i = 1, #rej_agg do
+    resolve_fail(client, p, agg_env, {q_val(rej_agg[i][1])}, rej_agg[i][2])
+  end
+
+  -- Item 60: incomplete-type compound-literal macros (struct/union/typedef/alias/helper,
+  -- mixed batch, duplicate-param coexistence, end-to-end checker) plus fail-closed negative
+  -- controls (broken header declaration, GNU statement-expr, bare void, member-of-temporary).
+  const agg_inc_check = ok(checker.check(
+    parse_mod("agg_inc_chk", path.join(work, "agg_inc_chk.titan"),
+      'foreign import "' .. agg_hdr .. '"\nfunction f() local x = ffi.AGG_INCOMPLETE end\n'),
+    {}, p.spec, client, running, agg_cfg))
+  test.assert(agg_inc_check.checked == nil and #agg_inc_check.issues > 0, "expected AGG_INCOMPLETE checker failure")
+  test.assert(strings.find(issue_msg(agg_inc_check.issues[1]),
+    "C macro 'AGG_INCOMPLETE' is a compound literal that Titan does not import: incomplete type") ~= nil,
+    "unexpected AGG_INCOMPLETE checker diagnostic: " .. issue_msg(agg_inc_check.issues[1]))
+  resolve_fail(client, p, agg_env, {q_val("AGG_PLAIN"), q_val("AGG_INCOMPLETE")},
+    "C macro 'AGG_INCOMPLETE' is a compound literal that Titan does not import: incomplete type")
+
+  fs.write_file(path.join(work, "item60_incomplete.h"), [[
+struct inc_s;
+union inc_u;
+struct inc_full { int a; };
+typedef struct inc_s inc_td;
+typedef void inc_void_td;
+int inc_dup_proto(int a, int a);
+#define INC_LITERAL(type) (type)
+#define INC_MAKE(T, x) ((T){ x })
+#define INC_WRAP(X) X
+#define INC_ID(a) (a)
+#define INC_ASVOID(X) (void)
+#define INC_MY_VOID void
+#define INC_UNION ((union inc_u){ 0 })
+#define INC_TYPEDEF ((inc_td){ 0 })
+#define INC_ALIAS INC_TYPEDEF
+#define INC_HELPER INC_LITERAL(struct inc_s){ 0 }
+#define INC_BY_MAKE INC_MAKE(struct inc_s, 1)
+#define INC_BY_WRAP INC_WRAP(((struct inc_s){ 1 }))
+#define INC_MULTI_WRAP INC_ID(INC_WRAP(INC_MAKE(struct inc_s, 1)))
+#define INC_INLINE_MEMBER ((struct inc_s){ .x = 1 })
+#define INC_MANY ((inc_td){ 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63 })
+#define INC_VOID_CL ((void){ 0 })
+#define INC_VOID_TD ((inc_void_td){ 0 })
+#define INC_VOID_FN INC_ASVOID(int){ 0 }
+#define INC_VOID_TYPEOF ((__typeof__(void)){ 0 })
+#define INC_VOID_MACRO ((INC_MY_VOID){ 0 })
+#define INC_GNU_STMT ({ struct inc_s v; v; })
+#define INC_NESTED_GNU ((struct inc_s){ ({ struct inc_s broken; broken; }) })
+#define INC_MEMBER ((struct inc_s){ 0 }).x
+#define INC_WRAPPED_PROJ INC_WRAP(INC_MAKE(struct inc_s, 1)).x
+#define INC_INNER_FULL ((struct inc_full){ (int)sizeof((inc_td){ 0 }) })
+#define INC_INNER_ARRAY ((int[1]){ (int)sizeof((inc_td){ 0 }) })
+#define INC_COND (1 ? ((inc_td){ 1 }) : ((inc_td){ 2 }))
+#define INC_DEREF *(&(inc_td){ 1 })
+]])
+  const inc_env = header_env(work, "item60_inc", "item60_incomplete.h")
+  const inc_pos: const {const {string}} = {
+    {"INC_UNION", "C macro 'INC_UNION' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_TYPEDEF", "C macro 'INC_TYPEDEF' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_ALIAS", "C macro 'INC_ALIAS' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_HELPER", "C macro 'INC_HELPER' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_BY_MAKE", "C macro 'INC_BY_MAKE' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_BY_WRAP", "C macro 'INC_BY_WRAP' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_MULTI_WRAP", "C macro 'INC_MULTI_WRAP' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_INLINE_MEMBER", "C macro 'INC_INLINE_MEMBER' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_MANY", "C macro 'INC_MANY' is a compound literal that Titan does not import: incomplete type"},
+  }
+  for i = 1, #inc_pos do
+    resolve_fail(client, p, inc_env, {q_val(inc_pos[i][1])}, inc_pos[i][2])
+  end
+  const inc_neg: const {string} = {
+    "INC_VOID_CL", "INC_VOID_TD", "INC_VOID_FN", "INC_VOID_TYPEOF",
+    "INC_VOID_MACRO", "INC_GNU_STMT", "INC_NESTED_GNU", "INC_MEMBER",
+    "INC_WRAPPED_PROJ", "INC_INNER_FULL", "INC_INNER_ARRAY", "INC_COND", "INC_DEREF",
+  }
+  for i = 1, #inc_neg do
+    case client:resolve(p.spec, inc_env, {q_val(inc_neg[i])}, running)
+    when ok(_) then raise "expected failure for " .. inc_neg[i]
+    when cancelled() then raise "unexpected cancellation"
+    when failed(issues) then
+      const msg = issue_msg(issues[1])
+      test.assert(strings.find(msg, "variable has incomplete type") ~= nil, inc_neg[i] .. " got: " .. msg)
+      test.assert(strings.find(msg, "compound literal that Titan does not import") == nil,
+        inc_neg[i] .. " falsely classified as compound literal: " .. msg)
+    end
+  end
+  -- B2: preserve chronological first hard error when recovery is not legal.
+  fs.write_file(path.join(work, "item60_broken_hdr.h"), [[
+struct inc_s;
+static void bad_fn(void) { struct inc_s broken_header_var; int after = missing_ident; }
+#define INC_IN_BROKEN ((struct inc_s){ 0 })
+]])
+  const broken_env = header_env(work, "item60_broken", "item60_broken_hdr.h")
+  case client:resolve(p.spec, broken_env, {q_val("INC_IN_BROKEN")}, running)
+  when ok(_) then raise "expected broken header failure"
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    const broken_msg = issue_msg(issues[1])
+    test.assert(strings.find(broken_msg, "variable has incomplete type") ~= nil, "broken header got: " .. broken_msg)
+    test.assert(strings.find(broken_msg, "missing_ident") == nil, "broken header masked first error: " .. broken_msg)
+    test.assert(strings.find(broken_msg, "compound literal that Titan does not import") == nil,
+      "broken header falsely classified as compound literal: " .. broken_msg)
+  end
+
+  -- B2 (cdefines_spec.lua L870): full initializer verdict matrix against header's enumerators & typedefs,
+  -- including valid nested scalar compound literals ((Pair){ (int){1}, 2 }), non-literal sizeof extents
+  -- (sizeof(char[FIRST]), sizeof(int[1+2]), sizeof(int[sizeof(int)])), reads an object, and source-order priority!
+  fs.write_file(path.join(work, "l870_init.h"), [[
+typedef struct l870_pair { int a; int b; } l870_pair;
+typedef unsigned char l870_byte;
+typedef char *l870_ptr;
+enum { FIRST = 1 };
+extern int SECOND;
+extern int l870_fn(void);
+#define OK_ENUMS ((l870_pair){ FIRST, -FIRST })
+#define OK_DESIG ((l870_pair){ .a = FIRST, .b = 1 })
+#define OK_CASTS ((l870_pair){ (l870_byte)1, (unsigned long)FIRST })
+#define OK_SIZEOF ((l870_pair){ (int)sizeof(l870_pair), (int)sizeof(l870_byte[4]) })
+#define OK_LITERALS ((l870_pair){ (int)1.5e3f, 'a' + L'b' + 0x10 + (int).5 })
+#define OK_NESTED_SCALAR ((l870_pair){ (int){1}, (l870_byte){2} })
+#define BAD_IDENT ((l870_pair){ SECOND, 0 })
+#define BAD_TYPEDEF_PTR_CAST ((l870_pair){ (int)((l870_ptr)0 != 0), 0 })
+#define BAD_CHAR_PTR_CAST ((l870_pair){ (int)((char *)0 != 0), 0 })
+#define BAD_DEREF ((l870_pair){ *(l870_byte *)0, 0 })
+#define BAD_MEMBER_NESTED ((l870_pair){ ((l870_pair){ 1, 2 }).a, 0 })
+#define BAD_NESTED_CALL ((l870_pair){ (int){ l870_fn() }, 0 })
+#define BAD_NESTED_ADDR ((l870_pair){ (int){ (&SECOND != 0) }, 0 })
+#define BAD_SIZEOF_ENUM ((l870_pair){ (int)sizeof(char[FIRST]), 0 })
+#define BAD_SIZEOF_EXPR_BOUND ((l870_pair){ (int)sizeof(int[1 + 2]), 0 })
+#define BAD_SIZEOF_NESTED_BOUND ((l870_pair){ (int)sizeof(int[sizeof(int)]), 0 })
+#define BAD_FIRST_ORDER ((l870_pair){ (&SECOND != 0), l870_fn() })
+]])
+  const l870_env = header_env(work, "l870_mod", "l870_init.h")
+  const ok_l870: const {string} = {"OK_ENUMS", "OK_DESIG", "OK_CASTS", "OK_SIZEOF", "OK_LITERALS", "OK_NESTED_SCALAR"}
+  const ok_l870_qs: {c.Query} = {}
+  for i = 1, #ok_l870 do ok_l870_qs[i] = q_val(ok_l870[i]) end
+  const ok_l870_ans = ok(client:resolve(p.spec, l870_env, ok_l870_qs as const {c.Query}, running)).declarations
+  for i = 1, #ok_l870_ans do
+    const cat? = ok_l870_ans[i].category
+    test.assert(cat ~= nil)
+    case cat when rvalue() then else raise ok_l870[i] .. " must be Category::RValue" end
+  end
+  const bad_l870: const {const {string}} = {
+    {"BAD_IDENT", "C macro 'BAD_IDENT' is a compound literal that Titan does not import: names 'SECOND', which is not a C enumerator"},
+    {"BAD_TYPEDEF_PTR_CAST", "C macro 'BAD_TYPEDEF_PTR_CAST' is a compound literal that Titan does not import: casts to a non-arithmetic type"},
+    {"BAD_CHAR_PTR_CAST", "C macro 'BAD_CHAR_PTR_CAST' is a compound literal that Titan does not import: casts to a non-arithmetic type"},
+    {"BAD_DEREF", "C macro 'BAD_DEREF' is a compound literal that Titan does not import: reads an object"},
+    {"BAD_MEMBER_NESTED", "C macro 'BAD_MEMBER_NESTED' is a compound literal that Titan does not import: reads an object"},
+    {"BAD_NESTED_CALL", "C macro 'BAD_NESTED_CALL' is a compound literal that Titan does not import: calls a function"},
+    {"BAD_NESTED_ADDR", "C macro 'BAD_NESTED_ADDR' is a compound literal that Titan does not import: takes an address"},
+    {"BAD_SIZEOF_ENUM", "C macro 'BAD_SIZEOF_ENUM' is a compound literal that Titan does not import: takes the size of a type whose size is not constant"},
+    {"BAD_SIZEOF_EXPR_BOUND", "C macro 'BAD_SIZEOF_EXPR_BOUND' is a compound literal that Titan does not import: takes the size of a type whose size is not constant"},
+    {"BAD_SIZEOF_NESTED_BOUND", "C macro 'BAD_SIZEOF_NESTED_BOUND' is a compound literal that Titan does not import: takes the size of a type whose size is not constant"},
+    {"BAD_FIRST_ORDER", "C macro 'BAD_FIRST_ORDER' is a compound literal that Titan does not import: takes an address"},
+  }
+  for i = 1, #bad_l870 do
+    resolve_fail(client, p, l870_env, {q_val(bad_l870[i][1])}, bad_l870[i][2])
+  end
+
+  -- B2 (foreigntypes_spec.lua L1032): source-import consumer after SourceRecord header restoration
+  -- inherits macro_aggregates.h, accepts published AGG_PLAIN, and rejects AGG_CALL / AGG_STRING by exact reason!
+  const agg_prov = check_ok(p.spec, client, agg_cfg, "agg_prov", path.join(work, "agg_prov.titan"),
+    'foreign import "' .. agg_hdr .. '"\nfunction kind(): integer return ffi.AGG_PLAIN.kind as integer end\n', {})
+  const ap_v = agg_prov:declared_interface()
+  const ap_pt = ok(metadata.encode_public(ap_v, p.spec))
+  const ap_pub = ok(metadata.read_public(ap_pt, ap_v.name, p.spec, metadata.reader(), running))
+  const ap_dig = sha256.digest(ap_pt)
+  const ap_obj = sha256.digest("agg-prov-obj")
+  const ap_env? = agg_prov.environment
+  test.assert(ap_env ~= nil)
+  const ap_rec = metadata.SourceRecord(ap_v.name, strings.rep("G", 32), {}, {}, {}, {}, {},
+                                       metadata.test_functions(ap_pub), nil, ap_env.headers)
+  const ap_bytes = ok(metadata.encode_source(ap_rec, p.spec, ap_dig, ap_obj, ap_pub))
+  const ap_restored = ok(metadata.read_source(ap_bytes, ap_v.name, p.spec, ap_dig, ap_obj,
+                                              metadata.reader(), running, ap_pub))
+  const ap_hdrs? = ap_restored.inherited_headers
+  test.assert(ap_hdrs ~= nil and #ap_hdrs == 1)
+  const agg_imported: const {checker.Imported} = {checker.Imported.source(ap_pub, {}, ap_hdrs, {}, {})}
+  const _ = check_ok(p.spec, client, agg_cfg, "agg_cons_ok", path.join(work, "agg_cons_ok.titan"), [[
+local prov = import "agg_prov.titan"
+function ok_use(): integer return ffi.AGG_PLAIN.kind as integer + prov.kind() end
+]], agg_imported)
+  const src_rejs: const {const {string}} = {
+    {"AGG_CALL", "C macro 'AGG_CALL' is a compound literal that Titan does not import: calls a function"},
+    {"AGG_STRING", "C macro 'AGG_STRING' is a compound literal that Titan does not import: contains a string"},
+  }
+  for i = 1, #src_rejs do
+    const ct = parse_mod("agg_cons_bad_" .. i, path.join(work, "agg_cons_bad_" .. i .. ".titan"),
+      'local prov = import "agg_prov.titan"\nfunction bad() local _ = ffi.' .. src_rejs[i][1] .. ' end\n')
+    case checker.check(ct, agg_imported, p.spec, client, running, agg_cfg)
+    when ok(res) then
+      test.assert(res.checked == nil and #res.issues > 0, "expected source-import rejection for " .. src_rejs[i][1])
+      test.assert(strings.find(issue_msg(res.issues[1]), src_rejs[i][2]) ~= nil, issue_msg(res.issues[1]))
+    when failed(issues) then
+      test.assert(strings.find(issue_msg(issues[1]), src_rejs[i][2]) ~= nil, issue_msg(issues[1]))
+    when cancelled() then raise "unexpected cancellation"
+    end
+  end
+
+  -- Item 49 #1 (c_ffi_spec L896/L924 & foreigncache_spec L329): blocked C field macros suppress
+  -- physical fallback via CRecordLayout.blocked while preserving identity/undef/function-like fields.
+  const blk_src = strings.writer()
+  defer blk_src:close()
+  blk_src:write([[
+typedef struct ffi_projection_inner { int leaf; } ffi_projection_inner;
+typedef struct ffi_projection_left { ffi_projection_inner nested; double projected; } ffi_projection_left;
+typedef struct ffi_projection_bad { int projected; } ffi_projection_bad;
+typedef struct ffi_nonagg_bad { int nested; } ffi_nonagg_bad;
+typedef struct ffi_nested_miss { struct { int wrong; } nested; } ffi_nested_miss;
+typedef struct ffi_unsupported_record {
+  int blocked;
+  int empty;
+  int alias_other;
+  int ptr_arrow;
+  int removed;
+  int function_like;
+  int self_id;
+  union { int prom_blk; };
+  int bomb_blk;
+  int Zoo;
+  int apple;
+} ffi_unsupported_record;
+static ffi_unsupported_record ffi_unsupported_value = { 1, 2, 3, 4, 5, 6, 7, { 8 }, 9, 10, 11 };
+static ffi_projection_bad ffi_projection_bad_value = { 17 };
+#define projected nested.leaf
+#define val_42 42
+#define blocked val_42
+#define empty
+#define alias_other removed
+#define ptr_arrow a->b
+#define removed missing.member
+#undef removed
+#define function_like(v) v
+#define self_id self_id
+#define prom_blk (1 + 2)
+#define Zoo 101
+#define apple 102
+]])
+  blk_src:write("#define BLK_E0\n")
+  for k = 1, 20 do blk_src:write("#define BLK_E" .. k .. " BLK_E" .. (k - 1) .. " BLK_E" .. (k - 1) .. "\n") end
+  blk_src:write("#define bomb_blk BLK_E20 77\n")
+  fs.write_file(path.join(work, "item49_blocked.h"), blk_src:drain())
+  const blk_env = header_env(work, "item49_blk", "item49_blocked.h")
+  const prev_collate = os.setlocale(nil, "collate")
+  defer do const _ = os.setlocale(prev_collate, "collate") end
+  const _ = os.setlocale("en_US.UTF-8", "collate")
+  const blk_ans = ok(client:resolve(p.spec, blk_env, {
+    q_type("ffi_projection_left"), q_type("ffi_projection_bad"),
+    q_type("ffi_nonagg_bad"), q_type("ffi_nested_miss"), q_type("ffi_unsupported_record"),
+  }, running)).declarations
+  const left_lay? = blk_ans[1].layout
+  const bad_lay? = blk_ans[2].layout
+  const nonagg_lay? = blk_ans[3].layout
+  const nmiss_lay? = blk_ans[4].layout
+  const unsup_lay? = blk_ans[5].layout
+  test.assert(left_lay ~= nil and bad_lay ~= nil and nonagg_lay ~= nil and nmiss_lay ~= nil and unsup_lay ~= nil)
+  test.assert(left_lay:lookup("projected") ~= nil and left_lay:blocked_field("projected") == nil)
+  -- L924: ffi_projection_bad.projected blocked with missing_segment("nested", ffi_projection_bad)
+  test.assert(bad_lay:lookup("projected") == nil)
+  const b_proj? = bad_lay:blocked_field("projected")
+  test.assert(b_proj ~= nil and b_proj.expansion == "nested.leaf")
+  case b_proj.kind
+  when missing_segment(seg, owner) then
+    test.assert(seg == "nested" and types.Type.foreign(owner):display() == "foreign ffi_projection_bad")
+  else raise "expected missing_segment on ffi_projection_bad.projected" end
+  -- non_aggregate("leaf", int)
+  test.assert(nonagg_lay:lookup("projected") == nil)
+  const b_nonagg? = nonagg_lay:blocked_field("projected")
+  test.assert(b_nonagg ~= nil and b_nonagg.expansion == "nested.leaf")
+  case b_nonagg.kind
+  when non_aggregate(seg, owner) then
+    test.assert(seg == "leaf" and types.Type.foreign(owner):display() == "foreign int")
+  else raise "expected non_aggregate on ffi_nonagg_bad.projected" end
+  -- nested missing_segment("leaf", <anon>)
+  const b_nmiss? = nmiss_lay:blocked_field("projected")
+  test.assert(b_nmiss ~= nil and b_nmiss.expansion == "nested.leaf")
+  case b_nmiss.kind
+  when missing_segment(seg) then test.assert(seg == "leaf")
+  else raise "expected missing_segment on ffi_nested_miss.projected" end
+  -- L896 & foreigncache L329: unsupported macros block physical fallback; undef/fn-like/identity stay visible!
+  const expect_unsup: const {const {string}} = {
+    {"blocked", "42"},
+    {"empty", ""},
+    {"alias_other", "removed"},
+    {"ptr_arrow", "a->b"},
+    {"prom_blk", "(1 + 2)"},
+    {"bomb_blk", "<macro expansion failed>"},
+    {"Zoo", "101"},
+    {"apple", "102"},
+  }
+  for i = 1, #expect_unsup do
+    const fname, fexp = expect_unsup[i][1], expect_unsup[i][2]
+    test.assert(unsup_lay:lookup(fname) == nil, "blocked physical field must return nil: " .. fname)
+    const blk? = unsup_lay:blocked_field(fname)
+    test.assert(blk ~= nil and blk.expansion == fexp,
+      "blocked " .. fname .. " expected '" .. fexp .. "', got '" .. (blk and blk.expansion or "<nil>") .. "'")
+    case blk.kind when unsupported() then else raise "expected unsupported for " .. fname end
+  end
+  test.assert(unsup_lay:lookup("removed") ~= nil and unsup_lay:blocked_field("removed") == nil)
+  test.assert(unsup_lay:lookup("function_like") ~= nil and unsup_lay:blocked_field("function_like") == nil)
+  test.assert(unsup_lay:lookup("self_id") ~= nil and unsup_lay:blocked_field("self_id") == nil)
+  -- Checker rejects physical fallback on blocked fields while accepting undef/fn-like/identity fields!
+  const blk_cfg = checker.ForeignConfig({work}, {}, p.spec.abi_key)
+  const _ = check_ok(p.spec, client, blk_cfg, "blk_ok", path.join(work, "blk_ok.titan"), [[
+foreign import "item49_blocked.h"
+function ok_fields(): integer
+  return (ffi.ffi_unsupported_value.removed as integer)
+    + (ffi.ffi_unsupported_value.function_like as integer)
+    + (ffi.ffi_unsupported_value.self_id as integer)
+end
+]], {})
+  const blk_bad_uses: const {string} = {
+    "ffi.ffi_unsupported_value.blocked",
+    "ffi.ffi_unsupported_value.empty",
+    "ffi.ffi_unsupported_value.prom_blk",
+    "ffi.ffi_projection_bad_value.projected",
+  }
+  for i = 1, #blk_bad_uses do
+    const t = parse_mod("blk_bad_" .. i, path.join(work, "blk_bad_" .. i .. ".titan"),
+      'foreign import "item49_blocked.h"\nfunction bad(): integer return ' .. blk_bad_uses[i] .. ' as integer end\n')
+    const r = ok(checker.check(t, {}, p.spec, client, running, blk_cfg))
+    test.assert(r.checked == nil and #r.issues > 0, "checker must reject blocked field: " .. blk_bad_uses[i])
+  end
+
+  -- Item 49 #2 (c_ffi_spec L1007): CRT call-with-args and address-of/indexed-call macros stay excluded,
+  -- while 0-arg accessors (ffi_crt_base, errno), math builtins (NAN/INFINITY), and explicit casts stay accepted!
+  fs.write_file(path.join(work, "item49_crt.h"), [[
+#include <errno.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct ffi_crt_stream { int marker; } ffi_crt_stream;
+static ffi_crt_stream ffi_crt_streams[3] = { { 0 }, { 17 }, { 29 } };
+static ffi_crt_stream *ffi_crt_iob_func(unsigned index) { return &ffi_crt_streams[index]; }
+static ffi_crt_stream *ffi_crt_iob(void) { return ffi_crt_streams; }
+static int crt_scalar = 9;
+#define ffi_crt_stdout (ffi_crt_iob_func(1))
+#define ffi_crt_stderr (ffi_crt_iob_func(2))
+#define ffi_crt_indexed (&ffi_crt_iob()[1])
+#define ffi_crt_deref_arg (*ffi_crt_iob_func(1))
+#define ffi_crt_subscript (ffi_crt_iob()[1])
+#define ffi_crt_malloc (malloc(64))
+#define ffi_crt_memcmp (memcmp("a", "b", 1))
+#define ffi_crt_base (ffi_crt_iob())
+#define ffi_crt_cast_ptr ((int *)&crt_scalar)
+]])
+  const crt_env = header_env(work, "item49_crt", "item49_crt.h")
+  const crt_ok = ok(client:resolve(p.spec, crt_env, {
+    q_val("ffi_crt_iob_func"), q_val("ffi_crt_iob"), q_val("ffi_crt_base"),
+    q_val("errno"), q_val("NAN"), q_val("INFINITY"), q_val("HUGE_VAL"), q_val("ffi_crt_cast_ptr"),
+  }, running)).declarations
+  test.assert(#crt_ok == 8)
+  const crt_rej: const {string} = {
+    "ffi_crt_stdout", "ffi_crt_stderr", "ffi_crt_indexed", "ffi_crt_deref_arg", "ffi_crt_subscript",
+    "ffi_crt_malloc", "ffi_crt_memcmp",
+  }
+  for i = 1, #crt_rej do
+    resolve_fail(client, p, crt_env, {q_val(crt_rej[i])},
+      "member '" .. crt_rej[i] .. "' not found inside module 'ffi'")
+  end
+  const _ = check_ok(p.spec, client, blk_cfg, "crt_ok", path.join(work, "crt_ok.titan"), [[
+foreign import "item49_crt.h"
+function read_streams(): integer
+  local e: integer = ffi.errno as integer
+  local p: foreign *int = ffi.ffi_crt_cast_ptr
+  return (ffi.ffi_crt_iob_func(1).marker as integer)
+    + (ffi.ffi_crt_iob_func(2).marker as integer)
+    + (ffi.ffi_crt_base[0].marker as integer) + e + (p[0] as integer)
+end
+]], {})
+end
+
+-- 3. spec/foreigntypes_spec.lua (per-header origins, canonical spellings, qualifiers, _Complex double
+--    rejection, structural callback equality, prototype array view, compatible vs conflicting
+--    redeclarations, ordered tag completion & prototype-local Shadow definition, restored
+--    SourceRecord enumerator import, packed 200->uint8 enum_owner/carrier, and state-scope builtins).
+function test_foreigntypes_conversion_tags_enumerators_and_state_scopes(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const linux = load_pack(sdk, false)
+  const tools = make_tools(sdk, false)
+  const client = clang.open(linux, tools)
+  defer client:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+
+  fs.write_file(path.join(work, "ft_o1.h"), "typedef int ffi_origin_int;\n")
+  fs.write_file(path.join(work, "ft_o2.h"), "extern ffi_origin_int ffi_origin_val;\n")
+  fs.write_file(path.join(work, "ft_complex.h"), "extern _Complex double bad_cx;\n")
+  fs.write_file(path.join(work, "ft_conflict.h"), "int ffi_val(long v); int ffi_val(int v);\n")
+  fs.write_file(path.join(work, "ft_part1.h"), [[
+typedef short int my_short_int;
+typedef signed char my_schar;
+typedef signed short my_sshort;
+typedef signed int my_sint;
+typedef signed long my_slong;
+typedef signed long long my_sllong;
+typedef const int c_int_td;
+extern c_int_td arr_const_elem[3];
+extern c_int_td scalar_const_td;
+typedef int (*cb_named)(int first, double second);
+typedef int (*cb_other)(int x, double y);
+void ffi_array_callback(int (*values)[7]);
+typedef long __ffi_offset_t;
+typedef __ffi_offset_t ffi_offset_t;
+int ffi_lock(int fd, int cmd, ffi_offset_t off);
+int ffi_lock(int fd, int cmd, __ffi_offset_t off);
+struct SplitTag;
+extern struct SplitTag *split_ptr;
+struct Shadow;
+void use_shadow(struct Shadow { int local_value; } *p);
+enum FitEnum { FIT_OK = 42 };
+enum BigEnum { BIG_U64 = 18446744073709551615ULL };
+enum __attribute__((packed)) small_e { SMALL_A = 1, SMALL_B = 200 };
+typedef enum small_e small_t;
+enum plain_e { PLAIN_A = 1 };
+typedef enum plain_e plain_t;
+]])
+  fs.write_file(path.join(work, "ft_part2.h"), [[
+struct SplitTag { int complete_field; };
+]])
+  fs.write_file(path.join(work, "ft_scope.h"), [[
+#include <titan/scope.h>
+titan_scope_token scope_token_of(const titan_scope *scope);
+struct titan_scope_token scope_tag_token(struct titan_scope *scope);
+typedef titan_scope_token scope_alias;
+]])
+  fs.write_file(path.join(work, "ft_forged_scope.h"), [[
+struct titan_scope { int fake; };
+struct titan_scope_token { int fake; };
+extern struct titan_scope_token forged_tok;
+]])
+
+  const cfg = checker.ForeignConfig({work}, {}, linux.spec.abi_key)
+
+  -- L112: per-declaration origins retained across distinct headers without mutating TargetPack
+  const orig_env = c.Environment("ft_orig", {
+    c.Header(path.join(work, "o.titan"), "ft_o1.h", true),
+    c.Header(path.join(work, "o.titan"), "ft_o2.h", true),
+  }, {}, {work}, strings.rep("O", 32))
+  const od = ok(client:resolve(linux.spec, orig_env, {q_type("ffi_origin_int"), q_ord("ffi_origin_val")}, running)).declarations
+  test.assert(od[1].origin.relative_path == "ft_o1.h" and od[2].origin.relative_path == "ft_o2.h")
+
+  -- L270: unsupported C scalar extension type (_Complex double) is rejected cleanly without inventing a type
+  resolve_fail(client, linux, header_env(work, "ft_cx", "ft_complex.h"), {q_ord("bad_cx")}, "unsupported C")
+
+  -- L490: conflicting ordinary redeclaration rejected cleanly
+  resolve_fail(client, linux, header_env(work, "ft_conf", "ft_conflict.h"), {q_ord("ffi_val")}, "conflicting types")
+
+  const ft_env = c.Environment("ft_u", {
+    c.Header(path.join(work, "m.titan"), "ft_part1.h", true),
+    c.Header(path.join(work, "m.titan"), "ft_part2.h", true),
+  }, {}, {work}, strings.rep("T", 32))
+  const fd = ok(client:resolve(linux.spec, ft_env, {
+    q_type("my_short_int"), q_type("my_schar"), q_type("my_sshort"), q_type("my_sint"),
+    q_type("my_slong"), q_type("my_sllong"), q_ord("arr_const_elem"), q_ord("scalar_const_td"),
+    q_type("cb_named"), q_type("cb_other"), q_ord("ffi_array_callback"), q_ord("ffi_lock"),
+    q_tag("SplitTag"), q_ord("split_ptr"), q_tag("Shadow"), q_ord("use_shadow"),
+    q_val("FIT_OK"), q_val("BIG_U64"),
+    q_type("small_t"), q_val("SMALL_A"), q_val("SMALL_B"), q_val("PLAIN_A"),
+  }, running)).declarations
+
+  test.assert(c.normalized(fd[1].ty):same(c.CType.integer(2, 16, true)))
+  test.assert(c.normalized(fd[2].ty):same(c.CType.integer(1, 8, true)))
+  test.assert(c.normalized(fd[3].ty):same(c.CType.integer(2, 16, true)))
+  test.assert(c.normalized(fd[4].ty):same(c.CType.integer(3, 32, true)))
+  test.assert(c.normalized(fd[5].ty):same(c.CType.integer(4, 64, true)))
+  test.assert(c.normalized(fd[6].ty):same(c.CType.integer(5, 64, true)))
+  -- Array element & scalar preserve const qualifier through typedef
+  case fd[7].ty when array(elem, cnt) then
+    const _, imm, _ = c.normalized(elem)
+    test.assert(cnt == 3 and imm, "array element lost const qualifier from typedef")
+  else raise "arr_const_elem" end
+  const _, sc_imm, _ = c.normalized(fd[8].ty)
+  test.assert(sc_imm, "scalar_const_td lost const qualifier from typedef")
+  -- Callback names stay out of structural CType equality
+  test.assert(c.normalized(fd[9].ty):same(c.normalized(fd[10].ty)))
+  -- L404: prototype parameter style + pointer-to-array view int (*values)[7]
+  case fd[11].ty when function_type(pr) then
+    test.assert(not pr.variadic and #pr.inputs == 1 and pr.inputs[1]:same(c.CType.pointer(c.CType.array(c.CType.integer(3, 32, true), 7))))
+  else raise "ffi_array_callback" end
+  -- L431: compatible ordinary redeclaration through typedef alias chain
+  case fd[12].ty when function_type(pr) then
+    test.assert(#pr.inputs == 3 and c.normalized(pr.inputs[3]):same(c.CType.integer(4, 64, true)))
+  else raise "ffi_lock" end
+  -- L579, L611: ordered tag completion across ft_part1.h -> ft_part2.h shares one canonical tag origin
+  test.assert(fd[13].layout ~= nil and fd[13].layout:lookup("complete_field") ~= nil)
+  test.assert(fd[14].ty:same(c.CType.pointer(fd[13].ty)))
+  -- L687: prototype-local struct Shadow { int local_value; } does NOT complete/outer-bind file-scope struct Shadow
+  test.assert(fd[15].layout == nil, "file-scope Shadow must stay incomplete")
+  case fd[16].ty when function_type(pr) then
+    case pr.inputs[1] when pointer(pt) then
+      test.assert(not pt:same(fd[15].ty), "prototype definition Shadow must stay distinct from prior file tag")
+    else raise "use_shadow param" end
+  else raise "use_shadow" end
+
+  -- L848, L876, L908: exact enumerator values, wide u64, packed 200 -> unsigned char carrier + enum_owner identity
+  test.assert(fd[17].constant_bits == strings.pack("<i4", 42))
+  test.assert(fd[18].constant_bits == strings.pack("<i8", -1))
+  const small_tag = c.normalized(fd[19].ty)
+  case small_tag
+  when tag(_, kind, complete, _, carrier) then
+    case kind when c_enum() then else raise "small_t must be c_enum tag" end
+    test.assert(complete and carrier ~= nil and carrier.rank == 1 and carrier.bits == 8 and not carrier.signed,
+      "packed small_t (max 200) must select unsigned char carrier")
+  else raise "small_t must normalize to enum tag" end
+  const eo_a? = fd[20].enum_owner
+  const eo_b? = fd[21].enum_owner
+  const eo_p? = fd[22].enum_owner
+  test.assert(eo_a ~= nil and eo_b ~= nil and eo_p ~= nil)
+  test.assert(eo_a:same(small_tag) and eo_b:same(small_tag), "SMALL_A and SMALL_B enum_owner must match small_t")
+  test.assert(not eo_a:same(eo_p), "SMALL_A and PLAIN_A must have distinct enum_owners")
+
+  -- L853: enumerator FIT_OK survives full SourceRecord encode/read restoration into a source-importing module
+  const enum_prov = check_ok(linux.spec, client, cfg, "enum_prov", path.join(work, "enum_prov.titan"), [[
+foreign import "ft_part1.h"
+function ok_val(): integer return ffi.FIT_OK as integer end
+]], {})
+  const ep_v = enum_prov:declared_interface()
+  const ep_pt = ok(metadata.encode_public(ep_v, linux.spec))
+  const ep_pub = ok(metadata.read_public(ep_pt, ep_v.name, linux.spec, metadata.reader(), running))
+  const ep_dig = sha256.digest(ep_pt)
+  const ep_obj = sha256.digest("enum-obj")
+  const ep_env? = enum_prov.environment
+  test.assert(ep_env ~= nil)
+  const ep_rec = metadata.SourceRecord(ep_v.name, strings.rep("E", 32), {}, {}, {}, {}, {},
+                                       metadata.test_functions(ep_pub), nil, ep_env.headers)
+  const ep_bytes = ok(metadata.encode_source(ep_rec, linux.spec, ep_dig, ep_obj, ep_pub))
+  const ep_cold = ok(metadata.read_source(ep_bytes, ep_v.name, linux.spec, ep_dig, ep_obj,
+                                          metadata.reader(), running, ep_pub))
+  const ep_hdrs? = ep_cold.inherited_headers
+  test.assert(ep_hdrs ~= nil and #ep_hdrs == 1)
+  const _ = check_ok(linux.spec, client, cfg, "enum_imp", path.join(work, "enum_imp.titan"), [[
+local prov = import "enum_prov.titan"
+function imported_fit(): integer return ffi.FIT_OK as integer end
+]], {checker.Imported.source(ep_pub, {}, ep_hdrs, {}, {})})
+
+  -- L1133, L1149, L1179: state-scope builtin surface names titan_scope / titan_scope_token
+  const scope_mod = check_ok(linux.spec, client, cfg, "scope_prov", path.join(work, "scope_prov.titan"), [[
+foreign type Token = titan_scope_token
+foreign type ScopeRef = *titan_scope
+foreign type Relay = function (Token): titan_scope_token
+]], {})
+  test.assert(scope_mod.environment ~= nil)
+  const scope_unit = scope_mod.environment:unit(linux, tools)
+  const sh_pos? = strings.find(scope_unit.source, "#include <titan/scope.h>")
+  const tok_pos? = strings.find(scope_unit.source, "typedef titan_scope_token Token;")
+  test.assert(sh_pos ~= nil and tok_pos ~= nil and sh_pos < tok_pos,
+    "expected #include <titan/scope.h> before Token typedef:\n" .. scope_unit.source)
+
+  const _ = check_ok(linux.spec, client, cfg, "scope_use", path.join(work, "scope_use.titan"), [[
+local prov = import "scope_prov.titan"
+foreign import "ft_scope.h"
+function f(s: foreign ScopeRef): foreign Token
+  local t1: foreign titan_scope_token = ffi.scope_token_of(s)
+  local t2: foreign scope_alias = ffi.scope_tag_token(s)
+  return t1
+end
+]], {scope_mod:source_view()})
+
+  -- Forged user struct titan_scope_token collides cleanly against auto-included pack: titan/scope.h
+  const forged_tree = parse_mod("scope_forged", path.join(work, "scope_forged.titan"), [[
+foreign import "ft_forged_scope.h"
+function bad(): foreign titan_scope_token
+  return ffi.forged_tok
+end
+]])
+  case checker.check(forged_tree, {}, linux.spec, client, running, cfg)
+  when failed(issues) then
+    const msg = issue_msg(issues[1])
+    test.assert(strings.find(msg, "redefinition of 'titan_scope_token'") ~= nil, "unexpected forged scope msg: " .. msg)
+  when ok(res) then
+    test.assert(res.checked == nil and #res.issues > 0, "forged titan_scope_token was unexpectedly accepted")
+  when cancelled() then raise "unexpected cancellation"
+  end
+
+  -- Item 62 #3 (nominal_storage@639) + R2 B1/B2: raised AND lowered typedef alignments,
+  -- clamped field alignments, authoritative canonical tag closure across query orders, and
+  -- fixed-array element closure without needing any other reference to the tag.
+  fs.write_file(path.join(work, "align_full.h"), [==[
+typedef struct Plain { int x; } Plain;
+typedef Plain Small __attribute__((aligned(1)));
+typedef Small Small2;
+typedef Plain Big __attribute__((aligned(32)));
+typedef Big Big2;
+typedef Big NormalAgain __attribute__((aligned(4)));
+typedef struct __attribute__((aligned(32))) WideTag { int x; } WideTag;
+typedef WideTag Slim __attribute__((aligned(4)));
+typedef Slim SlimPair[2];
+typedef union Uni { int x; double y; } Uni;
+typedef Uni UniSmall __attribute__((aligned(2)));
+typedef Uni UniBig __attribute__((aligned(32)));
+typedef struct { int x; } AnonymousBig __attribute__((aligned(32)));
+typedef struct { int x; } AnonymousNormal;
+
+typedef struct ProbeNode { int n; } ProbeNode;
+typedef struct ProbeNode Normal;
+typedef struct ProbeNode Over __attribute__((aligned(32)));
+typedef struct ProbeNode NodePair[2];
+]==])
+  const align_env = header_env(work, "align_mod", "align_full.h")
+  const align_decls = ok(client:resolve(linux.spec, align_env, {
+    q_type("Plain"), q_type("Small"), q_type("Small2"),
+    q_type("Big"), q_type("Big2"), q_type("NormalAgain"),
+    q_type("WideTag"), q_type("Slim"),
+    q_type("Uni"), q_type("UniSmall"), q_type("UniBig"),
+    q_type("AnonymousBig"), q_type("AnonymousNormal"),
+  }, running)).declarations
+  const expected_aligns: const {integer} = {4, 1, 1, 32, 32, 4, 32, 4, 8, 2, 32, 32, 4}
+  for i = 1, #expected_aligns do
+    const lay? = align_decls[i].layout
+    test.assert(lay ~= nil and lay.alignment == expected_aligns[i],
+      "decl #" .. i .. " expected align " .. expected_aligns[i] .. ", got " .. (lay and ("" .. lay.alignment) or "<nil>"))
+  end
+  -- Clamped field alignments on lowered-alignment typedefs: never stronger than enclosing storage.
+  test.assert(align_decls[2].layout.fields[1].alignment == 1, "Small.x field alignment must be clamped to 1")
+  test.assert(align_decls[10].layout.fields[1].alignment == 2 and align_decls[10].layout.fields[2].alignment == 2,
+    "UniSmall fields must be clamped to 2")
+  test.assert(align_decls[8].layout.fields[1].alignment == 4, "Slim.x field alignment must be 4")
+
+  -- Nominal layout: Slim (align 4) and Small (align 1) succeed; WideTag/Big/UniBig/AnonymousBig fail.
+  const owner_id = types.Owner("align_mod", "Owner", types.OwnerKind.record_type())
+  const slim_lay = abi.layout(owner_id, {types.Field("ok_slim", types.Type.foreign(align_decls[8].ty), true, 0)},
+                              linux.spec, nil, align_decls)
+  test.assert(slim_lay.size == 32 and slim_lay.alignment == 4, "Slim nominal member must succeed with align 4")
+  const small_lay = abi.layout(owner_id, {
+    types.Field("pad", types.Type.foreign(c.CType.plain_char(true)), true, 0),
+    types.Field("s", types.Type.foreign(align_decls[2].ty), true, 1),
+    types.Field("u", types.Type.foreign(align_decls[10].ty), true, 2),
+  }, linux.spec, nil, align_decls)
+  test.assert(small_lay.alignment == 2 and small_lay.size == 14,
+    "char + Small(1) + UniSmall(2) nominal payload layout drifted")
+  const bad_indices: const {integer} = {4, 7, 11, 12}
+  for j = 1, #bad_indices do
+    const bad_idx = bad_indices[j]
+    local err_msg: string? = nil
+    do
+      const _ = abi.layout(owner_id, {types.Field("bad_obj", types.Type.foreign(align_decls[bad_idx].ty), true, 0)},
+                           linux.spec, nil, align_decls)
+    catch
+      if error is abi.LayoutError then err_msg = (error as abi.LayoutError).message else raise end
+    end
+    test.assert(err_msg ~= nil and strings.find(err_msg, "field exceeds Lua payload alignment: bad_obj") ~= nil,
+      "expected over-aligned rejection for idx " .. bad_idx .. ", got: " .. (err_msg or "<nil>"))
+  end
+
+  -- B2 query-order independence: Over-first, Normal-first, Over+NodePair-only, and NodePair-only
+  -- must all resolve NodePair = struct ProbeNode[2] to size=8, align=4.
+  const orders: const {const {c.Query}} = {
+    {q_type("Over"), q_type("Normal"), q_type("NodePair")},
+    {q_type("Normal"), q_type("Over"), q_type("NodePair")},
+    {q_type("Over"), q_type("NodePair")},
+    {q_type("NodePair")},
+  }
+  for idx = 1, #orders do
+    const decls = ok(client:resolve(linux.spec, align_env, orders[idx], running)).declarations
+    const pair_ty = decls[#orders[idx]].ty
+    const sz, al = abi.c_storage(pair_ty, linux.spec, decls)
+    test.assert(sz == 8 and al == 4, "order #" .. idx .. " NodePair got (" .. sz .. "," .. al .. ")")
+    const lay = abi.layout(owner_id, {types.Field("pair", types.Type.foreign(pair_ty), true, 0)},
+                           linux.spec, nil, decls)
+    test.assert(lay.size == 8 and lay.alignment == 4, "order #" .. idx .. " nominal NodePair failed")
+  end
+
+  -- Discriminating numeric assertions on checker .alignof constants (never merely check_ok).
+  const return_const_int = function(mod: checker.CheckedModule, name: string): integer
+    for i = 1, #mod.functions do
+      const fn = mod.functions[i]
+      if fn.symbol.name == name then
+        case fn.body.statements[1].kind
+        when return_values(vals) then
+          case vals[1].kind
+          when constant(v) then
+            case v when integer(n) then return n end
+          end
+        end
+      end
+    end
+    raise "missing constant integer return for " .. name
+  end
+  const chk_mod = check_ok(linux.spec, client, cfg, "align_chk", path.join(work, "align_chk.titan"), [[
+foreign import "align_full.h"
+function a_small(): integer return foreign Small.alignof end
+function a_small2(): integer return foreign Small2.alignof end
+function a_unismall(): integer return foreign UniSmall.alignof end
+function a_big(): integer return foreign Big.alignof end
+function a_big2(): integer return foreign Big2.alignof end
+function a_normal_again(): integer return foreign NormalAgain.alignof end
+function a_widetag(): integer return foreign WideTag.alignof end
+function a_slim(): integer return foreign Slim.alignof end
+function a_plain(): integer return foreign Plain.alignof end
+function a_uni(): integer return foreign Uni.alignof end
+function a_anon_big(): integer return foreign AnonymousBig.alignof end
+function a_anon_norm(): integer return foreign AnonymousNormal.alignof end
+function a_over_first(): integer local _ = foreign Over.alignof + foreign Normal.alignof return foreign NodePair.alignof end
+]], {})
+  test.assert(return_const_int(chk_mod, "a_small") == 1)
+  test.assert(return_const_int(chk_mod, "a_small2") == 1)
+  test.assert(return_const_int(chk_mod, "a_unismall") == 2)
+  test.assert(return_const_int(chk_mod, "a_big") == 32)
+  test.assert(return_const_int(chk_mod, "a_big2") == 32)
+  test.assert(return_const_int(chk_mod, "a_normal_again") == 4)
+  test.assert(return_const_int(chk_mod, "a_widetag") == 32)
+  test.assert(return_const_int(chk_mod, "a_slim") == 4)
+  test.assert(return_const_int(chk_mod, "a_plain") == 4)
+  test.assert(return_const_int(chk_mod, "a_uni") == 8)
+  test.assert(return_const_int(chk_mod, "a_anon_big") == 32)
+  test.assert(return_const_int(chk_mod, "a_anon_norm") == 4)
+  -- a_over_first has 2 statements (bind + return), check return_values directly:
+  local over_first_val: integer? = nil
+  for i = 1, #chk_mod.functions do
+    const fn = chk_mod.functions[i]
+    if fn.symbol.name == "a_over_first" then
+      case fn.body.statements[2].kind
+      when return_values(vals) then
+        case vals[1].kind when constant(v) then case v when integer(n) then over_first_val = n end end
+      end
+    end
+  end
+  test.assert(over_first_val == 4, "Over-first NodePair.alignof must be 4")
+  -- SlimPair (Slim[2]) without naming Slim directly must resolve Slim's lowered alignment (4).
+  const slim_pair_mod = check_ok(linux.spec, client, cfg, "slim_pair_chk", path.join(work, "slim_pair_chk.titan"), [[
+foreign import "align_full.h"
+function a_slim_pair(): integer return foreign SlimPair.alignof end
+]], {})
+  test.assert(return_const_int(slim_pair_mod, "a_slim_pair") == 4, "SlimPair.alignof must resolve Slim align 4")
+
+  -- R3 same-spelling typedef/tag lookup: appended canonical tag layouts must never
+  -- satisfy secondary type-name queries (typedef takes precedence over same-name tag).
+  const same_h = path.join(work, "same_spelling.h")
+  fs.write_file(same_h, [[
+typedef struct __attribute__((aligned(32))) SlimSame { int x; } SlimSame __attribute__((aligned(4)));
+typedef SlimSame PairLow[2];
+typedef struct WideSame { int x[8]; } WideSame __attribute__((aligned(32)));
+typedef WideSame PairHigh[2];
+typedef struct TinySame { int x; } TinySame __attribute__((aligned(1)));
+typedef TinySame PairTiny[2];
+typedef struct WideSame NaturalWide[2];
+struct TagVsInt { int x; int y; };
+typedef int TagVsInt;
+extern struct TagVsInt tag_vs_int_ext;
+]])
+  const same_cases: const {const {string}} = {
+    {"pair_low", "PairLow", "4", "ok"},
+    {"pair_high", "PairHigh", "32", "bad"},
+    {"pair_tiny", "PairTiny", "1", "ok"},
+    {"nat_wide", "NaturalWide", "4", "ok"},
+  }
+  for k = 1, #same_cases do
+    const row = same_cases[k]
+    const want_align = row[3] == "32" and 32 or (row[3] == "1" and 1 or 4)
+    const mod_name = "same_" .. row[1]
+    const src = "foreign import \"same_spelling.h\"\nfunction measure(): integer return foreign " .. row[2] .. ".alignof end\n"
+    const checked_same = check_ok(linux.spec, client, cfg, mod_name, path.join(work, mod_name .. ".titan"), src, {})
+    test.assert(return_const_int(checked_same, "measure") == want_align,
+      row[2] .. ".alignof without naming element typedef must equal " .. row[3])
+    const pair_decl = checked_same.c_declarations[1]
+    if row[4] == "ok" then
+      const lay = abi.layout(owner_id, {types.Field("field", types.Type.foreign(pair_decl.ty), true, 0)},
+                             linux.spec, nil, checked_same.c_declarations)
+      test.assert(lay.alignment == want_align, row[2] .. " nominal layout alignment mismatch")
+    else
+      local rejected_msg: string? = nil
+      do
+        const _ = abi.layout(owner_id, {types.Field("field", types.Type.foreign(pair_decl.ty), true, 0)},
+                             linux.spec, nil, checked_same.c_declarations)
+      catch
+        if error is abi.LayoutError then rejected_msg = (error as abi.LayoutError).message else raise end
+      end
+      test.assert(rejected_msg ~= nil and strings.find(rejected_msg, "field exceeds Lua payload alignment: field") ~= nil,
+        row[2] .. " nominal field must be rejected, got: " .. (rejected_msg or "<nil>"))
+    end
+  end
+  -- Appended `struct TagVsInt` from `tag_vs_int_ext` must not shadow `typedef int TagVsInt`.
+  const tag_vs_int_mod = check_ok(linux.spec, client, cfg, "tag_vs_int_chk", path.join(work, "tag_vs_int_chk.titan"), [[
+foreign import "same_spelling.h"
+function read_both(): integer
+  local x = ffi.tag_vs_int_ext.x as integer
+  local sz = foreign TagVsInt.sizeof
+  return x + sz
+end
+]], {})
+  local tag_vs_int_sz: integer? = nil
+  for i = 1, #tag_vs_int_mod.c_declarations do
+    const d = tag_vs_int_mod.c_declarations[i]
+    if d.origin.name == "TagVsInt" then
+      case d.origin.namespace when ordinary() then
+        const sz, _ = abi.c_storage(d.ty, linux.spec, tag_vs_int_mod.c_declarations)
+        tag_vs_int_sz = sz
+      end
+    end
+  end
+  test.assert(tag_vs_int_sz == 4, "TagVsInt typedef int (size 4) must win over appended struct TagVsInt (size 8)")
+end

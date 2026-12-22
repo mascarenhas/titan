@@ -1,0 +1,96 @@
+-- Execution module for spec/coder/bound_methods_spec.lua (@20..@151).
+
+record Adder
+  base: integer
+end
+
+function Adder:add(x: integer): integer
+  return self.base + x
+end
+
+function run_adder(): integer
+  const a = Adder(100)
+  const f: function (integer): integer = a:add
+  return f(5) + f(7)
+end
+
+record Caller
+  tag: integer
+end
+
+function Caller:call(p: function (): integer): integer
+  return p() + self.tag
+end
+
+function outer(g: function (function (): integer): integer,
+               p: function (): integer): integer
+  return g(p)
+end
+
+function run_fast(p: function (): integer): integer
+  const c = Caller(0)
+  return outer(c:call, p)
+end
+
+function run_slow(g: function (function (): integer): integer,
+                  p: function (): integer): integer
+  return outer(g, p)
+end
+
+record Counter
+  n: integer
+end
+
+function Counter:bump(): integer
+  self.n = self.n + 1
+  return self.n
+end
+
+function make_counter(): function (): integer
+  const c = Counter(0)
+  return c:bump
+end
+
+record Greeter
+  prefix: string
+end
+
+function Greeter:greet(name: string): string
+  return self.prefix .. name
+end
+
+function make_greeter(p: string): function (string): string
+  const g = Greeter(p)
+  return g:greet
+end
+
+record Pair
+  a: integer
+  b: integer
+end
+
+function Pair:both(): (integer, integer)
+  return self.a, self.b
+end
+
+function run_pair(): integer
+  const p = Pair(3, 4)
+  const f: function (): (integer, integer) = p:both
+  const x, y = f()
+  return x * 10 + y
+end
+
+record Box
+  v: integer
+end
+
+function Box:set(x: integer)
+  self.v = x
+end
+
+function run_void(): integer
+  const b = Box(0)
+  const f: function (integer): () = b:set
+  f(99)
+  return b.v
+end

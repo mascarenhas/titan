@@ -1,0 +1,314 @@
+--- Native error-handling trace, pin/clear, sustained OOM, and standalone
+-- formatting tests migrated from spec/coder/error_handling_spec.lua
+-- (L67, L154, L294, L319, L426, L551, L888, L1426, L1456, L1486, L1885, L1911).
+local test = import "test"
+local fs = import "fs"
+local lua = import "lua"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local _err_mod = import "compiler_tests.execution.error_mod"
+local _oom_mod = import "compiler_tests.execution.error_oom_mod"
+
+local function titanc_bin(): string
+  const explicit? = os.getenv("TITAN_EXEC_TITANC")
+  if explicit and #explicit > 0 then return explicit end
+  return "titanc"
+end
+
+local function drain_stream(stream: os.InputStream?): string
+  if not stream then return "" end
+  const out = strings.writer()
+  defer out:close()
+  while true do
+    const chunk? = stream:read()
+    if not chunk then break end
+    out:write(chunk)
+  end
+  return out:drain()
+end
+
+local function run_cmd_status(exe: string, args: {string}): (integer, string)
+  const proc = os.spawn(exe, args, os.with_merged_output)
+  const out = drain_stream(proc.stdout)
+  const status = proc:wait()
+  test.assert(status.signal == nil, exe .. " killed by signal")
+  return status.code, out
+end
+
+local function support_cpath(): string
+  const code, raw = run_cmd_status(titanc_bin(), {"--print-root"})
+  test.assert(code == 0, "titanc --print-root failed: " .. raw)
+  local root = raw
+  while #root > 0 do
+    const last = strings.sub(root, #root, #root)
+    if last == "\n" or last == "\r" then root = strings.sub(root, 1, #root - 1) else break end
+  end
+  return path.join(root, "lib/lua/5.5/?.so")
+end
+
+local function run_with_titan(mod_name: string, script: string)
+  const cpath = support_cpath()
+  const preamble = [[
+    local cpath = ...
+    local ok_req, titan = pcall(require, 'titan')
+    if not ok_req then
+      package.cpath = cpath .. ";" .. package.cpath
+      titan = require 'titan'
+    end
+    assert(type(titan) == "table" and type(titan.backtrace) == "function")
+    local test = require ']] .. mod_name .. [['
+  ]]
+  const chunk = lua.load(preamble .. "\n" .. script, "=error_native_test", nil)
+  chunk(cpath)
+end
+
+local function remove_tree(dir: string)
+  const info? = fs.lstat(dir)
+  if not info then return end
+  if info.kind == "directory" then
+    const entries = fs.list(dir)
+    for i = 1, #entries do remove_tree(path.join(dir, entries[i])) end
+    fs.rmdir(dir)
+  else
+    fs.unlink(dir)
+  end
+end
+
+function test_error_handling_native_traces_and_pins(_: test.Context)
+  test.assert(_err_mod.catch_handled_first() == 0)
+  run_with_titan("compiler_tests.execution.error_mod", [[
+    local P = "compiler_tests.execution.error_mod."
+
+    -- L67: surfaces error value separately from raw unified trace.
+    local ok, err = pcall(test.raise_outer)
+    assert(not ok and err == "deep failure", tostring(err))
+    local bt = titan.backtrace()
+    assert(not bt:find("deep failure", 1, true), bt)
+    assert(not bt:find("stack traceback:", 1, true), bt)
+    assert(not bt:find("\t", 1, true), bt)
+    assert(bt:find("in " .. P .. "raise_inner", 1, true), bt)
+    assert(bt:find("error_mod%.titan:%d+: in " .. P .. "raise_inner"), bt)
+    assert(not bt:find("error_mod%.c:%d+:"), bt)
+
+    -- L154: explicitly re-raising an error payload needs a pinned restored trace.
+    titan.clear()
+    local ok1, payload = pcall(test.payload_fail)
+    assert(not ok1 and payload == "body failed")
+    local orig = titan.backtrace()
+    assert(orig:find("in " .. P .. "payload_fail", 1, true), orig)
+
+    ok1, payload = pcall(test.payload_reraiser, payload)
+    assert(not ok1 and payload == "body failed")
+    local unpinned = titan.backtrace()
+    assert(unpinned ~= orig, unpinned)
+    assert(unpinned:find("in " .. P .. "payload_reraiser", 1, true), unpinned)
+    assert(not unpinned:find("in " .. P .. "payload_fail", 1, true), unpinned)
+
+    titan.clear()
+    ok1, payload = pcall(test.payload_fail)
+    assert(not ok1 and payload == "body failed")
+    local restored = titan.backtrace()
+    assert(restored:find("in " .. P .. "payload_fail", 1, true), restored)
+    titan.pin()
+    ok1, payload = pcall(test.payload_reraiser, payload)
+    assert(not ok1 and payload == "body failed")
+    local pinned = titan.backtrace()
+    assert(pinned == restored and not pinned:find("in " .. P .. "payload_reraiser", 1, true), pinned)
+
+    -- L426: defer cleanup re-propagates original error with its original trace.
+    titan.clear()
+    ok, err = pcall(test.eh_defer_repropagate)
+    assert(not ok and err == "deep-boom")
+    bt = titan.backtrace()
+    assert(bt:find("in " .. P .. "eh_deep", 1, true), bt)
+
+    -- L551: bare re-raise in a catch with deferred cleanup preserves original trace.
+    ok, err = pcall(test.eh_defer_bare_reraise)
+    assert(not ok and err == "deep-boom" and test.eh_bare_did_run() == true)
+    bt = titan.backtrace()
+    assert(bt:find("in " .. P .. "eh_deep", 1, true), bt)
+
+    -- L1426: bare re-raise preserves ORIGINAL deep trace.
+    ok, err = pcall(test.catch_bare_reraise)
+    assert(not ok and err == "deep-boom")
+    bt = titan.backtrace()
+    assert(bt:find("in " .. P .. "eh_deep", 1, true), bt)
+
+    -- L1456: raise <exp> in a catch builds a FRESH trace at the raise site.
+    ok, err = pcall(test.catch_fresh_raise)
+    assert(not ok and err == "fresh-error")
+    bt = titan.backtrace()
+    assert(not bt:find("in " .. P .. "eh_deep", 1, true), bt)
+    assert(bt:find("in " .. P .. "catch_fresh_raise", 1, true), bt)
+
+    -- L1486: raise <exp>, <trace> raises the value with the given trace, once.
+    local cap = test.trace_capture()
+    assert(cap:find("in " .. P .. "eh_deep", 1, true), cap)
+    ok, err = pcall(test.trace_rethrow)
+    assert(not ok and err == "deep-boom")
+    bt = titan.backtrace()
+    assert(bt:find("in " .. P .. "eh_deep", 1, true), bt)
+    assert(not bt:find("in " .. P .. "trace_rethrow", 1, true), bt)
+    assert(test.trace_caught() == cap)
+    local ok2, err2 = pcall(test.trace_fresh)
+    assert(not ok2 and err2 == "fresh-error")
+    local bt2 = titan.backtrace()
+    assert(bt2:find("in " .. P .. "trace_fresh", 1, true)
+           and not bt2:find("in " .. P .. "eh_deep", 1, true), bt2)
+
+    -- L1885 & L1911: handled catch clears trace; re-raise pin consumed before next fresh error.
+    assert(test.catch_handled_first() == 0)
+    assert(titan.backtrace() == nil, "handled catch left stale trace")
+    ok, err = pcall(test.catch_fresh_second)
+    assert(not ok and err == "second")
+    assert(titan.backtrace():find("in " .. P .. "catch_fresh_second", 1, true))
+
+    ok, err = pcall(test.catch_bare_reraise)
+    assert(not ok and err == "deep-boom")
+    local old_bt = titan.backtrace()
+    assert(old_bt:find("in " .. P .. "eh_deep", 1, true), old_bt)
+    ok, err = pcall(test.catch_fresh_second)
+    assert(not ok and err == "second")
+    local new_bt = titan.backtrace()
+    assert(new_bt ~= old_bt and new_bt:find("in " .. P .. "catch_fresh_second", 1, true)
+           and not new_bt:find("in " .. P .. "eh_deep", 1, true), new_bt)
+  ]])
+end
+
+function test_sustained_lua_oom_recovery(_: test.Context)
+  test.assert(_oom_mod.init_status() == 111)
+  run_with_titan("compiler_tests.execution.error_oom_mod", [[
+    local restore = test.restore_alloc
+    assert(test.init_status() == 111)
+
+    -- 1. Cold registry after clearing trace keys and collecting.
+    titan.clear()
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local ok, caught_mem, caught_tb, armed_before_exit = pcall(test.exercise_sustained_oom, 1)
+    restore()
+    assert(test.entered() == 1)
+    assert(ok, "cold sustained OOM escaped: " .. tostring(caught_mem))
+    assert(caught_mem == true and caught_tb == "")
+    assert(armed_before_exit == 1 and test.is_armed() == 0)
+    assert(test.markers() == 31 and test.trace_order() == 12345)
+    assert(test.denied_calls() > 0)
+
+    -- 2. Warm registry after prior catch/raise.
+    test.warm_and_clear_trace()
+    collectgarbage("collect")
+    collectgarbage("collect")
+    ok, caught_mem, caught_tb, armed_before_exit = pcall(test.exercise_sustained_oom, 2)
+    restore()
+    assert(test.entered() == 1 and ok and caught_mem == true and caught_tb == "")
+    assert(armed_before_exit == 1 and test.is_armed() == 0)
+    assert(test.markers() == 31 and test.trace_order() == 12345)
+
+    -- 3. Closure sustained-OOM recovery.
+    local fn = test.make_oom_closure(3)
+    test.warm_and_clear_trace()
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local fn_ok, fn_caught, fn_tb = pcall(fn)
+    restore()
+    assert(test.entered() == 1 and fn_ok and fn_caught == true and fn_tb == "")
+    assert(test.is_armed() == 0 and test.markers() == 7 and test.trace_order() == 123)
+  ]])
+end
+
+function test_standalone_nonstring_error_format_and_scalar_recovery(ctx: test.Context)
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  ctx:cleanup(function() remove_tree(dir) end)
+
+  -- L294: standalone uncaught string error prints message + unified trace and exits non-zero.
+  const s0 = path.join(dir, "src0")
+  fs.mkdir(s0)
+  fs.write_file(path.join(s0, "test.titan"), [[
+function deep(): integer
+  raise "standalone-boom"
+end
+function main(_: {string}): integer
+  return deep()
+end
+]])
+  const out0 = path.join(dir, "out0")
+  const exe0 = path.join(dir, "standalone_boom_bin")
+  const c0, log0 = run_cmd_status(titanc_bin(), {"-t", s0, "--static", "-o", out0, "--exe", exe0, "test"})
+  test.assert(c0 == 0, log0)
+  const rc0, err0 = run_cmd_status(exe0, {})
+  test.assert(rc0 ~= 0, err0)
+  test.assert(strings.find(err0, "test: standalone-boom\nstack traceback:\n\t", 1, true) == 1,
+              "unexpected standalone error format: " .. err0)
+  test.assert(strings.find(err0, "stack traceback:\t", 1, true) == nil, err0)
+  test.assert(strings.find(err0, "in test.deep", 1, true) ~= nil, err0)
+  test.assert(strings.find(err0, "in test.main", 1, true) ~= nil, err0)
+
+  -- L319: formats a standalone non-string error object like lua.c.
+  const s1 = path.join(dir, "src1")
+  fs.mkdir(s1)
+  fs.write_file(path.join(s1, "raise_false.titan"), [[
+function main(_: {string}): integer
+  raise false
+end
+]])
+  const out1 = path.join(dir, "out1")
+  const exe1 = path.join(dir, "raise_false_bin")
+  const c1, log1 = run_cmd_status(titanc_bin(), {"-t", s1, "--static", "-o", out1, "--exe", exe1, "raise_false"})
+  test.assert(c1 == 0, log1)
+  const rc1, err1 = run_cmd_status(exe1, {})
+  test.assert(rc1 ~= 0, err1)
+  test.assert(strings.find(err1, "raise_false: (error object is a boolean value)\nstack traceback:\n\t", 1, true) ~= nil,
+              "unexpected standalone boolean error format: " .. err1)
+
+  -- L1790: standalone scalar_recovery.titan under production LLVM optimization.
+  const s2 = path.join(dir, "src2")
+  fs.mkdir(s2)
+  fs.write_file(path.join(s2, "scalar_rec.titan"), [[
+local function change(slot: foreign *int)
+  slot[0] = 7
+  raise "changed"
+end
+
+local function change_checked(slot: foreign *int, bad: integer): foreign unsigned char
+  slot[0] = 7
+  return bad
+end
+
+function run(): integer
+  local n: foreign int = 1
+  do
+    const _ = change_checked(n, -1)
+    return -1
+  catch
+    return n as integer
+  end
+end
+
+local function explicit_raise(): integer
+  local n: foreign int = 1
+  do
+    change(n)
+    return -1
+  catch
+    return n as integer
+  end
+end
+
+function main(_: {string}): integer
+  const checked = run()
+  if checked ~= 7 then raise "expected 7, got " .. checked end
+  const explicit = explicit_raise()
+  if explicit ~= 7 then raise "expected 7, got " .. explicit end
+  return 0
+end
+]])
+  const out2 = path.join(dir, "out2")
+  const exe2 = path.join(dir, "scalar_rec_bin")
+  const c2, log2 = run_cmd_status(titanc_bin(), {"-t", s2, "--static", "-o", out2, "--exe", exe2, "scalar_rec"})
+  test.assert(c2 == 0, log2)
+  const rc2, err2 = run_cmd_status(exe2, {})
+  test.assert(rc2 == 0, err2)
+end

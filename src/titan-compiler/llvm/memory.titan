@@ -1,0 +1,299 @@
+-- A borrow is an address into the original stable owner. Its lifetime is
+-- enforced by the verifier's lexical homes and explicit companion operands.
+local record Owned
+  const slot: integer
+  const ty: types.Type
+  const key: string
+  const builtin: string?
+  const minimum: integer
+  const prefix: integer
+  const stride: integer
+end
+
+local function Image:c_layout(ty: cmodel.CType): cmodel.CRecordLayout?
+  return cmodel.find_layout(self.c_declarations, ty)
+end
+
+local function hex_bytes(raw: string): string
+  const out = strings.writer()
+  defer out:close()
+  const hex = "0123456789abcdef"
+  for i = 1, #raw do
+    const b = strings.byte(raw, i)
+    const hi, lo = (b >> 4) + 1, (b & 15) + 1
+    out:write(strings.sub(hex, hi, hi))
+    out:write(strings.sub(hex, lo, lo))
+  end
+  return out:drain()
+end
+
+local function Image:ffi_scope(origin: cmodel.Origin): string
+  if strings.sub(origin.root, 1, 7) == "module:" then return strings.sub(origin.root, 8) .. ".ffi" end
+  const payload = "titan-ffi-scope/1\0" .. strings.pack("<s4s4s4", origin.root, origin.relative_path, origin.scope)
+  return "c-header-" .. hex_bytes(sha256.digest(payload))
+end
+
+local function Image:scoped_c_name(ct: cmodel.CType): string
+  case ct
+  when typedef(origin) then return self:ffi_scope(origin) .. "." .. origin.name
+  when tag(origin, kind) then
+    local prefix = "struct "
+    case kind when c_union() then prefix = "union " when c_enum() then prefix = "enum " end
+    return self:ffi_scope(origin) .. "." .. prefix .. origin.name
+  when qualified(base, immutable, volatile) then
+    local out = ""
+    if immutable then out = out .. "const " end
+    if volatile then out = out .. "volatile " end
+    return out .. self:scoped_c_name(base)
+  when pointer(target) then return "*" .. self:scoped_c_name(target)
+  when array(item, count) then
+    return self:scoped_c_name(item) .. (count and ("[" .. count .. "]") or "[]")
+  else return strings.sub(types.Type.foreign(ct):display(), 9) end
+end
+
+local function Image:owned_name(plan: Owned): string
+  case plan.ty
+  when owned(storage) then
+    case cmodel.normalized(storage)
+    when array(item) then return "Titan owned C owned " .. self:scoped_c_name(item) .. "[] metatable"
+    when pointer(item) then return "Titan owned C owned *" .. self:scoped_c_name(item) .. " metatable"
+    end
+  end
+  return "Titan owned C " .. plan.ty:display() .. " metatable"
+end
+
+local function primitive_array(item: cmodel.CType): string?
+  -- Only bare unqualified C primitives share builtin owned metatables.
+  -- Typedefs (including stdint aliases like int64_t) retain nominal identity.
+  case item
+  when c_bool() then return "bool"
+  when plain_char() then return "char"
+  when integer(rank) then if rank > 5 then return nil end
+  when floating(kind) then case kind when long_double() then return nil end
+  else return nil end
+  return strings.sub(types.Type.foreign(item):display(), 9)
+end
+
+-- prefix = -1 marks an object without a count UV. An Array has a zero
+-- minimum and prefix; a flexible object has its Clang sizeof/offsetof facts.
+local function Image:owned_spec(storage: cmodel.CType): Owned
+  local canonical: cmodel.CType = storage
+  case cmodel.normalized(storage)
+  when array(item) then canonical = cmodel.CType.array(item, nil)
+  when pointer(item) then canonical = cmodel.CType.pointer(item)
+  else raise Failure("LLVMStorage", "owned storage needs a pointer or an Array") end
+  const ty = types.Type.owned(canonical)
+  const key = abi.reflection_key(ty)
+  const previous? = self.owned_types[key]
+  if previous then return previous end
+  if self.module_slots then raise Failure("LLVMLayout", "owned metatable added after freezing module layout") end
+  local builtin: string?
+  local minimum, prefix, stride = 0, -1, 0
+  case canonical
+  when array(item) then
+    builtin = primitive_array(item)
+    prefix, stride = 0, (abi.allocated_storage(item, self.spec, self.c_declarations))
+  when pointer(item) then
+    case cmodel.normalized(item)
+    when tag() then
+      const layout? = self:c_layout(item)
+      if layout then
+        const tail? = layout.fields[layout:physical_count()]
+        if tail and tail.is_flexible then
+          case cmodel.normalized(tail.ty)
+          when array(element) then
+            minimum, prefix, stride = layout.size, tail.bit_offset // 8, self:c_object(element).size
+          end
+        end
+      end
+    end
+    if prefix < 0 then minimum = abi.allocated_storage(item, self.spec, self.c_declarations) end
+  end
+  const plan = Owned(self.owned_start + #self.owned_order, ty, key, builtin, minimum, prefix, stride)
+  self.owned_order[#self.owned_order + 1], self.owned_types[key] = plan, plan
+  return plan
+end
+
+local function Image:install_storage(state: integer, module: integer)
+  for i = 1, #self.owned_order do
+    const plan = self.owned_order[i]
+    const key = self:global(self:counted(plan.key), ".titan.owned." .. i, self.pointer_bytes)
+    const spelling = plan.builtin and self:c_string(plan.builtin) or self:none()
+    self:helper(abi.Helper.storage_install(), {state, module, self:int(plan.slot), spelling,
+                self:c_string(self:owned_name(plan)), key, self:integer(plan.stride)})
+  end
+end
+
+local function Image:owned_match(module: integer, storage: cmodel.CType, input: integer): integer
+  const plan = self:owned_spec(storage)
+  return self:external("titan_owned_match", ptr, {ptr,ptr,i64,i64,i64},
+      {input,self:object_at(module, plan.slot),self:integer(plan.minimum),self:integer(plan.prefix),self:integer(plan.stride)})
+end
+
+local function Image:c_subobject(base: integer, path: const {cmodel.CField}, limit: integer?): integer
+  local displacement = 0
+  for i = 1, limit or #path do displacement = displacement + path[i].bit_offset // 8 end
+  return self:offset(base, displacement)
+end
+
+local function Flow:borrow(owner: tir.Def): integer
+  const original = self.values[owner]
+  case owner.ty
+  when string() then return self.image:external("titan_string_bytes", ptr, {ptr}, {original})
+  when owned() then return self.image:external("titan_value_payload", ptr, {ptr}, {original})
+  else return original end
+end
+
+local function Flow:integer_operand(input: tir.Def, checked: boolean): integer
+  const image, value = self.image, self.values[input]
+  case input.ty
+  when integer() then return value
+  when foreign(ct) then
+    if checked then return self:numeric():from_c(ct, value, types.Type.integer(), input.span) end
+    const object = image:c_object(ct)
+    if object.size == 16 then return image:external("titan_c_i128_low", i64, {ptr}, {value}) end
+    if object.size < 8 then return image:cast(object.signed and sext or zext, value, i64) end
+    return value
+  else raise located(input.span, "expected an integer C operand") end
+end
+
+local function Flow:owned_new(plan: Owned, length: integer, span: source.Span): integer
+  const image = self.image
+  const mt = image:object_at(self.values[self.owner], plan.slot)
+  const line, column = span:line_column()
+  const obj = image:helper(abi.Helper.owned_new(), {self.state, mt, length, image:integer(plan.minimum),
+      image:integer(plan.prefix), image:integer(plan.stride), self.base,
+      image:c_string(span.file.display_path), image:int(line), image:int(column)})
+  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  return obj
+end
+
+local function Image:fam_extent(payload: cmodel.CType, count: integer, span: source.Span?): (integer, integer)
+  const layout? = self:c_layout(cmodel.normalized(payload))
+  if not layout or layout:physical_count() == 0 then
+    raise located(span, "missing flexible struct layout")
+  end
+  const tail = layout.fields[layout:physical_count()]
+  if not tail.is_flexible or tail.bit_offset % 8 ~= 0 then
+    raise located(span, "expected a byte-aligned flexible array member")
+  end
+  const prefix = tail.bit_offset // 8
+  local stride = 0
+  case cmodel.normalized(tail.ty)
+  when array(element) then stride = self:c_object(element).size
+  else raise located(span, "flexible member is not an array") end
+  if count < 0 or prefix > wire_limit or (stride > 0 and count > (wire_limit - prefix) // stride) then
+    raise located(span, "automatic C object exceeds frame limit")
+  end
+  local bytes = prefix + count * stride
+  if layout.size > bytes then bytes = layout.size end
+  if bytes > wire_limit then raise located(span, "automatic C object exceeds frame limit") end
+  return bytes, layout.alignment
+end
+
+local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: types.CStorage,
+                               output: tir.Def, span: source.Span): integer
+  const image = self.image
+  local extent = 1
+  case storage
+  when owned() then
+    case output.ty
+    when owned(raw) then
+      return self:owned_new(image:owned_spec(raw), count and self:integer_operand(count, true) or image:integer(1), span)
+    else raise located(span, "missing owned object type") end
+  when automatic_fam(n) then
+    const bytes, align = image:fam_extent(payload, n, span)
+    const address = image:storage(bytes, align)
+    image:command(40, strings.pack("<I4I4", address, bytes))
+    if not self.fam_defs then self.fam_defs = {} end
+    self.fam_defs[output] = n
+    return address
+  when automatic_array(n) then extent = n
+  when automatic_view(n) then extent = n
+  when automatic_object() then
+  end
+  const object = image:c_object(payload)
+  if extent > wire_limit // object.size then raise located(span, "automatic C object exceeds frame limit") end
+  const bytes = extent * object.size
+  const address = image:storage(bytes, object.align)
+  image:command(40, strings.pack("<I4I4", address, bytes))
+  return address
+end
+
+-- The source bytes are all live: a value or fixed array is complete, and
+-- a counted flexible source is the automatic object's own storage.
+local function Flow:own_c(input: tir.Def, count: integer?, output: types.Type, span: source.Span): integer
+  case output when owned(raw) then
+    const image, plan = self.image, self.image:owned_spec(raw)
+    const length = count or 0
+    const extent = plan.prefix >= 0 and plan.prefix + length * plan.stride or 0
+    const obj = self:owned_new(plan, image:integer(length), span)
+    image:copy_bytes(image:external("titan_value_payload", ptr, {ptr}, {obj}), self.values[input],
+        extent > plan.minimum and extent or plan.minimum)
+    return obj
+  end
+  raise located(span, "missing owned object type")
+end
+
+local function Flow:index_bound(owner: tir.Def, bounds: types.IndexBounds): integer
+  case bounds
+  when fixed(n) then return self.image:integer(n)
+  when owned() then return self.image:external("titan_owned_count", i64, {ptr}, {self.values[owner]})
+  when unchecked() then return self.image:integer(-1)
+  when flexible(_, count) then
+    if count then return self.image:integer(count) end
+    return self.image:external("titan_owned_count", i64, {ptr}, {self.values[owner]})
+  end
+end
+
+local function Flow:c_index(owner: tir.Def, key: tir.Def, element: cmodel.CType,
+                            bounds: types.IndexBounds?, span: source.Span): integer
+  const image = self.image
+  local base = self:borrow(owner)
+  const index = self:integer_operand(key, bounds ~= nil)
+  if bounds then
+    const length = self:index_bound(owner, bounds)
+    const line, column = span:line_column()
+    image:helper(abi.Helper.c_index_check(), {self.state,base,index,length,
+        image:c_string(span.file.display_path),image:int(line),image:int(column)})
+    case bounds
+    when flexible(field) then base = image:offset(base, field.bit_offset // 8)
+    end
+  end
+  const stride = image:c_object(element).size
+  local offset = stride == 1 and index or image:binary(37,index,image:integer(stride))
+  if image.size_type == i32 then offset = image:cast(trunc, offset, i32) end
+  return image:binary(gep, base, offset)
+end
+
+-- A C count widens by its own signedness. A 64-bit unsigned count beyond
+-- lua_Integer reads as negative, which the byte helpers refuse.
+local function Image:c_count(raw: cmodel.CType, value: integer): integer
+  case cmodel.normalized(raw)
+  when integer(_, bits, signed) then if bits < 64 then return self:cast(signed and sext or zext, value, i64) end
+  when plain_char(signed) then return self:cast(signed and sext or zext, value, i64)
+  end
+  return value
+end
+
+local function Flow:c_bytes(input: tir.Def, count: tir.Def?, test: boolean, span: source.Span): integer
+  const image, base = self.image, self:borrow(input)
+  local length, capacity = image:integer(0), image:integer(-1)
+  local counted = count ~= nil
+  case input.ty
+  when owned() then
+    capacity = image:external("titan_owned_count", i64, {ptr}, {self.values[input]})
+    length, counted = capacity, true
+  end
+  if count then
+    length = self.values[count]
+    case count.ty when foreign(raw) then length = image:c_count(raw, length) end
+  end
+  const explicit = image:int(flag(counted))
+  if test then
+    return image:external("titan_byte_test", i32, {ptr,i64,i64,i32}, {base,length,capacity,explicit})
+  end
+  const line, column = span:line_column()
+  return self:fresh_text(image:helper(abi.Helper.byte_copy(), {self.state,base,length,capacity,explicit,
+                          image:c_string(span.file.display_path),image:int(line),image:int(column)}))
+end

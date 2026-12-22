@@ -1,0 +1,74 @@
+local members = import "compiler_tests.execution.src_vis_members.titan"
+local nominals = import "compiler_tests.execution.src_vis_nominals.titan"
+local forwarder = import "compiler_tests.execution.src_vis_owned_fwd.titan"
+local owner = import "compiler_tests.execution.src_vis_owned_owner.titan"
+local retained = import "compiler_tests.execution.src_vis_retained_owner.titan"
+
+-- L56: direct & first-class local functions, statics, bound methods, and GC module vars
+function direct_members(): integer
+  members.total = 40
+  return members.combine(members.total, 2)
+end
+
+function first_class_members(): integer
+  const combine: function (integer, integer): integer = members.combine
+  const make: function (integer): members.Counter = members.Counter.from
+  const counter = make(10)
+  const bump: function (integer): integer = counter:bump
+  return combine(bump(5), 27)
+end
+
+function stable_member_identity(): boolean
+  return members.combine == members.combine
+    and members.Counter.from == members.Counter.from
+end
+
+function remember_message(message: string)
+  members.messages = {message}
+end
+
+function remembered_length(): integer
+  return #members.messages[1]
+end
+
+-- L217: constructs local records and dispatches local unions across source import
+function run_local_nominals(): integer
+  const first = nominals.Pair(10, 20)
+  const second: nominals.Pair = {left = 1, right = 2}
+  first.left = first.left + second.left
+  first.right = first.right + second.right
+  const outcome: nominals.Outcome = nominals.Outcome.ready(first)
+  case outcome
+  when ready(pair) then return pair.left + pair.right + 9
+  when failed(msg) then return #msg
+  end
+end
+
+-- L257: preserves producer-owned C identity across transitive source calls
+function run_owned_c(): integer
+  const item: owned *Item = forwarder.make()
+  item.field = 42
+  return forwarder.id(item).field as integer
+end
+
+-- L321: shares producer header spelling for FILE-sized layouts
+function run_file_macro(): integer
+  const item = owner.get_file_item()
+  return item.tail as integer
+end
+
+-- L371: adds source origins to C operator and pointer probes
+function run_c_probes(): integer
+  const count = owner.count()
+  const doubled = count + count
+  const right = owner.left() as foreign *Right
+  if right == nil then return -1 end
+  return doubled as integer
+end
+
+-- L443: inherits complete producer environment through retained C typedef
+function run_retained_typedef(): integer
+  const pointer = retained.get()
+  if pointer == nil then return -1 end
+  return pointer.value as integer
+end

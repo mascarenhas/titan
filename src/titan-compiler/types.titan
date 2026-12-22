@@ -1,0 +1,769 @@
+--- Semantic descriptors shared by checking, lowering and publication. None
+-- retains syntax, a resolver, or a live C translation unit.
+local strings = import "string"
+local cmodel = import "titan-compiler.cmodel"
+
+record Tag
+  const name: string
+  const value: string
+end
+
+record Document
+  const summary: string
+  const description: string
+  const tags: const {Tag}
+end
+
+record NamedDoc
+  const key: string
+  const document: Document
+end
+
+--- The serialized key is a counted byte string. A type-only declaration can
+-- have the same spelling as a value, and a variant and its constructor can
+-- carry different prose.
+union DocKey
+  module_doc()
+  named(name: string)
+  type_name(name: string)
+  member(owner: string, name: string)
+  constructor(owner: string, name: string)
+end
+
+function DocKey:pack(): string
+  case self
+  when module_doc() then return "\0module"
+  when named(name) then return name
+  when type_name(name) then return name .. "\0type"
+  when member(owner, name) then return owner .. "." .. name
+  when constructor(owner, name) then return owner .. "." .. name .. "\0constructor"
+  end
+end
+
+function DocKey.unpack(key: string): DocKey?
+  if key == "\0module" then return DocKey.module_doc() end
+  const split? = strings.find(key, "\0")
+  const text = split and strings.sub(key, 1, split - 1) or key
+  const suffix = split and strings.sub(key, split + 1) or ""
+  if text == "" or (split and suffix == "") then return nil end
+  const dot? = strings.find(text, ".")
+  if not dot then
+    if suffix == "type" then return DocKey.type_name(text) end
+    if suffix == "" then return DocKey.named(text) end
+  elseif dot > 1 and dot < #text and not strings.find(text, ".", dot + 1) then
+    const owner, name = strings.sub(text, 1, dot - 1), strings.sub(text, dot + 1)
+    if suffix == "constructor" then return DocKey.constructor(owner, name) end
+    if suffix == "" then return DocKey.member(owner, name) end
+  end
+  return nil
+end
+
+union OwnerKind
+  record_type()
+  union_type()
+  interface_type()
+end
+
+record Owner
+  const module: string
+  const name: string
+  const kind: OwnerKind
+end
+
+--- A binder belongs to one declaration, not to a file, session or call.
+-- An owner's own binder uses the nominal kind and repeats the owner name.
+union BinderKind
+  nominal()
+  func()
+  method()
+  static()
+end
+
+record Binder
+  const module: string
+  const owner: Owner?
+  const kind: BinderKind
+  const name: string
+  const arity: integer
+end
+
+record Parameter
+  const name: string
+  const constraint: Type?
+end
+
+record Scheme
+  const binder: Binder
+  const parameters: const {Parameter}
+end
+
+union Qualifier
+  mutable()
+  immutable()
+  view()
+end
+
+union Type
+  nil_type()
+  boolean()
+  integer()
+  float()
+  string()
+  value()
+  option(Type)
+  array(qualifier: Qualifier, element: Type)
+  map(key: Type, element: Type)
+  callable(Signature)
+  nominal(owner: Owner, arguments: const {Type})
+  parameter(binder: Binder, ordinal: integer, diagnostic_name: string?)
+  foreign(cmodel.CType)
+  owned(storage: cmodel.CType)
+end
+
+record Signature
+  const inputs: const {Type}
+  const vararg: Type?
+  const results: const {Type}
+  const flex: Type?
+end
+
+--- Names belong to a declaration, never to its structural function type.
+record Callable
+  const module: string
+  const owner: Owner?
+  const name: string
+  const names: const {string}
+  const receiver: Type?
+  const declared: Signature
+  const erased: Signature
+  const scheme: Scheme?
+end
+
+--- An invocation never changes the declaration's erased native entry.
+record Application
+  const declaration: Callable
+  const owner_args: const {Type}
+  const function_args: const {Type}
+  const applied: Signature
+  const erased: Signature
+end
+
+record Field
+  const name: string
+  const ty: Type
+  const is_const: boolean
+  const logical_index: integer
+end
+
+--- Public variants receive the low tags in declaration order. The complete
+-- declaration can interleave them with private variants carrying higher tags.
+record Variant
+  const name: string
+  const tag: integer
+  const parts: const {Field}
+  const constructor: Callable
+end
+
+--- An exported C entry has no Titan closure or userdata slot. Prototype
+-- names are declaration evidence, not part of C function pointer identity.
+record RawEntry
+  const module: string
+  const name: string
+  const prototype: cmodel.Prototype
+end
+
+union Export
+  func(Callable)
+  variable(name: string, ty: Type, is_const: boolean)
+  record_type(owner: Owner, fields: const {Field}, literal: boolean, constructor: Callable?, scheme: Scheme?)
+  union_type(owner: Owner, variants: const {Variant}, total: integer, scheme: Scheme?)
+  interface_type(owner: Owner, fields: const {Field}, methods: const {Callable}, scheme: Scheme?)
+  alias(name: string, target: Type)
+  raw(symbol: RawEntry)
+end
+
+function Export:name(): string
+  case self
+  when func(symbol) then return symbol:qualified_name()
+  when variable(name) then return name
+  when record_type(owner) then return owner.name
+  when union_type(owner) then return owner.name
+  when interface_type(owner) then return owner.name
+  when alias(name) then return name
+  when raw(symbol) then return symbol.name
+  end
+end
+
+function Callable:qualified_name(): string
+  return self.owner and self.owner.name .. "." .. self.name or self.name
+end
+
+function Export:scheme(): Scheme?
+  case self
+  when record_type(_, _, _, _, scheme) then return scheme
+  when union_type(_, _, _, scheme) then return scheme
+  when interface_type(_, _, _, scheme) then return scheme
+  when func(symbol) then return symbol.scheme
+  else return nil
+  end
+end
+
+record Import
+  const name: string
+  const source_required: boolean
+end
+
+union Storage
+  traced(slot: integer)
+  native(offset: integer, size: integer, alignment: integer)
+end
+
+record Layout
+  const owner: Owner
+  const uv_count: integer
+  const size: integer
+  const alignment: integer
+  const fields: const {Storage}
+end
+
+union LinkInput
+  library(name: string)
+  framework(name: string)
+end
+
+--- One ordered stream per physical provider. Repeated names are meaningful.
+record LinkGroup
+  const provider: string
+  const inputs: const {LinkInput}
+end
+
+record InterfaceSnapshot
+  const name: string
+  const abi_key: string
+  const exports: const {Export}
+  const imports: const {Import}
+  const layouts: const {Layout}
+  const obligations: const {string}
+  const docs: const {NamedDoc}
+  const link: LinkGroup?
+end
+
+union Requirement
+  -- Only source-private use needs the owner's private resolver. The flag is
+  -- not part of the exported callable, surface key or public inventory.
+  callable(symbol: Callable, source_only: boolean?)
+  variable(owner: string, name: string, ty: Type, is_const: boolean, source_only: boolean?)
+  record_shape(owner: Owner, fields: const {Field}, literal: boolean, scheme: Scheme?)
+  union_shape(owner: Owner, variants: const {Variant}, closed_count: integer?, scheme: Scheme?)
+  interface_shape(owner: Owner, fields: const {Field}, methods: const {Callable}, scheme: Scheme?)
+  alias(owner: string, name: string, target: Type, private: boolean?)
+  raw(symbol: RawEntry)
+end
+
+union Constant
+  nil_value()
+  boolean(boolean)
+  integer(integer)
+  float(float)
+  string(string)
+end
+
+union Conversion
+  identity()
+  present()
+  strict(Type)
+  dynamic(Type)
+  test(Type)
+  int_to_float()
+  wrap(Type)
+  foreign(cmodel.CType)
+  to_tvalue(target: cmodel.CType)
+  from_tvalue(target: Type)
+  to_udata(target: cmodel.CType)
+  from_udata(target: Type)
+end
+
+--- Frozen use-site plans shared with lowering. These are not declarations
+-- and are never serialized as part of a provider's public interface.
+union Comparison
+  numeric()
+  bytes()
+  raw()
+  identity()
+  map()
+  foreign()
+end
+
+--- Numeric-for evaluates all three controls once, ahead of the first body.
+-- Integer trips use an unsigned remaining count (never a wrapping bound
+-- comparison); floating trips retest the directional bound. Zero raises.
+union Step
+  integer()
+  floating()
+  c_integer()
+  c_floating()
+end
+
+--- One delivery from a producer, including the checker-selected adjustment.
+record Projection
+  const source_type: Type
+  const target_type: Type
+  const adjustment: Adjustment
+  -- Finite reads from a dynamic run: true pads with nil, false raises on
+  -- absence. A fixed result or an existing open-run element needs neither.
+  const nil_fill: boolean?
+end
+
+--- The first unconsumed element, one-based in the dynamic part after the
+-- static result prefix. Omitted finite values never increment its count.
+record OpenRun
+  const element: Projection
+  const first: integer
+end
+
+--- C indexing is zero-based. An uncounted raw view has no length to test,
+-- but ordinary Titan must still check it for a null base.
+union IndexBounds
+  unchecked()
+  fixed(count: integer)
+  owned()
+  --- A flexible array member indexed through its object: an automatic
+  -- object's literal count, or the count an `owned *T` stores.
+  flexible(field: cmodel.CField, count: integer?)
+end
+
+union CStorage
+  owned()
+  automatic_object()
+  automatic_array(count: integer)
+  automatic_view(count: integer)
+  --- A struct whose flexible array member holds `count` elements.
+  automatic_fam(count: integer)
+  inline_field(field: Field)
+  inline_tail(field: Field)
+end
+
+union Absence
+  keep_nil()
+  require_present()
+  map_absent(nil_conversion: Conversion)
+end
+
+union Adjustment
+  scalar(Conversion)
+  from_foreign(target: Type)
+  borrow(target: cmodel.CType)
+  view(target: Type)
+  callable(CallableAdapter)
+  wrapper(concrete: Type, interface_type: Type)
+  unwrap(concrete: Type)
+  optional(absent: Absence, wrap_target: boolean, inner: Adjustment)
+  array_freeze(in_place: boolean?)
+  array_check(qualifier: Qualifier)
+end
+
+--- Positions are one-based. Tail starts after the fixed prefix in the
+-- corresponding signature. A discarded slot is never projected or guarded.
+union AdapterAction
+  slot(position: integer, plan: Adjustment)
+  fill_nil(position: integer, target: Type)
+  ignore(position: integer)
+  into_tail(position: integer, plan: Adjustment)
+  from_tail(position: integer, plan: Adjustment, absent: Absence)
+  tail(plan: Adjustment)
+  discard_tail()
+end
+
+record CallableAdapter
+  const source: Signature
+  const target: Signature
+  const inputs: const {AdapterAction}
+  const outputs: const {AdapterAction}
+end
+
+record FieldMapping
+  const source: Field
+  const target: Field
+  const adjustment: Adjustment
+end
+
+record MethodMapping
+  const source: Callable
+  const target: Callable
+  const adapter: CallableAdapter?
+  const direct: boolean
+end
+
+record Witness
+  const concrete: Type
+  const interface_type: Type
+  const fields: const {FieldMapping}
+  const methods: const {MethodMapping}
+end
+
+function Owner:same(other: Owner): boolean
+  if self == other then return true end
+  if self.module ~= other.module or self.name ~= other.name then return false end
+  case self.kind
+  when record_type() then case other.kind when record_type() then return true end
+  when union_type() then case other.kind when union_type() then return true end
+  when interface_type() then case other.kind when interface_type() then return true end
+  end
+  return false
+end
+
+function Binder:same(other: Binder): boolean
+  if self == other then return true end
+  if self.module ~= other.module or self.name ~= other.name or self.arity ~= other.arity then return false end
+  if self.owner ~= other.owner and (not self.owner or not other.owner or not self.owner:same(other.owner)) then
+    return false
+  end
+  case self.kind
+  when nominal() then case other.kind when nominal() then return true end
+  when func() then case other.kind when func() then return true end
+  when method() then case other.kind when method() then return true end
+  when static() then case other.kind when static() then return true end
+  end
+  return false
+end
+
+--- Parameter spellings are diagnostic; constraints are ordered by ordinal.
+function Scheme:same(other: Scheme): boolean
+  if self == other then return true end
+  if not self.binder:same(other.binder) or #self.parameters ~= #other.parameters then return false end
+  for i = 1, #self.parameters do
+    if not equal(self.parameters[i].constraint, other.parameters[i].constraint, nil) then return false end
+  end
+  return true
+end
+
+local function same_qualifier(left: Qualifier, right: Qualifier): boolean
+  case left
+  when mutable() then case right when mutable() then return true end
+  when immutable() then case right when immutable() then return true end
+  when view() then case right when view() then return true end
+  end
+  return false
+end
+
+-- Structural nodes may be shared many times in a decoded interface. Memoize
+-- proved pairs for this comparison only. Nominal references end recursion.
+local type Pairs = {Type: {Type: boolean}}
+
+local function same_list(left: const {Type}, right: const {Type}, seen: Pairs): boolean
+  if #left ~= #right then return false end
+  for i = 1, #left do if not equal(left[i], right[i], seen) then return false end end
+  return true
+end
+
+local function same_signature(a: Signature, b: Signature, seen: Pairs): boolean
+  return a == b or (same_list(a.inputs, b.inputs, seen) and equal(a.vararg, b.vararg, seen) and
+                    same_list(a.results, b.results, seen) and equal(a.flex, b.flex, seen))
+end
+
+local function same_structure(left: Type, right: Type, seen: Pairs): boolean
+  case left
+  when option(a) then case right when option(b) then return equal(a, b, seen) end
+  when array(q, a) then case right when array(r, b) then return same_qualifier(q, r) and equal(a, b, seen) end
+  when map(k, a) then case right when map(l, b) then return equal(k, l, seen) and equal(a, b, seen) end
+  when nominal(a, args) then
+    case right when nominal(b, other) then return a:same(b) and same_list(args, other, seen) end
+  when callable(a) then case right when callable(b) then return same_signature(a, b, seen) end
+  end
+  return false
+end
+
+local function equal(left: Type?, right: Type?, seen: Pairs?): boolean
+  if left == right then return true end
+  if left == nil or right == nil then return false end
+  case left
+  when nil_type() then case right when nil_type() then return true end
+  when boolean() then case right when boolean() then return true end
+  when integer() then case right when integer() then return true end
+  when float() then case right when float() then return true end
+  when string() then case right when string() then return true end
+  when value() then case right when value() then return true end
+  when foreign(a) then case right when foreign(b) then return a:same(b) end
+  when owned(a) then case right when owned(b) then return a:same(b) end
+  when parameter(a, i) then case right when parameter(b, j) then return i == j and a:same(b) end
+  else
+    const pairs: Pairs = seen or {}
+    if pairs[left] and pairs[left][right] then return true end
+    if not same_structure(left, right, pairs) then return false end
+    if not pairs[left] then pairs[left] = {} end
+    pairs[left][right] = true
+    return true
+  end
+  return false
+end
+
+function Type:same(other: Type): boolean
+  return equal(self, other, nil)
+end
+
+function Signature:same(other: Signature): boolean
+  return same_signature(self, other, {})
+end
+
+function Type:optional(): Type
+  case self
+  when value() then return self
+  when option() then return self
+  else return Type.option(self)
+  end
+end
+
+function Type:required(): Type
+  case self when option(inner) then return inner else return self end
+end
+
+function Type:accepts_nil(): boolean
+  case self
+  when nil_type() then return true
+  when value() then return true
+  when option() then return true
+  when foreign(ty) then
+    case cmodel.normalized(ty) when pointer() then return true else return false end
+  else return false
+  end
+end
+
+--- A counted string length: a Titan integer, or a C integer or `char` of at
+-- most 64 bits, which keeps its own type until the copy converts it. A C
+-- `bool` or enum is not a count.
+function Type:byte_count(): boolean
+  case self
+  when integer() then return true
+  when foreign(ty) then
+    case cmodel.normalized(ty)
+    when integer(_, bits) then return bits <= 64
+    when plain_char() then return true
+    end
+  end
+  return false
+end
+
+--- A traversal belongs to one binder environment. Reuse its source-identity
+-- memo over every fixed parameter, result and tail, never across environments.
+record Substitution
+  local const binder: Binder?
+  local const arguments: const? {Type}
+  local const owner_scheme: Scheme?
+  local const local_scheme: Scheme?
+  local const cache: {Type: Type}
+end
+
+function instantiate(scheme: Scheme, args: const? {Type}): Substitution
+  return Substitution(scheme.binder, args, nil, nil, {})
+end
+
+local function erasure(owner: Scheme?, fn: Scheme?): Substitution
+  return Substitution(nil, {}, owner, fn, {})
+end
+
+local function Substitution:list(items: const {Type}): const {Type}
+  local changed: {Type}?
+  for i = 1, #items do
+    const item = self:rewrite(items[i])
+    if not changed and item ~= items[i] then
+      changed = {}
+      for j = 1, i - 1 do changed[j] = items[j] end
+    end
+    if changed then changed[i] = item end
+  end
+  if changed then
+    const result = changed
+    return result as const {Type}
+  end
+  return items
+end
+
+function Substitution:signature(sig: Signature): Signature
+  const inputs, results = self:list(sig.inputs), self:list(sig.results)
+  const vararg? = sig.vararg and self:rewrite(sig.vararg)
+  const flex? = sig.flex and self:rewrite(sig.flex)
+  if inputs == sig.inputs and results == sig.results and vararg == sig.vararg and flex == sig.flex then return sig end
+  return Signature(inputs, vararg, results, flex)
+end
+
+local function Substitution:parameter(ty: Type, binder: Binder, ordinal: integer): Type
+  if self.binder then
+    if self.binder:same(binder) then return self.arguments[ordinal + 1] or ty end
+    return ty
+  end
+  local scheme? = self.owner_scheme
+  if self.local_scheme and self.local_scheme.binder:same(binder) then scheme = self.local_scheme end
+  if not scheme or not scheme.binder:same(binder) then raise "unbound type parameter during erasure" end
+  const constraint? = scheme.parameters[ordinal + 1].constraint
+  if not constraint then return Type.value() end
+  return self:rewrite(constraint)
+end
+
+-- Only rewrite leaves of this declaration. A replacement can itself be a
+-- rigid leaf of an enclosing scope and must not be rewritten a second time.
+function Substitution:rewrite(ty: Type): Type
+  const hit? = self.cache[ty]
+  if hit then return hit end
+  local result = ty
+  case ty
+  when parameter(binder, ordinal) then result = self:parameter(ty, binder, ordinal)
+  when nominal(owner, arguments) then
+    if #arguments > 0 then
+      if self.binder then
+        const applied = self:list(arguments)
+        if applied ~= arguments then result = Type.nominal(owner, applied) end
+      else result = Type.nominal(owner, {}) end
+    end
+  when option(inner) then
+    const item = self:rewrite(inner)
+    if item ~= inner then result = item:optional() end
+  when array(qualifier, element) then
+    const item = self:rewrite(element)
+    if item ~= element then result = Type.array(qualifier, item:required()) end
+  when map(key, element) then
+    const k, item = self:rewrite(key), self:rewrite(element)
+    if k ~= key or item ~= element then result = Type.map(k, item:required()) end
+  when callable(sig) then
+    const mapped = self:signature(sig)
+    if mapped ~= sig then result = Type.callable(mapped) end
+  else return ty
+  end
+  self.cache[ty] = result
+  return result
+end
+
+function rigid_arguments(scheme: Scheme?): const {Type}
+  if not scheme then return {} end
+  const arguments: {Type} = {}
+  for i = 1, #scheme.parameters do
+    arguments[i] = Type.parameter(scheme.binder, i - 1, scheme.parameters[i].name)
+  end
+  return arguments as const {Type}
+end
+
+--- Erase a validated declaration under its exact owner and callable scopes.
+function erase_signature(sig: Signature, owner: Scheme?, fn: Scheme?): Signature
+  return erasure(owner, fn):signature(sig)
+end
+
+function erase(ty: Type, owner: Scheme?, fn: Scheme?): Type
+  return erasure(owner, fn):rewrite(ty)
+end
+
+local function display_list(items: const {Type}, tail: Type?): string
+  if #items == 0 and not tail then return "" end
+  if #items == 1 and not tail then return items[1]:display() end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #items do
+    if i > 1 then out:write(", ") end
+    out:write(items[i]:display())
+  end
+  if tail then
+    if #items > 0 then out:write(", ") end
+    out:write("...: ")
+    out:write(tail:display())
+  end
+  return out:drain()
+end
+
+local const integer_names = { "char", "short", "int", "long", "long long", "__int128" }
+
+-- C writes an array's extents outermost first: int[2][3] is two rows of three.
+local function c_extents(ty: cmodel.CType): (cmodel.CType, string)
+  case ty when array(base, n) then
+    const item, rest = c_extents(base)
+    return item, (n and "[" .. n .. "]" or "[]") .. rest
+  end
+  return ty, ""
+end
+
+-- A pointer to an array parenthesizes it, as the pointee of the whole array.
+local function pointee_display(ty: cmodel.CType): string
+  case ty when array() then return "(" .. c_display(ty) .. ")" end
+  return c_display(ty)
+end
+
+local function c_display(ty: cmodel.CType): string
+  case ty
+  when tag(origin) then return origin.name
+  when typedef(origin) then return origin.name
+  when c_bool() then return "bool"
+  when void_type() then return "void"
+  when plain_char() then return "char"
+  when integer(rank, _, signed) then
+    if rank == 1 and signed then return "signed char" end
+    const name = integer_names[rank]
+    return signed and name or "unsigned " .. name
+  when floating(kind) then
+    case kind
+    when f32() then return "float"
+    when f64() then return "double"
+    when long_double() then return "long double"
+    end
+  when pointer(base) then
+    case base
+    when function_type() then return c_display(base)
+    when qualified(item, immutable, volatile) then
+      return (immutable and "const " or "") .. (volatile and "volatile " or "") .. "*" .. pointee_display(item)
+    else return "*" .. pointee_display(base)
+    end
+  when qualified(base, immutable, volatile) then
+    return (immutable and "const " or "") .. (volatile and "volatile " or "") .. c_display(base)
+  when array() then
+    const item, extents = c_extents(ty)
+    return c_display(item) .. extents
+  when function_type(proto) then
+    const out = strings.writer()
+    defer out:close()
+    out:write("function (")
+    for i = 1, #proto.inputs do
+      if i > 1 then out:write(", ") end
+      out:write(c_display(proto.inputs[i]))
+    end
+    if proto.variadic then out:write(#proto.inputs > 0 and ", ..." or "...") end
+    out:write("): ")
+    out:write(c_display(proto.result))
+    return out:drain()
+  end
+end
+
+local function wrapped(ty: Type): string
+  case ty
+  when callable() then return "(" .. ty:display() .. ")"
+  when foreign() then return "(" .. ty:display() .. ")"
+  when owned() then return "(" .. ty:display() .. ")"
+  else return ty:display()
+  end
+end
+
+function Type:display(): string
+  case self
+  when nil_type() then return "nil"
+  when boolean() then return "boolean"
+  when integer() then return "integer"
+  when float() then return "float"
+  when string() then return "string"
+  when value() then return "value"
+  when option(inner) then return wrapped(inner) .. "?"
+  when array(qualifier, element) then
+    local prefix = ""
+    case qualifier
+    when immutable() then prefix = "const "
+    when view() then prefix = "const? "
+    end
+    return prefix .. "{ " .. element:display() .. " }"
+  when map(key, element) then return "{ " .. key:display() .. " : " .. element:display() .. " }"
+  when callable(sig) then
+    const head = "function (" .. display_list(sig.inputs, sig.vararg) .. "): "
+    if #sig.results == 1 and not sig.flex then return head .. wrapped(sig.results[1]) end
+    return head .. "(" .. display_list(sig.results, sig.flex) .. ")"
+  when nominal(owner, args) then
+    const name = owner.module .. "." .. owner.name
+    if #args == 0 then return name end
+    return name .. "<|" .. display_list(args, nil) .. "|>"
+  when foreign(ty) then return "foreign " .. c_display(ty)
+  when owned(storage) then return "owned " .. c_display(storage)
+  when parameter(binder, ordinal, name) then return name or binder.name .. "#" .. (ordinal + 1)
+  end
+end

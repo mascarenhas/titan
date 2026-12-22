@@ -1,0 +1,76 @@
+--- Numeric operator semantics fixture (Lua 5.5 parity) migrated from
+-- spec/coder/numeric_semantics_spec.lua.
+
+-- Integer arithmetic, division, modulo, shifts, unary minus.
+function neg_i(x: integer): integer return -x end
+function add_i(x: integer, y: integer): integer return x + y end
+function sub_i(x: integer, y: integer): integer return x - y end
+function mul_i(x: integer, y: integer): integer return x * y end
+function idiv_i(x: integer, y: integer): integer return x // y end
+function mod_i(x: integer, y: integer): integer return x % y end
+function shl_i(x: integer, y: integer): integer return x << y end
+function shr_i(x: integer, y: integer): integer return x >> y end
+function band_i(x: integer, y: integer): integer return x & y end
+function bor_i(x: integer, y: integer): integer return x | y end
+function bxor_i(x: integer, y: integer): integer return x ~ y end
+function bnot_i(x: integer): integer return ~x end
+function min_int_hex(): integer return 0x8000000000000000 end
+
+-- Unary (#) on strings, arrays, maps, and varargs compared as signed lua_Integer.
+function str_gt(s: string, n: integer): boolean return #s > n end
+function str_ge(s: string, n: integer): boolean return #s >= n end
+function str_lt(s: string, n: integer): boolean return #s < n end
+function str_le(s: string, n: integer): boolean return #s <= n end
+function str_eq(s: string, n: integer): boolean return #s == n end
+function str_ne(s: string, n: integer): boolean return #s ~= n end
+function empty_arr_gt(n: integer): boolean const a: {integer} = {}; return #a > n end
+function two_arr_gt(n: integer): boolean const a: {integer} = {10, 20}; return #a > n end
+function map_gt(m: {integer: integer}, n: integer): boolean return #m > n end
+function vararg_gt(n: integer, ...: integer): boolean return #... > n end
+
+function best_len_loop(...: string): integer
+  local best = -1
+  for i = 1, #... do
+    const s = ...[i]
+    if #s > best then best = #s end
+  end
+  return best
+end
+
+-- Float modulo, exponentiation, division, formatting, and float->int range checks.
+function fmod_f(a: float, b: float): float return a % b end
+function pow_f(a: float, b: float): float return a ^ b end
+function pow2_f(x: float): float return x ^ 2.0 end
+function div_f(a: float, b: float): float return a / b end
+function fmt_f(x: float): string return "" .. x end
+function toi_f(x: float): integer const y: integer = x; return y end
+function band_f(x: float): integer return x & 1 end
+
+-- Float literal precision and documented expressions.md examples.
+function lit_pi(): float return 3.14159265358979 end
+function lit_tenth(): float return 0.1 end
+function lit_denorm(): float return 5e-324 end
+function doc_idiv(): integer return -10 // 3 end
+function doc_fmod(): integer return 10 % -3 end
+function doc_shl(): integer return 1 << 100 end
+function doc_shr(): integer return 4 >> -1 end
+function lit_half(): float return 1.0 / 2.0 end
+function lit_negidiv(): float return -1.0 // 2.0 end
+function lit_prod(): float return 3.0 * 2.0 end
+function lit_diff(): float return 2.0 - 5.0 end
+function lit_nan(): float return 0.0 / 0.0 end
+function lit_inf(): float return 1.0 / 0.0 end
+
+-- Mixed integer/float mathematical comparisons (all 6 ops, both operand orders).
+function intf_eq(i: integer, f: float): boolean return i == f end
+function flti_eq(f: float, i: integer): boolean return f == i end
+function intf_ne(i: integer, f: float): boolean return i ~= f end
+function flti_ne(f: float, i: integer): boolean return f ~= i end
+function intf_lt(i: integer, f: float): boolean return i < f end
+function flti_lt(f: float, i: integer): boolean return f < i end
+function intf_le(i: integer, f: float): boolean return i <= f end
+function flti_le(f: float, i: integer): boolean return f <= i end
+function intf_gt(i: integer, f: float): boolean return i > f end
+function flti_gt(f: float, i: integer): boolean return f > i end
+function intf_ge(i: integer, f: float): boolean return i >= f end
+function flti_ge(f: float, i: integer): boolean return f >= i end

@@ -1,86 +1,53 @@
 # Browser target
 
-`titanc --target browser` compiles Titan modules and authored C to
-relocatable WebAssembly objects with `wasi-sdk` and Binaryen, publishes library-mode
-providers as self-describing Wasm archives, and links programs and tests into
-a self-contained ES module (`.mjs`), its WebAssembly binary (`.wasm`), its
-trace table (`.wasm.trace`), and its extended source map (`.wasm.map`). The
-module embeds Titan's loader and
-exports a default `create(options)` function and a named `compile(options)` helper, which web pages and
-applications import directly. Tests and command-line workflows run the same
-images under Node 26+, headless Chromium (`titan-browser-run`), and
+`titanc --target browser` compiles Titan modules directly through **LLVM 23.1**
+(and C-ABI adapters / `--c-source` helpers through `wasi-sdk` 34 Clang) to
+relocatable WebAssembly objects, publishes library-mode providers as
+self-describing Wasm archives carrying `TTMD` `.titan.meta` sections, and links
+programs and tests through `wasm-ld`, **Binaryen 133** (`wasm-opt`), and
+pure-Titan `src/titan-compiler/browsertrace/` into a self-contained ES module
+(`.mjs`), its WebAssembly binary (`.wasm`), its deterministic gzip trace table
+(`.wasm.trace.gz`), and its extended source map (`.wasm.map`). The module
+embeds Titan's loader and exports a default `create(options)` function and a
+named `compile(options)` helper. Tests and command-line workflows run the same
+images under Node 26+ (with JSPI), headless Chromium (`titan-browser-run`), and
 Playwright Chromium, Firefox, and WebKit. The user contract is in the
 [browser-target chapter](../language/browser-target.md) of the language
 manual.
 
-The implementation is spread over:
+In Titan 0.7.0, the browser compiler pipeline lives in:
 
-* `titan-compiler/browsertarget.lua`, which locates and pins `wasi-sdk` and
-  Binaryen (`wasm-opt`), reads and verifies the fork's Lua build record, probes
-  the target C facts, owns each build profile's object flags (`object_flags`),
-  and builds, freezes, exports, and imports the browser build and semantic
-  descriptors;
-* `titan-compiler/browserlink.lua`, which owns the SDK asset layout
-  (`sdk_assets`), the SDK readiness check (`require_sdk`), the link profile
-  (`profile`), the owned-option check for user link extras
-  (`validate_extras`), the final-image byte bound and import/export reader
-  (`check_image_size`, `image_inventory`), and the loader embedding transform
-  (`embed`);
-* `titan-compiler/browsertrace.lua`, which computes the content-derived image
-  identity before entrypoint compilation, extracts DWARF `.debug_line` from the
-  post-`wasm-opt` `.wasm` via `browsertrace.dwarf_map(wasm, map_name, origin)`
-  against the final stripped `CODE` payload base (stripping `.debug_*` and any
-  existing `sourceMappingURL` section, sorting sequences deterministically by
-  `(start, end, seq_index)` before overlap filtering, and appending the new
-  `sourceMappingURL` custom section as the image's last section after `name`),
-  then runs `browsertrace.rewrite` to emit the extended v3 `.wasm.map`
-  (`x_titan_*`) and binary [trace table](#the-trace-table); uses native C
-  acceleration from `titan-runtime/titan_browsertrace.h` (`_browsertrace_dwarf_map`,
-  `_browsertrace_build_trace`, `_browsertrace_scan_json_string`) when the
-  compiler support module exposes them, falling back to pure Lua otherwise;
-* `titan-compiler/browserentry.lua`, the generated browser launcher (`initialize`,
-  `entry`, `close`, shared `titan_entry_error_message` conversion), `localtime_r`/
-  `localtime`/`mktime` calendar wrappers, and weak C forwards to `titan.browser`'s
-  foreign functions (all exported via `TITAN_WASM_EXPORT`);
-* `titan-compiler/driver.lua`, which owns `installed_paths(root, target)`,
-  context initialization and activation, the semantic-cache generation, the
-  probe-cache and output-root isolation, worker transport, browser provider
-  lookup, archive construction, structural validation, archive-only
-  publication, the executing protocol runner, the program entrypoint, and
-  image linking and publication;
-* `titan-compiler/staticmetadata.lua`, with the bounded relocatable-Wasm and
-  final-image section/LEB readers and the Wasm target fingerprint
-  ([Static compiled modules](static-compiled-modules.md#relocatable-webassembly));
-* `titan-compiler/incremental.lua` and `titan-compiler/linkcertificate.lua`,
-  which fold the descriptor identity, the link profile, and the SDK assets
-  into object and link certificates;
-* `titanc`, which validates the target, requires `--output`, locks and marks
-  the output root early, selects the archive-only or image output set
-  (`.mjs`, `.wasm`, `.wasm.trace`, `.wasm.map`, with `<stem>.worker.mjs` and
-  `<stem>.sqlite3.wasm` reserved as `optional = true` outputs), and checks the
-  SDK before linking;
-* the runtime sources `titan.c`, `titan_path.c`, and `ltitanlib.c`, whose
-  host-only paths compile out under `TITAN_TARGET_BROWSER`, and the runtime
-  headers `titan.h`, `titan/ffi.h`, `titan/scope.h`, and `transfer.h` (with
-  `titan.h`, `titan/ffi.h`, and `transfer.h` carrying a `__wasm__` include branch);
-* the installed bridge contract `titan/browser.h` and the browser-only folder
-  module `titan/browser/` (`browser.browser.titan` and its contributors;
-  [browser bridge runtime](browser-bridge.md));
-* `titan-runtime/browser/`: the private C/JS trace adapter header
-  `titan-browser-trace.h`, the zero-dependency WebAssembly factory
-  `titan-wasm-factory.mjs` (owning JSPI, the 19 WASI imports, bridge and
-  calendar imports, `create({ imports })` merging, and the trace adapter), the
-  loader source `titan-browser.mjs` that `browserlink.embed` places alongside the
-  factory in every image, the standalone portable peer `titan-protobuf.mjs`,
-  and the runner `titan-browser-run` with `titan-browser-run.mjs`,
-  `titan-browser-node-worker.mjs`, and `titan-browser-page.mjs`; and
-* the Make targets `lua-browser` (`scripts/lua_browser.sh`), `browser-sdk`
-  (`scripts/browser_sdk.lua`), and `titan-stdlib-browser-test`, packaged for
-  LuaRocks installations by `titan-browser-0.6.7-1.rockspec`, with the
-  build-owned [standard-library checks](#the-browser-standard-library) in
-  `scripts/browser_stdlib.lua`, its command-line front end
-  `scripts/check_browser_stdlib.lua`, and the suite's stream-separating runner
-  wrapper `scripts/run_browser_stdlib.sh`.
+* `lib/titan-browser/0.7/target.tpk` (`TPK\1`) + `sdk-files` receipt, built
+  from `scripts/abi3.mk` / `scripts/bootstrap_sdk.mjs` and packaged by
+  `titan-browser-0.7.0-1.rockspec` (which also installs the decoupled offline
+  `.d.ts` generator `bin/titan-dts-gen` and `titan-compiler/{dts.lua,path.lua,dts/*.lua}`);
+* `src/titan-compiler/llvm/` + `src/bridge/{llvm_replay.c,clang.cpp,query.cpp}`:
+  emit `wasm32-unknown-wasip1` relocatable objects directly via `TLB\1`/`TLE\2`
+  and `TCQ\6`, plus `wasm-exnref` SJLJ flags for C-ABI adapters and `--c-source`;
+* `src/titan-compiler/browsertrace/` (`browsertrace.titan`, `table.titan`,
+  etc.): pure-Titan DWARF v4 `.debug_line` extraction, source-map rewrite,
+  capability detection (`storage`, `process`, `threads`), and deterministic
+  gzip-compressed `TTRC\1` `.wasm.trace.gz` emission (see
+  [Portable LLVM trace assets](#portable-llvm-trace-assets));
+* `src/titan-compiler/objects/wasm.titan` and `objects/provider.titan`:
+  bounded relocatable-Wasm section/relocation readers and `objects.check_provider`;
+* `src/titan-compiler/build/{build,browser,host.native,host.browser,link_cert.native,c_sources.native}.titan`:
+  browser linking (`wasm-ld` + Binaryen `wasm-opt`), loader embedding,
+  `TLC\1` link certification, and portable browser compiler RPC (`TLK\2`);
+* `titan-runtime/` (`titan.c`, `abi3_{entry,values,codecs}.c`, `titan_path.c`,
+  `ltitanlib.c`) and `titan-runtime/browser/` (`titan-wasm-factory.mjs`,
+  `titan-browser.mjs`, `titan-browser-{vfs,sql,process,thread}.mjs`,
+  `titan-storage-worker.mjs`, `titan-protobuf.mjs`, `titan-browser-run*`);
+* `tools/titanc_runner.browser.titan` and `tools/titanc_transport.titan`:
+  portable WebAssembly compiler seed bundled in `bootstrap/verified/` for
+  offline source-rock builds.
+
+* `scripts/abi3.mk`, `scripts/abi3_base.mjs`, `scripts/target_pack.mjs`,
+  `scripts/bootstrap_sdk.mjs`, `scripts/bootstrap_stage.mjs`,
+  `scripts/pack_source_rocks.mjs`, `scripts/lua_browser.sh`, and
+  `scripts/browser_imports.lua`: the ABI 3 browser build, target-pack, SDK,
+  and source-rock packaging pipeline used by `titan-browser-0.7.0-1.rockspec`
+  (which also installs `bin/titan-dts-gen` and `titan-compiler/dts*.lua`).
 
 The source label and the target name are both `browser`. `wasm32` is a
 physical ABI and toolchain fact only: it never names a target, an SDK path
@@ -92,69 +59,52 @@ The browser target supports four kinds of work, all with an explicit
 `--output` directory:
 
 * object compilation with `-c` (with or without `--incremental`), including
-  `--c-source` nodes compiled with the descriptor's `clang --target=wasm32-wasip1` prefix;
-* library mode: a no-`main` build publishes `<provider>.a` only, after the
-  [structural validation](#library-mode-and-structural-validation) and the
-  [executing protocol check](#the-executing-protocol-runner);
+  `--c-source` helpers compiled with `wasi-sdk` `clang --target=wasm32-wasip1`;
+* library mode: a no-`main` build publishes `<provider>.a` only, validated
+  structurally by `objects.check_provider`
+  ([Library mode and structural validation](#library-mode-and-structural-validation));
 * [program and test images](#program-and-test-images): a build with `main`,
   or `--test` without `-c`, links `<stem>.mjs`, `<stem>.wasm`,
-  `<stem>.wasm.trace`, and `<stem>.wasm.map` with the [link
+  `<stem>.wasm.trace.gz`, and `<stem>.wasm.map` with the [link
   profile](#the-link-profile), the [browser entrypoint](#the-browser-entrypoint),
-  and the post-link [source-map extension
-  rewrite](#source-map-extensions-and-image-identity) and [trace
-  table](#the-trace-table); and
-* the C-only work these require: preamble, profile, enum-carrier, and
-  acceptance C probes, and C-header preprocessing for `foreign import`.
+  and pure-Titan `browsertrace`
+  ([source-map extensions](#source-map-extensions-and-image-identity) and
+  [trace table](#the-trace-table)); and
+* Clang 23.1 `TCQ\6` C-FFI header queries for `foreign import`.
 
-`titanc` never runs a program or test image it links; the [runner](#the-runner)
-does. The only image `titanc` executes is the temporary protocol probe.
-Semantic clients can instead select a [browser analysis
-target](driver.md#browser-analysis-target); this uses the real SDK library
-interfaces without building an image. It does not read `TITAN_TARGET`.
+`titanc` never invokes Node and never executes any program, test, or probe
+image it links; the [runner](#the-runner) executes browser images. Semantic
+clients can open a `driver.Session` with the browser `TargetSpec` from
+`lib/titan-browser/0.7/target.tpk` ([browser analysis
+target](driver.md#browser-analysis-target)) without linking or requiring a
+live Wasm toolchain.
 
 ### Bootstrap order
 
-Bootstrap order: (1) the fork's `browser` target installs the verified browser
-Lua (`PREFIX/lib/browser/liblua.a` and its record); (2) `luarocks make`
-installs the compiler; (3) with only (1) and (2), `titanc --target browser`
-permits C-only work into owned `--output` directories: object compilation,
-and internal archive construction checked structurally; (4) `make
-browser-sdk` builds and installs the runtime archive, loader library and
-runner tool into `lib/titan-browser/<ver>/`; (5) it publishes the [core
-stdlib provider](#the-browser-standard-library), protocol-probes it against
-the runtime staged in step (4), and checks its dependency closure; (6) it
-publishes the semantic target alongside the absent-module list and writes
-the browser SDK digest manifest last. Missing browser-SDK
-paths are diagnosed, naming `make browser-sdk`, only when a program or test
-is linked or when library-mode publication runs the executing protocol check;
-compile-only work needs only the verified Lua pieces.
+Both the repository proof (`scripts/bootstrap_stage.mjs`) and the companion
+source rock `titan-browser-0.7.0-1.rockspec` (depending on `lua ~> 5.5`,
+`titan == 0.7.0-1`, `lpeglabel >= 1.6.2`, and `argparse >= 0.7.0`) use the
+same ABI 3 pipeline in `scripts/abi3.mk`, `scripts/abi3_base.mjs`,
+`scripts/target_pack.mjs`, and `scripts/bootstrap_sdk.mjs`:
 
-Step (4) also installs the browser LPegLabel archive, which step (5) links into
-the provider as its only native payload. Every runtime and
-LPegLabel object comes from `titanc --target browser -c --incremental
---print-c-objects --c-source ...`, so Make never duplicates the descriptor's
-flags, and the archives go through the descriptor's `llvm-ar`/`llvm-ranlib` and the
-staged member-verification path. The main `titan` rock (`luarocks make
-titan-0.6.7-1.rockspec` / `luarocks install titan`) stays independent of
-`wasi-sdk` and Binaryen, and `make browser-sdk` works into an empty
-destination. A missing standard provider is an ordinary provider miss with
-source fallback.
+1. `scripts/abi3_base.mjs` builds the browser Lua 5.5.1 static archive
+   (`liblua.a` via `scripts/lua_browser.sh`), the browser C runtime archive
+   (`titan-runtime.a`), the LPegLabel provider-support bundle (`provider.tps`),
+   and `titan-sqlite3-service.wasm`, and calls `scripts/target_pack.mjs` to
+   probe `wasm32-wasip1` Lua 5.5.1 layouts (`src/bridge/target_layout.c`) and
+   seal `target.tpk` (`TPK\1`).
+2. `scripts/bootstrap_sdk.mjs` compiles the 24-module browser standard library
+   (`titan.a`, passing `--provider-support provider.tps`) and the 27-module
+   browser compiler library (`titan-compiler.a`) using the verified compiler
+   seed or installed native `titanc`.
+3. `scripts/target_pack.mjs:sealProviders` seals the final `target.tpk`, and
+   installation writes `lib/titan-browser/0.7/` (including `build-profile`,
+   JavaScript/runner/service assets, `lib/{titan-runtime.a,liblua.a}`,
+   `include/`, `sysroot/`, and the `sdk-files` transaction receipt) plus
+   `bin/titan-dts-gen`.
 
-For installed prefixes outside a checkout, the companion source rock
-`titan-browser` (`titan-browser-0.6.7-1.rockspec`, depending on `lua ~> 5.5`
-and `titan == 0.6.7`) packages steps (1) and (4)–(6) through LuaRocks' `make`
-backend: its build pass runs `lua-browser` and its install pass runs
-`browser-sdk` (selecting `Makefile.win` and `OPENSSL_MODE=system` on Windows so
-`native-source` fetches SQLite without OpenSSL), passing `PREFIX=$(LUA_DIR)`,
-`ROCKS_TREE=$(SCRIPTS_DIR)/..`, `ROCK_LUA=$(LUA)`, and the pinned
-`FORK_REVISION`, while inheriting `TITAN_BUILD_PROFILE` (`production` default;
-`validation` when set in the environment) and the browser toolchain environment
-variables (`WASI_SDK_PATH`, `BINARYEN_ROOT`, `WASM_OPT`, `TITAN_NODE`).
-
-`Makefile` and `Makefile.win` include `scripts/browser.mk`. On Windows the
-recipes pass drive-letter paths to native `lua.exe` and `titanc.exe`; shell
-scripts still run under MSYS2. Archive publication and the executing protocol
-check belong to the browser target, not the Windows DLL publication path.
+The main `titan-0.7.0-1.src.rock` stays completely independent of `wasi-sdk`
+and Binaryen.
 
 ## The fork's `browser` target
 
@@ -186,8 +136,8 @@ a host Lua interpreter, and refuses an effective configuration that would make
 the record false: a missing or wrong `wasi-sdk` `clang`, an effective
 `LUA_USE_POSIX`/`LUA_USE_DLOPEN`/`LUA_USE_LINUX`/`LUA_USE_MACOSX`, a missing
 `LUA_USE_BROWSER`, a longjmp mode other than `wasm-exnref`, missing standard
-Wasm-EH/SJLJ flags, or any flag `browsertarget.validate_flags` refuses in a
-record (joined `-mllvm=…`, `-Xclang…`, `--config…`, `@file`, `-target`,
+Wasm-EH/SJLJ flags, or any flag rejected on browser links
+(joined `-mllvm=…`, `-Xclang…`, `--config…`, `@file`, `-target`,
 `--sysroot…`, `-mexec-model…`, other exception switches, `-fPIC`/`-fpic`/
 `-fPIE`/`-fpie`/`-pie`, `-shared`, `-dynamiclib`, `-rdynamic`, `-pthread`,
 `-m32`, `-m64`, LTO, and `-march=`/`-mcpu=`/`-mtune=`). Its `-mllvm OPTION`
@@ -266,292 +216,62 @@ the fork's `install-browser` with the selected tools and flags (the fork's
 configuration stamp rebuilds stale objects in its separate browser object
 directory), and verifies the installed archive again. Corrupt installed files
 are rebuilt from verified build outputs, never blessed by rewriting the record.
-The main `titan` rock (`luarocks make titan-0.6.7-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
+The main `titan` rock (`luarocks make titan-0.7.0-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
 
 ## Installed paths
 
-`driver.installed_paths(root, target)` returns the unchanged native table for
-`target == nil` and for every host label. For `"browser"` it returns a
-separate table with exactly these keys, relative to the normalized `root`:
+Browser SDK files live under `<root>/lib/titan-browser/0.7/` (overridden by
+`TITAN_BROWSER_SDK`), sibling to the native provider root
+`<root>/lib/titan/0.7/` so native lookup never searches browser archives:
 
-| Key | Path |
+| Path under `lib/titan-browser/0.7/` | Contents |
 | --- | --- |
-| `root` | the normalized root itself |
-| `lua_source` | `lib/browser/include` (the verified Lua headers, internal headers and `luaconf.h` included) |
-| `include` | `include` (the installed Titan runtime headers) |
-| `lib` | `lib/browser` |
-| `liblua` | `lib/browser/liblua.a` |
-| `lua_record` | `lib/browser/liblua-config.txt` |
-| `titan_bin` | `lib/titan-browser/<ver>`, where `<ver>` is `driver.TITAN_LIBRARY_VERSION` |
-| `libtitan` | `lib/titan-browser/<ver>/libtitan.a` |
-| `sdk_digests` | `lib/titan-browser/<ver>/sdk-digests` |
-
-There is no `libbacktrace` entry. The browser SDK root `lib/titan-browser/<ver>`
-is a sibling of the native provider root `lib/titan/<ver>`, never inside it,
-and native lookup never searches it, so a native module named `browser.<m>`
-keeps resolving natively. `libtitan` and `sdk_digests` need not exist; object
-compilation never checks for them. The table and its closed key set are the
-only browser path convention: [the browser SDK](#the-browser-sdk) derives every
-other asset from `titan_bin`.
-
-The browser root is `driver.TITAN_ROOT`. In the supported layout `PREFIX` and
-`ROCKS_TREE` are equal, so the fork's `PREFIX/lib/browser` is visible there;
-`make browser-sdk` stages it into a differing `ROCKS_TREE`. A checkout
-compiler also takes the browser Lua pieces from `TITAN_ROOT`, never from the
-checkout's native `lua-5.5.1/src`; only its runtime headers come from the
-checkout's `titan-runtime/`. An unknown root stops initialization with
-`cannot locate the Titan installation root; set TITAN_ROOT to the installation
-prefix`.
+| `target.tpk` | Sealed `TPK\1` browser target pack (`TargetSpec`, probed `wasm32-wasip1` Lua 5.5.1 layouts, archive digests, `abi_key`, `build_key`) |
+| `lib/liblua.a`, `lib/titan-runtime.a` | Browser Lua 5.5.1 and ABI 3 runtime archives |
+| `include/`, `sysroot/` | Browser Lua/Titan headers and WASI sysroot headers referenced by `target.tpk` |
+| `titan.a` | 24-module browser standard library provider (with LPegLabel support objects) |
+| `titan-compiler.a` | 27-module browser compiler library archive |
+| `build-profile` | Active build profile (`production` or `validation`) plus newline |
+| `sdk-files` | Installer transaction receipt tracking installed browser SDK files |
+| `titan-wasm-factory.mjs`, `titan-browser.mjs`, `titan-protobuf.mjs` | Zero-dependency Wasm factory, embedded loader, and standalone portable Protobuf module |
+| `titan-browser-{vfs,sql,process,thread}.mjs`, `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm` | Link-gated storage, SQLite service, virtual-process, and Web Worker thread runtimes |
+| `titan-browser-run`, `titan-browser-run.mjs`, `titan-browser-node-worker.mjs`, `titan-browser-page.mjs` | Browser CLI runner and Node/Chromium workers |
 
 ## The browser SDK
 
-`browserlink.sdk_assets(paths)` is a pure function of the browser
-`installed_paths` table. It returns exactly these absolute paths, all in
-`titan_bin` (`lib/titan-browser/<ver>`):
+`scripts/bootstrap_sdk.mjs` and `scripts/abi3_base.mjs` populate
+`<root>/lib/titan-browser/0.7/`. `src/titan-compiler/build/browser.titan`
+embeds `titan-wasm-factory.mjs`, `titan-browser.mjs`, and only the
+capability-gated JS/SQLite assets detected by `browsertrace.build`.
+`titan-protobuf.mjs` is installed alongside them as a standalone ES module
+that pages import directly (never embedded by `titanc`).
 
-| Key | File | Contents |
-| --- | --- | --- |
-| `runtime` | `libtitan.a` (`paths.libtitan`) | `titan.o`, `minicoro.o`, `titan_path.o`, `ltitanlib.o`, compiled for the browser |
-| `factory` | `titan-wasm-factory.mjs` | the zero-dependency WebAssembly factory embedded into generated images (JSPI owner, 19 WASI imports, bridge/calendar imports, `create({ imports })` merging, and the trace adapter) |
-| `loader` | `titan-browser.mjs` | the [loader](#the-loader) source embedded into generated images, not a deployment import |
-| `vfs` | `titan-browser-vfs.mjs` | the [browser storage runtime](#the-browser-storage-runtime) (`uwasi` resident VFS, journal, and worker bridge), embedded only when an image links filesystem imports |
-| `sql` | `titan-browser-sql.mjs` | the `titan:sqlite3` transport and per-state lease ledger, embedded alongside `vfs` only when an image links `titan.sqlite3` |
-| `storage_worker` | `titan-storage-worker.mjs` | [the storage worker](#the-storage-worker) (`uwasi` OPFS and memory mirror and SQLite service host), published as `<stem>.worker.mjs` only when `vfs` is embedded |
-| `sqlite_service` | `titan-sqlite3-service.wasm` | the standalone SQLite service reactor (`sqlite3_service.c` + pinned SQLite amalgamation, no Lua or Titan runtime), published as `<stem>.sqlite3.wasm` only when `sql` is embedded |
-| `process` | `titan-browser-process.mjs` | [the browser virtual-process runtime](#the-browser-virtual-process-runtime) (`titanBrowserProcess`, `InputChannel`, `ProcessEntry`, and child Worker harness), embedded only when an image imports `env.titan_browser_process_linked` |
-| `threads` | `titan-browser-thread.mjs` | [the browser thread runtime](#the-browser-thread-runtime) (`titanBrowserThreads`, growable `SharedArrayBuffer` arena, `WaitHub`, `RetirementGate`, `titan:thread`, and self-booting Worker harness), embedded only when an image imports `env.titan_browser_thread_*` |
-| `runner` | `titan-browser-run` | the [runner](#the-runner)'s POSIX shell launcher (mode 0755) |
-| `runner_module` | `titan-browser-run.mjs` | the runner's supervisor |
-| `node_worker` | `titan-browser-node-worker.mjs` | the runner's Node worker |
-| `page` | `titan-browser-page.mjs` | the shared host-test context and Chromium page entry |
-| `build_profile` | `build-profile` | the descriptor's `build_profile` and a newline, written by `make browser-sdk` and [checked at every link](#readiness-and-the-missing-sdk-diagnostic); `sdk-digests` records it |
-| `lpeglabel` | `libtitan-lpeglabel.a` | the five LPegLabel objects (`lplcap.o`, `lplcode.o`, `lplprint.o`, `lpltree.o`, `lplvm.o`), compiled for the browser; the provider build passes it with `-X`, so the same five objects are members of `titan.a` |
-| `provider` | `titan.a` | the browser standard provider: fourteen shared roots including `io`, browser compositions of `async`, `timer`, `fs`, `sqlite3`, `lua`, `thread`, the `os` subset, and the `http` and `websocket` clients, browser-only `titan.browser`, and five LPegLabel members |
-| `sdk_digests` | `sdk-digests` (`paths.sdk_digests`) | the SDK digest manifest |
+### Publishing the browser source rock
 
-The SDK also installs `titan-protobuf.mjs` in `titan_bin`. This standalone ES
-module encodes and decodes copied JavaScript values using a portable protobuf
-description. Pages deploy and import it separately; the compiler neither
-links it nor embeds it in an image, so it is not a `browserlink.sdk_assets`
-entry. The SDK also publishes two data-only files that the linker does not
-require:
-
-* `absent-modules` lists the modules the target lacks, one `<module>\t<reason>`
-  line each, for [missing-module diagnostics](#the-absent-module-diagnostic).
-* `analysis-target` records the Titan release and ABI, `wasi-sdk` pin
-  (`wasi_sdk_version`), browser Wasm fingerprint, exported C profile, and the
-  verified Lua header digest and defines. It uses the bounded graph codec, with
-  no tool or installation paths. SHA-256 digests bind it to the exact `titan.a`
-  and `absent-modules`
-  contents. These three files can move together without the build
-  `sdk-digests` manifest, which records installation-specific observations.
-  `browsertarget.encode_analysis` projects the validated live descriptor.
-  `browsertarget.decode_analysis` accepts only that closed data shape, with a
-  64 KiB payload bound, at most 128 graph nodes and at most 1,024 entries.
-  It checks that `version.library_series(data.release)` matches
-  `TITAN_LIBRARY_VERSION` (rejecting malformed or non-canonical release strings
-  and other library series, while retaining `release` as provenance) alongside
-  exact matches on `TITAN_ABI_VERSION` and `wasi_sdk_version`, the Wasm/C ABI
-  traits, and the Lua record's numeric types and canonical browser defines
-  before returning the semantic facts; patch releases of the same
-  library series therefore accept each other's `analysis-target` descriptors
-  and companion packs when `TITAN_ABI_VERSION` and the other checked traits
-  match.
-  The encoder visits string keys in bytewise order before assigning graph
-  reference IDs, so identical semantic inputs give identical bytes in
-  separate Lua processes. Companion pack tooling re-encodes decoded data
-  through the same `browsertarget.encode_analysis_data` entry point.
-
-The language manual's [browser SDK
-file list](../language/browser-target.md#installing-the-browser-sdk) names every
-installed file once; `installer.browser_sdk_owned` is the same list in code,
-and `spec/browser_sdk_spec.lua` compares it with a fresh SDK build.
-
-None of the five runtime sources is compiled with `-fPIC`, LTO, or
-libbacktrace; their host-only paths compile out under the browser target
-define ([Runtime guards](#runtime-guards)). Neither the native `lib/titan/<ver>`
-nor the native Lua headers are ever written; the common Titan headers
-`include/{minicoro.h,titan.h,transfer.h}` and
-`include/titan/{ffi.h,browser.h}` are the native SDK's own files.
-
-### Publishing the browser semantic pack
-
-The release companion for editor distribution is produced offline with
-Git (including the pinned submodule objects), `gzip`, and the
-installed Titan Lua. Start from the unpacked, verified source rock or its
-byte-identical checkout, and the finished `make browser-sdk` installation:
-
-```sh
-make browser-semantic-pack PREFIX="$P" ROCKS_TREE="$P" \
-    SOURCE_ROCK="$R/titan-0.6.7-1.src.rock" TITAN_COMMIT="$C" \
-    PACK_OUTPUT="$O/titan-0.6.7-1-browser-semantics.tar.gz"
-```
-
-Use the full 40-hex Titan commit and an existing output directory outside
-the SDK. With unpacked rock sources, set `PACK_GIT_ROOT` to a local checkout
-that has the named commit and its gitlinks. `BROWSER_PACK_LUA` selects the Lua
-executable (defaulting to `TITAN_LUA`). The producer compares the rock and live
-source files with the commit and recursive gitlinks, and checks the deployed
-compiler sources, notices, full browser provider inventory and semantic bytes in
-the selected SDK. Unlike consumer-side `browsertarget.decode_analysis`,
-producer-side packaging keeps exact release provenance checks:
-`scripts/browser_semantic_pack.lua` requires `analysis-target`'s recorded
-`release` to equal the SDK compiler's `TITAN_VERSION`, requires matching
-`titan-<release>-1.src.rock` and `titan-<release>-1-browser-semantics.tar.gz`
-basenames, and records exact `release` and `tag` provenance in `manifest.json`.
-It checks the semantic-file digests against the final `sdk-digests`
-record. The SDK's recorded build profile must match `TITAN_BUILD_PROFILE`;
-the public release uses `production`, and `validation` is for local
-candidates. The producer changes neither input and does not run `wasi-sdk`,
-Binaryen, Node, or a compiler build.
-
-The only payloads are `titan.a`, `analysis-target` and `absent-modules` at
-their SDK-relative paths and the corresponding Titan and third-party notices
-under `share/titan/`. `manifest.json` carries release/tag, Titan commit,
-source-rock basename and SHA-256, library/ABI/API, `wasi-sdk`/Binaryen pins and
-build profile, payload sizes and digests, and the matched SDK digest rows
-without their absolute paths or stat observations. The manifest is sorted
-compact UTF-8 JSON with a final LF. The gzip-compressed ustar has only regular
-files, in bytewise path order, with fixed metadata and zero timestamps.
-Identical input bytes and provenance produce identical output bytes; rebuilding
-the SDK elsewhere is not a promise of identical input bytes.
-
-Only the three semantic SDK files are needed for ordinary editor checking.
-The manifest and notices convey release provenance and attribution, and the
-WebAssembly build and image-runtime files are not part of this artifact.
+`scripts/pack_source_rocks.mjs` packages `titan-browser-0.7.0-1.src.rock`
+(embedding the verified `bootstrap/verified/` portable seed, pinned
+`SEED_SHA256`, browser runtime assets, and archive utilities in
+`scripts/archive_util.lua` / `scripts/browser_extract_zip.lua`) for offline
+installation on Linux, macOS, and Windows.
 
 ### Readiness and the missing-SDK diagnostic
 
-`browserlink.require_sdk(context, descriptor, install)` checks, in the order
-`runtime`, `factory`, `loader`, `runner`, `runner_module`, `node_worker`,
-`page`, `vfs`, `sql`, `storage_worker`, `sqlite_service`, `process`,
-`build_profile`, that
-each asset is a regular file that `context.io` can open and read (a bounded
-read of at most one byte). It executes nothing, reads no manifest, and does
-not require `lpeglabel`, `provider`, or `sdk_digests`: the initial provider
-publication runs before either exists. The first missing asset returns:
-
-```text
-browser SDK is incomplete: missing "<path>"; run 'make browser-sdk PREFIX=<prefix>'
-browser SDK is incomplete: missing "<path>"; run 'make browser-sdk PREFIX=<prefix> ROCKS_TREE=<tree>'
-```
-
-It then reads `build-profile` (at most 33 bytes), which must be exactly a
-valid profile name and a newline (`browser SDK build profile "<path>" is
-invalid; run '<command>'`) and must equal the descriptor's `build_profile`:
-
-```text
-browser SDK "<titan_bin>" was built with the <sdk> profile, but this build uses <build>; set TITAN_BUILD_PROFILE=<sdk>, or build a <build> browser SDK in another prefix with 'make browser-sdk PREFIX=<prefix> TITAN_BUILD_PROFILE=<build>'
-```
-
-When `install.rocks_tree` is set, the suggested command also names
-`ROCKS_TREE=<tree>` after the prefix. The archives in `titan_bin` were compiled
-under the SDK's profile, so a link under the other one would mix two object
-profiles in one image.
-
-`driver.require_browser_sdk(context)` supplies the repair command's roots.
-It keeps the user's original `PREFIX` and `ROCKS_TREE` spelling when called
-by the Make recipe, and otherwise uses the installation root and the
-nonempty `ROCKS_TREE` environment variable. Identity checks still use
-canonical paths. On Windows `browserlink` renders the same command as
-`mingw32-make -f Makefile.win browser-sdk`. The check runs only when linking
-an image, before the executing protocol check, and during `browser-sdk`;
-object compilation never runs it.
+At compile and link time, `titanc` loads `lib/titan-browser/0.7/target.tpk`
+and verifies every referenced pack archive's SHA-256 digest (`PackChanged` on
+mismatch). When linking a browser program or test image, `build/browser.titan`
+reads the required JavaScript and SQLite service assets through
+`resolver.filesystem()`, reporting `BrowserSDK` or `FileAccess` if any asset
+is missing or malformed. Consumer builds always follow the `profile` sealed
+inside `target.tpk` (`build-profile`), preventing mixed `production` and
+`validation` objects.
 
 ### `make browser-sdk`
 
-`make browser-sdk PREFIX=<prefix> [ROCKS_TREE=<tree>]` is, with `make
-lua-browser` and `make titan-stdlib-browser-test`, one of the three Titan Make
-steps that need `wasi-sdk` and Binaryen. It requires the
-installed compiler and common headers
-and the browser Lua; it never invokes `lua-browser`, the native standard
-library, or the native SDK build, and it clears ambient `LUA_PATH`,
-`LUA_CPATH`, and `TITAN_TARGET`. It runs the installed `titanc` from
-`TITAN_INSTALL_TREE` (then `PREFIX`); a missing compiler stops with
-`browser-sdk: installed titanc not found; run 'luarocks make' or 'make
-install-compiler-sdk' first` on Unix, or `browser-sdk: installed titanc not
-found; run 'mingw32-make -f Makefile.win compiler' first` on Windows.
-`scripts/build_browser_sdk.sh` runs the install sequence once the guarded
-Make recipe has set `TITAN_ROOT` to the installation tree, `TITAN_PATH_0_6` to
-the checkout, `TITAN_PATH` and `CPPFLAGS` to empty, and
-`TITAN_EXTRA_CPPFLAGS` to exactly the vendored lpeglabel include flag.
-The native Windows runner helper builds separately against `PREFIX`.
-When `TITAN_NODE` is unset or empty, the script unsets it and leaves ordinary
-`PATH` selection intact. The
-build directory is `TITAN_BROWSER_BUILD_DIR` (default
-`$(TITAN_OUTPUT_DIR)/browser-sdk`), a browser `--output` root.
-
-1. `scripts/browser_sdk.lua prepare` retires the previous provider,
-   absent-module list, `analysis-target`, `build-profile`, and `sdk-digests`
-   before staging a differing root (below). It checks Node 26+ up front
-   with `driver.browser_node_ready` against the checkout's runner (`browser
-   provider validation requires Node 26 or newer: <reason>; set TITAN_NODE
-   to a Node 26 or newer executable`) and creates `titan_bin`.
-2. `titanc --target browser --output <build> -c --incremental
-   --print-c-objects` compiles the five runtime sources and the five
-   LPegLabel sources as `--c-source` nodes; Make reads the certified object
-   paths from stdout.
-3. `browser_sdk.lua stage-runtime` builds `libtitan.a` and
-   `libtitan-lpeglabel.a` from exactly those objects with
-   `driver.build_static_archive` (the descriptor's `llvm-ar`/`llvm-ranlib` and
-   the member-verification path), rejects any member that imports a `GOT.*`
-   symbol or refers to `dlopen`, `dlsym`, `dlerror`, or a `backtrace_` name,
-   copies the JavaScript, storage-worker, and runner assets (the launcher
-   executable), builds `titan-sqlite3-service.wasm` (`build_sqlite_service`)
-   from `titan-runtime/browser/sqlite3_service.c` and the pinned SQLite
-   amalgamation (`-O2 -std=c99 -DSQLITE_THREADSAFE=0
-   -DSQLITE_OMIT_LOAD_EXTENSION=1 -DSQLITE_TEMP_STORE=3`, linked with
-   `-mexec-model=reactor -Wl,--gc-sections -Wl,--strip-all`, zero Lua or Titan
-   runtime) in a sibling `.sqlite3-service` directory, validates its objects
-   with `check_service_symbols` (forbidding `dlopen`, `dlsym`, `dlclose`,
-   `dlerror`, `getentropy`, `__wasi_random_get`, and `lua[L_]*`) and the final
-   reactor with `check_service` (requiring the exact five `SERVICE_EXPORTS`
-   with their kinds and signatures and all 23 `service:sqlite3` WASI imports),
-   writes the descriptor's profile and a newline to `build-profile`, and checks
-   readiness with `browserlink.require_sdk` and
-   `driver.browser_node_ready` against the staged runner.
-4. `titanc --target browser --output <build> --source-first --incremental
-   -X <titan_bin>/libtitan-lpeglabel.a <BROWSER_STDLIB_ROOTS>` publishes
-   `<build>/titan.a` through ordinary library mode, which runs the executing
-   protocol check against the runtime and runner staged in step 3. The
-   twenty-four roots and the payload are described in [the browser standard
-   library](#the-browser-standard-library). No `titan.a` or manifest exists
-   yet, and none is required.
-5. `browser_sdk.lua finalize` rescans the staged provider with the descriptor
-   fingerprint, revalidates it structurally, rejects `GOT.*` imports and
-   `dlopen`, `dlsym`, `dlerror`, or `backtrace_` references as step 3 does,
-   runs the [dependency-closure
-   check](#the-dependency-closure-check) over the staged provider, the
-   LPegLabel archive, and every object and link certificate under `<build>`,
-   requires exactly twenty-four keys, in bytewise order: `titan.async`,
-   `titan.browser`, `titan.coroutine`, `titan.fs`, `titan.gc`, `titan.http`,
-   `titan.io`, `titan.iteration`, `titan.json`, `titan.lua`, `titan.math`,
-   `titan.os`, `titan.path`, `titan.peg`, `titan.protobuf`, `titan.reflect`,
-   `titan.sqlite3`, `titan.string`, `titan.test`, `titan.thread`, `titan.timer`,
-   `titan.transfer`, `titan.url`, and `titan.websocket`; copies it to `titan.a`;
-   writes `absent-modules` from the [status inventory](#subset-parity-gate) and
-   `analysis-target` from the validated compiler descriptor; and finally writes
-   `sdk-digests` with `incremental.write_sdk_digests` and the existing schema.
-
-The manifest records the browser `liblua.a` and its record, every browser Lua
-header, the five common Titan headers, and the other browser assets, hashed at
-their installed destinations; the manifest never records itself. Every copy
-goes through a temporary file and a rename. A missing or invalid manifest is
-a digest-reuse miss, never evidence that the runtime is unavailable.
-
-Third-party notices, including `LICENSES/uwasi-LICENSE`, are installed into
-`$(TITAN_SHARE_DIR)/LICENSES/` by the native standard-library install recipe
-(`STDLIB_LICENSES` in `Makefile` and `TITAN_LICENSE_FILES` in `Makefile.win`),
-not by `make browser-sdk`.
-
-**Differing roots.** When `ROCKS_TREE` is set and resolves to a different
-directory than `PREFIX`, `prepare` first builds a descriptor against
-`PREFIX/lib/browser` (so an incomplete `PREFIX` fails naming `PREFIX` before
-the tree is read or changed), then replaces the browser Lua headers in
-`<tree>/lib/browser/include` and copies `liblua.a` and its record, and copies
-any missing common Titan header from `PREFIX`. Native Lua headers are never
-touched. A common header that is still missing stops with `missing installed
-header '<path>'; run 'luarocks make' or 'make install-compiler-sdk' first`.
+`scripts/abi3.mk` and `scripts/bootstrap_sdk.mjs` build and install the
+browser SDK (Lua browser archive, ABI 3 runtime archive, `target.tpk`,
+`titan-sqlite3-service.wasm`, JS/runner assets, 24-module `titan.a`, and
+27-module `titan-compiler.a`) into `<root>/lib/titan-browser/0.7/` via
+`titan-browser-0.7.0-1.rockspec` or the repository ABI 3 build targets.
 
 ## The browser standard library
 
@@ -594,8 +314,8 @@ Its absent members and type-only `Completion` record are recorded in the
 [status inventory](#subset-parity-gate).
 `ExternalWait` keeps private fields, so a record literal of it
 outside `titan.async` is rejected on both targets, as
-`spec/coder/browser_stdlib_closure_spec.lua` checks against the installed
-native and browser providers. `Completion` remains type-only: no browser
+`spec/compiler/titan/compiler_tests/browser_incremental_closure_test.native.titan`
+checks against the installed native and browser providers. `Completion` remains type-only: no browser
 declaration can produce a value of it, which the gate checks.
 
 `titan.timer`'s flat variant `titan/timer.browser.titan`
@@ -689,159 +409,50 @@ unless it is built with `--no-uv-bootstrap`; otherwise the
 
 ### Provider recipe
 
-`BROWSER_STDLIB_ROOTS` in `scripts/browser.mk` names the twenty-four logical roots,
-and [`make browser-sdk`](#make-browser-sdk) step 4 compiles them in one
-library-mode
-`titanc --target browser` invocation. The provider's native payload and
-include path are LPegLabel only:
-
-* `-X <titan_bin>/libtitan-lpeglabel.a` is the sole `-X` input. Its five
-  objects come from step 2's `--c-source` compilation with the descriptor's
-  object flags, so they carry neither the native `LPEGLABEL_CFLAGS`
-  `-fPIC` nor the host profile's LTO flags (`LPEGLABEL_BUILD_CFLAGS`); the
-  staging parser rejects any `GOT.*` import, and `titanc` rejects bitcode
-  members. `make browser-sdk TITAN_VERBOSE=1` prints the descriptor flags the
-  objects were compiled with.
-* `BROWSER_SDK_ENV` sets `TITAN_EXTRA_CPPFLAGS` to exactly
-  `LPEGLABEL_CPPFLAGS` and empties `CPPFLAGS`, replacing their ambient values.
-  No libuv, OpenSSL, llhttp, or SQLite include directory reaches the build, so
-  an accidental `#include <uv.h>` fails at FFI preprocessing instead of
-  finding a host header.
-
-The native standard library's single invocation, by contrast, passes every
-native archive in `STDLIB_EXTRA_OBJECTS` and concatenates every dependency's
-include path ([standard-library
-image](multi-module-libraries.md#reserved-titan-and-the-standard-library-image));
-native link inputs come from invocation options, not module metadata, so the
-browser recipe states its closure explicitly. The published `titan.a` holds
-the twenty-four module objects (with their split parts) and the five LPegLabel
-members.
+`scripts/bootstrap_sdk.mjs` (`stdlib.browser`) compiles the 24 browser
+standard-library roots (`test`, `coroutine`, `gc`, `math`, `iteration`,
+`reflect`, `json`, `protobuf`, `transfer`, `peg`, `string`, `url`, `path`,
+`browser`, `async`, `timer`, `os`, `io`, `fs`, `lua`, `sqlite3`, `http`,
+`websocket`, `thread`) in one library build passing `--no-source-records` and
+`--provider-support provider.tps` (carrying only the five `titan.peg`
+LPegLabel support objects—no native libuv, OpenSSL, llhttp, or native SQLite
+objects or headers).
 
 ### The dependency-closure check
 
-`scripts/browser_stdlib.lua` rejects the three browser-absent standard modules
-by Titan import and module identity, and libuv, OpenSSL, llhttp, and SQLite
-(outside `titan/sqlite3/*.browser.h`, which declares only `TITAN_WASM_IMPORT`)
-by path, by symbol, and through the evidence each certified input carries:
+`scripts/bootstrap_sdk.mjs`, `objects.check_provider` (`objects/wasm.titan`,
+`objects/provider.titan`), and `scripts/browser_imports.lua` enforce that the
+browser standard library (`titan.a`) and browser program images remain
+dependency-closed:
 
-* **Titan imports** (`check_sources`): logical source candidates below `titan/`
-  are resolved through `driver.resolve_source` with a browser context. Only
-  its selected `source.files` are scanned, through the compiler's
-  `build.imports_for`; a replaced default, an inactive native contributor, or
-  a constituent whose folder main is absent is not read. An import of
-  `uv`, `net`, `ssl`, `thread`, `sqlite3`, or `fs` fails.
-  This also covers explicit source imports. The native Make audit uses a
-  validated frozen browser descriptor, as worker restoration does, so source
-  selection needs no `wasi-sdk` or Binaryen installation there.
-* **Module identity**: the parsed module metadata of each standalone object
-  and archive member must not name any of those six absent modules. A neutral
-  member filename cannot hide one, while an unrelated application module such
-  as `app.fs` is not mistaken for `titan.fs`.
-* **Paths** (`check_path`): a header named `uv.h`, `llhttp.h`, `sqlite3.h`, or
-  `sqlite3ext.h`, or below a `uv`, `libuv`, `openssl`, `llhttp`, or `sqlite3`
-  directory; and an archive named `libuv`, `libssl`, `libcrypto`,
-  `libopenssl`, `libllhttp`, `libsqlite3`, `libtitan-llhttp`, or
-  `libtitan-sqlite3` followed by `.`, `_`, or `-`.
-* **Symbols** (`check_symbol`): any name starting with `uv_`, `SSL_`,
-  `OPENSSL_`, `llhttp_`, or `sqlite3_` in the symbol and import inventories
-  that the relocatable-Wasm reader parses from each object, whether a function
-  or data, defined or undefined.
-* **Generated objects**: the C-header dependencies recorded in each object's
-  `.titan.source` metadata.
-* **Authored C**: each `.native/` directory must hold the `inputs` inventory
-  that the latest successful `nativeinputs.compile` call wrote ([`--c-source`
-  compilation](build-coordinator.md#--c-source-compilation-and-records)). Every
-  object it names needs a readable, nonempty `<stem>.d`, and every header path
-  in that file gets the path check, so a header that only contributes macros is
-  still caught. A missing or invalid inventory or `.d` fails closed: a missing
-  `.d` reports `missing authored-C header provenance`, and a missing inventory
-  reports the record reader's own error (`missing record`, or the I/O error).
-  The next successful build of those sources writes the evidence again. Unused
-  objects that older invocations left in the cache are checked by content but
-  need no `.d`.
-* **Link certificates**: every `native` input of every final-link record under
-  `.titan-links/` gets the path check, and every `.o` or `.a` among them,
-  inside or outside the output tree, is read and checked by content: archive
-  member names and each member's parsed Wasm symbol and import inventories,
-  plus the header metadata of objects that carry it. An authored-C object from
-  this output tree must also have its `.d`. Opaque third-party prebuilt inputs need
-  no header metadata; their contents are still checked.
-
-Each physical input is decoded once per `check_output` call. The key is its device and inode
-(or its real path where those are unavailable) together with its size, mode,
-and timestamps, so two different files with the same basename are both
-inspected, while hard-link aliases of one file are read once. The path check
-runs before deduplication. Referenced archives are scanned with
-`independent_members = true`, because a content audit must accept a toolchain
-archive whose members carry different feature vectors; provider lookup and
-target selection keep their strict scans ([relocatable
-WebAssembly](static-compiled-modules.md#relocatable-webassembly)).
-
-`check_archive` applies the path, module-identity, symbol, and header checks to
-an archive and every member, `check_output` applies the generated-object,
-authored-C, and link-certificate checks to everything below an output root,
-and `check_image`
-checks a final `.wasm`: its imports, its exports, and every internal function
-name from the `name` section, so a dependency that dead-stripping left only
-internally is still found, and a missing name inventory fails. The check is
-owned by the SDK build and the subset suite (it is never part of `titanc`'s
-general link path): `browser_sdk.lua finalize` checks the staged provider, the
-LPegLabel archive, and the SDK build tree, and `titan-stdlib-browser-test`
-checks its output tree, the installed provider, and each of its test images.
-Admitting llhttp would be a deliberate change to these checks; no other
-relaxation is part of the policy.
-
-`spec/browser_stdlib_spec.lua` (toolchain-free) covers the path and symbol
-matrices, including every archive stem with `.a`, `_a.a`, `_1.48.a`,
-`-static.a`, and `.1.a` suffixes. It tests image-name rejection with a hand-built
-Wasm module and a passing control, independently of optimizer retention, and
-requires the `browser-sdk` environment and recipe to name no native-only
-dependency variable.
-`spec/coder/browser_stdlib_closure_spec.lua` holds the real-toolchain negative
-fixtures:
-
-* a compiled provider that `foreign import`s an injected `uv.h`, an injected
-  `libuv.a`, a neutrally named archive that defines `uv_closure_intruder`, an
-  authored-C output tree whose object defines that symbol (checked by
-  `check_output`), and an image linked with `-X libuv_a.a` whose selected object
-  has no forbidden symbol but whose link certificate names the archive;
-* an authored C file whose only forbidden header contributes a macro, rejected
-  on a cache miss, on a hit, and as an uncacheable node; deleting its `.d` or
-  the `.native/inputs` inventory fails closed, and a clean rebuild with an
-  unused legacy cache object passes;
-* external `.o` and `.a` inputs whose functions have neutral names, so the
-  image's function-name check passes, while a denied data symbol is defined,
-  or kept live as a weak undefined reference; the closure check rejects both,
-  even beside a clean input with the same basename. Replacing the payload with
-  a clean opaque prebuilt passes without header metadata, and hard-link aliases
-  certified by a second image are read once per physical file.
-
-`spec/staticmetadata_spec.lua` covers the `independent_members` scan option,
-and `spec/coder/native_inputs_spec.lua` the retained `.d` and `inputs`
-evidence. `spec/browser_sdk_spec.lua` builds the SDK with poisoned ambient
-`CPPFLAGS` and `TITAN_EXTRA_CPPFLAGS` (both name a missing forced header, so
-appending either fails) and requires the provider's non-compiler members to be
-exactly the five LPegLabel objects.
-
-The closure command also checks the selected Titan source tree (the repository
-by default; an optional source-tree argument supports isolated injection
-fixtures). The real-toolchain closure spec requires every absent module's
-import to fail with a diagnostic naming it, and rejects compiled objects and
-neutral-name archives whose metadata claims each absent module. Its source
-injections exercise the command itself; the toolchain-free unit cases also cover
-default and browser contributors, inactive native-only folders,
-folder-before-flat selection, and a bare `native.titan` contributor.
+- Only the 24 delivered browser modules appear in `titan.a`; native-only
+  modules (`titan.uv`, `titan.net`, `titan.ssl`) have no browser main and are
+  excluded from `stdlib.browser`.
+- `provider.tps` (`TPS\1`, verified by `build/support.titan`) permits only
+  owner `titan.peg` on `--target browser` (`SupportOwner` on any native-only
+  owner such as `titan.uv`, `titan.http`, `titan.sqlite3`, or `titan.ssl`).
+- `objects.check_provider` validates every member of `titan.a` against the
+  browser `TargetSpec` (rejecting bitcode, `GOT.*` PIC imports, and host
+  formats), and `scripts/browser_imports.lua` audits linked Wasm images
+  against the reviewed host-import allowlist.
 
 ### Subset parity gate
 
 The browser standard library is a reviewed subset of the native one: a
 delivered module keeps each native declaration it has with the identical
-public signature, and every native declaration it lacks is recorded. The gate
-in `scripts/browser_stdlib.lua` enforces this over the installed native and
-browser providers, which it reads with `staticmetadata.scan_archive` and
-decodes with `driver.decode_module_interface`.
+public signature, and every native declaration it lacks is recorded. In Titan
+0.7.0, the ABI 3 inventory audit is enforced directly in native Titan by
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`,
+which inspects the installed native and browser `titan.a` providers via
+`objects.index` → `Index:lookup` + `metadata.read_public` (`TTMD`), validates
+member names, statuses, and test associations against
+`scripts/browser_stdlib_inventory.lua`, verifies that browser archives contain
+zero excluded C-library symbols, and exercises synthetic allowlist class/schema
+cases against `scripts/browser_imports.lua`. Real linked Wasm image imports
+and archive closure are checked by `scripts/check_browser_gate.lua` (plus
+`spec/compiler/dts/bindgen_suite.lua` for linked DTS images).
 
-**Status inventory.** `scripts/browser_stdlib_inventory.lua` is a Lua data file
+**Status inventory.** `scripts/browser_stdlib_inventory.lua` is a data file
 the maintainer reviews with every change. Its three tables are:
 
 * `modules`: one row per native module and per browser-only module. A
@@ -862,8 +473,9 @@ A test is `<owner>.<case>` as the runner reports it (subtests joined by `.`),
 a whole `<owner>`, which only implemented members of core modules may name.
 `absent:*` and `type-only` rows name no test: the gate is their test.
 `M.absent_modules`, the browser-only module set, and the comparison's
-omissions are all derived from this file, and `libuv_build_spec.lua` keeps
-its present and browser-only rows equal to `BROWSER_STDLIB_ROOTS` and its
+omissions are all derived from this file, and
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`
+keeps its present and browser-only rows equal to `BROWSER_STDLIB_ROOTS` and its
 present and absent rows equal to `STDLIB_ROOTS`.
 
 **Normalization.** `M.members` flattens an interface into name-keyed rows:
@@ -878,9 +490,10 @@ module-variable constness. Serialization records a record's total field count
 and each public field's physical index, and the same for union variants, so
 `M.normalize` first rewrites a copy of each declaration: a record keeps one
 hidden field exactly when it has private fields and no custom constructor
-(the checker's literal rule in `checker/expression_lists.lua`), a union keeps
+(the checker's literal rule in `checker/records.titan`), a union keeps
 one hidden variant exactly when it has private ones (the coverage rule in
-`checker/statements.lua`), public fields and variants are renumbered from 0,
+`checker/unions.titan`), public fields and variants are renumbered from 0,
+
 module members are sorted, and the native owners of absent methods and
 statics drop them. Private layout therefore never reaches the comparison,
 while the capabilities it decides do. Interface members are never dropped:
@@ -916,46 +529,18 @@ separate provider metadata and stay unchecked here.
 exactly. No browser public signature uses an ABI-width C type today; one that
 does fails the gate until the policy is decided.
 
-**Test evidence.** `M.require_evidence` checks every test the inventory names
-where it runs. `M.passed_cases` counts a `[       OK ]` runner line only when
-no subtest below it was skipped or failed, because a parent reports OK after
-its subtests whatever their outcome, and counts the names of an `OS-STREAMS`
-summary only when its verdict is `PASS`. A skipped case never counts, and a
-whole owner needs at least one passed case. `check_browser_stdlib.lua output`
-checks the image's owners once per engine on complete runs (a filtered run
-skips it), `spec/coder/browser_net_spec.lua` checks `http.browser_tests` and
-`websocket.browser_tests`, and `spec/coder/browser_scheduler_spec.lua` checks
-`async.browser_tests`, whose runner report the scheduler harness forwards,
-and `os.browser_tests` (`M.harness_owners`). A compiler-shard spec in
-`spec/browser_stdlib_spec.lua` resolves every referenced owner's
-browser-selected sources and requires each named case to be a public
-`test_*` function with one named parameter, as the runner discovers it,
-each subtest segment to be a string literal of those sources, and a whole
-owner to have a case. A harness name must equal a `check('<name>'`
-registration of `os-streams.mjs` or match a template registration whose
-every `${...}` segment is a quoted literal of the harness. Each harness gate
-must run in one of the `browser-stdlib` matrix shards. The same spec rejects a
-synthetic inventory naming each kind of stale or misspelled test.
-
-`check_browser_stdlib.lua inventory <native titan.a> <browser titan.a>
-[table]` runs the comparison and the status checks, prints `Browser stdlib
-inventory: <modules> modules, <members> public members, <absent> absent
-members, every status row consistent.`, and writes the Markdown member table
-with each row's status and test, followed by the absent members;
-`titan-stdlib-browser-test` writes it to `out/browser-stdlib/members.md`.
-
-**Type fixtures.** `spec/fixtures/stdlib/titan_stdlib_browser_types.lua` pins
-the documented serialized interface of every browser module as the native
-fixture pins the native provider. `check_browser_stdlib.lua fixture <browser
-titan.a> [file]` regenerates it through `M.type_fixture`, which gives each
-value the lowest long-bracket level whose closing bracket occurs neither in
-the text nor across its end (a trailing `]=*` would join it), and quotes a
-value that starts with a newline or holds a carriage return, which long
-brackets cannot carry. The compiler shard loads the checked-in fixture and
-requires one string per browser provider module. The real-toolchain
-`browser_stdlib_closure_spec.lua` compares the browser fixture with the
-installed browser provider and the native fixture with the installed native
-provider's metadata.
+**Test evidence.** In Titan 0.7.0,
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`
+runs the ABI 3 inventory audit (`make browser-stdlib-audit`): it checks the
+installed native and browser `titan.a` `TTMD` member names, statuses, and test
+associations against `scripts/browser_stdlib_inventory.lua` via `objects.index`
+→ `Index:lookup` + `metadata.read_public`, verifies every referenced test owner
+and `os-streams.mjs` harness registration against the live browser test
+sources, verifies zero excluded C-library symbols in installed browser
+archives, and validates synthetic allowlist cases against
+`scripts/browser_imports.lua`. Linked Wasm image closure and import-allowlist
+verification run through `scripts/check_browser_gate.lua` (and
+`spec/compiler/dts/bindgen_suite.lua` for linked DTS images).
 
 The raw `foreign function` exports of the subset are
 `protobuf.write_resource_index_bytes(dst, index)` (writes a four-byte
@@ -967,18 +552,12 @@ delivered.
 
 ### The absent-module diagnostic
 
-When no lookup finds a module, every not-found site of the loaders,
-publication revalidation, and external resolution calls
-`driver.missing_module_message(context, modname, source_required)`. For a
-browser build it reads `absent-modules` from the descriptor's `titan_bin`
-once per resolver context. Browser analysis uses the validated list bound to
-its semantic target. A listed module reports `module '<m>' is not
-available for target 'browser': <reason>` for a plain and a `.titan` import
-alike. Any other name, and any build without the file (no SDK installed yet,
-or a native target), keeps `module '<m>' not found` or `source module '<m>'
-not found`. The external-resolution probe's `missing` result is unchanged.
-The helper is defined inside a `do` block because `driver.lua`'s main chunk is
-at Lua's local-variable limit.
+The shipping ABI 3 browser SDK (`lib/titan-browser/0.7/`) does not install an
+`absent-modules` metadata file: native-only modules (`titan.uv`, `titan.net`,
+`titan.ssl`) have no browser main or provider in `titan.a`, so importing them
+under `--target browser` fails cleanly in `resolver` (verified by
+`browser_stdlib_audit_test.native.titan`).
+
 
 ### Inventory record
 
@@ -1007,13 +586,13 @@ inventory is the authority for each member.
 | `lua` | yes, from its shared main and browser contributors | `dofile`, `Lua:run_async`, `Lua:run_async_from_loader` | `lua.tests` (portable loading, searcher, preload, synchronous state and browser stock-library cases) | none | none |
 | `http` | yes, from its shared main, `headers.titan`, `options.titan`, and the browser contributor `client.browser.titan` | `ClientResponse:take_upgrade`, `Exchange`, `Handler`, `Request`, `Response`, `Server`, `UpgradedStream`, `listen`, `listen_tls`, `request_upgrade_on` | `http.tests` (portable header, request-option, fail-fast validation and `lua.new()` refusal cases; socket, server and TLS contributors are `.native.titan`); `http.browser_tests` in the [live network harness](#the-live-browser-network-harness) | none | none |
 | `websocket` | yes, from its browser main `websocket.browser.titan`, the shared `types.titan` and `utf8.titan`, and the browser contributor `client.browser.titan` | `AcceptOptions`, `accept`, `Connection:ping`, `Connection:to_transfer_payload`, `Connection.from_transfer_payload`, `Connection.discard_transfer_payload` | `websocket.tests` (portable `DialOptions`, UTF-8 and fail-fast cases; socket, server and transfer contributors are `.native.titan`); `websocket.browser_tests` in the [live network harness](#the-live-browser-network-harness) | none | none |
-| `thread` | yes, from `titan/thread/*.browser.titan`, shared `group.titan`, and `thread.browser.h` (all 53 members) | none | `thread.tests` (run under `--cross-origin-isolated` by `spec/coder/browser_thread_spec.lua`, plus cross-engine `spec/browser/thread.test.mjs`) | reads image identity tag and 128-bit `capKey`, installs `_TITAN_THREAD_BOOTSTRAP`, registers channel resources and cross-worker transfer provider | `channel_retain_sender_native`, `channel_retain_receiver_native`, `channel_release_sender_native`, `channel_release_receiver_native` |
+| `thread` | yes, from `titan/thread/*.browser.titan`, shared `group.titan`, and `thread.browser.h` (all 53 members) | none | `thread.tests` (run under `--cross-origin-isolated` by `spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`, plus cross-engine `spec/browser/thread.test.mjs`) | reads image identity tag and 128-bit `capKey`, installs `_TITAN_THREAD_BOOTSTRAP`, registers channel resources and cross-worker transfer provider | `channel_retain_sender_native`, `channel_retain_receiver_native`, `channel_release_sender_native`, `channel_release_receiver_native` |
 
 The table (together with `fs` and `sqlite3`) covers all twenty-three shared
-browser modules (17 complete and 6 subsets: 1005 public provider declarations—
-including fields and variants—reported by `scripts/check_browser_stdlib.lua
-inventory`, backed by 744 member status rows and 94 absent members in
-`scripts/browser_stdlib_inventory.lua`). The provider's browser-only
+browser modules (17 complete and 6 subsets, audited against
+`scripts/browser_stdlib_inventory.lua` by
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan` and
+`scripts/check_browser_gate.lua`). The provider's browser-only
 `titan.browser` has no native counterpart; its owners and tests are described
 in [browser bridge runtime](browser-bridge.md#test-layers).
 
@@ -1031,7 +610,7 @@ does not register a second driver.
 
 | Module | Browser initialization | Source site |
 | --- | --- | --- |
-| `async` | Builds the nil-result caches and stores the bootstrap hook. The browser backend registers `titan:driver` only in the owner state; it performs no signal or process-argument setup. The launcher reads the same bootstrap registry key. | the module `do` block of [`async.titan`](../../titan/async/async.titan), `initialize_backend` in [`runtime.browser.titan`](../../titan/async/runtime.browser.titan), and the `TITAN_MAIN_BOOTSTRAP_KEY` lookup that `driver.browser_entrypoint_contents` generates ([`driver.lua`](../../titan-compiler/driver.lua)) |
+| `async` | Builds the nil-result caches and stores the bootstrap hook. The browser backend registers `titan:driver` only in the owner state; it performs no signal or process-argument setup. The launcher reads the same bootstrap registry key. | the module `do` block of [`async.titan`](../../titan/async/async.titan), `initialize_backend` in [`runtime.browser.titan`](../../titan/async/runtime.browser.titan), and `titan_entry_run` in [`abi3_entry.c`](../../titan-runtime/abi3_entry.c) |
 | `timer` | Initializes optional source handles to nil; timeout and interval bindings are opened on first use. | the source-handle variables of [`timer.browser.titan`](../../titan/timer.browser.titan) |
 | `io` | Imports the selected OS facade and string helpers; no explicit initializer or host operation. | [`io.titan`](../../titan/io.titan) |
 | `os` | Constructs stable parent facades and transfer descriptors, with empty lazy Stdio storage. Sources and kind metadata are acquired only by later stream operations. | `stdin`, `stdout` and `stderr` in [`os.titan`](../../titan/os/os.titan); `parent_streams`, `Stdio:open_source` and `Stdio:kind` in [`stdio.browser.titan`](../../titan/os/stdio.browser.titan) |
@@ -1055,7 +634,7 @@ does not register a second driver.
 | `fs` | Builds its `File` transfer field descriptor; opens the `titan:vfs` binding lazily on the first durability sync. | [`fs.browser.titan`](../../titan/fs.browser.titan) |
 | `sqlite3` | Builds its `Connection` transfer field descriptor; discovers `state_token` and caches the `titan:sqlite3` binding lazily on first use. | [`sqlite3.browser.titan`](../../titan/sqlite3/sqlite3.browser.titan) |
 | `thread` | Reads the image identity tag and 128-bit `capKey`, installs `_TITAN_THREAD_BOOTSTRAP`, and registers channel resources and the cross-worker transfer provider. | the module `do` block of [`thread.browser.titan`](../../titan/thread/thread.browser.titan) |
-| `uv`, `net`, `ssl` | No browser main is selected. Their imports and SDK module metadata are rejected by the closure checks. | [native-only mains](target-source-selection.md#make-inventories-and-audits), `selection.applies` in [`source_selection.lua`](../../titan-compiler/source_selection.lua), [absence checks](../../scripts/browser_stdlib.lua) |
+| `uv`, `net`, `ssl` | No browser main is selected. Their imports have no browser source or provider in `titan.a`. | [native-only mains](target-source-selection.md#make-inventories-and-audits), [`target.titan`](../../src/titan-compiler/target.titan), [`resolver/sources.titan`](../../src/titan-compiler/resolver/sources.titan) |
 
 * **`math`.** The automatic seed has two components: `time(NULL) ~ clock()`
   and a value drawn from the generator with `next_random()`, and
@@ -1078,8 +657,8 @@ does not register a second driver.
   selection while using C.UTF-8 locale data. OS tests keep that
   selected-name/query and unchanged-format behavior browser-specific; rejection
   of an uninstalled locale remains a native case.
-* **`os` calendar.** `browserentry.lua` emits `localtime_r`, `localtime`, and
-  `mktime` wrappers backed by `titan_browser_localtime` and
+* **`os` calendar.** The browser runtime/entrypoint supplies `localtime_r`,
+  `localtime`, and `mktime` wrappers backed by `titan_browser_localtime` and
   `titan_browser_mktime`; on every successful call the host fills
   `tm_sec..tm_isdst` (`tm_isdst` in `{0, 1}`) and `__tm_gmtoff`, and the C
   wrapper sets `tm->__tm_zone` to a static per-`tm_isdst` numeric offset name
@@ -1094,7 +673,7 @@ and the portable helpers `support.common.titan`, `support.runtime.titan`, and
 `support.async.titan`. Cases that need native worker-based Lua execution, `uv`,
 `net`, `ssl`, or a host command live in native-only owners or contributors
 (`thread.tests` runs on the browser under `--cross-origin-isolated` in
-`spec/coder/browser_thread_spec.lua`):
+`spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`):
 `test.host_tests`, `reflect.lua_tests`, `json.lua_tests`,
 `protobuf.resource_tests`, the `coroutine.tests` contributor
 `tests/lua_boundary_test.native.titan`, the `async.tests` contributors named
@@ -1143,7 +722,8 @@ live servers and belongs to `http.browser_tests` and `websocket.browser_tests`,
 outside this root inventory ([live harness](#the-live-browser-network-harness)).
 
 The separate embedding-sensitive owner `os.browser_tests` stays outside this
-root inventory, like `async.browser_tests`. `browser_scheduler_spec.lua`
+root inventory, like `async.browser_tests`.
+`spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`
 builds it as a normal program and runs `os-streams.mjs` (78 named cases) under
 Node and Chromium with `TZ=Asia/Kolkata`. Public embedding options supply
 delayed and failing streams, input, kinds, end hooks, and environment values.
@@ -1173,10 +753,10 @@ test.tests reflect.tests json.tests protobuf.tests protobuf.portable_tests trans
 ```
 
 All twenty-five portable owners are compiled into `images/stdlib.mjs`, with its
-`.wasm`, `.wasm.trace`, and `.wasm.map` siblings (`thread.tests` stays out of
+`.wasm`, `.wasm.trace.gz`, and `.wasm.map` siblings (`thread.tests` stays out of
 unisolated `images/stdlib.mjs` and is owned by
-`spec/coder/browser_thread_spec.lua`, which runs it under
-`--cross-origin-isolated`). `TITAN_STDLIB_BROWSER_TEST_ROOTS_CHECK` rejects an
+`spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`,
+which runs it under `--cross-origin-isolated`). `TITAN_STDLIB_BROWSER_TEST_ROOTS_CHECK` rejects an
 empty or duplicate root inventory before build setup. The compiler's
 [general image bounds](#build-time-image-bounds) apply; the suite has no
 separate image-size budget or partition policy.
@@ -1192,15 +772,19 @@ Chromium. It:
    invocation over every root. The compiler output is the directory's
    `objects/` subdirectory, which titanc creates and marks. The invocation
    adds `--c-source spec/fixtures/browser_runtime/close.c` (the browser helper
-   of `coroutine.tests`) and runs under `BROWSER_SDK_ENV` with `TITAN_PATH_0_6`
+   of `coroutine.tests`) and runs under `BROWSER_SDK_ENV` with `TITAN_PATH_0_7`
    set to the installed browser SDK. `--no-uv-bootstrap` makes the runner call
    `main` directly, as in the native aggregate: the owners drive their own
    Runtimes through `support.runtime.run`. The target prints the build duration,
-   then runs `check_browser_stdlib.lua closure` against the objects, installed
-   browser `titan.a` and final `.wasm`;
-2. runs `check_browser_stdlib.lua inventory` once against the installed native
-   and browser providers, which applies the [subset parity
-   gate](#subset-parity-gate), and writes `members.md`;
+   then runs the ABI 3 closure and import-allowlist checks via
+   `lua -E scripts/check_browser_gate.lua closure` and
+   `lua -E scripts/check_browser_gate.lua imports entry,vfs,sqlite3,process`
+   against `scripts/browser_imports.lua`;
+2. runs `make browser-stdlib-audit`
+   (`browser_stdlib_audit_test.native.titan`) to audit the installed native and
+   browser `titan.a` `TTMD` member names, statuses, and test associations
+   against `scripts/browser_stdlib_inventory.lua`
+   ([subset parity gate](#subset-parity-gate));
 3. for each engine of `TITAN_BROWSER_TEST_ENGINES` (default `node chromium`),
    runs the image with `TITAN_BROWSER_TEST_RUNNER --engine <engine> --timeout
    300000 --grace 2000` through `scripts/run_browser_stdlib.sh`, forwarding a
@@ -1211,8 +795,8 @@ Chromium. It:
    wrapper saves stdout in `stdlib.<engine>.log` and stderr in
    `stdlib.<engine>.stderr.log`, replays both, and preserves the runner's
    status. Failure under one engine does not hide the other; and
-4. after each engine, audits only stdout with
-   `check_browser_stdlib.lua output roots.txt <filter> <stdout-log>`.
+4. after each engine, verifies stdout test accounting (nonzero selection, no
+   duplicate or foreign cases, complete status/count/timing accounting).
    The shared native validator requires nonzero selection, no duplicate or
    foreign cases, complete status/count/timing accounting, classified skips,
    and, without a filter, execution of every root. A filter may omit owners
@@ -1234,7 +818,7 @@ expected Lua warnings (`Lua warning: error in coroutine cleanup ...`) are such
 writes, and the validator rejects a split report. Warnings
 stay visible in the `.stderr.log` files and on the console; nothing is
 filtered out. `out/browser-stdlib/` therefore holds `objects/` (titanc's output
-tree), `images/` (`stdlib.mjs`, `stdlib.wasm`, `stdlib.wasm.trace`, and
+tree), `images/` (`stdlib.mjs`, `stdlib.wasm`, `stdlib.wasm.trace.gz`, and
 `stdlib.wasm.map`), `roots.txt`, `members.md`, and the per-engine `stdlib.node.log`,
 `stdlib.node.stderr.log`, `stdlib.chromium.log`, and
 `stdlib.chromium.stderr.log`. The target never writes into `objects/`: titanc
@@ -1242,8 +826,9 @@ creates it and its `.titan-target` marker on a cold run, because a browser
 output root without a marker must be empty when titanc first claims it
 ([output roots](#output-roots-and-the-target-marker)), and the suite
 directory already holds `images/` and `roots.txt` by then.
-`spec/coder/browser_stdlib_closure_spec.lua` runs the target with one owner
-from a cold and then a warm directory and checks this layout. The
+`spec/compiler/titan/compiler_tests/browser_incremental_closure_test.native.titan`
+runs the target with one owner from a cold and then a warm directory and checks
+this layout. The
 [`browser-stdlib` matrix's `sdk` shard](continuous-integration.md#browser-stdlib-job)
 runs the target unfiltered after the SDK is built and uploads everything but
 `objects/` when that shard fails. It uses Chrome for Testing with the normal
@@ -1251,7 +836,7 @@ sandbox and no `HigherRendererMemoryLimit` wrapper.
 
 ### Initialization and fidelity gate
 
-`spec/coder/browser_stdlib_gate_spec.lua` (a real-toolchain gate file) builds
+`spec/compiler/titan/compiler_tests/browser_gates_test.native.titan` builds
 twenty-five `--test` images from `spec/fixtures/browser_stdlib/` with the `test`
 purpose, and runs them through `gate.mjs` under
 `titan-browser-run --js-test` on Node and Chromium. The existing bounded process
@@ -1292,10 +877,9 @@ embedding bindings and request lifecycle.
 
 The browser `http` and `websocket` clients need live servers, which a browser
 test image cannot start. The harness in `spec/fixtures/browser_net/` runs from
-two places: `spec/coder/browser_net_spec.lua`, a real-toolchain gate file
-that is pending unless `TITAN_REQUIRE_BROWSER_TOOLCHAIN` is set, builds it
-into `out/browser-net` and runs it on Node and Chromium through the SDK's
-`titan-browser-run`; the
+two places: `spec/compiler/titan/compiler_tests/browser_gates_test.native.titan`
+builds it into `out/browser-net` and runs it on Node and Chromium through the
+SDK's `titan-browser-run`; the
 [`browser-playwright` job](continuous-integration.md#browser-playwright-job)
 runs it on each cell's managed Chromium, Firefox, or WebKit through
 `spec/browser/playwright-run.mjs`, in both build profiles.
@@ -1305,7 +889,7 @@ native peer `OUTPUT/native/server` from `server.titan`, the test image
 `OUTPUT/images/http.mjs` of `http.browser_tests`, and the test image
 `OUTPUT/images/websocket.mjs` of `websocket.browser_tests`, which also links
 the fixture-only `controls.c`. The browser builds use an empty
-`TITAN_PATH_0_6`, so they see only the browser SDK. The builder copies the
+`TITAN_PATH_0_7`, so they see only the browser SDK. The builder copies the
 JavaScript drivers next to the images.
 
 `run.mjs --root OUTPUT --engine ENGINE --sdk SDK --runner RUNNER --repository
@@ -1330,7 +914,7 @@ home, because WebKit's default ephemeral context has no HTTP cache.
   resources with an ETag and hit and revalidation counters, implement every
   redirect status with and without `Location`, a redirect chain past the hop
   limit, and a cross-origin hop, and serve the runner page and the image's
-  `.mjs`, `.wasm` and `.wasm.trace` for same-origin requests. Its WebSocket routes echo with subprotocol
+  `.mjs`, `.wasm` and `.wasm.trace.gz` for same-origin requests. Its WebSocket routes echo with subprotocol
   selection and accept the request's own `Origin`, and one route denies every
   origin.
 * `wire_peer.mjs` is a Node `node:net` peer for wire behavior that a
@@ -1440,1222 +1024,257 @@ quoting are rejected. `lua_defines` must be sorted (bytewise) and unique
 
 `headers_sha256` lists the regular `*.h` basenames directly in `lua_source`,
 sorts them bytewise, concatenates `name .. " " .. sha256(file) .. "\n"` for
-each, and hashes the result. File hashes go through `incremental.file_digest`,
-so unchanged headers reuse the persistent digest cache. The archive digest
-uses the same memo.
+each, and hashes the result.
 
 ### Verification order
 
-`browsertarget.build` verifies the installation once per coordinator context,
-in this order; the first failure is reported:
+At target-pack build time (`scripts/target_pack.mjs` and
+`scripts/bootstrap_sdk.mjs`), Titan verifies the browser Lua installation and
+seals its verified facts into `lib/titan-browser/0.7/target.tpk` (`TPK\1`):
 
-1. `inputs.build_profile` is `production` or `validation` (`invalid browser
-   build profile "<value>"`), and the direct-API compile extras pass the
-   [unsupported-flag check](#unsupported-flags) and contain no option the
-   build profile owns, except the one level that a `trace_control` build may
-   add (`browser <profile> profile owns compile option "<flag>"`).
-2. `wasi-sdk` `clang`, `llvm-ar`, `llvm-ranlib`, and `wasm-ld` (major version `34`)
-   and Binaryen `wasm-opt` (version `133`) are located (see
-   [Toolchain pins and tool location](#toolchain-pins-and-tool-location)).
-3. The record is read and parsed: banner (`v2`) and text encoding, then unknown
-   and duplicate keys.
-4. Field syntax: missing, non-text, or empty fields, then the three
-   hexadecimal fields.
-5. The fixed fields: `sjlj` must be `wasm-exnref`, `target` must be
-   `wasm32-wasip1`, and `wasi_sdk_version` must equal the major pin (`34`), which
-   step 2 already verified from `<sdk>/VERSION`.
-6. `wasm_features` is a canonical list matching the expected baseline.
-7. `lua_defines` is canonical, sorted, and unique, equals the sorted unique
-   `-D` tokens of `cflags`, contains `-DLUA_USE_BROWSER`, and omits
-   `-DLUA_USE_POSIX`, `-DLUA_USE_DLOPEN`, `-DLUA_USE_LINUX`, and
-   `-DLUA_USE_MACOSX`.
-8. `cflags` enables standard WebAssembly `exnref` SJLJ (`-mexception-handling`,
-   `-mllvm -wasm-enable-sjlj`, `-mllvm -wasm-use-legacy-eh=false`), matching
-   `sjlj=wasm-exnref`, and contains no PIC flags.
-9. `cflags` contains no unsupported flag.
-10. `archive_sha256` matches `liblua`.
-11. `headers_sha256` matches the headers in `lua_source`.
-12. `numeric` agrees with the probed C profile (`integer=<lua_integer>,float=<lua_number>`).
-13. A trivial Titan-flag object compiled with `clang --target=wasm32-wasip1`
-    matches the expected Wasm fingerprint under `staticmetadata.fingerprint_matches`,
-    which cross-checks the baseline features against the actual toolchain.
+1. `TITAN_BUILD_PROFILE` is `production` or `validation`.
+2. `wasi-sdk` major version is `34` (`<sdk>/VERSION`, LLVM 23.1) and Binaryen
+   `wasm-opt --version` reports `133`.
+3. The Lua build record (`liblua-config.txt`, banner `v2`) is valid: `sjlj` is
+   `wasm-exnref`, `target` is `wasm32-wasip1`, `lua_defines` contains
+   `-DLUA_USE_BROWSER` and omits POSIX/dlopen defines, `cflags` enables
+   standard WebAssembly `exnref` SJLJ (`-mexception-handling`,
+   `-mllvm -wasm-enable-sjlj`, `-mllvm -wasm-use-legacy-eh=false`) without PIC
+   or unsupported flags, and `archive_sha256` / `headers_sha256` match the
+   installed `liblua.a` and headers.
+4. `src/bridge/target_layout.c` probes exact `wasm32-wasip1` Lua 5.5.1
+   structure layouts and numeric sizes against the browser Lua headers, and
+   seals the resulting `TargetSpec`, `abi_key`, and `build_key` into
+   `target.tpk`.
 
-The Lua archive itself is hash-verified, not feature-compared. Objects keep
-their exact canonical `target_features` string in `fingerprint.features`.
-Wasm-SJLJ objects share the `+exception-handling` baseline even when only some
-translation units use `setjmp`. The older JavaScript-SJLJ lowering additionally
-marked such units with standalone `-shared-mem`. The general object reader
-still ignores that token, and only it, for comparison: both feature lists must
-be canonical and become equal after dropping the standalone token, and neither
-may carry any other `shared-mem` or `atomics`
-entry (`+shared-mem`, `=shared-mem`, `+atomics`, `-atomics`, or `=atomics`).
-Every other feature, including a lookalike name such as
-`-shared-mem+atomics`, still matches exactly
-([Static compiled modules](static-compiled-modules.md#relocatable-webassembly)).
-The exact EH encoding is additionally pinned by the explicit
-`-mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false`
-flags in `cflags`; the feature name alone does not distinguish legacy EH from
-standardized `exnref` EH.
-
-### Record diagnostics
-
-Every record diagnostic names the record path and the host install command;
-field-level diagnostics also name the offending field. Unix uses the fork's
-`make install-browser`; Windows uses `mingw32-make -f Makefile.win lua-browser`
-from the Titan checkout. Both include the prefix the user supplied. For
-example, on Unix:
-
-```text
-browser Lua record "<path>" is unavailable: <reason>; install it with 'make install-browser PREFIX=<root>'
-browser Lua record "<path>" is malformed: <detail>; install it with 'make install-browser PREFIX=<root>'
-browser Lua record "<path>" field <key> mismatch: recorded "<recorded>", expected "<expected>" (fork_revision=<revision>); install it with 'make install-browser PREFIX=<root>'
-```
-
-Malformed details are `invalid banner or text encoding`, `invalid key=value
-line`, `unknown field "<key>"`, `duplicate field "<key>"`, `missing field
-"<key>"`, and `invalid field "<key>": <reason>`, where the reason is `text
-encoding`, `empty value`, `invalid hexadecimal value`, `noncanonical list`, a
-shell-word error, `expected sorted unique -D tokens`, `<NAME> is unavailable
-for browser Lua`, or `requires LUA_USE_BROWSER` (for `lua_defines`), or the
-unsupported-flag diagnostic (for `cflags`). A mismatch quotes the record's
-value as `recorded` and the required or observed value as `expected`: the pin
-or fixed value for the fixed fields, the computed digest for
-`archive_sha256`/`headers_sha256`, the probed profile for `numeric`, and the
-`target`, `-D` set, or longjmp mode derived from `cflags` (`<missing in
-cflags>` when absent). An unreadable archive or header directory reports
-`expected "unavailable: <reason>"` in the matching digest field, and a header
-directory without `*.h` files reports `unavailable: no installed Lua headers`. When the
-fingerprint probe of step 13 disagrees, the failure is a compiler-probe target
-mismatch, not a Lua record mismatch. It reports the actual and required target
-facts and quotes the supplied compile flags, including feature-changing options
-such as `-msimd128`:
-
-```text
-browser target compiler probe does not match the required Wasm target: <mismatch>; user compile flags: "<flag>" ...; remove feature-changing flags from TITAN_EXTRA_CPPFLAGS/TITAN_EXTRA_CFLAGS/--cflag
-browser target compiler probe does not match the required Wasm target: <mismatch>; check the selected wasi-sdk 34 installation
-```
-
-The first form applies whenever the invocation supplied compile extras; the
-remedy is to remove the feature-changing argument, not reinstall Lua. The
-second form, without user flags, points to the selected `wasi-sdk`
-installation. Actual record-field drift keeps its record diagnostic and its
-precedence.
+At link time, `titanc` checks each referenced pack archive's SHA-256 digest
+(`PackChanged` on mismatch); in the native host's `optimize` step (program
+and `--test` image links only—never compile-only or library builds),
+`build/host.native.titan` verifies `wasm-opt --version` reports `133`
+(`is_binaryen_133`).
 
 ## Toolchain pins and tool location
 
-`browsertarget.WASI_SDK_VERSION` is pinned to major `34` (LLVM 23.1) and
-`browsertarget.BINARYEN_VERSION` is pinned to `133` (`version_133`).
-
-* **`wasi-sdk`:** When `WASI_SDK_PATH` is set and nonempty it is authoritative:
-  the tools are `$WASI_SDK_PATH/bin/{clang,llvm-ar,llvm-ranlib,wasm-ld}`, the
-  sysroot is `$WASI_SDK_PATH/share/wasi-sysroot`, and the version file is
-  `$WASI_SDK_PATH/VERSION` (line 1 must belong to major `34`, e.g. `34`, `34.0`, `34.1`). Otherwise Titan searches
-  `PATH` for `clang` (an empty entry means `.`), resolves `llvm-ar`,
-  `llvm-ranlib`, and `wasm-ld` only beside it, and checks its parent
-  directory's `VERSION` file and `share/wasi-sysroot`.
-* **Binaryen (`wasm-opt`):** Titan checks `WASM_OPT`, then
-  `$BINARYEN_ROOT/bin/wasm-opt`, then `PATH`, and verifies `wasm-opt --version`
-  reports `133`.
-
-On Windows the basenames end in `.exe` and Titan uses the
-[browser toolchain `PATH` search mode](windows-build.md#windows-executable-path-entries).
-Native executable resolution must select that exact filename; it may not
-append another extension. POSIX requires effective execute permission.
-During a Windows `PATH` search, an absent exact candidate permits a later
-entry, a present candidate's resolution error stops with its path and cause,
-and a resolved executable must still pass its execution check.
-The host `CC`, `AR`, and `RANLIB` are never consulted.
-`browsertarget.compiler_argv(tools)` wraps `tools.cc[1]` with an `env -u`
-envelope unsetting ambient `CCC_OVERRIDE_OPTIONS`, `CPATH`, `C_INCLUDE_PATH`,
-`CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `LIBRARY_PATH`, and
-`COMPILER_PATH` (unsetting rather than assigning empty values, because Clang
-emits a stderr banner whenever `CCC_OVERRIDE_OPTIONS` is set even to empty),
-followed by `{ tools.cc[1], "--target=wasm32-wasip1",
-"--sysroot=" .. tools.sysroot }`, so host headers, libraries, or linker
-overrides cannot leak into browser builds while `tools.cc[1]` retains the
-physical `clang` executable. `tools.cc`, `tools.ar`, `tools.ranlib`,
-`tools.ld`, and `tools.optimizer.argv` are absolute one-word argv arrays.
-Archive construction proves `llvm-ar` and `llvm-ranlib`'s deterministic `qDc`
-and `-D` modes. The full `clang --version` and `wasm-opt --version` outputs are
-kept in the descriptor. `incremental.toolchain_identity` still folds `clang`'s
-`-E -v` banner and adds the descriptor identity ([Object and link
-identity](#object-and-link-identity)).
+- **`wasi-sdk` 34 (`scripts/target_pack.mjs`, `tools/titanc.titan`):**
+  `scripts/target_pack.mjs` verifies major version `34` at pack build time.
+  When `WASI_SDK_PATH` is set, `tools/titanc.titan` resolves browser `clang`,
+  `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still
+  overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and
+  `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and
+  `TITAN_LLD` on `--target browser`). Host `CC`, `AR`, and `RANLIB` are never
+  consulted.
+- **Binaryen `version_133` (`tools/titanc.titan`, `build/host.native.titan`):**
+  `titanc` checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then `PATH`,
+  and verifies `wasm-opt --version` reports `133`.
 
 ## The descriptor
 
-The browser target descriptor is the complete, closed description of one
-browser configuration. It is built once per resolver context at the target
-initialization boundary, frozen before graph planning, and stored as
-`context.target_descriptor`; host contexts leave that field nil. Before
-freezing it is exactly this plain data graph (`argv` is a dense array of
-strings without NUL, CR, or LF; paths are normalized absolute paths):
-
-```lua
-{
-  label = "browser", triple = "wasm32-wasip1", memory_bits = 32,
-  tools = { cc = argv, ar = argv, ranlib = argv, ld = argv, sysroot = string,
-    version = "34", source = "WASI_SDK_PATH" | "PATH", location = string,
-    version_output = string,
-    optimizer = { argv = argv, version = "133", source = "WASM_OPT" | "BINARYEN_ROOT" | "PATH",
-      version_output = string } },
-  build_profile = "production" | "validation",
-  compile_flags = argv,          -- complete effective flags; include_dirs appended separately
-  trace_control = boolean,       -- the harness level hook; optional on import
-  include_dirs = { string, ... },
-  target_defines = { "-DTITAN_TARGET_BROWSER=1",
-    "-DTITAN_COROUTINE_STACK_SIZE=262144" },
-  paths = <installed_paths(root, "browser")>,
-  lua = { path = string, record = <the ten record fields>, record_sha256 = hex },
-  profile_data = <csemantics.export_profile(profile)>, profile_identity = string,
-  fingerprint = { format = "wasm", word_size = 32, linking_version = 2,
-    features = "<baseline>" },
-  probe_cache_directory = string,  -- absent when the probe cache is disabled
-  output_policy = { requires_output = true, marker = ".titan-target",
-    marker_contents = "browser\n" },
-  provider_policy = { archive_only = true, sdk_first = true, dynamic = false },
-  identity = "browser:sha256:" .. hex,
-}
-```
-
-`profile_data` is the existing closed `csemantics.export_profile` format;
-the live `CProfile` reconstructed from it with `csemantics.import_profile` is
-context-owned (`context.target_profile`), never stored in the frozen graph.
+In Titan 0.7.0, the immutable browser target descriptor is the `target.TargetPack`
+/ `target.TargetSpec` loaded from `lib/titan-browser/0.7/target.tpk` (`TPK\1`),
+carrying `source_label = SourceLabel.browser()`, `object_format = ObjectFormat.wasm()`,
+triple `wasm32-unknown-wasip1`, 32-bit pointers/longs, little-endian layout,
+build profile (`production` or `validation`), probed Lua 5.5.1 `runtime_layout`,
+sealed pack archives (`startup`, `runtime`, `providers`), pack `link_inputs`,
+32-byte `abi_key`, and 32-byte `build_key`.
 
 ### Compile prefix and target defines
 
-`compile_flags` is, in order:
-
-1. the build profile's owned object flags,
-   `browsertarget.object_flags(build_profile)` ([Object flags](#object-flags)):
-   `--std=c99`, then `-O1 -fno-inline -fno-optimize-sibling-calls`
-   (`validation`) or `-O3` (`production`), then `-Wall`,
-   `-Wno-unused-but-set-variable`, `-Wno-unused-function`,
-   `-gdwarf-4`, `-gline-tables-only`, `-mexception-handling`,
-   `-mllvm -wasm-enable-sjlj`, `-mllvm -wasm-use-legacy-eh=false`, and
-   `-D_WASI_EMULATED_PROCESS_CLOCKS`;
-2. the record's `lua_defines`, in record order;
-3. the ordered `target_defines`: `-DTITAN_TARGET_BROWSER=1`,
-   `-DTITAN_COROUTINE_STACK_SIZE=262144`; and
-4. the normalized invocation compile extras: `driver.NATIVE_COMPILE_FLAGS`
-   when `titanc` installed them (environment extras, then CLI `-I`, `-D`, and
-   `--cflag` in written order), otherwise `TITAN_EXTRA_CPPFLAGS` followed by
-   `TITAN_EXTRA_CFLAGS`, followed by an internal measurement optimization
-   (`-O1` or `-O2`) when `driver.browser_link_options.optimization` selects one
-   ([the harness level hook](#the-harness-level-hook)).
-
-There is no `-fPIC` and no LTO. The two build profiles' object and link flags,
-the test-image exception, and the measurements behind them are in [Build
-profiles](#build-profiles).
-Object compilation uses `-gdwarf-4 -gline-tables-only` so every `.o` carries
-compact DWARF v4 line tables without full variable debug info; the final link
-retains those `.debug_*` sections through `wasm-opt --debuginfo`, after which
-`browsertrace.lua` extracts `.wasm.map` and `.wasm.trace` (via the native C
-codec in `titan-runtime/titan_browsertrace.h` when available, with a pure-Lua
-fallback) and strips `.debug_*` from the published `.wasm` while preserving
-the Wasm `name` section. Lua's own `-O2` and debug policy in `liblua.a` stay independent
-because Lua C frames are filtered out of Titan traces. The host descriptor
-emits no new define. Validation requires both target defines in this order
-(`inconsistent browser target defines`) and requires each in
-`compile_flags` (`browser target descriptor is missing required compile flag
-"<flag>"`), so build, import, and fixtures agree. The target defines reach
-generated C, `--c-source` nodes, C probes, and FFI header preprocessing,
-because all of them use the same prefix, so the standard library and C headers
-read target constants through `foreign import`: `titan/coroutine.titan` reads
-`ffi.TITAN_COROUTINE_STACK_SIZE` ([Coroutines](coroutines.md#stacks-and-backends)),
-and the coroutine allocation uses that disjoint linear C stack independently
-of its engine-managed JSPI continuation. Codec nesting uses the common
-native policy and JSON has no target writer cap. Because a measurement
-optimization is part of the descriptor, probes, generated objects, authored C,
-and imported worker descriptors all compile and certify the same
-configuration, and an O1 and an O2 build need separate output trees.
-
-### Include order and the `__wasm__` rule
-
-`include_dirs` is, in order: the verified Lua headers (`paths.lua_source`), the
-Titan runtime headers (the installed `include`, or the checkout's
-`titan-runtime/`), then the resolver's extra FFI include roots. The descriptor
-rejects any graph whose first root is not `lua_source` or whose second root
-repeats it (`browser include roots must put verified Lua first and Titan
-runtime second`), or any non-normalized include path (`invalid browser include
-path`). Relative runtime and extra-FFI roots resolve against the I/O
-strategy's working directory without lexical joining, and a POSIX root
-containing a `..` component is resolved through `realpath` before
-normalization, with `driver.normalize_root`'s fallback for an absent root and
-its errors for an existing root that cannot be resolved. The prefix places
-these `-I` roots after `compile_flags`, so user `-I` directories are searched
-first, as on native hosts.
-
-The installed runtime headers sit in `PREFIX/include` beside the native
-`lua.h` and `luaconf.h`. A quoted include is searched first in the including
-header's own directory, so a quoted Lua include in a runtime header would
-capture the native headers regardless of the `-I` order. `titan.h`,
-`titan/ffi.h`, and `transfer.h` therefore have a `#if defined(__wasm__)`
-branch that includes the same Lua headers in angle form, which searches only
-the `-I` roots; the native branch keeps its quoted includes verbatim. Native
-preprocessing output is unchanged by the branch. No browser runtime staging
-layout exists.
-
-### Target C facts and the fingerprint probe
-
-The C profile comes from the existing compile-only profile probes
-(`cdriver.target_profile_inputs`, `csemantics.build_profile`) run with
-`clang --target=wasm32-wasip1`, the complete compile prefix, and the include
-roots above; its numeric facts are cross-checked with the record. A trivial C
-object compiled with the same prefix is classified by the Wasm reader, and its
-fingerprint must equal the expected baseline. No probe links or executes
-anything.
-
-Clang on Windows may report both slash styles in its include-search banner.
-The preprocessor normalizes those separators without rewriting directory
-components or search order. `#include_next` can then find the directory that
-supplied the current header. Include-root spelling participates in the
-semantic C-header digest: old Windows receipts miss once if their recorded
-search spelling changes.
-
-### Freezing and identity
-
-The descriptor is recursively immutable. Every table is replaced by a proxy
-whose `__newindex` raises `browser target descriptor is immutable` for
-existing and new keys at any depth, and whose metatable is protected; `pairs`,
-`ipairs`, `#`, and indexing work as on plain data. Raw mutation primitives are
-outside the Lua API contract. Freezing happens once, after every probe and
-cross-check.
-
-The identity is `"browser:sha256:" .. incremental.digest(context,
-"browser-target", data)` over the plain graph without `identity`: the label
-and physical facts, the tool argv, version, source, location, and complete
-version output, `build_profile` and `trace_control`, the effective flags and
-include roots in order, the target
-defines, every installed path, the parsed record and the SHA-256 of its raw
-bytes (so `fork_revision` is included), the expected fingerprint, the
-exported profile and its identity, the probe-cache directory when enabled, and
-both policies. No timestamp, inode, or output-root pathname enters it.
-Changing the `wasi-sdk` or Binaryen installation location, `WASI_SDK_PATH`
-versus `PATH` selection, the build profile, a compile extra, or enabling or
-disabling the probe cache therefore changes the identity.
-
-`browsertarget.export(descriptor)` copies the frozen graph into plain,
-metatable-free data. `browsertarget.import(data)` revalidates the closed shape
-and every pure invariant (argv and path forms, sibling tool locations, the
-record fields, the build profile and its owned object flags, required flags
-and longjmp setting, include order, fingerprint,
-policies, profile, identity) and freezes it, without reading files, running
-subprocesses, or reselecting sources. `build` runs the same validation before
-freezing, so a built and an imported descriptor obey one contract. Import
-failures are short structural messages such as `invalid browser target
-descriptor` or `invalid browser target identity`.
-
-### Driver accessors
-
-* `driver.context_target_descriptor(context)` returns the descriptor for a
-  browser context, `nil` for a host context (and for a `nil` context), or
-  `nil, err` when initialization fails.
-* `driver.context_target_identity(context)` returns the descriptor identity
-  for browser and the selected host label otherwise. It serves semantic-cache
-  ownership only; host labels are never written into native records.
-* `driver.toolchain_descriptor(context)` returns, for browser, a fresh service
-  adapter with the descriptor's `clang --target=wasm32-wasip1` argv, compile
-  flags, and include roots, `language_mode = "c99"`, empty `cppflags`/`cflags`,
-  the context profile and its identity, `target_identity = descriptor.identity`,
-  and `certification_target_identity`, the `"relocatable-browser-target"` digest
-  of the exported descriptor with its compiler-owned SDK paths made
-  root-relative. The host result has neither identity field.
-* `driver.generated_compile_prefix(context?)` and
-  `driver.authored_c_compile_prefix(context?)` take an optional context;
-  every browser-capable caller passes it. `nil` keeps the native API.
-* `driver.output_tool_descriptors(context, kind)` reports the descriptor's
-  `llvm-ar`, `llvm-ranlib`, `wasm-ld`, and `wasm-opt` (`ar`, `ranlib`, `ld`,
-  `optimizer`) and no Darwin `dsymutil` for browser, so final-link certificates
-  and trace identities certify physical linker and optimizer binaries as well
-  as archivers.
-* `driver.get_target_profile(context)` returns the context's imported
-  profile for browser.
-
-Host configuration stays in the process globals `driver.CC`, `CFLAGS`, `AR`,
-`RANLIB`, `UNAME`, `IS_DARWIN`, `TARGET_PROFILE`, `INSTALL_PATHS`, and
-`PROBE_CACHE_DIRECTORY`. Browser initialization never assigns them, and every
-browser compile, probe, archive, or path decision reads the descriptor.
+LLVM-emitted browser objects target `wasm32-unknown-wasip1` directly via
+`src/bridge/llvm.c` using the active pack's triple, CPU/features, and profile
+pass pipeline (`default<O2>` for `production`, `default<O0>` for `validation`).
+C-FFI queries (`src/bridge/query.cpp`), C-ABI adapters (`src/bridge/clang.cpp`),
+and `--c-source` helpers (`build/c_sources.native.titan`) compile with the
+pack's sysroot, `-DTITAN_TARGET_BROWSER=1`, `-DTITAN_COROUTINE_STACK_SIZE=262144`,
+`wasm-exnref` SJLJ flags, and the Lua record defines sealed in `target.tpk`.
 
 ## Context initialization and activation
 
-Every public `driver.new_resolver_context(options)` returns an activated
-context:
-
-* an explicit host label (`linux`, `darwin`, `windows`, `native`) activates
-  that label at once, without platform initialization;
-* no label initializes the platform, resolves the host target, and activates
-  it; and
-* `target = "browser"` initializes the platform, builds and freezes the
-  descriptor, and activates its identity before returning.
-
-A constructor failure raises the specific diagnostic, as other constructor
-errors do; `titanc` catches the raise and exits with the message, without a
-Lua traceback. The private `driver._new_resolver_context(options,
-descriptor?)` serves the public wrapper and the validated worker path; its
-bootstrap flag admits only the layout and platform setup that precede the
-first activation.
-
-`titanc` constructs its context without a target, validates the CLI target,
-and assigns `context.target`. For `browser` it then requires `--output`,
-locks and marks the output root, and loads the persistent digest cache
-([Output roots](#output-roots-and-the-target-marker)). The next platform
-initialization, reached from `driver.configure_foreign_c`, builds the
-descriptor and reactivates the context under the descriptor identity. The
-early lock matters because descriptor probes write temporary files through
-the context's output-scoped I/O, and the digest cache lets the archive and
-header digests reuse precise observations. Native invocations keep their
-original, later lock boundary.
-
-`driver._finish_target_initialization(context)` performs, for browser:
-
-1. discards the embedded interface provider, its rejection and overlap state,
-   and the used embedded target-profile identity;
-2. rejects hosts other than Linux, macOS, and Windows:
-   `browser builds are supported from Linux, macOS and Windows hosts (host is <host>)`,
-   and rejects `driver.EMIT_LINE_DIRECTIVES == false` (`--no-line-directives`
-   or `TITAN_NO_LINE_DIRECTIVES=1`) with `browser target owns option
-   --no-line-directives (TITAN_NO_LINE_DIRECTIVES)`;
-3. unless a descriptor was already imported, validates `TITAN_EXTRA_CPPFLAGS`,
-   `TITAN_EXTRA_CFLAGS`, `TITAN_EXTRA_LDFLAGS`, and the normalized `--cflag`
-   and `--ldflag` lists, computes the paths and probe-cache directory, and
-   calls `browsertarget.build`;
-4. reconstructs the context profile from `profile_data`; and
-5. activates the semantic caches under the descriptor identity.
-
-`configure_foreign_c` then records the current foreign-C configuration
-without running the host profile probe. A browser constructor also skips
-decoding a supplied embedded interface provider. Embedded inventories describe
-native host code and native C facts, so no browser consumer (shared
-availability, completion catalogues, probe-profile comparison, reconciliation,
-embedded lookup, overlap rebinding, dependency closure, contextual owner
-recovery, selection snapshots, or finalization) ever sees one.
+Every `driver.Session` (`src/titan-compiler/driver.titan`) binds one explicit
+immutable `TargetSpec` at `driver.open` and verifies that `config.queries` and
+`config.services` describe the exact same `TargetSpec` (`QueryTarget` /
+`BuildTarget` on mismatch). Multiple sessions for different targets can coexist
+in the same process without sharing or invalidating mutable global tables.
 
 ## Unsupported flags
 
-A browser invocation rejects these explicitly spelled flags:
+`build/plan.titan` (`browser_disallowed_ldflag`) and `build/host.browser.titan`
+enforce browser flag restrictions before linking:
 
-`-fPIC`, `-fpic`, `-fPIE`, `-fpie`, `-pie`, `-shared`, `-dynamiclib`,
-`-rdynamic`, `-pthread`, `-flto`, `-flto=*`, `-ffat-lto-objects`, `-march=*`,
-`-mcpu=*`, `-mtune=*`, `-m32`, `-m64`, `-f[no-]wasm-exceptions`,
-`-m[no-]exception-handling`, `-m[no-]legacy-exception-handling`,
-`-mllvm`, `-mllvm=*`, `-target`, `--target=*`, `--sysroot*`,
-`-mexec-model*`, `-Xclang*`, `--config*`, and `@*`.
-
-The diagnostic is `browser target does not support <origin> flag "<flag>"`,
-where `<origin>` is `TITAN_EXTRA_CPPFLAGS`, `TITAN_EXTRA_CFLAGS`,
-`TITAN_EXTRA_LDFLAGS`, `--cflag` (the normalized compile extras, and
-per-request `extra_compile_flags`), `--ldflag` (the normalized link extras),
-or `compile_flags` for direct `browsertarget.build` inputs. A split setting
-quotes both words. Flags are never dropped silently. `-fno-lto` is harmless
-and accepted. Inside the record, the same check reports
-`invalid field "cflags": browser target does not support cflags flag "<flag>"`.
-
-Browser compiler invocations clear ambient `CCC_OVERRIDE_OPTIONS`, `CPATH`,
-`C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `LIBRARY_PATH`,
-and `COMPILER_PATH` through `browsertarget.compiler_argv`; deliberate EH or
-linker overrides through opaque argument channels (`@file`, `-mllvm`, `-Xclang`,
-`--config`, or `-Xlinker`) are rejected or unsupported.
-
-`wasm32` has no fat Wasm objects: `-flto` produces bare LLVM bitcode with no
-data segments to read. The descriptor never adds LTO and the Wasm reader
-rejects bitcode objects and archive members
-(`<origin>: LLVM bitcode (LTO) object is not supported`). Enabling LTO later
-requires the same metadata and provider gates.
-
-`titanc` rejects `--coverage` for an explicit or environment-selected browser
-target with `--coverage is not supported for --target browser`, before target
-validation and tool discovery, output locking and marker publication, and
-`coverage.prepare`. This covers object-only, library, test, and authored-C-only
-builds; native gcov backend and report options cannot inject host coverage
-flags into `clang`. Coverage options without `--coverage` retain their ordinary
-`coverage options require --coverage` rejection. Disabling `#line` directives
-(`--no-line-directives` or `TITAN_NO_LINE_DIRECTIVES=1`) is likewise rejected
-at target initialization with `browser target owns option --no-line-directives
-(TITAN_NO_LINE_DIRECTIVES)`.
-
-The [link profile](#the-link-profile) owns the image settings the runtime
-depends on, and the [build profile](#build-profiles) owns the object flags.
-`browsertarget.trace_option(flag)` recognizes flags that would override the
-profile's optimization, inlining, tail-call, frame-pointer, or debug settings:
-`^-O`, `^-g`, and (after normalizing a leading `-fno-` to `-f`) `^-finline`,
-`^-foptimize-sibling-calls`, or `^-fomit-frame-pointer`.
-`browsertarget.build` rejects an owned compile option (`trace_option`) in
-`inputs.compile_flags` (`browser <profile> profile owns compile option "<flag>"`);
-the one exception is a single `-O0` to `-O3` or `-Os` level in a
-`trace_control` build. The descriptor validator enforces the same rule on the
-finished flags ([Object flags](#object-flags)).
-`browserlink.validate_extras(flags, options, build_profile, origin)` rejects
-`trace_option` flags in the normalized compile and link extras and final link
-extras unless `options.purpose` is `baseline`, `minicoro`, or `budget` (and
-`browsertarget.validate_flags` already refuses `-mexec-model*` for every
-browser extra, `--ldflag` included). `validate_extras` also owns:
-
-* reactor link/linker flags (including `--no-` inverse spellings such as
-  `-Wl,--no-stack-first`): `-Wl,--stack-first`, `-Wl,-z,stack-size`,
-  `-Wl,--initial-heap`, `-Wl,--max-memory`, `-Wl,--export-table`,
-  `-Wl,--gc-sections`, `-Wl,--allow-undefined`, `-Wl,--no-entry`, driver
-  `-z`/`-e`/`-s`/`-nostartfiles`/`-nostdlib`/`-nodefaultlibs`, linker selection
-  flags `-fuse-ld=...`/`--ld-path=...`/`-B...`/`--prefix...`, and linker
-  response files `-Wl,@file` / `-Xlinker @file`;
-* Emscripten content options `--pre-js`, `--post-js`, `--extern-pre-js`,
-  `--extern-post-js`, and `--js-library` (refused with guidance to add
-  JavaScript through `titan.browser` bindings or `create({ imports })`), plus
-  `--embed-file` and `--preload-file` (refused with `browser images have no
-  filesystem`);
-* the defines `TITAN_CODEC_DEPTH_LIMIT` and `_WASI_EMULATED_PROCESS_CLOCKS`,
-  besides the two target defines.
-
-One owned option has one diagnostic, chosen by `origin`: compile extras
-(`origin == "compile"`) report `browser <profile> profile owns compile option
-"<flag>"`, the same message as `browsertarget.build`, and link extras report
-`browser <profile> link profile owns option <flag>` (`browser link profile owns
-option <flag>` when the caller passes no profile). `titanc` checks its
-normalized compile extras (`--cflag`, `-I`, `-D`, `TITAN_EXTRA_CPPFLAGS`,
-`TITAN_EXTRA_CFLAGS`) as `compile` and its link extras as `link`, both with
-`driver.BUILD_PROFILE`; image links and the protocol probe check link extras
-under the descriptor's `build_profile`. So `--cflag=-O2` in a production build
-reports `browser production profile owns compile option "-O2"`, and
-`--ldflag=-O3` reports `browser production link profile owns option -O3`.
+- `-L`, `-l`, `--export-lib`, and `--export-framework` are rejected on
+  `--target browser`.
+- Target-owned, code-generation, debug, and optimization `--ldflag` switches
+  are rejected on browser links: `-fPIC`/`-fpic`/`-fPIE`/`-fpie`/`-pie`,
+  `-shared`/`-dynamiclib`/`-rdynamic`, `-pthread`, `-m32`/`-m64`,
+  `-flto`/`-flto=*`/`-ffat-lto-objects`, `-march=*`/`-mcpu=*`/`-mtune=*`,
+  `-mllvm`/`-mllvm=*`, `-Xclang*`, `-target`/`--target`/`--target=*`,
+  `--sysroot*`, `-mexec-model*`, `--config*`, `@*`, `-fwasm-exceptions`/
+  `-fno-wasm-exceptions`, `-mexception-handling`/`-mno-exception-handling`,
+  `-mlegacy-exception-handling`/`-mno-legacy-exception-handling`, `-O*`, `-g*`,
+  `-finline*`/`-fno-inline*`, `-foptimize-sibling-calls*`/
+  `-fno-optimize-sibling-calls*`, and `-fomit-frame-pointer*`/
+  `-fno-omit-frame-pointer*`.
+- Safe target-compatible linker flags (such as `--ldflag=-Wl,--wrap=...`) are
+  permitted on the native compiler host; the browser-hosted compiler rejects
+  all `--ldflag` arguments (`LinkInputs`).
 
 ## Semantic-cache ownership
 
-`driver.imported` (logical module name → source AST, interface, provider
-provenance, restored object, or circular sentinel) and `types.registry` (FQTN
-→ nominal owner) are process-global. Without an ownership rule a native
-`titan.math`, application module, or nominal type already imported in the
-process would supply a browser context's types, source selection, and
-provider provenance.
-
-The rule is that the whole nominal closure belongs to one target identity at a
-time: the selected host label, or the descriptor identity for browser.
-
-* `driver.activate_target_caches(context, identity)` first rejects a context
-  whose generation is already stale. When `identity` differs from the current
-  owner it advances the process generation and records the new owner. The
-  first activation in a process adopts the `driver.imported`/`types.registry`
-  pair that is installed at that moment, so a host that installed or restored
-  its own pair for the selected owner keeps it; only a later change of target
-  identity replaces both tables with fresh ones. It stamps the context with
-  the current generation. Same-target contexts keep the warm caches and the
-  existing behavior. Hosts may install or restore a pair only for the
-  selected current owner, never across a target change.
-* `driver.assert_target_context(context)` raises `compiler target context is
-  not initialized` for a context that was never activated, and `compiler
-  caches now belong to target <identity>; create a new context` for a context
-  whose generation is older than the current one. Reactivation never steals
-  the caches back for a stale context.
-
-Replacing the complete closure, rather than pruning entries, preserves nominal
-closure. A native → browser → native sequence in one process works without
-any caller-side clearing; interleaving contexts of different targets is
-rejected, never silently shared. Returning to an earlier target identity
-creates a new generation, so an old context of that target stays stale.
-Closing a stale context to release its own resources is allowed.
-
-Generations come from a strictly monotonic allocator, so no two epochs ever
-share one. [`driver.lint_modules`](driver.md#lint-analysis-driverlint_modules)
-is the one nested owner: it saves the complete ownership state (both tables,
-the target identity, and the generation), analyzes in a fresh epoch, and
-restores the caller's state on every exit path. A caller context of any
-target therefore stays valid across a lint, and the lint's own contexts are
-stale afterwards.
-
-The guard runs at every semantic entry point: layout, platform, and foreign-C
-initialization; the default and table loaders, at creation and on every warm
-loader call; embedded-cache reconciliation; source lookup and object
-restoration; completion catalogues; probe services and target profiles;
-resolution plans and every captured plan callback; finalization; dynamic,
-static, and dependency provider lookup; compilation preparation, batch
-planning and compilation (including their compiled fast paths), captured
-materialization, and the `compile_module` fast path; worker compilation and
-staged publication; object invalidation; output preflight and target-marker
-validation; Windows staging cleanup (including the non-Windows no-op path);
-and both borrowed-context forms of the resolver option adapter.
-
-Semantic APIs never construct a context implicitly, so a convenience call
-cannot activate the host label and silently make a live browser context
-stale. Platform and foreign-C initialization, static and dependency provider
-lookup, finalization, the default and table loaders, and external resolution
-(`resolve_external_modules(requests, known, context)` or `{context =
-context}`) require a constructor-made context; the option adapter rejects an
-omitted or raw `{io = ...}` argument (`resolver options require an explicit
-context`) and checks a borrowed context's generation before any work. The
-non-semantic conveniences take a different path: contextless native compiler
-argv, default flags, and `shared_library_flags` detect only the host platform
-through a shared synchronous strategy; contextless
-`validate_generated_objects` uses an I/O- and digest-only memo for the call
-(with a context it checks the generation, even for an empty object list, and
-keeps the descriptor checks); and file revalidation
-(`restat_c_header_dependencies` without a context, and
-`perf.restat_c_header_dependencies`) carries a fresh I/O and header memo with
-no generation. None of them creates a resolver, activates a label, or
-invalidates a browser context. Explicit `new_resolver_context` calls,
-including one with omitted options, remain the way to choose an owner.
-
-### Cache audit
-
-Exactly `driver.imported` and `types.registry` are keyed by logical module
-name or FQTN and rebind with the generation. The other mutable globals are not
-logical-name authorities:
-
-* driver `loader_contexts` is weak-keyed by loader closure; embedded-provider
-  snapshots are weak-keyed by the immutable caller table; compiler-family
-  caches are keyed by I/O strategy and parsed argv; provider, contextual,
-  layout, source, check, and interface caches belong to resolver contexts;
-* `browsertarget`'s proxy map is weak-keyed by the immutable descriptor proxy,
-  and its transported data is closed;
-* the checker's `nominal_owner_indexes` is weak-keyed by an interface member
-  table and holds that graph's own index; other checker globals are
-  current-check state and sentinels;
-* C-parser and `cdriver` process and generated-header caches are scoped by I/O
-  or analysis authority and keyed by content, preprocessor state, or header;
-  `cpp` probe caches and counters are I/O-strategy scoped; token spacing and
-  spelling maps are weak token-graph maps;
-* `foreigncache`'s global map holds only weak I/O-keyed statistics, and
-  persisted conversions include profile and header-graph identities owned by
-  caller-supplied adapters; and
-* `csemantics`' power cache is keyed by integer exponent and `location`'s
-  newline cache by a weak source subject; encoder, metadata, and FFI-header
-  memos are owned by an operation or context; coder policy resets for each
-  code-generation call.
-
-`incremental.fresh_context` is a file-verification memo, never a resolver or a
-semantic-cache consumer.
+Titan 0.7.0 has no process-global `driver.imported` or `types.registry` tables.
+Each `driver.Session:analyze` or `build.run` builds a fresh, self-contained
+`resolver.Graph` scoped to its `TargetSpec` (`abi_key`), so native and browser
+compilations never share or corrupt each other's semantic state.
 
 ## Probe-cache isolation
 
-The C probe cache key is the digest of the raw probe source only, so a shared
-directory would hand LP64 answers to wasm32. Browser results live in
-`<prefix>/var/cache/titan-probes/browser-34/<cprobe_cache.VERSION>/`
-(`.../browser-34/2/` today), where `<prefix>` is `TITAN_PREFIX` when set
-and otherwise `TITAN_ROOT`. The `wasi-sdk` version in the path keeps a pin
-change from reusing stale answers. The native directory
-`<prefix>/var/cache/titan-probes/2/` is unchanged. `TITAN_PROBE_CACHE_DISABLE=1`
-removes the browser directory from the descriptor, and its root is not even
-resolved, so an unusable `TITAN_PREFIX` cannot break a run with the cache
-disabled. Transient analysis contexts use no persistent directory for either
-target. The probe service for a browser context takes its compiler, flags, and
-include roots from the descriptor and does not append the extra FFI roots a
-second time.
+Clang C-FFI queries run per module inside the `TCQ\6` query worker against the
+session's `TargetPack` and record exact VFS file reads and negative misses as
+`cmodel.Observation` entries inside each object's `.titan.source` section.
+There is no shared cross-target C probe cache on disk.
 
 ## Output roots and the target marker
 
-`--target browser` (from the option or `TITAN_TARGET`) without `--output`
-fails with `--target browser requires --output`. An output root holds one
-target, recorded by the marker `<output>/.titan-target`.
-`driver.validate_output_target(context, directory, create)` runs under the
-output lock:
-
-* An existing marker must be a regular file (checked with `lstat`) of at most
-  16 bytes whose content is one known source label followed by LF. It must
-  name the selected target.
-* Without a marker, a browser invocation that owns the directory (`create`)
-  accepts it only when it is empty apart from the permanent
-  `.titan-build.lock`, and then writes exactly `browser\n` before any other
-  output. A host invocation never creates a marker.
-
-```text
-browser output root "<path>" is not empty and has no .titan-target marker; use a separate --output directory
-output root "<path>" belongs to target "<marked>", not "<selected>"; use a separate --output directory
-cannot read target marker "<path>": <reason>
-cannot write target marker "<path>": <reason>
-```
-
-The read diagnostic uses `invalid target marker` as its reason for a
-malformed, oversized, or non-regular marker. A valid marker is never
-rewritten; it records the label, not the descriptor identity, so a changed
-browser configuration in the same root causes certificate misses rather than a
-refusal. A leading-dot name cannot be a module stem, so the marker never
-collides with a generated file.
-
-`titanc` validates every locked directory: the `--output` root (the only one
-it may mark), a separate `--exe` directory, and, for a native build without
-`--output`, every source root and the working directory, so a native
-source-adjacent build also refuses a browser-marked domain. The [output
-preflight](build-coordinator.md#pre-dispatch-output-preflight) validates the
-output root and each held lock domain again and reserves every
-`.titan-target` path, so no generated output can alias it.
+`titanc --target browser` requires an explicit `--output DIR`. `build/stage.titan`
+acquires `.titan-build.lock` and writes/verifies `.titan-target` inside the
+output root so native and browser builds cannot silently mix objects in the
+same directory.
 
 ## Object and link identity
 
-* **Objects.** `incremental.toolchain_identity` adds the browser descriptor's
-  `certification_target_identity` as `target_identity` to the hashed
-  toolchain details, not only to its memo key, so a browser object
-  certificate depends on the complete descriptor; only its compiler-owned SDK
-  paths are [root-relative](incremental-compilation.md#compiler-owned-root-relocation).
-  The native details table keeps its original shape and no target field, so
-  native certificates are byte-identical. The compile prefix in the
-  `options` component differs as well. A foreign-format object found at an
-  expected path parses and misses.
-* **Links.** The final-link key is a digest of the output paths only, so
-  a program's key covers `<stem>.mjs`, `<stem>.wasm`, `<stem>.wasm.trace`, and
-  `<stem>.wasm.map`.
-  `titanc` always supplies its ordinary native profile identity as
-  `policy.target`; `linkcertificate.prepare` is the sole writer of the browser
-  value: for a browser context it copies the recipe policy and sets `target`
-  to the same relocatable descriptor digest without mutating the caller's
-  table, which covers non-CLI callers too. A record written by another target
-  or another browser configuration is therefore a miss. The browser policy
-  also records `browser_profile`, the link profile's `identity_inputs`, and
-  for library mode `browser_probe`, the runner's `--probe` report of the Node
-  (and Chrome) that the executing check uses. The `runtime` file field lists
-  the required SDK assets (`libtitan.a`, `titan-wasm-factory.mjs`, the loader,
-  the four runner files, and `build-profile`) plus the browser `liblua.a` and
-  its record, all certified by content, so changing any of them relinks while
-  object certificates still hit.
-* **Backends.** `linkcertificate.linker_backend` selects by link kind
-  (`request.kind`, else `context.link_kind`, which `titanc` sets to `program`,
-  `test`, or `library`). A library uses backend `archive`: the output tools
-  are the descriptor's `llvm-ar` and `llvm-ranlib`, observed without linker
-  selection, compiler link-stage discovery, or native library execution, and
-  the native library policy carries no native link inputs. A program or test
-  uses backend `wasm`: the policy appends `-Wl,--trace` (the pinned `wasm-ld`
-  rejects GNU `--dependency-file`) and `prepare` records `policy.trace_inputs`
-  (the `FILE_FIELDS` paths); `compile_browser_image` captures the linker's
-  stdout through `context.io:run` with stderr inherited and writes it to the
-  ticket's `dependency_output`, and on commit each trace line must name a
-  regular file, or an `archive(member)` whose archive is resolved by testing
-  every `(` boundary against `policy.trace_inputs` first and then against
-  regular archives on disk, and every named file is hashed through the existing
-  certificate machinery (`NUL in Wasm linker input trace`, `ambiguous Wasm
-  linker input trace: <line>`, `invalid Wasm linker input trace: <line>`,
-  `empty Wasm linker input trace`). Opaque link-flag mechanisms and uncertified
-  inputs still make either record uncacheable; neither backend is a permissive
-  fallback.
-* **SDK digests.** `titanc` loads the browser SDK digest manifest only from
-  `descriptor.paths.sdk_digests`; a missing browser SDK contributes no entries,
-  and the native manifest is never loaded for browser.
-
-Native objects, archives, and link records keep their bytes and mtimes on a
-warm native build after browser builds in a separate root.
+- **Objects (`titan.object.3.4`):** `build/certificates.titan` hashes the
+  browser `TargetPack.build_key` into every object recipe; switching between
+  native and browser or between `production` and `validation` packs misses
+  cleanly.
+- **Links (`titan.link.3.2`, `TLC\1`):** `build/certificates.titan` and
+  `build/link_cert.native.titan` hash the pack `build_key`, `program_flags`,
+  `optimizer_flags`, linked objects/providers, browser SDK asset digests, and
+  local `wasm-ld` / `wasm-opt` tool identities, and verify exact SHA-256 bytes
+  for every output (`.mjs`, `.wasm`, `.wasm.map`, `.wasm.trace.gz`, plus
+  optional `.worker.mjs` and `.sqlite3.wasm`) before reusing a link.
 
 ## Worker transport
 
-Workers are separate processes with one target each. `driver.plan_descriptor`
-already carries the coordinator's file selection.
-`driver.worker_configuration` adds the descriptor as
-`configuration.target_descriptor`, the closed `browsertarget.export` data,
-beside the existing `configuration.resolver.target`; host configurations omit
-the key. Browser configurations skip the native `perf.check_runtime`, because
-object compilation needs headers, not a native runtime build.
-
-`driver.new_worker_context` imports and freezes the descriptor before creating
-the context and passes it to the private constructor, which reconstructs the
-profile from `profile_data` and activates the identity. A browser label
-without a valid descriptor, or a descriptor with a host label, fails with
-`incompatible build worker configuration`. Workers never select files, run
-`clang --version`/`wasm-opt --version`, reread or rehash the record, archive, or
-headers, or read `TITAN_TARGET`; they verify only the compiler inventory.
-Coordinator and workers come from one installation.
+On native hosts, `bin/titanc-driver` sends browser LLVM replay streams
+(`TLB\1` over `TLE\2`) to `libexec/titan/0.7/llvm-worker` and C-FFI queries
+(`TCQ\6`) to `libexec/titan/0.7/query`, parameterized by the browser
+`TargetPack`. Inside the portable browser-hosted compiler,
+`build/host.browser.titan` sends archive/program/optimize requests over
+`TLK\2` on the `compiler.link` host binding with `worker_limit = 1`.
 
 ## Provider lookup
 
-A browser context has no dynamic pass and never calls `support._loadlib`:
-
-* `find_dependency_interface` skips the embedded inventory and searches only
-  the static format; `find_dynamic_interface` returns no result; direct legacy
-  DSO inspection refuses with `browser providers require static archives`.
-* `find_static_interface` searches `descriptor.paths.titan_bin` first, then the
-  configured Titan path (`TITAN_PATH_0_6`, then `TITAN_PATH`) expanded with
-  `.` as its default, so `;;` inserts `.` and an unset path searches only `.`.
-  The native SDK root never appears.
-* Each candidate archive is scanned with the descriptor fingerprint as the
-  expected target and then checked structurally. A native archive, or a Wasm
-  archive with other features, is a terminal error, never a source fallback:
-  `cannot inspect static provider '<path>': <member origin>: target mismatch:
-  <field mismatch>`.
-* Browser inspection never accepts the coordinator's metadata-only view of a
-  planned archive; it always rescans the bytes.
-* Binary-first, `--source-first`/`--test`, and explicit-source selection
-  policies apply identically; source lookup searches authored `--tree` roots
-  and then the read-only installed SDK root `<root>/lib/titan/0.6` for `.titan`
-  source only (selecting `.browser.titan` and shared `.titan` variants; native
-  providers there are never eligible). Compiled browser archives and owned
-  sources use `direct` binding, whereas external installed-source dependencies
-  in a browser library archive use the ordinary checked external ABI
-  (`handle`/`global` with empty provider filename `""`) so the archive links
-  and validates alone and tolerates compatible edits to the installed source
-  without rebuilding; consuming browser images satisfy those obligations with
-  either an eligible WebAssembly archive or `.browser.titan`/shared `.titan`
-  source through `perf.linked_module_catalog` installed in
-  `titan_browser_initialize_worker` ([The linked provider
-  set](codegen-overview.md#the-linked-provider-set)) only when
-  `context.application_source_requirements` is non-nil, reading only in-image
-  `symbols` resolver pointers with no dynamic loading, no new Wasm imports, and
-  no host JavaScript changes. On browser, the logical `<path>.so` filename inside
-  `Type.Module` is an identity string only.
-
-The browser SDK root holds the browser standard provider `titan.a`, so the
-twenty-four [browser stdlib](#the-browser-standard-library) modules resolve
-from it, ahead of the Titan path and source. Modules with native-only mains
-have no
-browser source, so their imports fail with the [absent-module
-diagnostic](#the-absent-module-diagnostic), `module 'titan.<name>' is not
-available for target 'browser': <reason>`. The shared `os` main selects its
-browser contributors, and the shared `io` facade imports that composition
-([target source selection](target-source-selection.md#make-inventories-and-audits)).
+Browser builds never load dynamic libraries (`dlopen` / `.so` / `.dll`).
+`resolver/providers.titan` accepts only WebAssembly `.a` providers carrying
+valid ABI 3 `TTMD` metadata matching the browser `TargetSpec`, searching
+explicit `--binary-root` directories, `TITAN_PATH_0_7` / `TITAN_PATH`, and
+`<root>/lib/titan-browser/0.7/` (`TITAN_BROWSER_SDK`). Installed `.titan`
+source under `<root>/lib/titan/0.7/` remains available as a read-only source
+fallback (selecting `.browser.titan` and shared `.titan` variants).
 
 ## Library mode and structural validation
 
-A no-`main` browser build publishes one archive. `driver.provider_output_path`
-uses the `.a` extension, the certified output set is `{<provider>.a}`, the
-native runtime link inputs are skipped, and `driver.link_provider_pair`
-dispatches to `driver.stage_browser_provider`:
-
-1. compile the objects; `driver.derive_target_fingerprint` cross-checks the
-   first generated object against the descriptor fingerprint, and every other
-   generated object and split part must match;
-2. stage the archive with `driver.build_static_archive(..., context)`, which
-   requires the target to match the descriptor fingerprint (`browser archive
-   target mismatch: <mismatch>`), uses the descriptor's `llvm-ar`/`llvm-ranlib`,
-   requires the deterministic-tool probe (`browser archive tools require
-   deterministic qDc and -D modes`), and batches `qDc` (the capability probes
-   capture and discard tool stderr/stdout through `run_argv`'s output-discard
-   mode independently of `driver.LIVE_PROGRESS`, while keeping `-v` command
-   echoes, exit status, and the diagnostics of actual archive writes and
-   indexing);
-3. verify the archive's member sequence byte for byte;
-4. check the exact key set;
-5. compare the embedded ABI, types, layouts, and optional `source_requirements`
-   with the coordinator's expected entries (`driver.compare_archive_entries`);
-6. run `driver.validate_browser_provider` (requiring global non-weak
-   `<prefix>_source_requirements` whenever `archive.entries[name].source_requirements`
-   is present); and
-7. publish only `<provider>.a` through `driver.publish_provider_bundle`, which
-   rescans the staged archive with the descriptor fingerprint, validates it
-   structurally again, runs the [executing protocol
-   check](#the-executing-protocol-runner) (`standalone_archive_probe_source`,
-   which checks `<prefix>_source_requirements` return shape and bytes, exit
-   codes `27` and `28`, when present without requiring the external source to
-   be linked), and only then considers the unchanged-archive shortcut or
-   renames the staged archive over the destination as the commit point.
-
-Before linking, `titanc` requires the SDK and a working Node 26+
-(`driver.browser_node_ready`, below) for every library build, and records the
-`protocol` link profile and the runner's probe report in the link policy.
-Structural validation, the companion refusal, and publication are specified in
-[Static compiled modules](static-compiled-modules.md#browser-archive-only-providers).
-Structural validation verifies the protocol symbols and imports that the host
-loader would otherwise inspect; the executing check then runs them. Running the
-check before the identical-archive shortcut means that a newly required check,
-such as one after a runner or JavaScript library change, executes before a
-byte-identical archive is kept. There is no public option that skips it, and a
-missing Node, runtime, loader, or runner is diagnosed, never skipped. Internal
-archive construction (`driver.build_static_archive` and the staged
-member-verification API used by `make browser-sdk`) stays SDK- and
-Node-independent.
+A no-`main` browser build publishes `<prefix>.a` only (`build/plan.titan`,
+`build/host.native.titan`). Before publishing, `objects.check_provider`
+(`src/titan-compiler/objects/provider.titan` and `objects/wasm.titan`) validates
+every archive member structurally: exact relocatable-Wasm target fingerprint,
+valid ABI 3 `TTMD` public interfaces, required protocol symbols, and absence of
+forbidden host/bitcode constructs. `titanc` never invokes Node during library
+publication.
 
 ## The link profile
 
-`browserlink.profile(descriptor, options)` returns the complete set of
-`wasi-sdk` link and Binaryen `wasm-opt` settings for one image,
-`{link_flags, optimizer_flags, compile_flags, identity_inputs}`. Every image,
-including the protocol probe and test-owned C images, links through it; neither
-the Makefile nor a test duplicates the flag list.
-
-`options` is closed: `purpose`, `optimization`, and `budgets` (`unknown browser
-link profile option <key>`).
-
-* `purpose` is `program`, `test`, `protocol`, `gate`, `minicoro`, `budget`,
-  or `baseline` (`invalid browser link profile purpose`). Programs use
-  `program` and `--test` images use `test`; the executing check uses
-  `protocol`; the others serve the runtime-evidence and measurement harnesses.
-* `optimization` is `O1` or `O2`, only for `minicoro`, `budget`, and
-  `baseline` (`invalid browser link optimization override`); it yields
-  `compile_flags = {"-O1"}` or `{"-O2"}` and the matching `wasm-opt` level.
-* `budgets` overrides `stack_size` (a positive multiple of 16),
-  `initial_heap`, and `maximum_memory` (positive multiples of 65536, stack and
-  heap together at most maximum, maximum at most 2147483648), only for
-  `budget` (`browser budget overrides require the budget profile`, `invalid
-  browser budget override <key>`, `invalid browser memory budgets`).
-* The descriptor's `build_profile` selects the level and the frame flags
-  ([Link flags per purpose](#link-flags-per-purpose)); a descriptor without a
-  valid one is refused with `invalid browser build profile`.
-
-The reactor link command uses `clang --target=wasm32-wasip1 -mexec-model=reactor`
-(strict linking, never `--allow-undefined`), followed by `wasm-opt`:
+`build/link.titan` and `build/host.native.titan` own the browser reactor link
+and Binaryen `wasm-opt` settings:
 
 | Flags | Purpose |
 | --- | --- |
-| `-mexec-model=reactor` | builds a Wasm reactor exporting `_initialize` and `memory` (completion is Titan-owned; no `_start` `main`) |
-| `-Wl,--stack-first -Wl,-z,stack-size=1048576` | places the 1 MiB main linear C stack at low memory below static data so stack overflow traps rather than corrupting globals |
-| `-Wl,--initial-heap=15728640 -Wl,--max-memory=2147483648` | reserves 15 MiB initial heap above static data and stack, growing up to 2 GiB (failed `malloc` returns `NULL` and raises Lua OOM) |
-| `-Wl,--gc-sections` | drops unreferenced `.titan.meta`/`.titan.source`/`.titan.cprobe` segments and dead code |
-| `-Wl,--export-table` | exports `__indirect_function_table` so `create({ imports })` hosts can invoke C callbacks via `context.table` |
-| `-Wl,--export=__stack_pointer -Wl,--export=__stack_low -Wl,--export=__stack_high` | exports the stack-bound symbols used by `titan-wasm-factory.mjs`; `gate` adds `-Wl,--export=titan_browser_gate_guarded` and `-Wl,--export=titan_browser_gate_observe` |
-| `-lc-printscan-long-double -lsetjmp -lwasi-emulated-process-clocks` | links IEEE binary128 `long double` printf (`%La`), standard `exnref` `setjmp`/`longjmp`, and WASI monotonic/process clock emulation |
-| `wasm-opt <level> --debuginfo --stack-check` plus `--enable-exception-handling --enable-multivalue --enable-bulk-memory --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int --enable-reference-types` | optimizes the linked `.wasm`, preserves DWARF debug info for `browsertrace.lua`, and injects `__set_stack_limits` runtime stack checking; production `test` images add `--skip-pass=inlining-optimizing --skip-pass=duplicate-function-elimination` |
-
-The generated launcher (`browserentry.lua`) and `browsertrace.lua` annotate
-`titan_browser_initialize`, `titan_browser_entry`, `titan_browser_invoke`,
-`titan_browser_release_callable`, `titan_browser_close`,
-`titan_browser_trace_identity`, and the allocator forwards `malloc` and `free`
-(calling the program's allocator so `-Wl,--wrap=malloc,free` wrappers also see
-host-allocated blocks and C/JS ownership stays balanced) with
-`TITAN_WASM_EXPORT("...")`, and `minicoro.h` exports `titan_mco_entry`. JSPI
-`WebAssembly.promising` export wrapping and `WebAssembly.Suspending` import
-wrapping happen at instantiation time inside `titan-wasm-factory.mjs`, with no
-link-time JSPI flag list.
-
-`identity_inputs` is the closed table that certifies the link configuration:
-`{target_identity, profile, purpose, optimization, backend, budgets,
-link_flags, optimizer_flags, compile_flags}`, where `backend` is `"jspi"`,
-`profile` is the descriptor's `build_profile`, `optimization` is the override
-or else the last `-O` flag of the descriptor's compile prefix, and `budgets`
-holds all three effective sizes. Image certificates hash it together with the
-content of the referenced SDK assets, so a budget, profile, or factory/loader
-change relinks, and incompatible variants use separate output trees.
+| `-mexec-model=reactor` | Builds a Wasm reactor exporting `_initialize` and `memory` (no `_start` `main`) |
+| `-Wl,--stack-first -Wl,-z,stack-size=1048576` | Places the 1 MiB main linear C stack at low memory below static data so stack overflow traps rather than corrupting globals |
+| `-Wl,--initial-heap=15728640 -Wl,--max-memory=2147483648` | Reserves 15 MiB initial heap above static data and stack, growing up to 2 GiB |
+| `-Wl,--gc-sections` | Drops unreferenced `.titan.meta`/`.titan.source` sections and dead code |
+| `-Wl,--export-table` | Exports `__indirect_function_table` so `create({ imports })` hosts can invoke C callbacks via `context.table` |
+| `-Wl,--export=__stack_pointer -Wl,--export=__stack_low -Wl,--export=__stack_high` | Exports the stack-bound symbols used by `titan-wasm-factory.mjs` |
+| `-lc-printscan-long-double -lsetjmp -lwasi-emulated-process-clocks` | Links IEEE binary128 `long double` printf, standard `exnref` `setjmp`/`longjmp`, and WASI clock emulation |
+| `wasm-opt <level> --debuginfo --stack-check` + `--enable-exception-handling --enable-multivalue --enable-bulk-memory --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int --enable-reference-types` | Optimizes the linked `.wasm`, preserves DWARF line data for `browsertrace`, and injects `__set_stack_limits` runtime stack checking |
 
 **Filesystem and WASI stubs.** Images have no WASI preopened directories.
-`createWasiImports` in `titan-wasm-factory.mjs` implements all 18
-`wasi_snapshot_preview1` imports: `fd_write` on descriptors 1 and 2 routes
-directly to `owner.output` (copied-byte queues); `fd_fdstat_get` on descriptors
-0–2 reports filetype `UNKNOWN` with rights 0 (so `isatty` is false and `stdout`
-stays buffered); `fd_prestat_get`/`fd_prestat_dir_name` return `BADF` (so
-`wasi-libc` fails filesystem path operations with `ENOENT` before reaching
-`path_*`); `fd_read`, `fd_fdstat_set_flags`, `fd_renumber`, and `path_*` return
-`NOSYS`; `fd_seek` returns `SPIPE` for fd ≤ 2 (`BADF` otherwise); `fd_close`
-succeeds for fd ≤ 2 (`BADF` otherwise); `clock_time_get` implements clock 0
-(`Date.now`) and clocks 1–3 (`performance.now`); `environ_sizes_get`/
-`environ_get` expose `options.env`; `random_get` uses `crypto.getRandomValues`
-in 64 KiB chunks; and `proc_exit` aborts with `exit(N)`.
-
-**Long-double formatting.** `-lc-printscan-long-double` is linked for every
-purpose. Clang's wasm32 `long double` is IEEE binary128 (`__LDBL_MANT_DIG__` =
-113, `__SIZEOF_LONG_DOUBLE__` = 16). `wasi-libc` defaults to a smaller printf
-without full binary128 formatting unless `-lc-printscan-long-double` is linked;
-Titan writes `long double` text with `%La` in
-`titan_reflect_format_long_double` (`titan-runtime/titan.h`) for `reflect`
-projections and the `protobuf` and `transfer` codecs. `spec/coder/browser_images_spec.lua`
-verifies that `0x1.000000000000001p0` formats as `1.00000000000000000087` on
-Node and Chromium.
-
-**`HEAPU8` / `HEAPU32`.** `titan-wasm-factory.mjs` exposes `HEAPU8` and
-`HEAPU32` getters on the per-instance `context` that refresh automatically
-after WebAssembly memory growth. The loader keeps `context` private (visible
-only to a caller's `create({ imports })` factory function) and never retains
-a stale typed-array view across allocations that can grow memory.
-
-**Internal selection.** `driver.browser_link_options` is a Lua field for
-in-process harnesses (`{purpose=..., optimization=..., budgets=...}`), set
-before `titanc` runs in the same Lua process; there is no command-line option
-or environment variable, and it must name a purpose. The image kind decides
-between `program` and `test`: `driver.browser_link_kind(context)` is `test`
-for a `--test` link (`context.link_kind == "test"`) and `program` otherwise.
-`driver.browser_link_purpose(context, purpose)` returns that kind when no
-purpose is given, passes a harness purpose (`protocol`, `gate`, `minicoro`,
-`budget`, or `baseline`) through, and refuses a `program` or `test` purpose
-that contradicts a known kind with `browser link purpose "<purpose>" does not
-match this <kind> image`, so a test image is never certified or linked with the
-program profile. Target initialization does not know the image kind yet, so it
-checks only the options' shape: a preset without a purpose is refused with
-`browser link profile options require a purpose`, and the options are
-validated against the built descriptor. For `baseline`, `minicoro`, and
-`budget` it marks the descriptor `trace_control`, and an `optimization`
-override enters the descriptor's compile prefix ([the harness level
-hook](#the-harness-level-hook)). The kind check happens where the kind is
-known. `driver.browser_link_plan(context, purpose)` resolves the purpose
-against the kind and returns the plan for the harness options when they are
-set (refusing a purposeless preset with the same message) and otherwise for
-`{purpose = <resolved kind>}`. `titanc` certifies the final link with
-`browser_link_plan(context, kind)`, and `driver.compile_browser_image` resolves
-its purpose the same way, also checking the purpose of an explicit
-`options.profile`.
+`createWasiImports` in `titan-wasm-factory.mjs` implements the
+`wasi_snapshot_preview1` imports for stdio, clocks, random bytes, and
+environment variables; when the storage runtime is linked, descriptors above
+`2` route to `titan-browser-vfs.mjs`.
 
 ## Build profiles
 
-`TITAN_BUILD_PROFILE` (`driver.BUILD_PROFILE`, `production` by default)
-selects the browser object and link profile as well as the native one. Target
-initialization passes it to `browsertarget.build` as `inputs.build_profile`,
-and the descriptor records it as `build_profile`. Probes, generated objects,
-`--c-source` objects, entrypoint compiles, and imported worker descriptors
-therefore certify one configuration, and the descriptor identity changes with
-the profile even where flags agree so the two profiles never share objects or
-link records. `make browser-sdk` builds the SDK's runtime and standard library
-under the profile in its environment (defaulting to `production`), and images
-link the installed SDK archives as built, matching native provider linking.
-The user contract is in [build
-profiles](../language/browser-target.md#build-profiles).
+Consumer builds follow the profile sealed in `lib/titan-browser/0.7/target.tpk`
+(`production` by default, or `validation` when built with
+`TITAN_BUILD_PROFILE=validation`).
 
 ### Object flags
 
-`browsertarget.object_flags(build_profile)` is the single source of the owned
-object prefix:
-
-| Profile | Owned object flags |
-| --- | --- |
-| `validation` | `--std=c99 -O1 -fno-inline -fno-optimize-sibling-calls -Wall -Wno-unused-but-set-variable -Wno-unused-function -gdwarf-4 -gline-tables-only -mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false -D_WASI_EMULATED_PROCESS_CLOCKS` |
-| `production` | `--std=c99 -O3 -Wall -Wno-unused-but-set-variable -Wno-unused-function -gdwarf-4 -gline-tables-only -mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false -D_WASI_EMULATED_PROCESS_CLOCKS` |
-
-`validation` preserves physical stack frames for exact diagnostics, while
-`production` compiles at `PRODUCTION_LEVEL = "-O3"` (matching native
-production; see [Measurements](#measurements)). Both profiles include
-`-gdwarf-4 -gline-tables-only`, the warning flags, and standard `exnref`
-Wasm-EH longjmp; the record's `lua_defines` and target defines follow.
-
-The validator, shared by `build` and `import`, requires `compile_flags` to
-start with exactly that list (`browser <profile> profile compile flags do not
-match its object profile`) and refuses every later `trace_option` flag with
-`browser <profile> profile owns compile option "<flag>"`. The only exception is
-the [harness level hook](#the-harness-level-hook).
+LLVM emits browser objects with `default<O2>` (`LLVMCodeGenLevelDefault`) in
+`production` and `default<O0>` (`LLVMCodeGenLevelNone`) in `validation`
+(`src/bridge/llvm.c`), always emitting DWARF line info for `browsertrace`.
 
 ### Link flags per purpose
 
-`browserlink.profile` takes the `wasm-opt` optimization level from the harness
-`optimization` override or else from the descriptor's last `-O` compile flag,
-and skips inlining/deduplication on production test images:
-
-| Profile | Purpose | `wasm-opt` level | `wasm-opt` `--skip-pass` flags |
-| --- | --- | --- | --- |
-| `validation` | every purpose | `-O1` (or the harness level) | omitted |
-| `production` | `program` | `-O3` | omitted |
-| `production` | `test` | `-O3` | `--skip-pass=inlining-optimizing --skip-pass=duplicate-function-elimination` |
-| `production` | `protocol`, `gate`, `minicoro`, `budget`, `baseline` | `-O3` (or the harness level) | omitted |
-
-`--debuginfo --stack-check` and the feature flags of
-[the link profile](#the-link-profile) follow in every row. The image kind
-decides between `program` and `test`; a harness that sets
-`driver.browser_link_options` may choose one of the harness purposes instead,
-but a contrary `program` or `test` purpose is an error ([internal
-selection](#the-link-profile)). The trace gate's `build-trace.lua` therefore
-names `test` for its test image and `program` for its uncaught image.
-
-### Binaryen pass order
-
-JSPI does not run a Wasm stack-rewriting pass. Production test images skip
-Binaryen's `inlining-optimizing` and `duplicate-function-elimination` passes
-because physical trace identity is part of their contract.
+`build/link.titan` (`optimizer_flags`) adds `-O2` in `production` (plus
+frame-preserving skip passes when `preserve_frames` is true for `--test`),
+and passes **no** `-O` flag in `validation`.
 
 ### Test images
 
-A production `--test` image keeps the exact frames that the trace gate
-asserts, matching native `--test`:
-
-* **Test owners.** `driver.test_owner_flags(test_build, test_functions,
-  context)` puts `-fno-inline` before `test_runner.TEST_COMPILE_FLAGS`
-  (`-fno-optimize-sibling-calls`) for a browser context whose descriptor
-  profile is `production`. A worker reads the profile from its imported
-  descriptor. The flags follow the descriptor prefix on the owner's generated
-  C only, `codegen.test_flags` certifies them, and the descriptor identity
-  carries the profile. Other modules, the generated runner, and the SDK
-  archives keep the profile's flags.
-* **No Binaryen inlining.** The production `test` purpose appends
-  `--skip-pass=inlining-optimizing` to `optimizer_flags`. `--skip-pass`
-  is a `wasm-opt` option that disables the named pass wherever it runs in the
-  pipeline; the pass name must be `inlining-optimizing` (`--skip-pass=inlining`
-  is a no-op).
-* **No duplicate-function folding.** Skipping inlining alone lets Binaryen's
-  `duplicate-function-elimination` fold byte-identical test helper bodies into
-  a single function, losing distinct frame names (even when every object has
-  `-fno-inline -fno-optimize-sibling-calls`). Production `test` also appends
-  `--skip-pass=duplicate-function-elimination` to `optimizer_flags`, preserving
-  distinct trace frames.
-* **Validation needs neither.** Its objects already carry the frame flags;
-  every image runs `wasm-opt`, and validation runs it at `-O1` with no skip
-  passes.
-
-A production *program* image accepts inlining, as native production does. The
-trace gate's production program rows require the shown Titan frames to be an
-ordered subsequence of the row's exact frames, with exact file and line (file
-only on WebKit), and each name matching either the frame itself or an enclosing
-caller it was inlined into. The program's own Titan frames come first, at least
-one must appear, and the outermost must be the entry (`trace_uncaught.main` is
-called from C, and `trace_async.main` runs as the async bootstrap Task through
-a function value, so neither inlines away). In the async row only runtime
-frames (`async.titan`, `coroutine.titan`, `runtime.browser.titan`) may follow
-the entry. Because a production image inlines minicoro's C
-`titan_coroutine_enter` into `coro_entry_trampoline` and the trace adapter
-locates frames only from `.titan` segments, a PC in that C renders as the
-no-line frame `coroutine.titan: in titan.coroutine.coro_entry_trampoline`;
-outside WebKit every other Titan frame must carry a line, and no row accepts a
-`.c` location. Lua frames, markers, fallbacks, and merge order stay exact, and
-no `titanentry` symbol or mangled C name may appear. Test-image rows stay
-byte-exact, and validation program rows show every own frame in exact order.
-The gate reads the installation profile from `manifest.json` and fails if it
-is missing or invalid.
-
-### Historical instrumentation measurements
-
-Pre-Wasm-EH / pre-JSPI measurements of Asyncify instrumentation locals and
-JavaScript-SJLJ engine recursion ceilings do not describe current JSPI images
-or justify the current pass list; the two surviving production-test skips
-(`inlining-optimizing`, `duplicate-function-elimination`) preserve trace
-identity independently of the coroutine backend. The retired tables survive at
-the permalink in [retired evidence
-records](benchmark-archives.md#retired-evidence-records).
-
-### The harness level hook
-
-When `driver.browser_link_options.purpose` is `baseline`, `minicoro`, or
-`budget`, target initialization builds the descriptor with `trace_control =
-true`. Only such a descriptor may carry an owned option after the profile
-prefix: a single trailing level flag (`-O0`–`-O3` or `-Os`) from the
-`optimization` override or a harness `--cflag`. One rule (`check_owned_tail`)
-applies in both `browsertarget.build` and the validator, rejecting any other
-owned `trace_option` flag with `browser <profile> profile owns compile option
-"<flag>"`. `trace_control` enters the descriptor
-identity. The hook is reachable only through the Lua API for CI's baseline
-cell, `scripts/browser_baseline.lua`, and the measurement/budget specs;
-ordinary production builds stay at `PRODUCTION_LEVEL`.
+When `request.test_build` is true on a `production` browser pack,
+`optimizer_flags` adds `--skip-pass=inlining-optimizing` and
+`--skip-pass=duplicate-function-elimination` so test tracebacks preserve
+distinct frames without losing production code generation.
 
 ### Measurements
 
-The `-O3` production choice over `-O2` was backed by pre-cutover sweeps across
-Node, Chromium, Firefox, and WebKit: `-O3` roughly matched `-O2` in image size
-(within ~1%), matched or beat `-O2` across compute micro-benchmarks (cutting
-coroutine-switch time by ~23% on Node), raised recursion ceilings 1.8×–8.5×
-over validation across all engines, and kept max function locals well under
-V8's 50,000-local limit (at most ~100 in production vs ~2,164 in validation).
-Those pre-Wasm-EH / pre-JSPI tables are archived in [retired evidence
-records](benchmark-archives.md#retired-evidence-records); current JSPI
-production measurements live under [Records](#records).
+Historical pre-Wasm-EH / pre-JSPI measurements are archived in
+[retired evidence records](benchmark-archives.md#retired-evidence-records);
+current JSPI production measurements live under [Records](#records).
 
 ## Program and test images
 
-`titanc` plans a browser program or test like a native one; the build
-coordinator's [output preflight](build-coordinator.md#pre-dispatch-output-preflight)
-reserves the executable (`.mjs`), its WebAssembly binary (`.wasm`), its trace
-table (`.wasm.trace`), its source map (`.wasm.map`), and its optional storage
-companions (`.worker.mjs` and `.sqlite3.wasm`, computed by
-`browserlink.companion_names`). `driver.browser_program_path(stem, explicit)`
-maps the output: the explicit `--exe` (which must end in `.mjs`: `browser
-executable output "<path>" must end in .mjs`) or `<stem>.mjs`, where the stem
-is the native program output path, plus its `.wasm`, `.wasm.trace`,
-`.wasm.map`, and optional companion siblings. A test image's stem is the first
-root's. Before certification `titanc` requires the
-SDK and the program profile; the [executing
-check](#the-executing-protocol-runner) then runs for selected archives as on
-native hosts, and `driver.compile_program` renders the [browser
-entrypoint](#the-browser-entrypoint) and calls `driver.compile_browser_image`.
+`build/plan.titan`, `build/host.native.titan`, `build/browser.titan`, and
+`src/titan-compiler/browsertrace/` link browser programs and `--test` images:
 
-`driver.compile_browser_image(contents, entrypoint, executable, objects,
-archives, extra_objects, verbose, options)` (with `options.context` required,
-plus optional `profile`, `link_extra_flags`, `before_commit`, `after_publish`,
-`final_link_flags`, and `dependency_output`) links one image:
-
-1. require the SDK, resolve the purpose with `driver.browser_link_purpose`
-   (the image kind unless a harness purpose was named), select the plan (an
-   explicit `options.profile`, whose purpose passes the same check, otherwise
-   `browser_link_plan`), and check the link extras and final link flags with
-   `validate_extras` under the descriptor's `build_profile`;
-2. scan the runtime archive with the descriptor fingerprint and validate it
-   structurally, as a provider;
-3. compute the 64-character lowercase hexadecimal image identity with
-   `browsertrace.identity(context, contents, compile, identity_flags, groups)`
-   ([Source-map extensions and image identity](#source-map-extensions-and-image-identity))
-   from the original entrypoint contents and the link's canonical input recipe,
-   append `browsertrace.declaration(identity)` (`titan_browser_trace_image_id`
-   and `titan_browser_trace_identity(void)`) to the synthetic entrypoint C
-   source, and compile it with `driver.generated_compile_prefix(context)` plus
-   the plan's compile flags;
-4. link into a staging directory beside the destination using
-   `env -u CCC_OVERRIDE_OPTIONS … -u COMPILER_PATH <clang> --target=wasm32-wasip1 --sysroot=<sysroot> -mexec-model=reactor <link_flags> -o <staged>.wasm.linked <entry.o> <objects> <archives> <extra objects> libtitan.a liblua.a <link extras> <final_link_flags>`
-   (no `--start-group`/`--end-group`; archives appear once), capturing
-   `wasm-ld`'s `--trace` stdout when `dependency_output` is set, then run
-   `wasm-opt <optimizer_flags> <staged>.wasm.linked -o <staged>.wasm`;
-5. read the post-`wasm-opt` Wasm and run `browsertrace.dwarf_map(wasm, map_name,
-   origin)` in pure Lua to parse DWARF `.debug_line` against the final stripped
-   `CODE` payload base (handling `.debug_*` sections even if they precede
-   `CODE`), strip every `.debug_*` and any existing `sourceMappingURL` section,
-   and append the new length-prefixed `sourceMappingURL` custom section
-   (`<basename>.wasm.map`) as the image's last section after `name`, returning
-   the stripped Wasm bytes and the in-memory raw v3 `map_json`;
-6. run `browserlink.image_inventory` on the stripped Wasm returned by
-   `dwarf_map` (which shares `staticmetadata.browser_trace_image`, enforces the
-   [byte bounds](#build-time-image-bounds) using the in-memory `map_json` on
-   body rejection, and rejects forbidden imports such as `dlopen`, `dlsym`,
-   `dlerror`, or `backtrace`);
-7. run `browsertrace.rewrite` on the stripped Wasm and in-memory `map_json` to
-   produce the extended source-map bytes (with `x_titan_image`,
-   `x_titan_function_imports`, `x_titan_function_ranges`, and
-   `x_titan_function_names`) and the binary [trace table](#the-trace-table)
-   bytes, then write `<staged>.wasm`, `<staged>.wasm.map`, and
-   `<staged>.wasm.trace`;
-8. inspect `inventory.imports` with `browserlink.storage(inventory.imports)` to
-   determine whether the linked Wasm imports the storage runtime (`"sql"` when
-   it imports `env.titan_browser_sql_retire_sync`, `"vfs"` when it imports
-   `env.titan_browser_vfs_linked` or `env.titan_browser_vfs_retire_sync`, or
-   `nil` otherwise) and with `browserlink.process(inventory.imports)` to
-   determine whether it imports `env.titan_browser_process_linked`. Read the
-   installed `titan-wasm-factory.mjs` and `titan-browser.mjs` (plus
-   `titan-browser-vfs.mjs` and `titan-storage-worker.mjs` for `"vfs"`,
-   `titan-browser-sql.mjs` and `titan-sqlite3-service.wasm` for `"sql"`, and
-   `titan-browser-process.mjs` when `browserlink.process` is true). Before
-   writing companions, verify ownership of any existing `<stem>.worker.mjs`
-   (must begin with Titan's `// Titan-Generated-Browser-Worker: <64-hex>`
-   sentinel line via `browserlink.generated_worker`) and `<stem>.sqlite3.wasm`
-   (its SHA-256 must match the digest embedded in the predecessor `<stem>.mjs`
-   via `browserlink.embedded_sqlite_digest`): a link refuses to overwrite an
-   unowned file before touching any predecessor, and retires an owned stale
-   companion when the new link no longer needs it. Stage any published
-   companions (`worker_module` prepends the sentinel with the new image
-   `identity`) and call `browserlink.embed(factory, loader, wasm_name,
-   identity, storage, process_source)` to emit `<staged>.mjs`: `embed` rewrites
-   top-level `export function NAME(` seams in the factory and any embedded
-   storage or process sources to plain `function NAME(`, removes the factory's
-   trailing `export default IDENT;`, encloses the loader, and installs the
-   `export default function create(options)` and `export function compile(options)`
-   wrappers binding `{identity, wasm, directory}` (plus `storage`, `worker`,
-   and, for `"sql"`, `sql` and `sqlite: {wasm, sha256}`; and, when
-   `process_source` is present, `process: titanBrowserProcess, moduleUrl:
-   import.meta.url`, with no separate companion file published) with
-   bundler-visible literal `new URL("<basename>.*", import.meta.url)`
-   expressions (honoring caller `locateFile(name, directory)`). `directory` is
-   `new URL('.', import.meta.url).href`, except that a module evaluated from an
-   opaque URL (`URL.canParse('.', import.meta.url)` is false: `blob:` and
-   `data:` modules, which the playground builds from verified bytes) binds `''`
-   when the caller supplies `locateFile` or when `create` receives both
-   `wasmModule` and `traceBytes` for the main `.wasm`/`.wasm.trace` assets
-   (linked storage/SQLite companions still require `locateFile`); without
-   either, an opaque module still fails synchronously, since neither default
-   URL can resolve. Factory, loader,
-   storage, and process asset digests participate in image and certificate
-   identity.
-   Then run `before_commit` (which invalidates the link record);
-9. validate that any existing destination in `{ <stem>.wasm.trace,
-   <stem>.wasm.map, <stem>.wasm, <companions...>, <stem>.mjs }` is a regular
-   file (`browser output '<path>' is not a regular file`) and reserve a sibling
-   `.old` backup path for each before touching any predecessor; then in order
-   `.wasm.trace`, `.wasm.map`, `.wasm`, published or retired companions, and
-   `.mjs`, move any existing predecessor to its backup and rename each staged
-   artifact into place (retired owned companions stay backed up without a
-   replacement), and run `after_publish` (`titanc` commits the link certificate
-   there). The `.mjs` rename (followed by `after_publish` when present) is the
-   commit point: if any backup rename, publication rename, or `after_publish`
-   fails, rollback walks the outputs in reverse order, removes published new
-   files, and restores every backed-up predecessor (`cannot restore browser
-   artifact: <reason>; predecessor retained at <backup>` when even restoration
-   fails). An unextended `.wasm.map` is never visible at the published path.
-   The backups are removed after the commit.
-
-An image owns no DSO, debug bundle, or dSYM companion
-(`validate_program_output_paths` reserves the `.wasm`, `.wasm.trace`, and
-`.wasm.map` siblings plus the optional `.worker.mjs` and `.sqlite3.wasm`
-companions in `extra_outputs`, and omits `.dSYM` on Darwin hosts for a browser
-context). In `titan-compiler/linkcertificate.lua`, optional outputs
-(`optional = true`) snapshot as `{ kind = "absent" }` when unlinked so a warm
-link hit requires the exact same presence or absence of every companion as well
-as matching digests for all hashed SDK inputs and published outputs. A missing
-or modified `.mjs`, `.wasm`, `.wasm.trace`, `.wasm.map`, or companion forces a
-relink while objects still hit. Final images never read `.titan.meta`,
-`.titan.source`, or `.titan.cprobe`, and carry none of them. On Wasm the two metadata payloads are
-unreferenced external definitions rather than `used` statics, so objects and
-archives keep them for the metadata readers and `wasm-ld --gc-sections` drops
-them from every image. Their `<mangled>_\u2119_titan_metadata` and
-`<mangled>_\u2119_titan_source` names keep these external symbols apart from
-module protocol functions and authored C names; probe payloads never reach an
-image ([Baseline](#baseline)). Historically, on Emscripten images, the payloads
-were more than a third of an image: the validation trace-gate runtime image
-shrank from 19,689,714 to 12,317,007 bytes, and the standard-library aggregate
-from 55,845,693 to 35,884,282 bytes, with as much less initial linear memory.
-C `exit()` reaches `wasi_snapshot_preview1.proc_exit` (an `entry` import in
-`scripts/browser_imports.lua`), which neither the entrypoint nor completion
-uses.
+1. **Preflight (`build/plan.titan`):** verifies `--exe` ends in `.mjs` and
+   reserves `<stem>.mjs`, `<stem>.wasm`, `<stem>.wasm.map`, and
+   `<stem>.wasm.trace.gz` against compiler metadata, objects, sources, and
+   inputs.
+2. **Launcher emission (`llvm/launcher.titan`):** emits `titan.launcher`
+   embedding the 64-hex `image_key` (`titan_browser_trace_identity`),
+   `titan_image_install`, `titan_browser_initialize`, `titan_browser_entry`,
+   `titan_browser_close`, `titan_browser_invoke`, `titan_browser_call_sync`,
+   `titan_browser_release_callable`, and (when `titan.thread` is linked)
+   `titan_browser_initialize_thread` and `titan_browser_thread_entry`.
+3. **Link and Binaryen optimization (`build/host.native.titan` / `host.browser.titan`):**
+   links the pack's startup/runtime archives, launcher object, module objects,
+   `--c-source` / `-X` objects, and external browser provider archives with
+   `wasm-ld` (via `clang --target=wasm32-wasip1 -mexec-model=reactor`), then
+   runs Binaryen 133 `wasm-opt` with `--debuginfo --stack-check`.
+4. **Trace and capability extraction (`browsertrace.build`):** parses DWARF
+   `.debug_line` in pure Titan (`src/titan-compiler/browsertrace/`), strips
+   `.debug_*` sections, appends `sourceMappingURL` (`<basename>.wasm.map`),
+   enforces image and function-body byte bounds, detects linked capabilities
+   (`storage`, `process`, `threads`), emits the extended `.wasm.map`
+   (`x_titan_*`), and compresses the binary `TTRC\1` trace table into
+   deterministic gzip `<stem>.wasm.trace.gz` via `browsertrace/gzip.titan`
+   (zero Node or external gzip dependency).
+5. **Loader embedding and atomic publication (`build/browser.titan`,
+   `build/stage.titan`):** `Transaction:loader` embeds `titan-wasm-factory.mjs`,
+   `titan-browser.mjs`, and only the capability-gated JS runtimes
+   (`titan-browser-vfs.mjs`, `titan-browser-sql.mjs`,
+   `titan-browser-process.mjs`, `titan-browser-thread.mjs`) into `<stem>.mjs`,
+   writes optional `<stem>.worker.mjs` (with `Titan-Generated-Browser-Worker`
+   header) and `<stem>.sqlite3.wasm` when storage/SQLite are linked, and
+   publishes all staged artifacts atomically after `Job:revalidate`.
 
 ### Build-time image bounds
 
-`browserlink` enforces a maximum of **1,073,741,824 bytes per final `.wasm`**
-and **7,654,321 bytes per defined function body**; equality is accepted.
+`src/titan-compiler/browsertrace/browsertrace.titan` enforces a maximum of
+**1,073,741,824 bytes per final `.wasm`** (`max_image`) and **7,654,321 bytes
+per defined function body** (`max_body`); equality is accepted.
 These match the [WebAssembly JavaScript Interface
 limits](https://webassembly.github.io/spec/js-api/index.html#limits), also
 recorded in [JavaScriptCore's
@@ -2663,51 +1282,25 @@ limits](https://github.com/WebKit/WebKit/blob/main/Source/JavaScriptCore/wasm/Wa
 They are static rejection bounds, not a guarantee of successful allocation or
 instantiation. Other engine limits and resource exhaustion still apply.
 
-`check_image_size` compares the scalar string length before parsing.
-`image_inventory` then uses `staticmetadata.browser_trace_image`'s existing
-half-open body ranges, including the local-declaration vector and excluding
-the preceding length LEB. It checks bodies in Wasm-index order and diagnoses
-the first overlarge body. The index is the function-import count plus the
-one-based defined index minus one; only function imports affect it. A sparse
-name section supplies the name when available, otherwise the diagnostic names
-the Wasm index. No body slices or instruction decoding are needed.
-
-On body rejection only, the driver passes the in-memory source map that
-`dwarf_map` just returned to `browsertrace.function_source` with that existing
-range (`<staged>.wasm.map` is only written later, after `image_inventory`
-passes). The same JSON,
-source-map validation and VLQ walk used by publication finds the first mapped
-instruction inside the body; it never borrows the previous function's
-location. Same-offset unmapped replacements and the exclusive end boundary
-are respected. Diagnostics include the literal `sources` entry, one-based line
-and column, and a separate literal `sourceRoot` when present. They do not
-infer a path from a symbol or invent a mapping for native or unnamed code.
-Absent, empty, invalid or wholly unmapped source metadata produces an explicit
-`source unavailable` reason while preserving the size diagnostic.
-
-All program, generated-test and provider-protocol images share this check
-before map rewriting, `before_commit`, protocol execution or atomic image and
-companion publication. Guard rejection leaves predecessor bytes untouched; the
-failed link certificate stays invalidated and the staged candidate is retired.
-The compiler inventory hashes both guard and source-map Lua owners into the
-final-link recipe, so changing either owner invalidates certified links.
-Hit links return before linking or parsing an image again.
-
-The 168-line transfer recovery lambda stays unsplit in the portable regression
-(~668 KB validation Wasm body, ~4,869 locals), well inside the image bounds on
-Linux x64 and macOS arm64 under Node and sandboxed Chromium.
+`src/titan-compiler/browsertrace/image.titan` checks the total image size
+before parsing and then checks each defined function body range (including the
+local-declaration vector and excluding the preceding length LEB) in Wasm-index
+order, rejecting any overlarge body before emitting `<stem>.wasm`,
+`<stem>.wasm.map`, `<stem>.wasm.trace.gz`, or `<stem>.mjs`. Guard rejection
+leaves predecessor bytes untouched and removes staged outputs cleanly.
 
 ### Self-contained image modules
 
 One generated `.mjs` serves pages, bundlers, and Node without external module
-imports. `browserlink.embed` concatenates the zero-dependency
-`titan-wasm-factory.mjs` (rewriting its named `export function NAME(` unit-test
-seams to plain `function NAME(` and stripping its trailing `export default`),
-any linked storage or process modules (`titan-browser-vfs.mjs`,
-`titan-browser-sql.mjs` for `titan.sqlite3`, and `titan-browser-process.mjs`
-for `os.spawn`/`titan.lua`, rewritten the same way), and `titan-browser.mjs`,
-then emits the `export default function create(options)` and
-`export function compile(options)` wrappers. Node
+imports. `build/browser.titan` (`Transaction:loader`) concatenates the
+zero-dependency `titan-wasm-factory.mjs` (rewriting its named
+`export function NAME(` unit-test seams to plain `function NAME(` and stripping
+its trailing `export default instantiate;`), any linked storage, process, or
+thread modules (`titan-browser-vfs.mjs`, `titan-browser-sql.mjs` for
+`titan.sqlite3`, `titan-browser-process.mjs` for `os.spawn`/`titan.lua`, and
+`titan-browser-thread.mjs` for `titan.thread`, rewritten the same way), and
+`titan-browser.mjs`, then emits the `export default function create(options)`
+and `export function compile(options)` wrappers. Node
 local
 file and `file:` URL reads inside `titan-wasm-factory.mjs` use
 `process.getBuiltinModule('node:fs')` directly, with no `import` declarations,
@@ -2780,27 +1373,30 @@ functions: `clock_time_get`, `environ_sizes_get`, `environ_get`, `fd_write`,
 `random_get`, and `proc_exit`). The embedded factory therefore implements every
 `entry` import, and a browser image needs no external WASI host and no Node.
 
-`staticmetadata.browser_trace_image` reads each function or tag import's
-signature from the type section. It refuses:
+`src/titan-compiler/browsertrace/image.titan` reads each function or tag
+import's signature from the type section. It refuses:
+
 
 * a type form other than a function type;
 * a value type other than `i32`, `i64`, `f32`, `f64`, `v128`, `funcref`,
   `externref`, or `exnref`;
 
-`scripts/browser_stdlib.lua` provides the checks:
+`scripts/check_browser_gate.lua` (alongside `spec/compiler/dts/bindgen_suite.lua`
+for linked DTS images) checks real linked Wasm image imports against
+`scripts/browser_imports.lua`, while
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`
+exercises the allowlist schema and class matrix with synthetic import rows:
 
-* `allowed_imports(allowlist, classes)` first checks its inputs: a nonempty
-  list of known classes, complete rows with a provider and a reason, and one
-  row per class, module and name.
-* `check_imports(bytes, origin, classes)` then fails with one line per image
-  import that no row of the given classes lists with the same signature:
-  `<image>: unlisted browser import <module>.<name> <signature> (classes <classes>)`,
-  followed by `add a reviewed row for each to scripts/browser_imports.lua`.
-* `check_file_imports(strategy, image, classes)` reads the `.wasm` of one
-  image, named by its `.mjs` or `.wasm`, and checks it.
+* Allowlist validation checks its inputs: a nonempty list of known classes,
+  complete rows with a provider and a reason, and one row per class, module,
+  and name.
+* Linked-image import checks parse the `.wasm` type and import sections and
+  fail with one line per unlisted or mismatched import, pointing reviewers to
+  `scripts/browser_imports.lua`.
 
 The command-line form is
-`lua -E scripts/check_browser_stdlib.lua imports CLASS[,CLASS...] WASM...`.
+`lua -E scripts/check_browser_gate.lua imports CLASS[,CLASS...] WASM...` (and
+`lua -E scripts/check_browser_gate.lua closure WASM...` for archive closure).
 
 The check runs wherever the repository builds an image, with that image's own
 classes:
@@ -2813,7 +1409,7 @@ classes:
 | `spec/browser/build-net.lua` | `http`: `entry,vfs,process`; `websocket`: `entry,fixture:net` |
 | `spec/browser/build-delivery.lua` | `hello`: `entry`; the chapter's complete application `app`: `entry,vfs,process` |
 | The [`browser-toolchain`](continuous-integration.md#browser-toolchain-job) runner and loader image steps | the runner images and `loader_names`: `entry`; `loader_app`, `fidelity`, and the optimized `loader_app` and `fidelity`: `entry,fixture:loader,fixture:controls` |
-| `spec/support/browser_toolchain.lua` `check_imports`, called by each spec's build | bridge spec: as `build-bridge.lua`; entry gate: the `gate.c` images `entry,fixture:gate,fixture:controls`, the `entry_lifetimes.c` image `entry,fixture:controls`; scheduler: `mini-driver` `entry,fixture:scheduler`, `scheduler` `entry,fixture:scheduler,vfs,process`, `os-streams` `entry,vfs,process`, `os-process-cli` `entry,process`, `stream-kinds` and `bootstrap` `entry`; images spec: `entry-close` `entry,fixture:images`, the other `entry-*`, `stdio-only`, `dynamic-guards`, and real-image cases `entry`; `browser_toolchain_spec`'s exnref image: `entry`; budget probes: `entry,fixture:budget`; stdlib gate: `init_fs` `entry,vfs`, `init_lua` `entry,vfs,process`, `init_sqlite3` `entry,vfs,sqlite3`, `init_thread` `entry,thread`, `init_lua_states` and `init_subset` `entry,vfs,sqlite3,process,thread`, all others `entry`; thread spec (`spec/browser/build-thread.lua`): `control` `entry`, `thread_tests` `entry,vfs,sqlite3,process,thread`, `scenarios` `entry,vfs,sqlite3,thread`, `malloc_fault` `entry,thread`; the documented `hello` image of the documentation gate, the archive-only consumer of `browser_protocol_spec.lua`, and the fixture and minicoro images: `entry` |
+| `scripts/check_browser_gate.lua imports`, called by each ABI 3 browser gate suite | bridge gate: as `build-bridge.lua`; entry gate: the `gate.c` images `entry,fixture:gate,fixture:controls`, the `entry_lifetimes.c` image `entry,fixture:controls`; scheduler: `mini-driver` `entry,fixture:scheduler`, `scheduler` `entry,fixture:scheduler,vfs,process`, `os-streams` `entry,vfs,process`, `os-process-cli` `entry,process`, `stream-kinds` and `bootstrap` `entry`; images gate: `entry-close` `entry,fixture:images`, the other `entry-*`, `stdio-only`, `dynamic-guards`, and real-image cases `entry`; toolchain exnref image: `entry`; budget probes: `entry,fixture:budget`; stdlib gate: `init_fs` `entry,vfs`, `init_lua` `entry,vfs,process`, `init_sqlite3` `entry,vfs,sqlite3`, `init_thread` `entry,thread`, `init_lua_states` and `init_subset` `entry,vfs,sqlite3,process,thread`, all others `entry`; thread gate (`spec/browser/build-thread.lua`): `control` `entry`, `thread_tests` `entry,vfs,sqlite3,process,thread`, `scenarios` `entry,vfs,sqlite3,thread`, `malloc_fault` `entry,thread`; the documented `hello` image of `scripts/check_browser_docs.lua`, archive-only consumers in `browser_providers_test.native.titan`, and the fixture and minicoro images: `entry` |
 
 The trace-adapter units of the `browser-toolchain` job link
 `spec/fixtures/browser_trace_adapter/lifecycle.c` and `filter.c` directly with
@@ -2833,16 +1429,12 @@ disable the browser VFS. Three mechanisms anchor storage imports in linked Wasm
 images so `wasm-ld --gc-sections` retains them if and only if a reached module
 uses them:
 
-* **Compiler marker (`coder/generate.lua`):** `coder._note_browser_storage`
-  (called from `coder/calls.lua` and `coder/expressions.lua`) sets
-  `tlcontext.browser_storage = true` whenever a browser unit calls or reads
-  `titan.os.cwd` or `titan.os.chdir` (and `tlcontext.browser_process = true`
-  when it references `titan.os.spawn`); `coder.generate` sets both flags when
-  a browser unit has a top-level `import "titan.lua"` (conservatively, because
-  Lua code can load `titan.os` dynamically). When `browser_storage` is set,
-  `coder.generate` declares `TITAN_WASM_IMPORT("titan_browser_vfs_linked") int
-  titan_browser_vfs_linked(void);` and prepends
-  `(void)titan_browser_vfs_linked();` to the unit's module initializer.
+* **Compiler marker (`src/titan-compiler/llvm/provider.titan`):**
+  `browser_markers(ir)` sets `vfs = true` whenever a browser unit imports
+  `titan.lua` or calls `titan.os.cwd` / `titan.os.chdir` (and `process = true`
+  when it imports `titan.lua` or calls `titan.os.spawn`). When `vfs` is set,
+  `Image:initialize` emits a call to Wasm import
+  `env.titan_browser_vfs_linked` in `<prefix>init`.
 * **`titan.fs` retirement import (`titan/fs.browser.h`):** `titan/fs.browser.titan`
   calls `TITAN_WASM_IMPORT("titan_browser_vfs_retire_sync")`, anchoring the VFS
   runtime for every image that links `titan.fs`.
@@ -2855,10 +1447,11 @@ uses them:
 Because the marker lives in the compiled `.o`, warm incremental links and
 precompiled browser archives preserve storage demand automatically, while
 images reaching none of those modules embed zero storage JavaScript and publish
-no companions. At link time `browserlink.storage(inventory.imports)` classifies
-the image (`nil`, `"vfs"`, or `"sql"`), embeds `titan-browser-vfs.mjs` (and
-`titan-browser-sql.mjs` for `"sql"`) into `<stem>.mjs`, and publishes
-`<stem>.worker.mjs` (and `<stem>.sqlite3.wasm` for `"sql"`).
+no companions. At link time `browsertrace.build` classifies `capabilities.storage`
+(`Storage.none()`, `Storage.vfs()`, or `Storage.sql()`), and
+`build/browser.titan` embeds `titan-browser-vfs.mjs` (and
+`titan-browser-sql.mjs` for `Storage.sql()`) into `<stem>.mjs` and publishes
+`<stem>.worker.mjs` (and `<stem>.sqlite3.wasm` for `Storage.sql()`).
 
 `titan-browser-vfs.mjs` bundles the guest-side `uwasi` namespace (`vendor/uwasi`,
 generated and verified by `node scripts/build_uwasi_bundle.mjs --check`) and
@@ -2900,79 +1493,62 @@ It owns:
 ### The browser virtual-process runtime
 
 Virtual-process linking follows the same object-level caller-marker pattern as
-storage linking: whenever a browser unit references `titan.os.spawn` (from
-another module) or has a top-level `import "titan.lua"`, `coder.generate`
-declares `TITAN_WASM_IMPORT("titan_browser_process_linked") int
-titan_browser_process_linked(void);` and prepends
-`(void)titan_browser_process_linked();` to that unit's module initializer.
-Because the marker lives in the caller unit's `.o`, incremental builds and
-prebuilt archives preserve demand automatically while images that do not reach
+storage linking: whenever a browser unit imports `titan.lua` or calls
+`titan.os.spawn`, `llvm/provider.titan` (`browser_markers`) emits a call to
+Wasm import `env.titan_browser_process_linked` in `<prefix>init`. Because the
+marker lives in the caller unit's `.o`, incremental builds and prebuilt
+archives preserve demand automatically while images that do not reach
 `os.spawn` or `titan.lua` link `0 B` of `titan-browser-process.mjs`.
 
-At link time `browserlink.process(inventory.imports)` checks for
-`env.titan_browser_process_linked`, embeds `titan-browser-process.mjs` into
-`<stem>.mjs`, and adds `process: titanBrowserProcess, moduleUrl:
-import.meta.url` to the image descriptor. No separate companion file is
-published: for module-URL entries, the host spawns `<stem>.mjs` itself as a
-dedicated module Worker (`new URL('#titan-os-process', image.moduleUrl)` in
-browsers, or `workerData: { titanOsProcess: true }` in Node `worker_threads`),
-and the embedded Worker half runs its harness when that guard matches. See
+At link time `browsertrace.build` detects `env.titan_browser_process_linked`
+(`capabilities.process = true`), and `build/browser.titan` embeds
+`titan-browser-process.mjs` into `<stem>.mjs` and adds
+`process: titanBrowserProcess, moduleUrl: import.meta.url` to the image
+descriptor. No separate companion file is published: for module-URL entries,
+the host spawns `<stem>.mjs` itself as a dedicated module Worker
+(`new URL('#titan-os-process', image.moduleUrl)` in browsers, or
+`workerData: { titanOsProcess: true }` in Node `worker_threads`), and the
+embedded Worker half runs its harness when that guard matches. See
 [Browser virtual processes](os-library.md#browser-virtual-processes) and
 [Virtual-process host binding](browser-bridge.md#virtual-process-host-binding).
-
 
 ### The browser thread runtime
 
 `titan.thread` links conditionally with zero overhead on unthreaded images:
 
-- **Post-`wasm-opt` link-gating (`browserlink.threads`):** After `wasm-opt`,
-  `browserlink.threads(inventory.imports)` checks whether any function import in
-  module `env` starts with `titan_browser_thread_`. Images without such an
-  import embed **0 B** of `titan-browser-thread.mjs` and need no cross-origin
-  isolation. When linked, `browserlink.embed` inlines `titan-browser-thread.mjs`
-  (stripped to its plain `function titanBrowserThreads(...)` declaration), binds
-  `threads: titanBrowserThreads`, appends `titanBrowserThreads.boot?.(create);`,
-  and emits `moduleUrl: import.meta.url` once (deduplicated when both `process`
-  and `threads` are linked). No separate `.worker.mjs` companion file is
-  published.
-- **Conditional launcher exports (`browserentry.lua` / `driver.lua`):** In
-  `driver.finalize_resolver_context`, browser executable/test/emit-only builds
-  walk only modules actually reached by the build graph (never dormant siblings
-  in an omnibus static archive). When `"titan.thread"` is reached, `driver`
-  populates `context.browser_thread_modules` and passes `thread_entry = true` to
-  `browserentry.contents`, which emits two additional Wasm exports—
-  `titan_browser_initialize_thread(uint64_t operation_id)` (initializing the
-  child Lua state with the reached preload table) and
-  `titan_browser_thread_entry(uint64_t operation_id, uint32_t ctrl)` (invoking
-  `LUA_REGISTRYINDEX["_TITAN_THREAD_BOOTSTRAP"]`). Unthreaded images omit both
-  exports.
-- **Incomplete-archive import-inventory diagnostic:** Unthreaded browser builds
-  (`not reached["titan.thread"]`) preserve full ABI-2 compatibility with older
-  browser archives whose provider entries have `entry.imports == nil`. Threaded
-  builds require every reached static or embedded provider entry to carry a
-  non-nil `imports` list (explicit empty `{}` is accepted); if any reached
-  entry has `entry.imports == nil`, `driver.finalize_resolver_context` fails
-  compilation cleanly naming the provider archive/catalog and module
-  (`"<static|embedded> provider '<path>' module '<name>' lacks an import
-  inventory required for browser threads; rebuild the archive with this
-  compiler"`). See [browser thread implementation](thread-library.md#browser-implementation).
+- **Post-`wasm-opt` link-gating (`browsertrace.build` / `build/browser.titan`):**
+  After `wasm-opt`, `browsertrace.build` checks whether any function import in
+  module `env` starts with `titan_browser_thread_` (`capabilities.threads`).
+  Images without such an import embed **0 B** of `titan-browser-thread.mjs`
+  and need no cross-origin isolation. When linked, `build/browser.titan`
+  inlines `titan-browser-thread.mjs` (rewriting `export function titanBrowserThreads(`
+  to `function titanBrowserThreads(`), binds `threads: titanBrowserThreads`,
+  appends `titanBrowserThreads.boot?.(create);`, and emits
+  `moduleUrl: import.meta.url` once (deduplicated when both `process` and
+  `threads` are linked). No separate `.worker.mjs` companion file is published.
+- **Conditional launcher exports (`src/titan-compiler/llvm/launcher.titan`):**
+  When `"titan.thread"` is present in the linked module catalog,
+  `Image:launcher` emits two additional Wasm exports—
+  `titan_browser_initialize_thread` and `titan_browser_thread_entry`—backing
+  child worker Lua state initialization and bootstrap. Unthreaded images omit
+  both exports. See [browser thread implementation](thread-library.md#browser-implementation).
 
 ## The browser entrypoint
 
-`browserentry.contents(worker, options)` renders the persistent browser
-launcher (`titan_browser_initialize`, `titan_browser_entry`,
-`titan_browser_close`, `titan_browser_protected_entry`, conditional
-`titan_browser_initialize_thread` and `titan_browser_thread_entry` when
-`options.thread_entry` is set, and the shared `titan_entry_error_message`
-error-conversion helpers) and the one-line weak forwards
-(`titan_browser_invoke`, `titan_browser_release_callable`) to `titan.browser`'s
-public foreign functions. `driver.browser_c_image_contents` is the same
-boundary for protocol and test-owned C images. Options supply declarations, a
-protected initializer (empty for C-only controls), a program name, and the
-state-allocation status. The installed
-[`titan/browser.h`](browser-bridge.md#fixed-wasm32-layout) defines the four
-promised export signatures, synchronous wrapper release, shared struct layouts,
-and JS imports.
+`src/titan-compiler/llvm/launcher.titan` (`Image:launcher`) emits the browser
+launcher object (`titan.launcher`) directly through LLVM, exporting
+`titan_browser_trace_identity`, `titan_browser_initialize`,
+`titan_browser_entry`, `titan_browser_close`, `titan_browser_invoke`,
+`titan_browser_call_sync`, `titan_browser_release_callable`, and—when
+`titan.thread` is linked—`titan_browser_initialize_thread` and
+`titan_browser_thread_entry`. These forward into `titan-runtime/abi3_entry.c`
+(`titan_entry_initialize`, `titan_entry_run`, `titan_entry_catalog`,
+`titan_module_preload`) and, when `titan.browser` is linked, to
+`titan.browser`'s compiled public entries (otherwise returning unavailability
+codes via `titan_entry_invoke_unavailable` / `titan_entry_call_sync_unavailable`).
+The installed [`titan/browser.h`](browser-bridge.md#fixed-wasm32-layout)
+defines the promised export signatures, synchronous wrapper release, shared
+struct layouts, and JS imports.
 
 The launcher also defines the calendar wrappers (`localtime_r`, `localtime`,
 `mktime`) backed by `titan_browser_localtime` and `titan_browser_mktime`
@@ -3022,19 +1598,20 @@ completion; the loader owns final copied stream drainage.
 Scope defers run when main returns or raises; state finalizers run at explicit
 disposal.
 
-`driver.browser_entrypoint_contents` supplies the separate initializer and
-main workers: open libraries, install the Titan searcher/preloads and require
-the root during initialization; retrieve the initialized module from the
-ordinary loaded table and invoke main later. Native `main`/`pmain` templates
-are unchanged. See [browser bridge runtime](browser-bridge.md) for the exact
+`llvm/launcher.titan` supplies `titan_image_install`, which preloads every
+statically linked module via `titan_module_preload` and installs the sorted
+`titan_linked_entries` catalog via `titan_entry_catalog` during initialization;
+`titan_browser_entry` then invokes `main` on that initialized state. See
+[browser bridge runtime](browser-bridge.md) for the exact
 C layout, state/capture roots, independent-state construction, errors, and
 close admission.
 
 ## Runtime guards
 
-The browser `libtitan.a` contains the same four runtime objects (`titan.o`,
-`minicoro.o`, `titan_path.o`, and `ltitanlib.o`); no archive or image
-references `dlopen`, `dlsym`, `dlerror`, or libbacktrace. Static images resolve modules through
+The browser `lib/titan-runtime.a` carries the browser-compiled ABI 3 runtime
+objects (`titan.o`, `abi3_entry.o`, `abi3_values.o`, `abi3_codecs.o`,
+`minicoro.o`, `titan_path.o`, `ltitanlib.o`); no archive or image references
+`dlopen`, `dlsym`, `dlerror`, or libbacktrace. Static images resolve modules through
 provider symbol tables (`TitanModuleProvider.symbols`, the explicit-provider
 discipline Windows also uses) and `package.preload`. `TITAN_TARGET_BROWSER`
 excludes host-only discovery helpers; retained runtime entries reject operations
@@ -3058,68 +1635,66 @@ target.
 
 ## Source-map extensions, eager loader, and stack survey
 
+### Portable LLVM trace assets
+
+`titan-compiler.browsertrace.build(wasm, image_key, cancel, wasm_name?)`
+consumes the optimized Wasm image and the same 32-byte binary key used
+by the launcher. It returns `Assets(wasm, map, trace_gzip, capabilities)`.
+The optional name is a basename, not a staging path. When supplied, it
+sets the source map's `file` and the relative `sourceMappingURL` in the
+image. The sources themselves come from DWARF file entries, not the
+deployment directory.
+
+The compiler parses final code ranges, function imports and names from
+the image. It removes `.debug_*` and prior map URLs, accounting for any
+removed sections before `CODE`. A bounded DWARF v4 line program emits
+both the developer map and the compact table. It drops tombstones,
+backwards sequences, and ambiguous overlapping `--wrap` sequences; an
+unambiguous owner ends exactly at its own function's end. Line zero and
+end-of-sequence stop attribution. The table joins coincident PCs before
+interning basenames: only the last segment at a PC can affect a row.
+
+For offline optimization, `prepare_trace(wasm, cancel, wasm_name?)`
+returns the stripped image, an unextended standard map, and the
+pre-optimization capabilities. Pass that pair through Binaryen with
+`-ism`, `-osm` and `-osu`. Then `build_trace(wasm, map, image_key, cancel,
+wasm_name?)` binds the rewritten map to the **final** image. A source
+map cannot supply function ranges or bypass the body-size guard. This
+path rejects remaining DWARF and keeps the supplied stripped bytes
+unchanged. Both paths derive storage (`none`, `vfs`, `sql`), virtual
+process and thread capabilities from actual final function imports.
+The build uses those flags to select the SDK JavaScript and sidecars.
+
+The compressed asset is one deterministic gzip member. Its fixed-Huffman
+DEFLATE stream uses a 32 KiB history and bounded search; the header has
+zero modification time and OS byte `0xff`. Both native and browser
+compiler hosts write the same bytes without a host compressor. The
+older Lua compiler uses Node zlib for this step; both producers supply
+the same [uncompressed table format](#the-trace-table).
+
+`spec/compiler/titan/compiler_tests/browsertrace_test.titan`,
+`spec/browser/build-trace.lua`, `spec/browser/trace.test.mjs`, and
+`spec/browser/trace-adapter.test.mjs` verify the pure-Titan stripped Wasm,
+source-map locations, deterministic gzipped `TTRC\1` tables, strict loader, and
+bounded symbolizer on Node and Chromium (including the pre-mapped Binaryen
+path).
+
 ### Source-map extensions and image identity
 
-Before compiling the per-link synthetic entrypoint,
-`browsertrace.identity(context, contents, compile_flags, link_flags, groups)`
-computes a 64-character lowercase hexadecimal SHA-256 identity using
-`incremental.digest` under domain `"browser-trace-image"`. The hashed recipe is
-canonical and acyclic: the original entrypoint C source (`contents`, before
-injecting the identity declaration), the browser target descriptor identity and
-exported `tools` table plus the file digests of `clang`, `wasm-ld`, and
-`wasm-opt` (so replacing a tool in place changes the identity), the effective
-entrypoint compile flags, the full link argv (D11 `env -u` envelope, link
-flags, every link input, user link extras, and final dependency flags) followed
-by the `wasm-opt` argv and `optimizer_flags`, and ordered `{ path, digest }`
-groups (normalized via `linkcertificate.canonical_path` and
-`incremental.file_digest`) for all user objects, provider archives,
-`--c-source` extra objects, resolved `-L`/`-l` static archives
-(`linkcertificate.browser_trace_libraries`), and the five runtime, Lua, and
-JavaScript inputs (`libtitan.a`, `liblua.a`, `liblua-config.txt`,
-`titan-wasm-factory.mjs`, and the loader source `titan-browser.mjs`). A
-toolchain-only system library that the static archive resolver cannot inventory
-still links: its flag text remains in the link argv hashed by
-`browsertrace.identity` while the CLI marks the native link policy
-uncacheable and withholds the link record and reuse. No timestamps, random
-staging paths, inodes, process IDs, or intermediate Wasm digests enter the
-hash. `browsertrace.declaration(identity)` then appends:
+Before emitting `titan.launcher`, `build/certificates.titan` computes the
+path-independent 32-byte SHA-256 `image_key` (`titan.link.3.2`) over the target
+pack `build_key`, entry module, link/optimizer flags, linked module catalog,
+pack assets, and all linked object bytes. `llvm/launcher.titan` embeds its
+64-character lowercase hex string into `titan_browser_trace_identity()`.
 
-```c
-static const char titan_browser_trace_image_id[] = "<64 lowercase hex>";
-TITAN_WASM_EXPORT("titan_browser_trace_identity")
-const char *titan_browser_trace_identity(void) {
-    return titan_browser_trace_image_id;
-}
-```
-
-`titan_browser_trace_identity` is exported in every Titan-entry profile and
-accessed in `titan-wasm-factory.mjs` as `exports.titan_browser_trace_identity`.
-Calling it returns the Wasm memory address of the 65-byte NUL-terminated ASCII
-string.
-
-After `clang` links and `wasm-opt` optimizes the image (retaining DWARF
-`.debug_*` sections via `--debuginfo`), `browsertrace.dwarf_map(wasm, map_name,
-origin)` parses DWARF `.debug_line` in pure Lua against the final stripped
-`CODE` payload base (handling `.debug_*` sections even when they appear before
-`CODE`, reading code-section body bounds to resolve overlapping `wasm-ld
---wrap` line sequences so only a body's sole own sequence ending at the body
-end survives while ambiguous overlaps and backwards sequences stay unmapped,
-and emitting one-field unmapped segments at every DWARF `end_sequence` and
-`line == 0` row so unmapped instructions inside a body are never attributed to
-a preceding line), strips every `.debug_*` and any existing `sourceMappingURL`
-section, appends the new length-prefixed `sourceMappingURL` custom section
-(`<basename>.wasm.map`) as the image's last section after `name`, and produces
-`stripped_wasm` and `map_json`.
-`browsertrace.rewrite(stripped_wasm,
-map_json, identity, origin)` then reads `stripped_wasm` through
-`staticmetadata.browser_trace_image` (which reuses the bounded section and
-LEB128 reader primitives in `staticmetadata.lua`, accepting valid bounded
-padded LEB128 encodings and rejecting duplicate or out-of-order sections,
-duplicate `name` sections/subsections, overrunning lengths, invalid UTF-8, or
-mismatched function/code counts), validates `map_json`, splices Titan's four
-`x_titan_*` extension keys into the source map, and returns the extended map
-bytes and binary [trace table](#the-trace-table) bytes for the driver to write
-to `<stem>.wasm.map` and `<stem>.wasm.trace`:
+After `wasm-ld` links and `wasm-opt` optimizes the image (retaining DWARF
+`.debug_*` sections via `--debuginfo`), `src/titan-compiler/browsertrace/`
+parses DWARF `.debug_line` against the final stripped `CODE` payload base,
+strips every `.debug_*` and any existing `sourceMappingURL` section, appends
+the `sourceMappingURL` custom section (`<basename>.wasm.map`), emits the
+extended source map `<stem>.wasm.map`, and compresses the binary `TTRC\1`
+[trace table](#the-trace-table) into `<stem>.wasm.trace.gz` via
+`browsertrace/gzip.titan`:
 
 ```json
 {
@@ -3189,7 +1764,7 @@ The warm-link check relinks either set.
 
 ### The trace table
 
-`browsertrace.rewrite` derives `<stem>.wasm.trace` from the same validated walk
+`browsertrace.rewrite` derives the table inside `<stem>.wasm.trace.gz` from the same validated walk
 of the final map's segments that binds the map's extensions, so the runtime
 reads a few compact arrays instead of parsing the map. A row starts where the
 location of the code inside a defined function body changes: to a `.titan`
@@ -3238,7 +1813,7 @@ Measured historically on Emscripten 6.0.13 images with Node 26.13.1 (current
 maps are DWARF-derived). The map loader that the table replaces took 141–157 ms
 on hello and 681 ms on the standard-library aggregate:
 
-| Image | Rows | `.wasm.map` brotli bytes | `.wasm.trace` bytes / brotli | Read |
+| Image | Rows | `.wasm.map` brotli bytes | Raw trace bytes / brotli | Read |
 | --- | ---: | ---: | ---: | ---: |
 | validation trace-gate runtime image | 363,566 | 321,184 | 4,245,930 / 221,340 | 1.6 ms |
 | production hello | 401,750 | 397,757 | 4,504,015 / 219,249 | 1.9 ms |
@@ -3251,11 +1826,26 @@ about 0.14 s and 0.6 s.
 
 ### Eager trace loader and trace metadata
 
+The factory starts loading the table alongside Wasm. The public snapshot
+starts at `created`. Once the factory attaches, it can report `loading`
+with a null reason. `context.traceReady` settles after the table reaches
+`ready` or `degraded`. The optional path schedules inflation and indexing
+on a later turn, so even a cache hit does not hold up instantiation.
+`requireTrace: true` waits for the index. Both paths still check the module
+and Wasm identities before running C constructors.
+
+`inflateTrace` inspects the first two bytes. Only `1f 8b` triggers
+`DecompressionStream('gzip')` in a browser or `node:zlib.gunzipSync` in
+Node. HTTP content decoding can already have produced the raw `TTRC`
+table. `compile()` waits for its reusable bundle and returns raw bytes;
+`create()` also accepts compressed `traceBytes`. The owner sends Workers
+[decoded bytes, not a URL](browser-bridge.md#thread-host-binding).
+
 During instantiation, `titan-wasm-factory.mjs` reuses a supplied
 `wasmModule` (never calling `locateFile` for `<stem>.wasm`) and `traceBytes`
-(distinguishing `undefined`—fetch `<stem>.wasm.trace`—from explicit `null`,
+(distinguishing `undefined`—fetch `<stem>.wasm.trace.gz`—from explicit `null`,
 which marks the trace unavailable without calling `locateFile`), or fetches
-`<stem>.wasm` and `<stem>.wasm.trace` concurrently through
+`<stem>.wasm` and `<stem>.wasm.trace.gz` concurrently through
 `owner.options.locateFile(name, owner.image.directory)` (`fetch(path, {credentials: 'same-origin'})` in
 browsers, failing with `trace table request failed (<status>)`, and
 `fs.promises.readFile` via `process.getBuiltinModule('node:fs')` for local
@@ -3278,7 +1868,7 @@ publishes the result on `context.trace`:
   traceBytes: number, loadMilliseconds: number, indexBytes: number }
 ```
 
-`traceBytes` is the byte length of the fetched table, `loadMilliseconds`
+`traceBytes` is the byte length of the inflated table, `loadMilliseconds`
 measures the elapsed time (`performance.now()`) from request/read start through
 index readiness, and `indexBytes` is the retained table plus the four decoded
 arrays (not total JavaScript heap usage; `0` when degraded). When the table is
@@ -3358,7 +1948,8 @@ two-word cookie at its low end; the main stack has none because its low bound
 is `0` under `--stack-first`. Memory views are never retained across memory
 growth.
 
-`browser_budgets_spec.lua` measures checked root/coroutine C-stack limits,
+`spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`
+measures checked root/coroutine C-stack limits,
 engine-stack limits with live Wasm-register canaries across JSPI waits and
 transfers, the catchable Lua C-call limit, forced native allocation failure,
 and the delivered 2-GiB heap boundary. `budget.c` reads the stack bounds the
@@ -3425,13 +2016,12 @@ build's own `-D` flags, sorted and unique, so the record reads
 `lua_defines=-DLUAI_MAXCCALLS=100 -DLUA_USE_BROWSER -DLUA_USE_OFF_T
 -D_WASI_EMULATED_PROCESS_CLOCKS -Dl_signalT=int` under the
 `# Lua 5.5.1 browser build record v2` banner and closed key set.
-Titan verifies it like any other define: `lua_defines` must equal the `-D`
-tokens of `cflags` ([verification order](#verification-order), step 7), and
-the archive digest must match. `browsertarget.build` appends the record's
-defines to the descriptor's compile prefix, and the validator requires each of
-them there, so generated C, `--c-source` objects, C probes, and FFI
-preprocessing compile against the same limit as `liblua.a` (`titanc -v` shows
-the define on every browser compile). Titan does not hard-code the value: the
+Titan verifies it when sealing `target.tpk`: `lua_defines` must equal the `-D`
+tokens of `cflags` ([verification order](#verification-order), step 3), and
+the archive digest must match. `scripts/target_pack.mjs` seals the record's
+defines into `target.tpk` so C-FFI queries, C-ABI adapters, and `--c-source`
+objects compile against the same limit as `liblua.a`. Titan does not hard-code
+the value: the
 fork commit that the `lua-5.5.1` gitlink names, recorded as `fork_revision`,
 does, and `make lua-browser` rebuilds an installation whose record names
 another commit.
@@ -3495,12 +2085,13 @@ form, `owner.userImports(context)` for the function form, refusing non-plain
 objects and any override under `wasi_snapshot_preview1.*`,
 `env.titan_browser_*`, or `env.titan_mco_*`). `instantiate(owner)` merges the
 validated user imports with the runtime imports, fetches `.wasm` and
-`.wasm.trace` concurrently, checks required exports (`memory`, `_initialize`,
+`.wasm.trace.gz` concurrently, checks required exports (`memory`, `_initialize`,
 `__stack_pointer`, `__stack_low`, `__stack_high`, `__set_stack_limits`,
 `malloc`, `free`, `titan_browser_trace_identity`,
 `__indirect_function_table` — refusing a missing required export with
 `TITAN_BROWSER_PROTOCOL`), programs the main stack bounds, and resolves the
-context with the trace indexed and C constructors not yet run. The loader then
+context before C constructors run. Only `requireTrace: true` waits for the
+trace index. The loader then
 attaches the context, verifies the Titan channels (including `_initialize`) and
 the image identity, and only then calls `exports._initialize()` once, so
 constructor output reaches an attached owner and a mismatched image runs no C.
@@ -3652,8 +2243,8 @@ A poisoned owner rejects the parked gate with the saved failure.
 
 `titan-browser.mjs` is a compiler/SDK input, not a deployment import. Its
 `create(factory, options)` implementation is enclosed in each generated image
-by `browserlink.embed` beside `titan-wasm-factory.mjs`; the image exports only
-default `create(options)`. There is no public raw Wasm factory, instance,
+by `build/browser.titan` (`Transaction:loader`) beside `titan-wasm-factory.mjs`;
+the image exports default `create(options)` and named `compile(options)`. There is no public raw Wasm factory, instance,
 memory view, or separate loader entry point outside a caller's `create({ imports })`
 factory callback. The source has no Node-specific imports.
 
@@ -3693,9 +2284,8 @@ same memoized initialization and automatic `run` path. A refusal writes
 `degraded browser trace: <reason>` and a newline to the stderr queue once and
 saves a failed/status1 record with those message bytes and no trace. The first
 `run` returns that saved result and consumes main's single attempt; the Module
-remains disposable without ever creating Lua. The map run dependency has
-retired before the factory resolves, so this check neither fetches again nor
-adds another asynchronous admission boundary.
+remains disposable without ever creating Lua. The strict path waits for the
+same load as the optional path; it does not fetch again.
 
 ### Logical operations and protected entries
 
@@ -4006,8 +2596,9 @@ Observer throws are contained without replacing the original trap/abort.
 Later application methods reject the saved failure and disposal never enters
 the broken Module. `trace` exposes only a fresh frozen `{state, reason}`, not
 mutable trace internals. Before dropping Module, retirement saves that pure
-data snapshot; post-disposal reads retain the last map state and reason,
-including after poison.
+data snapshot and aborts any pending optional download. Post-disposal
+reads retain the last state and reason, even after poison or disposal
+during `loading`. Late results cannot replace that snapshot.
 
 ### Window shutdown
 
@@ -4146,7 +2737,7 @@ module script; on Node, `titan-browser-node-worker.mjs` installs a scoped
 `titan-browser-run: harness failure: <detail>` (without usage). CLI
 option-parsing misuse prints `titan-browser-run: <detail>` and the usage to
 stderr and exits 2; `--help` prints the usage and `--version` prints
-`titan-browser-run: Titan 0.6.7 browser runner (Node 26+)`, both to stderr with
+`titan-browser-run: Titan 0.7.0 browser runner (Node 26+)`, both to stderr with
 exit 0. `FILE` must be a
 regular `.mjs` file beneath the root, which defaults to its directory. Stdout
 carries only program bytes; every runner diagnostic goes to stderr. The module
@@ -4168,10 +2759,10 @@ its copies of the engine's stdin, stdout and protocol descriptors so their
 owner can observe EOF without waiting for the engine to exit. It retains
 stderr for its own diagnostics.
 The launcher is installed as `bin/titan-browser-job.exe`; its provider is
-`lib/titan/0.6/_titan_browser/windows_job.dll`, under a private module
+`lib/titan/0.7/_titan_browser/windows_job.dll`, under a private module
 namespace in the normal Windows native provider layout. The helper loads it
 from the installed tree, then restores the supervisor's original
-`TITAN_PATH_0_6` for the engine.
+`TITAN_PATH_0_7` for the engine.
 If Node disappears, the lifetime pipe closes; if the helper disappears,
 Windows closes the job handle and kills its members. The runner removes a
 Chromium profile only after the helper confirms no processes remain.
@@ -4380,54 +2971,16 @@ infrastructure, not an installed SDK binary.
 
 ## The executing protocol runner
 
-`driver.run_standalone_archive_probe(entries, module_names, libnames,
-static_archives, link, verbose, extra_objects, options)` keeps its native
-contract for host contexts. With a browser `options.context` and at least one
-module, it:
-
-1. requires the SDK and a working Node 26+: `driver.browser_node_ready` runs
-   `<runner> --probe` and maps its Node diagnostic to `browser provider
-   validation requires Node 26 or newer: <reason>; set TITAN_NODE to a Node
-   26 or newer executable`;
-2. renders the probe as a browser C image (`program_name`
-   `titan-provider-probe`, state status 10) whose worker checks, for each
-   module, that `<prefix>_init` and `luaopen_<prefix>` are non-null (20) and
-   that `<prefix>_abi`, `<prefix>_types`, and `<prefix>_layouts` each return
-   one string (21, 23, 25) equal to the embedded metadata (22, 24, 26), and
-   returns 0 when all pass;
-3. validates `driver.link_extra_flags()` against `driver.browser_link_options`,
-   filters out `browsertarget.trace_option` flags (so a measurement build's
-   optimization or shrink extras such as `--ldflag=-Os` do not enter the fixed
-   `protocol` link while non-trace link extras keep their order), and links the
-   probe in a temporary path under the output root with the `protocol` profile
-   against `libnames` and `static_archives` (`selected static provider failed
-   executable-context protocol linking (<reason>[, exit <code>])`);
-4. calls `browserlink.protocol_imports` on the linked probe's inventory to
-   synthesize typed zero-valued stand-in functions (`undefined`, `0`, `0n`,
-   `null`, or multi-value array) for any non-runtime function import (outside
-   `wasi_snapshot_preview1.*`, `env.titan_browser_*`, `env.titan_mco_*`),
-   writes them to `<probe>.imports.mjs` when any stand-in is needed, and runs
-   `<runner> --engine node [--root <dir> --imports <probe>.imports.mjs] <probe>.mjs`,
-   requiring exit 0 (`selected static provider failed executable-context
-   protocol validation (browser runner exit <code>)`, with 75 when the runner
-   could not start); and
-5. removes the probe source, object, `.mjs`, `.wasm`, `.wasm.map`,
-   `.wasm.trace`, and any `.imports.mjs` on every path.
-
-`titanc` calls it before a program or test link, with the program's objects
-and the selected archives, exactly where the native probe runs.
-`publish_provider_bundle` calls it for every browser library with the staged
-archive alone, after the structural checks and before the unchanged-archive
-shortcut and the commit, so a corrupted provider fails with the probe's status
-and publishes nothing, the predecessor archive stays, and the staged files are
-removed. The initial `titan.a` publication in `make browser-sdk` takes the
-same path against the runtime and runner staged a step earlier.
+In Titan 0.7.0, `titanc` validates browser library archives structurally via
+`objects.check_provider` without invoking Node during compilation or
+publication. Live browser execution and protocol checks run in the repository
+test suites (`scripts/check_browser_target.mjs`, `scripts/check_runtime_views.mjs`,
+`spec/browser/trace.test.mjs`, `spec/browser/trace-adapter.test.mjs`, and
+`titan-browser-run` / Playwright suites) under Node 26+ JSPI and Chromium.
 
 **Archive-only consumers.** A consumer resolves a browser library from its
-archive alone: provider lookup reads the archive's metadata, and the image
-links the archive with the program. The real-toolchain regression builds a
-library, moves its source out of every search root, then builds and runs two
-consumer test cases from the archive under Node and Chromium.
+archive alone: `resolver/providers.titan` reads the archive's embedded `TTMD`
+metadata, and the image links the archive directly into the Wasm reactor.
 
 ## The entry gate decision
 
@@ -4463,12 +3016,10 @@ backend lifetime boundary without adding a repeatable public bridge API.
 
 ## Baseline
 
-`scripts/browser_baseline.lua` is a measurement harness, not a performance
-gate. It builds the Titan `baseline` program at `-O1` and `-O2` through the
-shared `baseline` profile, plus a native executable, with the JSPI backend and
-separate output trees (there is no fork-interpreter cell). Coroutine and
-external-suspension rows always run, and a cell's single option record drives
-planning, child build, identity, and receipt.
+Release measurements are built and collected through
+`spec/browser/build-records.lua` and `spec/fixtures/browser_records/collect.mjs`
+(not a performance gate) using the ABI 3 JSPI backend with separate output
+trees.
 
 Durable structural observations from the baseline images: `.titan.meta`,
 `.titan.source`, and `.titan.cprobe` are absent from linked `.wasm` binaries
@@ -4495,7 +3046,7 @@ their values. Two harnesses take them:
   job, measures the clean checkout's installation (the default `production`
   profile) under Node and in Playwright Chromium:
   * the sizes of the complete application's `app.wasm`, `app.mjs`,
-    `app.wasm.trace` and `app.wasm.map`: raw, gzip level 9 and brotli quality
+    `app.wasm.trace.gz` and `app.wasm.map`: raw, gzip level 9 and brotli quality
     11, with Node's `zlib`;
   * startup under Node, in five fresh instances: from `create()` until
     `initialize()` resolves, for the application and for `records.mjs`, and
@@ -4599,10 +3150,11 @@ checkout block without the documented clone command are errors, so the check
 fails when the chapter drifts from it. `section(text, heading)` keeps one
 `##` section of a document, ending at the next `##` heading outside a fence,
 and blanks the other lines, so a caller can check one section and its
-diagnostics keep the document's line numbers. `spec/doc_check_spec.lua` tests
-the grammar, section selection, the substitutions and the shell's
-persistence, runs a clean checkout of a scratch Git repository, and plans the
-installation and browser chapters as the clean-checkout job runs them.
+diagnostics keep the document's line numbers.
+`spec/compiler/titan/compiler_tests/doc_check_test.native.titan` tests the
+grammar, section selection, the substitutions and the shell's persistence, runs
+a clean checkout of a scratch Git repository, and plans the installation and
+browser chapters as the clean-checkout job runs them.
 
 `--clean-checkout` is the mode of the [`browser-packaging`
 job](continuous-integration.md#browser-packaging-job). It takes a workspace
@@ -4621,9 +3173,9 @@ cannot stand in for a documented command. The script needs only Lua 5.4 or
 newer, so a job can run it with its distribution's Lua before the clone has
 built its own.
 
-`spec/coder/browser_docs_spec.lua` runs the opening section ("A first web
+`scripts/check_browser_docs.lua` runs the opening section ("A first web
 page") in a workspace with the installation's `bin` on `PATH` and no Titan
-overrides (`TITAN_ROOT`, `TITAN_PATH_0_6`, `TITAN_TARGET`, and the extra-flag
+overrides (`TITAN_ROOT`, `TITAN_PATH_0_7`, `TITAN_TARGET`, and the extra-flag
 variables are unset), as a reader's shell would be. It checks the `hello`
 image's imports against the `entry` class, then
 `spec/fixtures/browser_docs/docs.mjs` imports the image
@@ -4633,8 +3185,8 @@ served by the documented `http-dev-server` on the first free port from 28500.
 Every page must show the `expect=page` text; every response must be 200; the
 Wasm must arrive once as `application/wasm`, the module as `text/javascript`
 and the trace table once; nothing from the SDK is served; and Vite must emit
-hashed `.wasm` and `.trace` files and no unhashed one. A copy of `site/`
-without `hello.wasm.trace` must end in `(failed, status 1)`, which shows that
+hashed `.wasm` and `.trace.gz` assets and no unhashed one. A copy of `site/`
+without `hello.wasm.trace.gz` must end in `(failed, status 1)`, which shows that
 the page's `requireTrace: true` would catch a deployment that drops the
 table.
 
@@ -4683,7 +3235,7 @@ lines (the Titan frames without lines on WebKit) and continue only with
 frames from `async.titan`, `coroutine.titan` and `runtime.browser.titan`
 (`expectations.mjs`). The program's own frames are exact in both profiles:
 no function on that call chain is inlined. The page must request exactly `/`,
-`app.mjs`, `app.wasm`, `app.wasm.trace`, `titan-protobuf.mjs` and
+`app.mjs`, `app.wasm`, `app.wasm.trace.gz`, `titan-protobuf.mjs` and
 `greeting.txt`, each once and answered with 200, open no WebSocket, and
 complete each fetched file in its own Resource Timing; Chromium reports a
 fetch whose body is read through a stream reader, as `http.get` reads, as
@@ -4706,15 +3258,17 @@ User-facing CLI, annotation, and composition reference:
 [Generating typed bindings from `.d.ts`](../language/browser-target.md#generating-typed-bindings-from-dts);
 in-browser compiler integration: [Browser playground bundle](playground-bundle.md).
 
-`titan-compiler/dts.lua` and its seven submodules under `titan-compiler/dts/`
-(`lexer.lua`, `parser.lua`, `jsdoc.lua`, `naming.lua`, `lower.lua`,
-`emit_titan.lua`, `emit_js.lua`) form a pure-Lua compiler pipeline with zero
-host I/O, zero `lfs`, and zero `argparse`. The same modules power both the
-offline CLI (`scripts/titan-dts-gen`, installed to
-`$(TITAN_INSTALL_TREE)/bin/titan-dts-gen` by `scripts/install_compiler.mk`,
-which installs `titan-compiler/dts/*.lua` under
-`$(TITAN_INSTALL_TREE)/share/lua/5.5/titan-compiler/dts/`) and in-memory
-browser compilation in `titan-compiler/playground.lua` (`titanc.wasm`).
+`titan-compiler/dts.lua`, `titan-compiler/path.lua`, and the seven submodules
+under `titan-compiler/dts/` (`lexer.lua`, `parser.lua`, `jsdoc.lua`,
+`naming.lua`, `lower.lua`, `emit_titan.lua`, `emit_js.lua`) form a decoupled,
+pure-Lua compiler pipeline with zero host I/O, zero dependency on the legacy
+0.6 Lua compiler, zero `lfs`, and zero `argparse`. In Titan 0.7.0,
+`titan-browser-0.7.0-1.rockspec` (via `scripts/abi3.mk`'s `install-browser-sdk`
+target) installs `scripts/titan-dts-gen` to `$(INST_BINDIR)/titan-dts-gen`
+and `titan-compiler/{dts.lua,path.lua,dts/*.lua}` under
+`$(INST_LUADIR)/titan-compiler/` (alongside `lpeglabel >= 1.6.2` and
+`argparse >= 0.7.0` rock dependencies), keeping the core `titan-0.7.0-1` rock
+free of Lua compiler dependencies.
 
 ### Linear-time and browser-Lua-safe invariants
 
@@ -4787,145 +3341,34 @@ writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
 
 ## Validation
 
-* `spec/staticmetadata_spec.lua` — synthesized Wasm objects and archives:
-  payload readback, padded LEB128, every malformed case, fingerprints and the
-  standalone `-shared-mem` rule, mixed formats and features, bitcode, the
-  `independent_members` content-scan option (heterogeneous features accepted
-  only with the option and without an explicit target), and
-  `incremental.native_input_kind`.
-* `spec/browser_target_spec.lua` — the descriptor with hand-made records and
-  fake tools: freezing, every record and tool diagnostic, the ordered target
-  defines, flags, the two build profiles (the profile in the identity, the
-  object profile built from the profile, the other profile's flags refused,
-  every owned compile option refused naming the profile, exactly one certified
-  harness level), paths,
-  include-root resolution, the probe-cache directory, worker import, the
-  compiler-probe feature diagnostic, the browser `--coverage` refusal, and the
-  Windows host scope.
-  The semantic codec round-trips both build profiles without tools and
-  rejects malformed fields even when their graph checksum is valid.
-* `spec/browser_isolation_spec.lua` — semantic-cache generations and guards,
-  the native → browser → native sequence, output markers, toolchain-detail
-  hashing, and unchanged native link records.
-* `spec/coder/browser_providers_spec.lua` — provider lookup, structural
-  validation, archive-only publication with executing validation and its
-  failure boundaries, companions, and the process audit
-  (`spec/support/browser_process_audit.lua`).
-* `spec/coder/browser_images_spec.lua` — the link profile per build profile
-  and purpose (production program levels without frame flags, production test
-  images with frame flags and both Binaryen skips, test owners' frame flags,
-  validation and harness purposes unchanged), the image-derived link purpose
-  and its refusals of a contrary or missing purpose, the owned options named
-  by profile, missing-SDK and `.mjs` diagnostics, program and test images with
-  statuses, binary arguments, uncaught reports, protected initialization and
-  allocation failures, the libc drain, the stdio-only filesystem regression,
-  dynamic-loading guards, four-file preflight reservation and repeated-link
-  image identity, contributor-prologue `.wasm.map` attribution, image
-  inventories, program images without `.titan.*` payload segments while their
-  objects keep both payload symbols, measurement optimization, the native
-  libbacktrace and fallback trace invariants, and [long-double
-  formatting](#the-link-profile) (`-lc-printscan-long-double` and the
-  `spec/fixtures/browser_images/long_double.titan` text compared on native,
-  Node, and Chromium). Its production-only pin (`keeps frame flags on
-  test owners only and links a production test image as a test image`) is
-  pending in a validation installation and runs in the production Chromium
-  [`browser-playwright`](continuous-integration.md#browser-playwright-job)
-  cell.
-* `spec/coder/browser_incremental_spec.lua` — browser object and four-file
-  link certificates, shared-asset and `.wasm.map`- or `.wasm.trace`-change invalidation,
-  four-predecessor rollback across backup/publication/certificate boundaries,
-  certified `-L`/`-l` archive reuse versus uncertified `wasi-sdk`-only system
-  libraries, and, for a program and a test image, an oversize body rejected
-  before `before_commit` and publication with predecessors intact and no
-  certificate, recovery, a warm final-link hit that does not inventory the
-  published image again, and a miss after the copied guard owner changes, and
-  the mixed sets an interrupted publication can leave, run under Node
-  ([module and Wasm binding](#module-and-wasm-binding)).
-* `spec/browser_trace_map_spec.lua` — final-image Wasm section/range/name
-  extraction, standard v3 `.wasm.map` validation, `x_titan_*` extension
-  rewriting, the [trace table](#the-trace-table) writer (gaps for inlined C
-  and unmapped code, the last segment at an offset, including one that
-  replaces a body's first segment, coalescing, body
-  boundaries, used basenames only and their limit, imports-first names, the
-  identity, and the same table from the final map), checked by an independent
-  decoder against the segments at every offset of constructed and seeded
-  generated maps, `browsertrace.identity` recipe, `browser_trace_libraries`
-  resolution, malformed/truncated Wasm and map rejection, the
-  [byte bounds](#build-time-image-bounds) (image equality, bodies at and below
-  the bound with a padded length, imports-first indexing, quoted and unnamed
-  labels), import signatures from the type section and their refusals (type
-  form, value type, type length, import type index), and rejected-body source
-  attribution (first mapping inside the body, same-offset unmapped
-  replacement, the half-open end, unavailable metadata, whole-map validation).
-* `spec/coder/browser_trace_entries_spec.lua` — browser-only
-  `registry[TITAN_ENTRIES_KEY]` registration across all `titanentry` wrapper
-  families, split-unit deduplication, early `_init` ordering before
-  dependencies and user initializers, function-definition `#line` ownership on
-  both targets (`definitionline` across 1-part, 4-part, immediate and graph
-  `.titan.h` foreign-header generation, and `TITAN_GENERATED_C_FILE` across
-  1-part and 4-part C outputs), the absent stamps and macro under
-  `--no-line-directives`, and native output that no target spelling or prior
-  browser generation changes.
-* `spec/coder/browser_protocol_spec.lua` — the executing check, corrupted
-  providers (exits 21 to 26) without publication, re-execution before
-  identical-archive reuse, probe cleanup, an oversize protocol body rejected
-  with its mapped source before execution or provider publication, and an
-  archive-only consumer: a library archive installed into a separate
-  `libprefix/lib/titan-browser/0.6/` and named by `TITAN_PATH_0_6`, with its
-  source and output deleted, links into a program whose `-v` link names the
-  installed archive and compiles no `pkg` source; the program prints the
-  expected line and exits 0 under Node and Chromium.
-* `spec/browser_sdk_spec.lua` — `make lua-browser` reuse and rebuild,
-  `make browser-sdk` into an empty root with poisoned ambient `CPPFLAGS` and
-  `TITAN_EXTRA_CPPFLAGS`, the twenty-four-module provider whose non-compiler
-  members are exactly the five LPegLabel objects, differing roots, digest
-  order and contents, retirement on an interrupted build, installed modes
-  under a restrictive umask, the three-file semantic pack relocated without
-  build inputs, the standalone `-shared-mem` archive regression, and the
-  readiness order with the `build-profile` record's mismatch and invalid
-  forms, and `make uninstall-browser-sdk` against a synthesized SDK holding a
-  user archive (kept files, empty-directory pruning, refusal before removal).
-* `spec/browser_stdlib_spec.lua` (toolchain-free) and
-  `spec/coder/browser_stdlib_closure_spec.lua` — the [dependency-closure
-  check](#the-dependency-closure-check) and its negative fixtures, the
-  [subset parity gate](#subset-parity-gate) (normalization, drift cases,
-  status-inventory checks, type-only reachability, test references and
-  evidence, the type fixture renderer), the twenty-five-owner
-  root inventory and its rejection of empty or
-  duplicate inventories before build setup, the cold and warm single-image
-  layout and filtered runs, the CI failure artifact's image and per-engine log
-  paths, the per-owner audit of a failed run, the stdout-only audit of a run
-  whose stderr arrives in the middle of a report line, and the strict
-  single-image audit of timing, owner, failure, skip, and filter accounting,
-  the rejected `ExternalWait` record literal on both targets, the
-  [absent-module diagnostic](#the-absent-module-diagnostic) on the real SDK,
-  both type fixtures against the installed providers, and the [import
-  manifest](#import-manifest) checker over constructed images (listed imports
-  per class, an injected unlisted import, a changed signature, unlisted
-  memory and global imports, a fixture's imports refused for an `entry` image
-  and for another fixture's image, and malformed, duplicate or unknown-class
-  allowlists).
-* `spec/coder/browser_stdlib_gate_spec.lua` — the [initialization and
-  fidelity gate](#initialization-and-fidelity-gate).
-* `spec/coder/browser_net_spec.lua` and `spec/browser/build-net.lua` — the
-  [live browser network harness](#the-live-browser-network-harness) for the
-  `http` and `websocket` clients under Node and Chromium, and on Chromium,
-  Firefox, and WebKit in the `browser-playwright` job, and the evidence of
-  the inventory tests it runs.
-* `spec/coder/browser_entry_gate_spec.lua` — the [entry gate](#the-entry-gate-decision).
-* `spec/coder/browser_fixtures_spec.lua` — the coroutine and GC behavior in
-  the owning `coroutine.tests` and `gc.tests` modules built for the browser,
-  and the real browser trace, pin, bare rethrow, and coroutine-append cases in
-  `spec/fixtures/browser_runtime/runtime_trace.titan` (`trace.c`, `trace.h`)
-  under Node and Chromium.
-* `spec/coder/browser_budgets_spec.lua` — every [budget](#budgets) just below
-  and just above its limit.
-* `spec/minicoro_spec.lua` — the WebAssembly/JSPI lane of the tagged-behavior
-  probe (JSPI with and without `MCO_NO_DEBUG`, `MCO_USE_VMEM_ALLOCATOR`, and
-  the tag comparator), the unwind-floor harness, and
-  unstarted/suspended/stacked retirement before native allocation reuse, under
-  both engines.
-* `spec/coder/browser_bridge_spec.lua`, `spec/browser/build-bridge.lua`,
+Browser target verification in Titan 0.7.0 is split between the ABI 3
+compiler/runtime Node JSPI harnesses, native/browser Titan `--test` suites,
+and Playwright browser runs:
+
+* **ABI 3 compiler & toolchain harnesses (`scripts/check_*.mjs`):**
+  `scripts/check_target_pack.mjs`, `scripts/check_browser_target.mjs` (browser
+  linking, `--ldflag` policy, archive validation, and execution),
+  `scripts/check_browser_isolation.mjs`, `scripts/check_objects.mjs`,
+  `scripts/check_runtime_views.mjs`, `scripts/check_runtime_protect.mjs`,
+  `scripts/check_runtime_reflect.mjs`, and `scripts/check_compiler_host.mjs`,
+  alongside `spec/browser/build-trace.lua`, `spec/browser/trace.test.mjs`,
+  `spec/browser/trace-adapter.test.mjs`, `coroutine.tests`, and
+  `spec/compiler/titan/compiler_tests/browsertrace_test.titan`.
+* **Cold offline bootstrap & source-rock proofs:**
+  `scripts/bootstrap_stage.mjs` and `scripts/pack_source_rocks.mjs` verify
+  byte-identical browser SDK (`lib/titan-browser/0.7/`) and portable Wasm
+  compiler outputs across bootstrap stages and offline
+  `titan-browser-0.7.0-1.src.rock` installs.
+* **Browser standard library & Playwright gates:**
+  the 24-module browser standard library suites under `titan-browser-run`
+  (`--engine node` and `--engine chromium`), the reviewed Wasm import
+  allowlist (`scripts/browser_imports.lua`), the documentation gate
+  (`scripts/doc_check.lua`), and the Playwright Chromium/Firefox/WebKit cells
+  (`spec/browser/playwright-run.mjs`, covering `http`/`websocket`,
+  `os-process`, `thread` under `--cross-origin-isolated`, storage/OPFS/SQLite,
+  and browser traces).
+* `spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`,
+  `browser_gates_test.native.titan`, `spec/browser/build-bridge.lua`,
   `spec/fixtures/browser_bridge/`, and the browser-only owner
   `spec/stdlib/titan/browser/` — the persistent bridge gate under Node and
   Chromium: the native `browser.tests` image with its independent-state C
@@ -4939,27 +3382,24 @@ writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
   (`responsive.mjs`) ([browser bridge runtime](browser-bridge.md#test-layers)).
   `build-bridge.lua` also builds `images/os-process.mjs` (`os.browser_tests`,
   `entry,vfs,process`) and stages `spec/browser/os-process.test.mjs`, which
-  `browser_scheduler_spec.lua` (Node and Chromium) and `browser-playwright`
-  (Chromium, Firefox, and WebKit, unisolated plus CSP `worker-src 'self'` and
-  `worker-src 'none'`) run alongside the `titan-browser-process.mjs` unit tests
-  in `spec/browser/vfs-unit.test.mjs`.
-  `browser_bridge_spec.lua` also runs `environment.mjs` with the libc
+  `browser_runtime_gates_test.native.titan` (Node and Chromium) and
+  `browser-playwright` (Chromium, Firefox, and WebKit, unisolated plus CSP
+  `worker-src 'self'` and `worker-src 'none'`) run alongside the
+  `titan-browser-process.mjs` unit tests in `spec/browser/vfs-unit.test.mjs`.
+  `browser_gates_test.native.titan` also runs `environment.mjs` with the libc
   environment fixture under Node and Chromium, checking validation, empty
   defaults, UTF-8, mutation, and instance isolation.
-* `spec/coder/browser_docs_spec.lua` with `scripts/doc_check.lua`,
-  `spec/fixtures/browser_docs/docs.mjs`, and
+* `scripts/check_browser_docs.lua` and `browser_gates_test.native.titan` with
+  `scripts/doc_check.lua`, `spec/fixtures/browser_docs/docs.mjs`, and
   `spec/fixtures/browser_docs/http_dev_server_test.titan` — the browser
   chapter's opening run as documented ([documentation
   checks](#documentation-checks)): plain Node, plain HTTP, relocated assets
   through `locateFile`, and a Vite build, with no external Titan loader
-  available, plus the loopback behavior of `http-dev-server.titan`. The
-  server is a native program on `titan.http`, so the file belongs to the
-  installed-stdlib domain: CI runs it in `native-coverage` after the standard
-  provider is installed, where the browser case pends, and in the `chromium`
-  Playwright cells, which require both cases.
-  `spec/doc_check_spec.lua` tests the runner's marker grammar, section
-  selection and substitutions without `wasi-sdk` or Binaryen, and its
-  clean-checkout clone and move on a scratch Git repository.
+  available, plus the loopback behavior of `http-dev-server.titan`.
+  `spec/compiler/titan/compiler_tests/doc_check_test.native.titan` tests the
+  runner's marker grammar, section selection and substitutions without
+  `wasi-sdk` or Binaryen, and its clean-checkout clone and move on a scratch
+  Git repository.
 * `spec/browser/build-delivery.lua` with
   `spec/fixtures/browser_delivery/hosted.mjs`, `dod.test.mjs` and
   `expectations.mjs` — the chapter's complete application built by its
@@ -4988,8 +3428,9 @@ writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
   runner's resolver, probe, CLI (including `--imports`),
   `--allow-degraded-trace` and the default required-trace initialization
   failure for direct and `--js-test` images, a real-image case verifying
-  initialization waits for a delayed `.wasm.trace` (one lookup, one fetch) and
-  that a throwing trace locator degrades the trace (or fails `requireTrace`),
+  that only `requireTrace` waits for a delayed `.wasm.trace.gz` (one lookup
+  and fetch per image), disposal cancels an outstanding optional request,
+  and a throwing trace locator degrades the trace (or fails `requireTrace`),
   exported `within`/`Monitor` helpers and symlink invocation, status
   categories, grace, abort and cleanup boundaries, process-group retirement,
   path containment, over Node and both Chromium transports, and, with fake
@@ -5009,7 +3450,8 @@ writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
   synthetic maps, refusal of damaged tables (short, magic, version, image,
   truncated, trailing, counts, bounds, a repeated row offset, a `.titan` row
   without a line, indexes, string offsets) and a table at
-  an unaligned offset, the eager loader's ready and degraded results, and the
+  an unaligned offset, gzip and decoded responses, symbolization of a single
+  raw capture before and after the index arrives, degraded results, and the
   compiled `lifecycle.c` (preRun/export readiness) and `filter.c` (entry
   sentinels and registered names are kept, a symbol with no `.titan` basename
   is dropped) fixtures.
@@ -5040,7 +3482,7 @@ writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
   production program row, which follows the [ordered-subsequence
   contract](#test-images).
 
-The Busted files need `wasi-sdk` 34, Binaryen `version_133`, and the
+The browser gate suites need `wasi-sdk` 34, Binaryen `version_133`, and the
 installed browser Lua; the image,
 protocol, SDK, stdlib closure, entry and stdlib gate, bridge, fixture, budget,
 and minicoro files also need Node 26+ and an installed browser SDK, and all of
@@ -5050,24 +3492,16 @@ the pinned Vite and Playwright installations named by `TITAN_VITE_ROOT` and
 `TITAN_PLAYWRIGHT_ROOT`; `TITAN_REQUIRE_BROWSER_DEPLOYMENT=1` turns their
 absence into a failure. Its `http-dev-server` case needs only the native
 installation.
-`spec/support/browser_toolchain.lua` discovers these through
-`require({node=true, chrome=true, sdk=true})` (or the subset a file needs)
-and the runner's `--probe`. Its
-`lua_defines(info)` reads the installed record's `lua_defines`, so specs that
-compile C against the browser Lua archive (`spec/wasm_toolchain_spec.lua` and
-`spec/coder/browser_toolchain_spec.lua`) use exactly the archive's macros,
-including `LUAI_MAXCCALLS`; a record without them fails. Each real case is
-pending when a capability is absent; `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1` turns
-absence into a failure, and a present but malformed SDK or probe result always
-fails.
-Three Linux CI jobs run these files with the real toolchain:
-[`browser-toolchain`](continuous-integration.md#browser-toolchain-job) runs
-`spec/wasm_toolchain_spec.lua`, `spec/coder/browser_toolchain_spec.lua`, and
-the trace-map, trace-entry, and budget files beside the loader, runner,
-trace-adapter, and Node trace suites. The two
-[`browser-stdlib` shards](continuous-integration.md#browser-stdlib-job) divide
-the provider, incremental, image, protocol, SDK, stdlib closure, entry, bridge,
-scheduler, network, stdlib gate, fixture, and minicoro files, with the browser
-core stdlib suite running only in the `sdk` shard.
-The Playwright trace, bridge, and documentation gates run in
-[`browser-playwright`](continuous-integration.md#browser-playwright-job).
+The ABI 3 browser gate suites under `spec/compiler/titan/compiler_tests/`
+(`browser_toolchain_test.native.titan`, `browser_sdk_test.native.titan`,
+`browser_providers_test.native.titan`, `browser_images_test.native.titan`,
+`browser_incremental_closure_test.native.titan`,
+`browser_stdlib_audit_test.native.titan`,
+`browser_runtime_gates_test.native.titan`, `browser_gates_test.native.titan`,
+and `minicoro_test.native.titan`) run via `make compiler-browser-gates-test`,
+`make titan-stdlib-browser-test`, and `scripts/check_browser_docs.lua` in the
+[`browser-gate`](continuous-integration.md#browser-toolchain-job),
+[`test-linux-browser-gates`](continuous-integration.md#browser-toolchain-job), and
+[`browser-playwright`](continuous-integration.md#browser-playwright-job) CI
+jobs, honoring `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1` and
+`TITAN_REQUIRE_BROWSER_DEPLOYMENT=1`.

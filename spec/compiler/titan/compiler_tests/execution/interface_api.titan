@@ -1,0 +1,6 @@
+-- Cross-module Interface API fixture for interfaces_spec.lua@2037.
+
+interface Adder
+  function add(x: integer): integer
+  function adjust(x: value): value
+end

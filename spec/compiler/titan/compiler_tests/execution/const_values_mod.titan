@@ -1,0 +1,101 @@
+-- Portable ABI 3 execution module for spec/coder/const_values_spec.lua (9/9).
+
+local dep = import "compiler_tests.execution.const_init_dep"
+
+-- @59 omitted mutable scalar and GC locals
+function omitted_scalar(): integer?
+  local pending: integer?
+  return pending
+end
+
+function omitted_array(): {integer}?
+  local pending: {integer}?
+  return pending
+end
+
+function omitted_pair(): (integer?, {integer}?)
+  local s: integer?, a: {integer}?
+  return s, a
+end
+
+-- @83 const module values reject Lua replacement
+const answer = 42
+const delayed: string?
+
+function read_consts(): (integer, string?) return answer, delayed end
+
+-- @106 imported initializers after dependency and before root block
+const first_init = dep.mark(1)
+second_init: integer = (dep.mark(2))
+const box_init = dep.Box(3)
+const method_init = dep.Box(4):read()
+const bound_init = dep.Box(5):read
+const values_init = { dep.mark(6), dep.mark(7) }
+const indexed_init: integer = ({ dep.mark(8) })[1]
+const imported_seed = dep.seed
+
+-- @172 named, surplus, multi-result, and spread evaluation during init
+const init_named = dep.pair{ b = dep.mark(1), a = dep.mark(2) }
+const init_discarded = dep.discard(dep.mark(3), dep.mark(4))
+const init_multiple = dep.pair(dep.results())
+const init_spread = dep.pair(...{ dep.mark(7), dep.mark(8) })
+
+-- @207 imported implementations through own Interface during init
+interface Reader
+  function read(): integer
+end
+
+const stored_reader: Reader = dep.PlainBox(7)
+const bound_reader = (dep.PlainBox(8) as Reader):read
+const dispatched_reader = (dep.PlainBox(9) as Reader):read()
+const called_reader = ((dep.PlainBox(10) as Reader):read)()
+
+function read_stored_reader(): integer return stored_reader:read() end
+function init_trace(): string return dep.trace end
+
+-- @234 const record fields read-only while mutable siblings work
+record FieldBox
+  const label: string
+  count: integer
+end
+
+function make_field_box(): FieldBox return FieldBox("fixed", 1) end
+function inspect_field_box(b: FieldBox): (string, integer) return b.label, b.count end
+
+-- @260 const Arrays exposed through distinct immutable Lua proxy
+function make_const_array(): const {integer} return { 10, 20 } end
+function classify_array(item: value): (boolean, boolean)
+  return item is const {integer}, item is {integer}
+end
+
+-- @281 shallow-copy escaped mutable Array before freezing
+record Cell
+  number: integer
+end
+
+function snapshot_const(): (const {Cell}, {Cell})
+  const first = Cell(1)
+  const items = { first }
+  const frozen = items as const {Cell}
+  items[1] = Cell(2)
+  return frozen, items
+end
+
+-- @303 linear vs aliased freeze cast (execution + verified in IR test)
+function freeze_linear(): const {integer}
+  const items = { 1, 2 }
+  return items as const {integer}
+end
+
+function freeze_copied(): const {integer}
+  const items = { 1, 2 }
+  const alias = items
+  const frozen = items as const {integer}
+  alias[1] = 99
+  return frozen
+end
+
+do
+  delayed = "ready"
+  const _ = dep.mark(9)
+end

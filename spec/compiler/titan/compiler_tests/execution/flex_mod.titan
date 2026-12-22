@@ -1,0 +1,168 @@
+foreign import "flex_ffi_runtime.h"
+
+function cfunc(which: integer): value
+  return ffi.flex_make_cfunc(L, which as foreign int)
+end
+
+-- L107: Lua finite & MULTRET demand
+function ints(full: boolean): (...: integer)
+  if full then return 10, 20, 30 end
+  return
+end
+
+function projected(full: boolean): (integer?, integer?)
+  return ints(full)
+end
+
+-- L245: exact open run forwarding under finite & open demand
+function inner_open(): (...: integer) return 1, 2, 3 end
+function outer_open(): (...: integer) return inner_open() end
+function first_open(): integer
+  const n?: integer = outer_open()
+  return n as integer
+end
+
+-- L267: open runs into variadic calls and array constructors
+function mixed_234(): (integer, ...: integer) return 2, 3, 4 end
+function checksum(...: integer): integer
+  local total = #...
+  for i = 1, #... do total = total * 10 + ...[i] end
+  return total
+end
+function exact_args(): integer return checksum(9, mixed_234()) end
+function generic_args(f: function (...: integer): integer): integer return f(9, mixed_234()) end
+function exact_array(): {integer} return { 9, mixed_234() } end
+function generic_array(f: function (): (...: integer)): {integer} return { 9, f() } end
+
+-- L315: exact finite ABI for top-level, lambda, method, and bound values
+record Box
+  n: integer
+end
+function pair_34(): (...: integer) return 3, 4 end
+function Box:values(): (...: integer) return self.n, self.n + 1 end
+function top_value(): integer
+  const f: function (): (...: integer) = pair_34
+  const a?: integer, b?: integer = f()
+  return (a as integer) * 10 + (b as integer)
+end
+function discard_value(): integer
+  const f: function (): (...: integer) = pair_34
+  f()
+  return 12
+end
+function lambda_value(): integer
+  const f: function (): (...: integer) = function (): (...: integer) return 5, 6 end
+  const a?: integer, b?: integer = f()
+  return (a as integer) * 10 + (b as integer)
+end
+function method_direct(): integer
+  const box = Box(7)
+  const a?: integer, b?: integer = box:values()
+  return (a as integer) * 10 + (b as integer)
+end
+function bound_value(): integer
+  const box = Box(9)
+  const f: function (): (...: integer) = box:values
+  const a?: integer, b?: integer = f()
+  return (a as integer) * 10 + (b as integer)
+end
+
+-- L370: every exact flexible callable form off the Lua call path
+record Runner end
+function top_probe(p: function (): integer): (...: integer) return p() end
+function Runner.static_probe(p: function (): integer): (...: integer) return p() end
+function Runner:method_probe(p: function (): integer): (...: integer) return p() end
+function call_probe_value(g: function (function (): integer): (...: integer), p: function (): integer): integer
+  const n?: integer = g(p)
+  return n as integer
+end
+function direct_top(p: function (): integer): integer const n?: integer = top_probe(p); return n as integer end
+function direct_static(p: function (): integer): integer const n?: integer = Runner.static_probe(p); return n as integer end
+function direct_method(p: function (): integer): integer
+  const r = Runner()
+  const n?: integer = r:method_probe(p)
+  return n as integer
+end
+function exact_top_value(p: function (): integer): integer return call_probe_value(top_probe, p) end
+function exact_bound_value(p: function (): integer): integer
+  const r = Runner()
+  return call_probe_value(r:method_probe, p)
+end
+function exact_lambda_value(p: function (): integer): integer
+  const f: function (function (): integer): (...: integer) =
+    function (q: function (): integer): (...: integer) return q() end
+  return call_probe_value(f, p)
+end
+function slow_probe(g: function (function (): integer): (...: integer), p: function (): integer): integer
+  return call_probe_value(g, p)
+end
+
+-- L458, L492, L519, L535: raw generic counts, MULTRET 200, light-C unwind, recovery
+function forward_val(f: function (): (...: value)): (...: value) return f() end
+function forward_str(f: function (): (...: string)): (...: string) return f() end
+function forward_catch(f: function (): (...: value)): (...: value)
+  return f()
+catch
+  return "caught"
+end
+function recover_int(f: function (): (...: integer)): (...: integer)
+  return f()
+catch
+  return 77
+end
+
+-- L562: convert and cap open inputs before generic variadic call
+local function ints_123(): (...: integer) return 1, 2, 3 end
+local function bad_open_vals(): (...: value) return 4, "bad" end
+function open_floats(f: function (...: float): integer): integer return f(ints_123()) end
+function open_narrowed(f: function (...: integer): integer): integer return f(bad_open_vals()) end
+function open_capped(f: function (...: integer): integer, ...: integer): integer return f(0, ...) end
+
+-- L606: mixed fixed prefixes across exact and generic open calls
+local function mixed_prefix(full: boolean): (integer, ...: integer)
+  if full then return 1, 2, 3 end
+  return 1
+end
+function mixed_exact(full: boolean): (integer, ...: integer) return mixed_prefix(full) end
+function mixed_generic(f: function (): (value, ...: value)): (value, ...: value) return f() end
+
+-- L634: exact truncation and generic open forwarding below cap
+local function exact_base(): (...: integer) return 2, 3 end
+function exact_123(): (...: integer) return 1, exact_base() end
+function finite_generic(): integer
+  const first: value, second: value = forward_val(function (): (...: value) return 4, 5, 6 end)
+  return (first as integer) + (second as integer)
+end
+function maybe_nil(present: boolean): (...: value)
+  if present then return nil end
+  return
+end
+function typed_maybe_nil(present: boolean): (...: integer)
+  const boxed: value = maybe_nil
+  const f: function (boolean): (...: integer) = boxed
+  return f(present)
+end
+
+-- L894: clamped projected input dots + open suffix
+local function count_after_head(_: integer?, ...: integer): integer return #... end
+function dots_exact(...: integer): integer return count_after_head(...) end
+function dots_generic(f: function (integer?, ...: integer): integer, ...: integer): integer return f(...) end
+
+-- L919: convert and root flexible array tails
+local function rep_str(ch: string, n: integer): string
+  local out = ""
+  local i = 1
+  while i <= n do out = out .. ch; i = i + 1 end
+  return out
+end
+local function make_str_tail(): (...: string) return rep_str("a", 11), rep_str("b", 13), rep_str("c", 17) end
+function tail_floats(): {float} return { 0.5, ints_123() } end
+function tail_rooted(): {string} return { rep_str("p", 7), make_str_tail() } end
+function tail_generic(f: function (): (...: integer)): {float} return { 0.25, f() } end
+
+-- L967: parenthesized foreign call order
+local function pair_ab(first: integer, second: integer): integer return first * 10 + second end
+function foreign_ordered(): integer
+  const _ = ffi.flex_order_reset()
+  return pair_ab((ffi.flex_order_bump()) as integer, ffi.flex_order_read() as integer)
+end

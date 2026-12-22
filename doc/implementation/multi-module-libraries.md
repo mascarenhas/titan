@@ -17,13 +17,26 @@ Lua reaches each logical module through the [Titan package
 searcher](driver.md#the-titan-package-searcher), which uses the same candidate
 and claim rules as the compiler.
 
+In Titan 0.7.0 (ABI 3), provider grouping, lookup, support-archive admission,
+and whole-provider verification are implemented in
+`src/titan-compiler/resolver/providers.titan`,
+`src/titan-compiler/objects/provider.titan` (`objects.check_provider`, invoked
+by `titanc --check-provider` during `titan-install`), and
+`src/titan-compiler/build/support.titan` (`--provider-support` `TPS\x01`
+manifests binding the standard provider's static native support objects such
+as `libuv.a`, `libllhttp.a`, `libsqlite3.a`, and `liblpeglabel.a`). In
+`scripts/abi3_base.mjs`, `libuv` is built with `-fvisibility=hidden` while
+preserving `uv.h`'s `UV_EXTERN` default visibility, so `lib/titan/0.7/titan.so`
+exports public `uv_*` APIs without leaking internal `uv__*` symbols, while
+`lib/lua/5.5/titan.so` uses `scripts/titan_support_exports.map` to export only
+`luaopen_titan`.
+
 This chapter describes DSO provider lookup, grouping, and the dynamic
-publication protocol. Archive metadata/resolution, flattening, paired
-transaction, and three-way validation are in [Static compiled
-modules](static-compiled-modules.md). Folder-source assembly remains a
-property of one logical module; see [Folder modules](folder-modules.md). The
-language-level packaging rules are in [Shared, static, and multi-module
-providers](../language/toolchain.md#shared-static-and-multi-module-providers).
+publication protocol. Archive `TTMD` metadata/resolution, `objects.check_provider`,
+and provider sealing are in [Static compiled modules](static-compiled-modules.md).
+Folder-source assembly remains a property of one logical module; see
+[Folder modules](folder-modules.md). The language-level packaging rules are in
+[Shared, static, and multi-module providers](../language/toolchain.md#shared-static-and-multi-module-providers).
 
 ## Provider selection for a library invocation
 
@@ -64,8 +77,8 @@ a/b/c.so
 ```
 
 The exact location is therefore the final candidate. The compiler first
-expands the selected `TITAN_PATH_0_6`/`TITAN_PATH` with the [shared `;;` and
-`!` grammar](driver.md#titan-path-syntax) (`driver.titan_bin_path_entries`).
+expands the selected `TITAN_PATH_0_7`/`TITAN_PATH` with the [shared `;;` and
+`!` grammar](driver.md#module-names-and-the-search-paths).
 It then searches **root-major**
 (`driver.find_dynamic_interface`; `driver.find_static_interface` is the `.a`
 pass described in [Static compiled modules](static-compiled-modules.md#resolver-state-and-format-passes)):
@@ -81,8 +94,8 @@ root's `a.so` from being selected. Generated runtime imports reproduce the same
 relative-path precedence without embedding an absolute compiler-machine path,
 and the run-time [Titan package searcher](driver.md#the-titan-package-searcher)
 applies the same root-major, shadowing, and claim rules to `require`. Only the
-defaults differ: the compiler searches `.;<root>/lib/titan/0.6`, while
-programs and Lua hosts search `!;!/../lib/titan/0.6` and then the lazy SDK
+defaults differ: the compiler searches `.;<root>/lib/titan/0.7`, while
+programs and Lua hosts search `!;!/../lib/titan/0.7` and then the lazy SDK
 fallback.
 
 ### Claim and terminal-error states
@@ -149,7 +162,7 @@ fallback provider filename—or `""` (empty string) when a library build emits a
 forwarded external obligation (`check_only_sources` or `check_only_binaries`),
 disabling the library's own fallback so the consuming application's
 [linked provider set](codegen-overview.md#the-linked-provider-set) supplies the
-selected owner; generated C never repeats candidate probing. An import of
+selected owner; compiled modules never repeat candidate probing. An import of
 `a.b.c` selected from `a/b.so` emits:
 
 ```c
@@ -180,13 +193,11 @@ initialized module identity.
 
 ## One object set per logical module
 
-Multi-module linking does not merge ASTs, module types, or generated C.
-`driver.defaultloader` checks each source module once and `coder.generate`
-emits one generated module per logical module: one translation unit, or
-several [parts](codegen-overview.md#translation-unit-parts) when the module is
-large. A folder module has already been assembled into one AST, so it
-naturally contributes one ordered object set: its primary object followed by
-any part objects.
+Multi-module linking does not merge syntax trees or compiled modules.
+`checker.check` checks each source module once and `llvm` emits one
+[object set](codegen-overview.md#anatomy-of-a-generated-object) per logical
+module (its primary object plus any C-ABI adapter companions). A folder module
+is assembled into one `ModuleSyntax`, so it contributes one object set.
 
 Library mode forms the union of every owned authored source module reachable
 from all requested roots (stopping at external installed-source dependencies,
@@ -207,12 +218,12 @@ union. It rejects the reserved name `titan`, distinct logical names that map to
 one C prefix (`driver.mangle_module_name`, for example through dot/dash
 replacement: `cannot link logical modules '…' and '…': both use C symbol prefix
 '…'`), and any two modules whose externally visible symbols
-(`coder.external_symbols`, or `coder.interface_external_symbols` for carried
-compiled interfaces) coincide. Real collisions are therefore reported by name
+(mangled module symbols checked in `build/plan.titan`) coincide. Real collisions are therefore reported by name
 instead of as an opaque duplicate-symbol linker error. The `ℳ`/`ℱ` separators
 that keep module `a` function `b_c` distinct from module `a.b` function `c` are
-described in [Anatomy of a generated translation
-unit](codegen-overview.md#anatomy-of-a-generated-translation-unit).
+described in [Anatomy of a generated
+object](codegen-overview.md#anatomy-of-a-generated-object).
+
 
 Both native provider forms contain independent copies of every logical
 protocol:
@@ -220,17 +231,10 @@ protocol:
 * `<mangled>_abi`, semantic `<mangled>_types`, physical `<mangled>_layouts`,
   the separate `<mangled>_compatibility` projection, optional
   `<mangled>_source_requirements` (only when the module has non-empty folded
-  external source obligations, returning the newline-joined canonical list
-  decoded by `staticmetadata.decode_source_requirements`), and optional
-  `<mangled>_dynamic_providers` (only on non-`main` native modules whose
-  finalized observations prove at least one relocatable dynamic carrier for an
-  external owner, returning newline-joined `owner<TAB>provider` lines in
-  bytewise owner order encoded/decoded by
-  `staticmetadata.encode_dynamic_providers` and
-  `staticmetadata.decode_dynamic_providers`); both optional symbols are probed
-  by `probe_compiled_interface` with clean `stage == "init"` absence when
-  omitted, and matched against the paired archive—including clean absence when
-  empty—by `driver.validate_library_image_fresh`;
+  external source obligations and dependencies stored in `TTMD` public
+  interfaces decoded by `metadata.read_public` and verified by
+  `objects.check_provider`);
+
 * `<mangled>_init` and `luaopen_<mangled>`;
 * a native export descriptor and per-state binding caches in the module payload;
 * a distinct registry-owned module `Udata`, variables, canonical closures,
@@ -361,9 +365,13 @@ The canonical installed files are the provider pair, plus the DSO's macOS
 dSYM, and the separately built support module:
 
 ```text
-<root>/lib/titan/0.6/titan.so
-<root>/lib/titan/0.6/titan.a
-<root>/lib/titan/0.6/titan.so.dSYM          # macOS only
+<root>/lib/titan/0.7/titan.so
+<root>/lib/titan/0.7/titan.a
+<root>/lib/titan/0.7/titan.so.dSYM          # macOS only
+<root>/lib/titan/0.7/titan-compiler.so
+<root>/lib/titan/0.7/titan-compiler.a
+<root>/lib/titan/0.7/target.tpk
+<root>/lib/titan/0.7/sdk-files
 <root>/lib/lua/5.5/titan.so                 # support module, not a provider
 ```
 
@@ -379,8 +387,8 @@ and publication](windows-build.md#standard-provider-build-and-publication).
 
 The dynamic and static forms carry the same ABI marker and logical type
 manifests, and a mismatched marker is terminal before metadata decoding or
-native linking. What the ABI covers, and how `TITAN_PATH_0_6` and
-`lib/titan/0.6` derive from `TITAN_VERSION`, is in [Compiled-module
+native linking. What the ABI covers, and how `TITAN_PATH_0_7` and
+`lib/titan/0.7` derive from series `0.7`, is in [Compiled-module
 ABI](codegen-overview.md#compiled-module-abi). Exact-path test providers remain
 valid as the final candidate in each format.
 

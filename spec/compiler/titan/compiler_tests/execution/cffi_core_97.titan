@@ -1,0 +1,5 @@
+-- S0 c_ffi_spec.lua@97: C FFI code generation compiles and uses a self-including pragma-once header
+foreign import "cffi_core_1.h"
+function marker(): integer
+    return ffi.CYCLE_MARKER
+end

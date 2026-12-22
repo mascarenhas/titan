@@ -1,0 +1,264 @@
+-- Execution cases migrated from spec/coder/c_ffi_owned_types_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _owned_1031_1_owned_tag_a = import "compiler_tests.execution.cffi_owned_1031_1_owned_tag_a"
+local _owned_1031_1_owned_tag_b = import "compiler_tests.execution.cffi_owned_1031_1_owned_tag_b"
+local _owned_1031_1_owned_tag_middle = import "compiler_tests.execution.cffi_owned_1031_1_owned_tag_middle"
+local _owned_1031_2_owned_tag_a = import "compiler_tests.execution.cffi_owned_1031_2_owned_tag_a"
+local _owned_1031_2_owned_tag_b = import "compiler_tests.execution.cffi_owned_1031_2_owned_tag_b"
+local _owned_1031_2_owned_tag_middle = import "compiler_tests.execution.cffi_owned_1031_2_owned_tag_middle"
+local _owned_1039_owned_tag_a = import "compiler_tests.execution.cffi_owned_1039_owned_tag_a"
+local _owned_1039_owned_tag_b = import "compiler_tests.execution.cffi_owned_1039_owned_tag_b"
+local _owned_116 = import "compiler_tests.execution.cffi_owned_116"
+local _owned_185 = import "compiler_tests.execution.cffi_owned_185"
+local _owned_232 = import "compiler_tests.execution.cffi_owned_232"
+local _owned_352 = import "compiler_tests.execution.cffi_owned_352"
+local _owned_376 = import "compiler_tests.execution.cffi_owned_376"
+local _owned_415 = import "compiler_tests.execution.cffi_owned_415"
+local _owned_42 = import "compiler_tests.execution.cffi_owned_42"
+local _owned_456 = import "compiler_tests.execution.cffi_owned_456"
+local _owned_527 = import "compiler_tests.execution.cffi_owned_527"
+local _owned_605 = import "compiler_tests.execution.cffi_owned_605"
+local _owned_776 = import "compiler_tests.execution.cffi_owned_776"
+local _owned_799 = import "compiler_tests.execution.cffi_owned_799"
+local _owned_874_1_owned_tag_a = import "compiler_tests.execution.cffi_owned_874_1_owned_tag_a"
+local _owned_874_1_owned_tag_b = import "compiler_tests.execution.cffi_owned_874_1_owned_tag_b"
+local _owned_874_2_owned_tag_a = import "compiler_tests.execution.cffi_owned_874_2_owned_tag_a"
+local _owned_874_2_owned_tag_b = import "compiler_tests.execution.cffi_owned_874_2_owned_tag_b"
+local _owned_874_2_owned_tag_middle = import "compiler_tests.execution.cffi_owned_874_2_owned_tag_middle"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_owned_test", nil)
+  chunk()
+end
+
+-- S0 c_ffi_owned_types_spec.lua@42: source-written owned C type code generation publishes owned-C metatables only after initialization succeeds
+function test_publishes_owned_c_metatables_only_after_initialization_succeeds(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_42"
+local ok, err = pcall(function()
+assert(test.ready())
+local item = test.make()
+local public_name = getmetatable(item)
+local metatable = debug.getmetatable(item)
+assert(type(public_name) == "string")
+assert(type(metatable) == "table")
+assert(metatable.__name == public_name)
+assert(tostring(item):sub(1, #public_name + 2) == public_name .. ": ")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@116: source-written owned C type code generation uses source annotations for scalar, counted, and pointer payloads
+function test_uses_source_annotations_for_scalar_counted_and_pointer_payloads(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_116"
+local ok, err = pcall(function()
+local result = test.exercise()
+assert(result == 81, "result=" .. tostring(result))
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@185: source-written owned C type code generation implements optional owner truthiness in boolean expressions
+function test_implements_optional_owner_truthiness_in_boolean_expressions(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_185"
+local ok, err = pcall(function()
+assert(test.exercise() == 15)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@232: source-written owned C type code generation casts counted character owners with their exact binary length
+function test_casts_counted_character_owners_with_their_exact_binary_length(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_232"
+local ok, err = pcall(function()
+assert(test.zero() == "")
+assert(test.one() == "Z")
+assert(test.plain() == "A\0B\0")
+assert(#test.plain() == 4)
+assert(test.signed_bytes() == string.char(255, 0))
+assert(test.unsigned_bytes() == string.char(0, 254, 0))
+assert(test.through_field_option_and_closure() == "A\0B\0")
+assert(test.pointer_string() == "A")
+assert(test.predicate_once())
+assert(test.module_value() == "A\0B\0")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@352: source-written owned C type code generation covers temporary counted-character owner rooting during string creation
+function test_covers_temporary_counted_character_owner_rooting_during_string_creation(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_352"
+local ok, err = pcall(function()
+assert(#test.temporary(4) == 4)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@376: source-written owned C type code generation roots temporary counted character owners while strings allocate #stress
+function test_roots_temporary_counted_character_owners_while_strings_allocate(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_376"
+local ok, err = pcall(function()
+assert(test.stress(false) == 6346)
+assert(test.stress(true) == 6346)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@415: source-written owned C type code generation covers a temporary record identity cast before a later argument call
+function test_covers_a_temporary_record_identity_cast_before_a_later_argument_call(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_415"
+local ok, err = pcall(function()
+assert(test.exercise() == 11)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@456: source-written owned C type code generation casts a record identity to void pointer once and keeps it rooted #stress
+function test_casts_a_record_identity_to_void_pointer_once_and_keeps_it_rooted(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_456"
+local ok, err = pcall(function()
+assert(test.exercise() == 168)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@527: source-written owned C type code generation covers stable GC identities and a C function pointer cast to void
+function test_covers_stable_gc_identities_and_a_c_function_pointer_cast_to_void(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_527"
+local ok, err = pcall(function()
+assert(test.identities() == 66)
+assert(test.roundtrip_c_function_pointer() == 42)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@605: source-written owned C type code generation casts every stable GC representation and C function pointer to void #stress
+function test_casts_every_stable_gc_representation_and_c_function_pointer_to_void(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_605"
+local ok, err = pcall(function()
+assert(test.identities() == 66)
+assert(test.temporary_once() == 132)
+assert(test.predicates())
+assert(test.c_function_pointer() == 1)
+assert(test.roundtrip_c_function_pointer() == 42)
+
+local cast_ok, cast_error =
+    pcall(test.malformed_function_cast)
+assert(not cast_ok)
+assert(tostring(cast_error):match(
+    "function value has no GC identity"))
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@776: source-written owned C type code generation casts typedef-qualified counted character owners by exact length
+function test_casts_typedef_qualified_counted_character_owners_by_exact_length(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_776"
+local ok, err = pcall(function()
+local result = test.qualified_bytes()
+assert(#result == 3)
+assert(result == "\0\0\0")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@799: source-written owned C type code generation uses owner descriptors for variadic parameters and flexible returns
+function test_uses_owner_descriptors_for_variadic_parameters_and_flexible_returns(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_owned_799"
+local ok, err = pcall(function()
+assert(test.exercise() == 83)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@874: source-written owned C type code generation inherits C scopes through direct and transitive source imports
+function test_inherits_c_scopes_through_direct_and_transitive_source_imports(_: test.Context)
+  run([[
+local owned_tag_a = require "compiler_tests.execution.cffi_owned_874_1_owned_tag_a"
+local owned_tag_b = require "compiler_tests.execution.cffi_owned_874_1_owned_tag_b"
+local ok, err = pcall(function()
+local a = require "compiler_tests.execution.cffi_owned_874_1_owned_tag_a"assert(owned_tag_b.exercise() == 71)
+assert(owned_tag_b.acceptor()(a.make_alias()) == 11)
+local holder = owned_tag_b.holder()
+holder.item = a.make_alias()
+local items = owned_tag_b.array()
+items[1] = a.make_alias()
+assert(#items == 1)
+end)
+assert(ok, err)
+]])
+  run([[
+local owned_tag_a = require "compiler_tests.execution.cffi_owned_874_2_owned_tag_a"
+local owned_tag_b = require "compiler_tests.execution.cffi_owned_874_2_owned_tag_b"
+local owned_tag_middle = require "compiler_tests.execution.cffi_owned_874_2_owned_tag_middle"
+local ok, err = pcall(function()
+local a = require "compiler_tests.execution.cffi_owned_874_2_owned_tag_a"assert(owned_tag_b.exercise() == 71)
+assert(owned_tag_b.acceptor()(a.make_alias()) == 11)
+local holder = owned_tag_b.holder()
+holder.item = a.make_alias()
+local items = owned_tag_b.array()
+items[1] = a.make_alias()
+assert(#items == 1)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@1031: source-written owned C type code generation shares declaration scopes for independent users of one physical header
+function test_shares_declaration_scopes_for_independent_users_of_one_physical_header(_: test.Context)
+  run([[
+local owned_tag_a = require "compiler_tests.execution.cffi_owned_1031_1_owned_tag_a"
+local owned_tag_b = require "compiler_tests.execution.cffi_owned_1031_1_owned_tag_b"
+local owned_tag_middle = require "compiler_tests.execution.cffi_owned_1031_1_owned_tag_middle"
+local ok, err = pcall(function()
+assert(owned_tag_middle.exercise() == 168)
+end)
+assert(ok, err)
+]])
+  run([[
+local owned_tag_a = require "compiler_tests.execution.cffi_owned_1031_2_owned_tag_a"
+local owned_tag_b = require "compiler_tests.execution.cffi_owned_1031_2_owned_tag_b"
+local owned_tag_middle = require "compiler_tests.execution.cffi_owned_1031_2_owned_tag_middle"
+local ok, err = pcall(function()
+assert(owned_tag_middle.exercise() == 168)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_owned_types_spec.lua@1039: source-written owned C type code generation scopes C-bearing callable tags to their defining module
+function test_scopes_c_bearing_callable_tags_to_their_defining_module(_: test.Context)
+  run([[
+local owned_tag_a = require "compiler_tests.execution.cffi_owned_1039_owned_tag_a"
+local owned_tag_b = require "compiler_tests.execution.cffi_owned_1039_owned_tag_b"
+local ok, err = pcall(function()
+owned_tag_b.call_wrong()
+end)
+assert(not ok, "expected an error")
+assert(string.find(tostring(err), "expected owned"), err)
+]])
+end

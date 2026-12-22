@@ -1,0 +1,1100 @@
+-- Dual-host migration regressions for spec/types_spec.lua, spec/union_interface_spec.lua,
+-- spec/generic_validation_spec.lua (live rows), and spec/symtab_spec.lua (L6, L23) (Batch 8B).
+local protobuf = import "protobuf"
+local strings = import "string"
+local test = import "test"
+local abi = import "titan-compiler.abi"
+local analysis = import "titan-compiler.analysis"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local driver = import "titan-compiler.driver"
+local metadata = import "titan-compiler.metadata"
+local metadata_priv = import "titan-compiler.metadata.titan"
+local parser = import "titan-compiler.parser"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const running = Active()
+
+local function issue_text(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p:format()
+  when external(_, code, msg) then return code .. ": " .. msg
+  end
+end
+
+local function dump_issues(issues: const {diagnostic.Issue}): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #issues do
+    if i > 1 then w:write("; ") end
+    w:write(issue_text(issues[i]))
+  end
+  return w:drain()
+end
+
+local function ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when failed(issues) then raise dump_issues(issues)
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function make_spec(unsigned_char: boolean?): target.TargetSpec
+  const runtime = target.RuntimeLayout("lua-5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {
+    target.Scalar("_Bool", 8, 1, 0, false),
+    target.Scalar("char", 8, 1, 1, not unsigned_char),
+    target.Scalar("signed char", 8, 1, 1, true),
+    target.Scalar("unsigned char", 8, 1, 1, false),
+    target.Scalar("short", 16, 2, 2, true),
+    target.Scalar("unsigned short", 16, 2, 2, false),
+    target.Scalar("int", 32, 4, 3, true),
+    target.Scalar("unsigned int", 32, 4, 3, false),
+    target.Scalar("long", 64, 8, 4, true),
+    target.Scalar("unsigned long", 64, 8, 4, false),
+    target.Scalar("long long", 64, 8, 5, true),
+    target.Scalar("unsigned long long", 64, 8, 5, false),
+    target.Scalar("size_t", 64, 8, 4, false),
+    target.Scalar("float", 32, 4, 1, nil),
+    target.Scalar("double", 64, 8, 2, nil),
+    target.Scalar("long double", 128, 16, 3, nil),
+    target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("lua_Number", 64, 8, 2, nil),
+  }, {
+    target.RecordLayout("UValue", 16, 8, {}),
+    target.RecordLayout("TValue", 16, 8, {}),
+  })
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("T", 32))
+end
+
+local function check_sources(files: {string: string}, roots: const {string}, spec: target.TargetSpec?): analysis.Analysis
+  const dst = spec or make_spec()
+  const sess = ok(driver.open(driver.Config({"src"}, {}, nil, nil, nil), resolver.memory(files), dst))
+  defer sess:close()
+  return ok(sess:analyze(analysis.Request(roots, {}), running))
+end
+
+local function check_ok(src: string): checker.CheckedModule
+  const an = check_sources({["src/m.titan"] = src}, {"m"})
+  test.assert(#an.issues == 0, dump_issues(an.issues))
+  return ok(an:checked("m"))
+end
+
+local function check_fail(src: string, needle: string)
+  const an = check_sources({["src/m.titan"] = src}, {"m"})
+  test.assert(#an.issues > 0, "expected failure containing: " .. needle)
+  const txt = dump_issues(an.issues)
+  test.assert(strings.find(txt, needle, 1, true) ~= nil, "expected '" .. needle .. "', got: " .. txt)
+end
+
+local function reject_meta<|T|>(res: diagnostic.Result<|T|>, needle: string)
+  case res
+  when failed(issues) then
+    const txt = dump_issues(issues)
+    test.assert(strings.find(txt, needle, 1, true) ~= nil, "expected '" .. needle .. "', got: " .. txt)
+  else raise "accepted invalid metadata, expected: " .. needle end
+end
+
+local function packet(module_name: string, spec: target.TargetSpec, pages: const {metadata.PageRef}, payload: string): string
+  const directory = protobuf.serialize(metadata.Directory(module_name, "0.7", spec.triple, spec.abi_key, nil, nil, pages))
+  const prefix = "TTMD" .. strings.pack("<BBI2I4I4", 1, 2, 3, 48 + #directory + #payload, #directory)
+  return prefix .. sha256.digest(prefix .. directory .. payload) .. directory .. payload
+end
+
+-- types_spec: display/pretty-printing, structural equality, arity/tail identity, and GC-tracedness.
+function test_type_display_equality_and_gc_traced(_: test.Context)
+  const t_nil, t_bool, t_int, t_flt, t_str, t_val =
+    types.Type.nil_type(), types.Type.boolean(), types.Type.integer(),
+    types.Type.float(), types.Type.string(), types.Type.value()
+  test.assert(t_nil:display() == "nil" and t_bool:display() == "boolean" and t_int:display() == "integer")
+  test.assert(t_flt:display() == "float" and t_str:display() == "string" and t_val:display() == "value")
+  test.assert(types.Type.array(types.Qualifier.mutable(), t_int):display() == "{ integer }")
+  test.assert(types.Type.array(types.Qualifier.immutable(), t_int):display() == "const { integer }")
+  test.assert(types.Type.array(types.Qualifier.view(), t_int):display() == "const? { integer }")
+  test.assert(types.Type.map(t_str, t_int):display() == "{ string : integer }")
+  test.assert(t_int:optional():display() == "integer?" and t_val:optional() == t_val and t_int:optional():optional():same(t_int:optional()))
+
+  -- Zero-return () vs nil-returning, single vs multi-return, flexible returns, function-typed flex, higher-order
+  const f_zero = types.Type.callable(types.Signature({}, nil, {}, nil))
+  const f_nil = types.Type.callable(types.Signature({}, nil, {t_nil}, nil))
+  const f_one = types.Type.callable(types.Signature({t_int}, nil, {t_str}, nil))
+  const f_multi = types.Type.callable(types.Signature({t_int, t_str}, nil, {t_bool, t_flt}, nil))
+  const f_flex = types.Type.callable(types.Signature({t_int}, nil, {t_str}, t_int))
+  const f_flex_only = types.Type.callable(types.Signature({}, nil, {}, t_int))
+  const f_flex_fn = types.Type.callable(types.Signature({}, nil, {}, f_one))
+  const f_ho = types.Type.callable(types.Signature({f_one}, nil, {f_zero}, nil))
+  test.assert(f_zero:display() == "function (): ()")
+  test.assert(f_nil:display() == "function (): nil")
+  test.assert(not f_zero:same(f_nil))
+  test.assert(f_one:display() == "function (integer): string")
+  test.assert(f_multi:display() == "function (integer, string): (boolean, float)")
+  test.assert(f_flex:display() == "function (integer): (string, ...: integer)")
+  test.assert(f_flex_only:display() == "function (): (...: integer)")
+  test.assert(f_flex_fn:display() == "function (): (...: function (integer): string)")
+  test.assert(f_ho:display() == "function (function (integer): string): (function (): ())")
+  test.assert(f_one:optional():display() == "(function (integer): string)?")
+
+  -- Structural function equality: arity, input/output types, vararg/flex presence & element, consistent != same
+  const f_one_copy = types.Type.callable(types.Signature({t_int}, nil, {t_str}, nil))
+  const f_diff_arg = types.Type.callable(types.Signature({t_flt}, nil, {t_str}, nil))
+  const f_diff_ret = types.Type.callable(types.Signature({t_int}, nil, {t_int}, nil))
+  const f_two_in = types.Type.callable(types.Signature({t_int, t_int}, nil, {t_str}, nil))
+  const f_two_out = types.Type.callable(types.Signature({t_int}, nil, {t_str, t_str}, nil))
+  const f_varg = types.Type.callable(types.Signature({t_int}, t_int, {t_str}, nil))
+  const f_val = types.Type.callable(types.Signature({t_val}, nil, {t_str}, nil))
+  test.assert(f_one:same(f_one_copy) and not f_one:same(f_diff_arg) and not f_one:same(f_diff_ret))
+  test.assert(not f_one:same(f_two_in) and not f_one:same(f_two_out) and not f_one:same(f_varg))
+  test.assert(not f_one:same(f_flex) and not f_flex:same(f_flex_only) and not f_one:same(f_val))
+
+  -- L233, L239, L2256: method vs static callable display and parameter names excluded from Signature:same
+  const rec = types.Owner("m", "R", types.OwnerKind.record_type())
+  const c1 = types.Callable("m", rec, "step", {"alpha"}, types.Type.nominal(rec, {}), types.Signature({t_int}, nil, {t_int}, t_str), types.Signature({t_int}, nil, {t_int}, t_str))
+  const c2 = types.Callable("m", rec, "step", {"beta"}, types.Type.nominal(rec, {}), types.Signature({t_int}, nil, {t_int}, t_str), types.Signature({t_int}, nil, {t_int}, t_str))
+  const c_stat = types.Callable("m", rec, "build", {"x"}, nil, types.Signature({t_int}, nil, {types.Type.nominal(rec, {})}, nil), types.Signature({t_int}, nil, {types.Type.nominal(rec, {})}, nil))
+  test.assert(c1.declared:same(c2.declared) and c1.names[1] ~= c2.names[1])
+  test.assert(c1.receiver ~= nil and c_stat.receiver == nil)
+  test.assert(types.Type.callable(c1.declared):display() == "function (integer): (integer, ...: string)")
+  test.assert(types.Type.callable(c_stat.declared):display() == "function (integer): m.R")
+
+  -- C FFI vocabulary pretty-printing & GC-tracedness
+  const c_int = cmodel.CType.integer(3, 32, true)
+  const c_uint = cmodel.CType.integer(3, 32, false)
+  const c_cptr = cmodel.CType.pointer(cmodel.CType.qualified(cmodel.CType.plain_char(true), true, false))
+  const c_fn = cmodel.CType.pointer(cmodel.CType.function_type(cmodel.Prototype({c_int}, {"x"}, c_uint, true, cmodel.CallConv.c(), {})))
+  test.assert(types.Type.foreign(cmodel.CType.void_type()):display() == "foreign void")
+  test.assert(types.Type.foreign(cmodel.CType.c_bool()):display() == "foreign bool")
+  test.assert(types.Type.foreign(c_cptr):display() == "foreign const *char")
+  test.assert(types.Type.foreign(c_fn):display() == "foreign function (int, ...): unsigned int")
+  test.assert(types.Type.owned(cmodel.CType.pointer(c_int)):display() == "owned *int")
+
+  -- GC tracedness: scalars/raw C pointers untraced; strings, arrays, maps, callables, nominals, owned traced
+  test.assert(not abi.traced(t_nil) and not abi.traced(t_bool) and not abi.traced(t_int) and not abi.traced(t_flt))
+  test.assert(not abi.traced(types.Type.foreign(c_int)) and not abi.traced(types.Type.foreign(c_cptr)))
+  test.assert(abi.traced(t_str) and abi.traced(t_val) and abi.traced(f_ho))
+  test.assert(abi.traced(types.Type.array(types.Qualifier.mutable(), t_int)))
+  test.assert(abi.traced(types.Type.map(t_str, t_int)))
+  test.assert(abi.traced(types.Type.nominal(rec, {})))
+  test.assert(abi.traced(types.Type.owned(cmodel.CType.pointer(c_int))))
+end
+
+-- types_spec L5-L182, L1940-L2241, L2843-L2979, L3755-L3826: metadata round-trip, Lua keywords, order, unions, C & generics.
+function test_metadata_roundtrip_keywords_order_unions_and_c_types(_: test.Context)
+  const spec = make_spec()
+
+  -- L5, L34, L46, L123: custom constructor preserved, physical provider absent, bytewise inventory order, declaration order preserved
+  const mod_c = check_ok([==[
+record Item
+  a: integer
+  b: string
+end
+function Item.new(x: integer): Item return { a = x, b = "ok" } end
+function zeta(first: integer, second: string): (integer, ...: string) return first, second end
+function alpha(): integer return 1 end
+export_var: integer = 7
+]==])
+  const iface = mod_c:declared_interface()
+  test.assert(iface.link == nil)
+  const bytes = ok(metadata.encode_public(iface, spec))
+  const dec = ok(metadata.read_public(bytes, "m", spec, metadata.reader(), running))
+  test.assert(dec.exports[1]:name() == "Item" and dec.exports[2]:name() == "zeta" and dec.exports[3]:name() == "alpha")
+  case dec.exports[1]
+  when record_type(_, fields, literal, ctor) then
+    test.assert(not literal and ctor ~= nil and fields[1].name == "a" and fields[2].name == "b")
+    test.assert(#ctor.declared.inputs == 1 and ctor.names[1] == "x")
+  else raise "lost Item record" end
+  const inv = metadata.inventory(dec)
+  for i = 2, #inv do test.assert(metadata_priv.byte_less(inv[i - 1].name, inv[i].name), "inventory not bytewise sorted") end
+
+  -- L105: every Lua keyword round-trips as a public record method and static function in metadata
+  const kws: const {string} = {
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if",
+    "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+  }
+  const kw_owner = types.Owner("kwmod", "Kw", types.OwnerKind.record_type())
+  const kw_exports: {types.Export} = {types.Export.record_type(kw_owner, {}, false, nil)}
+  const kw_sig = types.Signature({types.Type.integer()}, nil, {types.Type.integer()}, nil)
+  for i = 1, #kws do
+    const k = kws[i]
+    local recv: types.Type? = nil
+    if i % 2 == 0 then recv = types.Type.nominal(kw_owner, {}) end
+    kw_exports[#kw_exports + 1] = types.Export.func(types.Callable("kwmod", kw_owner, k, {"n"}, recv, kw_sig, kw_sig))
+  end
+  const kw_dec = ok(metadata.read_public(
+    ok(metadata.encode_public(types.InterfaceSnapshot("kwmod", spec.abi_key, kw_exports as const {types.Export}, {}, {}, {}, {}), spec)),
+    "kwmod", spec, metadata.reader(), running))
+  test.assert(#kw_dec.exports == #kws + 1)
+  for i = 1, #kws do
+    case kw_dec.exports[i + 1]
+    when func(fn) then
+      test.assert(fn.name == kws[i], "lost keyword member: " .. kws[i])
+      test.assert((fn.receiver ~= nil) == (i % 2 == 0), "wrong receiver presence for keyword: " .. kws[i])
+      test.assert(#fn.names == 1 and fn.names[1] == "n")
+    else raise "lost keyword export: " .. kws[i] end
+  end
+
+  -- L154, L182, L3826: explicit const/Array qualifiers (mutable/immutable/view) round-trip & unknown wire qualifier rejected
+  const q_arrs: const {types.Export} = {
+    types.Export.variable("a_mut", types.Type.array(types.Qualifier.mutable(), types.Type.integer()), false),
+    types.Export.variable("a_imm", types.Type.array(types.Qualifier.immutable(), types.Type.integer()), true),
+    types.Export.variable("a_view", types.Type.array(types.Qualifier.view(), types.Type.integer()), true),
+  }
+  const q_bytes = ok(metadata.encode_public(types.InterfaceSnapshot("m", spec.abi_key, q_arrs, {}, {}, {}, {}), spec))
+  const q_dec = ok(metadata.read_public(q_bytes, "m", spec, metadata.reader(), running))
+  for i = 1, 3 do
+    case q_dec.exports[i]
+    when variable(_, ty, ic) then
+      test.assert(ic == (i ~= 1))
+      case ty when array(q) then
+        if i == 1 then case q when mutable() then else raise "lost mutable" end
+        elseif i == 2 then case q when immutable() then else raise "lost immutable" end
+        else case q when view() then else raise "lost view" end end
+      else raise "lost array" end
+    else raise "lost var" end
+  end
+  const view_row = protobuf.serialize(metadata.TypeRow.array(types.Qualifier.view(), 1))
+  const row_loc = strings.find(q_bytes, view_row, 49, true) as integer
+  const mutated_row = strings.gsub(view_row, "\26\0", function(_: string): string return "\74\0" end, 1)
+  const q_tail = strings.sub(q_bytes, 49, row_loc - 1) .. mutated_row .. strings.sub(q_bytes, row_loc + #view_row)
+  const q_head = strings.sub(q_bytes, 1, 16)
+  const q_forged = q_head .. sha256.digest(q_head .. q_tail) .. q_tail
+  reject_meta(metadata.read_public(q_forged, "m", spec, metadata.reader(), running), "union has no recognized variant")
+
+  -- L1940-L2241: nested functions, flexible vs absent tails, callable/method/static param names, unions (empty vs nil payload, private gap total)
+  const u_chk = check_ok([==[
+union Msg
+  Empty()
+  NilBox(n: nil)
+  local Secret(k: integer)
+  Pair(head: string, tail: integer)
+end
+record R x: integer end
+function R:flex_m(a: integer): (string, ...: integer) return "s", a end
+function R.flex_s(b: string): (...: integer) return #b end
+function ho(cb: function(integer): (function(): ())): (function(): ()) return cb(1) end
+]==])
+  const u_dec = ok(metadata.read_public(ok(metadata.encode_public(u_chk:declared_interface(), spec)), "m", spec, metadata.reader(), running))
+  -- Also verify zeta and alpha recovered from dec (L1940-L1991)
+  case dec.exports[2]
+  when func(fn) then
+    test.assert(fn.name == "zeta" and fn.receiver == nil and #fn.names == 2 and fn.names[1] == "first" and fn.names[2] == "second")
+    test.assert(fn.declared.vararg == nil and fn.declared.flex ~= nil and fn.declared.flex:same(types.Type.string()))
+  else raise "lost zeta" end
+  case dec.exports[3]
+  when func(fn) then
+    test.assert(fn.name == "alpha" and fn.receiver == nil and #fn.names == 0 and fn.declared.vararg == nil and fn.declared.flex == nil)
+  else raise "lost alpha" end
+
+  case u_dec.exports[1]
+  when union_type(_, variants, total) then
+    -- Public variants receive dense low tags 0..2 while total == 4 accounts for local Secret!
+    test.assert(total == 4 and #variants == 3)
+    test.assert(variants[1].name == "Empty" and #variants[1].parts == 0 and variants[1].tag == 0)
+    test.assert(variants[2].name == "NilBox" and #variants[2].parts == 1 and variants[2].parts[1].ty:same(types.Type.nil_type()))
+    test.assert(variants[3].name == "Pair" and variants[3].parts[1].name == "head" and variants[3].parts[2].name == "tail")
+    test.assert(variants[3].constructor.names[1] == "head" and variants[3].constructor.names[2] == "tail")
+  else raise "lost Msg union" end
+  -- Read back R:flex_m, R.flex_s, and ho and verify exact receiver, names, nested inputs/results, and tails (L1940-L1991, L2241)
+  local saw_flex_m, saw_flex_s, saw_ho = false, false, false
+  for i = 2, #u_dec.exports do
+    case u_dec.exports[i]
+    when func(fn) then
+      if fn.name == "flex_m" then
+        test.assert(fn.receiver ~= nil and #fn.names == 1 and fn.names[1] == "a")
+        test.assert(#fn.declared.inputs == 1 and fn.declared.inputs[1]:same(types.Type.integer()))
+        test.assert(#fn.declared.results == 1 and fn.declared.results[1]:same(types.Type.string()))
+        test.assert(fn.declared.vararg == nil and fn.declared.flex ~= nil and fn.declared.flex:same(types.Type.integer()))
+        saw_flex_m = true
+      elseif fn.name == "flex_s" then
+        test.assert(fn.receiver == nil and #fn.names == 1 and fn.names[1] == "b")
+        test.assert(#fn.declared.inputs == 1 and fn.declared.inputs[1]:same(types.Type.string()))
+        test.assert(#fn.declared.results == 0 and fn.declared.vararg == nil and fn.declared.flex ~= nil and fn.declared.flex:same(types.Type.integer()))
+        saw_flex_s = true
+      elseif fn.name == "ho" then
+        test.assert(fn.receiver == nil and #fn.names == 1 and fn.names[1] == "cb")
+        test.assert(fn.declared.vararg == nil and fn.declared.flex == nil)
+        test.assert(types.Type.callable(fn.declared):display() == "function (function (integer): (function (): ())): (function (): ())")
+        saw_ho = true
+      end
+    end
+  end
+  test.assert(saw_flex_m and saw_flex_s and saw_ho, "missing recovered flex_m, flex_s, or ho")
+
+  -- L2128: generic union variant payload rewrite & ordered part name comparison
+  const pair_mod = check_ok("union GPair<|T|> pair(first:integer, second:{T}) end")
+  const original = pair_mod:declared_interface()
+  const pair_bytes = ok(metadata.encode_public(original, spec))
+  const pair_dec = ok(metadata.read_public(pair_bytes, "m", spec, metadata.reader(), running))
+  case pair_dec.exports[1]
+  when union_type(owner, variants, total, scheme) then
+    const variant = variants[1]
+    const part = variant.parts[2]
+    test.assert(variant.parts[1].name == "first" and part.name == "second" and part.logical_index == 1)
+    const applied = types.instantiate(scheme, {types.Type.string()}):rewrite(part.ty)
+    test.assert(applied:same(types.Type.array(types.Qualifier.mutable(), types.Type.string())))
+    test.assert(types.erase(part.ty, scheme, nil):same(types.Type.array(types.Qualifier.mutable(), types.Type.value())))
+    const renamed = types.Field("renamed", part.ty, false, 1)
+    const other = types.Variant(variant.name, variant.tag, {variant.parts[1], renamed}, variant.constructor)
+    const changed = types.Export.union_type(owner, {other}, total, scheme)
+    test.assert(abi.declared_export_key(changed) ~= abi.declared_export_key(pair_dec.exports[1]))
+  else raise "missing GPair" end
+
+  -- L686 + L2859-L2979: portable C FFI metadata round-trip (including portable C Interface method),
+  -- exact abi.declared_export_key comparison, plain_char target signedness check, and non-exportable C refusals (L2873)
+  const c_int = cmodel.CType.integer(3, 32, true)
+  const c_ch = cmodel.CType.plain_char(true)
+  const c_arr = cmodel.CType.array(c_int, 4)
+  const c_ptr = cmodel.CType.pointer(cmodel.CType.qualified(c_int, true, true))
+  const c_fn = cmodel.CType.pointer(cmodel.CType.function_type(cmodel.Prototype({c_ptr}, {"p"}, cmodel.CType.void_type(), false, cmodel.CallConv.c(), {})))
+  const c_own = types.Type.owned(cmodel.CType.array(cmodel.CType.integer(1, 8, false), nil))
+  const c_if_owner = types.Owner("m", "ForeignIface", types.OwnerKind.interface_type())
+  const c_if_ty = types.Type.nominal(c_if_owner, {})
+  const c_if_sig = types.Signature({types.Type.foreign(c_int)}, nil, {}, nil)
+  const c_if_take = types.Callable("m", c_if_owner, "take", {"x"}, c_if_ty, c_if_sig, c_if_sig)
+  const c_snap = types.InterfaceSnapshot("m", spec.abi_key, {
+    types.Export.variable("c1", types.Type.foreign(c_ch), false),
+    types.Export.variable("c2", types.Type.foreign(c_arr), false),
+    types.Export.variable("c3", types.Type.foreign(c_fn), false),
+    types.Export.alias("OwnBuf", c_own),
+    types.Export.interface_type(c_if_owner, {}, {c_if_take}),
+  }, {}, {}, {}, {})
+  const c_bytes = ok(metadata.encode_public(c_snap, spec))
+  const c_dec = ok(metadata.read_public(c_bytes, "m", spec, metadata.reader(), running))
+  test.assert(#c_dec.exports == 5)
+  for j = 1, 5 do
+    test.assert(abi.declared_export_key(c_snap.exports[j]) == abi.declared_export_key(c_dec.exports[j]),
+      "C export " .. j .. " changed across TTMD round-trip")
+  end
+  case c_dec.exports[5]
+  when interface_type(_, _, methods) then
+    test.assert(#methods == 1 and methods[1].name == "take" and methods[1].declared.inputs[1]:same(types.Type.foreign(c_int)))
+  else raise "lost ForeignIface C method" end
+  -- Reading signed plain_char against an unsigned-char destination fails!
+  reject_meta(metadata.read_public(c_bytes, "m", make_spec(true), metadata.reader(), running), "plain char")
+  -- L2873: reject non-exportable C descriptors in public metadata
+  const bad_c_snap = function(ty: types.Type): types.InterfaceSnapshot
+    return types.InterfaceSnapshot("m", spec.abi_key, {types.Export.variable("bad", ty, false)}, {}, {}, {}, {})
+  end
+  reject_meta(metadata.encode_public(bad_c_snap(types.Type.foreign(cmodel.CType.void_type())), spec), "void public C type")
+  reject_meta(metadata.encode_public(bad_c_snap(types.Type.foreign(cmodel.CType.array(c_int, nil))), spec), "incomplete public C array")
+  reject_meta(metadata.encode_public(bad_c_snap(types.Type.foreign(
+    cmodel.CType.function_type(cmodel.Prototype({c_int}, {"a"}, cmodel.CType.void_type(), false, cmodel.CallConv.c(), {})))), spec), "unboxed public C function")
+  reject_meta(metadata.encode_public(bad_c_snap(types.Type.foreign(
+    cmodel.CType.tag(cmodel.Origin("r", "h.h", cmodel.Namespace.tag(), "file", "Opaque"), cmodel.TagKind.c_struct(), false))), spec), "incomplete public C aggregate")
+  reject_meta(metadata.encode_public(bad_c_snap(types.Type.foreign(
+    cmodel.CType.tag(cmodel.Origin("r", "h.h", cmodel.Namespace.tag(), "file", "PrivE"), cmodel.TagKind.c_enum(), true, nil, cmodel.CInteger(3, 32, true)))), spec), "private C enum in public type")
+  reject_meta(metadata.encode_public(bad_c_snap(types.Type.owned(cmodel.CType.pointer(cmodel.CType.void_type()))), spec), "void owned element")
+  reject_meta(metadata.encode_public(bad_c_snap(types.Type.owned(cmodel.CType.array(c_int, 4))), spec), "owned array has a fixed extent")
+  reject_meta(metadata.encode_public(bad_c_snap(types.Type.owned(cmodel.CType.pointer(cmodel.CType.qualified(c_int, true, false)))), spec), "const owned element")
+
+  -- L3755: generic metadata determinism & round-trip
+  const g_chk = check_ok([==[
+interface Show function show(): string end
+record Leaf const s: string end
+function Leaf:show(): string return self.s end
+record Box<|T: Show|> const item: T end
+function Box:wrap<|U|>(other: U): Box<|T|> return self end
+type LeafCrate = Box<|Leaf|>
+]==])
+  const g_b1 = ok(metadata.encode_public(g_chk:declared_interface(), spec))
+  const g_dec = ok(metadata.read_public(g_b1, "m", spec, metadata.reader(), running))
+  const g_b2 = ok(metadata.encode_public(g_dec, spec))
+  test.assert(g_b1 == g_b2, "generic metadata round-trip must be byte-identical")
+end
+
+-- types_spec L378-L986: Interface descriptors, const fields, nested & owner-generic fields,
+-- record & union methods, first ordered failure, callable adjustments, non-recursion, and direct wrappers.
+function test_interface_descriptors_matching_and_wrappers(_: test.Context)
+  -- Canonical field-only, mixed, nested Interface fields, owner-generic Interface fields, record & union satisfaction
+  const _ = check_ok([==[
+interface Inner tag: integer end
+interface Named
+  name: string
+  inner: Inner
+  function describe(n: integer, ...: string): (string, ...: integer)
+end
+interface BoxView<|T|>
+  item: T
+  function peek(): T
+end
+record Small const tag: integer end
+record Person
+  const name: string
+  const inner: Small
+end
+function Person:describe(x: integer, ...: string): (string, ...: integer) return self.name, x end
+record GenBox<|A|> const item: A end
+function GenBox:peek(): A return self.item end
+union TagChoice
+  One()
+  Two()
+end
+interface Tagged function code(): integer end
+function TagChoice:code(): integer return 1 end
+
+function use_all(p: Person, g: GenBox<|integer|>, u: TagChoice): (Named, BoxView<|integer|>, Tagged)
+  const n: Named = p
+  const b: BoxView<|integer|> = g
+  const t: Tagged = u
+  return n, b, t
+end
+]==])
+
+  -- Callable argument ignoring, gradual result widening, and flexible-result actions in Interface method satisfaction
+  const _ = check_ok([==[
+interface Sink
+  function accept(a: integer, b: integer): (value, ...: value)
+end
+record Impl end
+function Impl:accept(a: integer): string return "" .. a end
+function wrap(x: Impl): Sink return x end
+]==])
+
+  -- Rejects: mutable record field for const Interface field, static non-method slot, coercion-only method slot,
+  -- concrete-to-Interface result non-recursion, and indirect wrapper coercion inside Array.
+  check_fail("interface V x: integer end\nrecord R x: integer end\nfunction f(r: R): V return r end\n",
+             "field 'x' is mutable; a const field is required")
+  check_fail("interface V function go(): integer end\nrecord R end\nfunction R.go(): integer return 1 end\nfunction f(r: R): V return r end\n",
+             "member 'go' is not a method")
+  check_fail("interface V function go(x: integer): float end\nrecord R end\nfunction R:go(x: integer): integer return x end\nfunction f(r: R): V return r end\n",
+             "method 'go' has incompatible type")
+  check_fail("interface A function id(): integer end\ninterface B function make(): A end\nrecord RA end\nfunction RA:id(): integer return 1 end\nrecord RB end\nfunction RB:make(): RA return RA() end\nfunction f(b: RB): B return b end\n",
+             "method 'make' has incompatible type")
+  check_fail("interface A function id(): integer end\nrecord RA end\nfunction RA:id(): integer return 1 end\nfunction f(xs: {RA}): {A} return xs end\n",
+             "do not match")
+  -- L816: first ordered failure reported deterministically with exact diagnostic text
+  check_fail("interface V a: integer b: string end\nrecord R const a: string const b: integer end\nfunction f(r: R): V return r end\n",
+             "field 'a' has incompatible type 'string'; expected 'integer'")
+end
+
+-- types_spec L1066-L1854, L3837-L3869: transparent aliases, 64-deep C typedef chains, shared DAGs,
+-- accepts_nil frontier, Array mutability/freeze/view widening, strict guards vs dynamic coercions,
+-- written casts, directional callable adjustments, assignment classification, and symmetric equality.
+function test_separated_type_relations_and_callable_adjustments(_: test.Context)
+  -- L1079: 64-deep C typedef chain normalizes identically to its base C type & preserves ABI keys
+  const c_int = cmodel.CType.integer(3, 32, true)
+  local c_chain: cmodel.CType = c_int
+  for idx = 1, 64 do
+    c_chain = cmodel.CType.typedef(cmodel.Origin("r", "chain.h", cmodel.Namespace.ordinary(), "file", "c_alias_" .. idx), c_chain)
+  end
+  test.assert(cmodel.normalized(c_chain):same(c_int))
+  test.assert(types.Type.foreign(c_chain):same(types.Type.foreign(c_int)))
+  test.assert(abi.storage_key(types.Type.foreign(c_chain)) == abi.storage_key(types.Type.foreign(c_int)))
+
+  -- L1285: exact missing-nil representation frontier
+  test.assert(types.Type.nil_type():accepts_nil())
+  test.assert(types.Type.value():accepts_nil())
+  test.assert(types.Type.integer():optional():accepts_nil())
+  test.assert(types.Type.foreign(cmodel.CType.pointer(c_int)):accepts_nil())
+  test.assert(not types.Type.boolean():accepts_nil() and not types.Type.integer():accepts_nil())
+  test.assert(not types.Type.string():accepts_nil() and not types.Type.array(types.Qualifier.mutable(), types.Type.integer()):accepts_nil())
+  test.assert(not types.Type.owned(cmodel.CType.pointer(c_int)):accepts_nil())
+
+  -- L1335: shared acyclic 16-deep type DAG completes linearly without exponential blowup
+  local dag_l, dag_r, dag_equal = types.Type.integer(), types.Type.value(), types.Type.integer()
+  for _ = 1, 16 do
+    dag_l = types.Type.map(dag_l, dag_l)
+    dag_r = types.Type.map(dag_r, dag_r)
+    dag_equal = types.Type.map(dag_equal, dag_equal)
+  end
+  test.assert(dag_l:same(dag_equal) and not dag_l:same(dag_r))
+  test.assert(abi.storage_key(dag_l) ~= abi.storage_key(dag_r))
+
+  -- Transparent alias normalization & cyclic alias rejection
+  const _ = check_ok([==[
+type A1 = integer
+type A2 = A1
+type A3 = A2
+function add(x: A3): A1 return x + 1 end
+]==])
+  check_fail("type LoopA = LoopB\ntype LoopB = LoopA\nfunction f(x: LoopA) end\n", "cyclic")
+
+  -- Reflexive, symmetric, non-transitive consistency via value; Array mutability invariance + written freeze + const? view widening
+  const _ = check_ok([==[
+function array_rules(mut: {integer}, imm: const {integer}, vw: const? {integer}, dyn: {value})
+  const w1: const? {integer} = mut
+  const w2: const? {integer} = imm
+  const w3: const? {integer} = vw
+  const fresh: const {integer} = {1, 2, 3}
+  const d1: {value} = mut
+  const back: {integer} = dyn
+  const opt_v: (const? {integer})? = mut
+  const opt_o: (const? {value})? = opt_v
+  const _ = w1; const _ = w2; const _ = w3; const _ = fresh; const _ = d1; const _ = back; const _ = opt_o
+end
+]==])
+  check_fail("function bad(a: {integer}): const {integer} return a end\n", "do not match")
+  check_fail("function bad(a: const {integer}): {integer} return a end\n", "do not match")
+  check_fail("function bad(a: const? {integer}): {integer} return a end\n", "do not match")
+  check_fail("function bad(a: const? {integer}): const {integer} return a end\n", "do not match")
+  check_fail("function bad(a: {integer}): {string} return a end\n", "do not match")
+  -- Automatic conversions (int->float, T->T?) are NOT lifted through containers or callable slots
+  check_fail("function bad(a: {integer}): {float} return a end\n", "do not match")
+  check_fail("function bad(f: function(): integer): function(): integer? return f end\n", "do not match")
+
+  -- Directional callable arity, nil-fill, vararg/flex tail, and nested callable adjustment
+  const _ = check_ok([==[
+function callables()
+  local f0 = function(): integer return 1 end
+  local drop_arg: function(integer): integer = f0
+  local pad_res: function(): (integer, string?) = f0
+  local f_open = function(x: integer, ...: value): (integer, ...: value) return x, ... end
+  local narrow: function(integer, string): (integer, string) = f_open
+  local nested: function(function(integer): value): (function(value): integer) =
+    function(g: function(value): integer): (function(integer): value) return g end
+  const _ = drop_arg; const _ = pad_res; const _ = narrow; const _ = nested
+end
+]==])
+  -- Missing non-nil result cannot be nil-filled
+  check_fail("function bad(): function(): (integer, string) return function(): integer return 1 end end\n", "do not match")
+
+  -- L1448, L1487: inspect named checked coercion/guard/cast plan arms directly on CheckedModule AST!
+  const plan_mod = check_ok([==[
+function plan_checks(v: value, oi: integer?, i: integer, f: float, s: string): (float, integer?, integer, integer, boolean)
+  const widen: float = i
+  const wrapped: integer? = i
+  const forced: integer = oi
+  const strict_v: integer = v
+  const truthy: boolean = v and true or false
+  const _ = f; const _ = s
+  return widen, wrapped, forced, strict_v, truthy
+end
+]==])
+  const pbody = plan_mod.functions[1].body
+  local saw_i2f, saw_wrap, saw_present, saw_strict = false, false, false, false
+  for si = 1, 4 do
+    case pbody.statements[si].kind
+    when bind(_, vals) then
+      case vals[1].kind
+      when convert(_, plan) then
+        case plan
+        when int_to_float() then if si == 1 then saw_i2f = true end
+        when wrap() then if si == 2 then saw_wrap = true end
+        when present() then if si == 3 then saw_present = true end
+        when strict() then if si == 4 then saw_strict = true end
+        end
+      end
+    end
+  end
+  test.assert(saw_i2f and saw_wrap and saw_present and saw_strict, "lost named direct coercion/guard plan arms")
+
+  -- Written casts, strict guards vs dynamic coercions, and symmetric equality comparability
+  const _ = check_ok([==[
+function casts_and_eq(v: value, oi: integer?, i: integer, f: float, s: string): boolean
+  const c1 = v as integer
+  const c2 = i as float
+  const c3 = oi as integer
+  const e1 = (i == f) and (f == i)
+  const e2 = (v == s) and (s == v)
+  const e3 = (oi == nil) and (nil == oi)
+  return (c1 + (c2 as integer) + c3) >= 0 and e1 and e2 and e3
+end
+]==])
+  check_fail("function bad(i: integer, s: string): boolean return i == s end\n", "incomparable")
+  check_fail("function bad(i: integer, s: string): boolean return s == i end\n", "incomparable")
+end
+
+-- types_spec L3037-L3661 + generic_validation L89/L132/L176/L194 + symtab L6/L23.
+function test_generic_surface_algebra_validation_and_symtab_frontiers(_: test.Context)
+  -- L3060, L3091: alpha-equivalence across same-binder renamed schemes AND distinct declaration scopes!
+  const mod_o = types.Owner("g", "Box", types.OwnerKind.record_type())
+  const mod_o2 = types.Owner("g", "OtherBox", types.OwnerKind.record_type())
+  const b1 = types.Binder("g", mod_o, types.BinderKind.nominal(), "Box", 1)
+  const b2 = types.Binder("g", mod_o, types.BinderKind.nominal(), "Box", 1)
+  const b_other = types.Binder("g", mod_o2, types.BinderKind.nominal(), "OtherBox", 1)
+  const s1 = types.Scheme(b1, {types.Parameter("T", nil)})
+  const s2 = types.Scheme(b2, {types.Parameter("U", nil)})
+  const s_other = types.Scheme(b_other, {types.Parameter("V", nil)})
+  test.assert(s1:same(s2))
+  const r1 = types.rigid_arguments(s1)
+  const r_other = types.rigid_arguments(s_other)
+  const t_param = r1[1]
+  test.assert(t_param:display() == "T")
+  -- Cross-scope parameter identity stays distinct unless bound by matching scopes (and alpha-closes in Interface methods)
+  test.assert(not t_param:same(r_other[1]))
+  const _ = check_ok([==[
+interface PairMap
+  function pick<|A, B|>(x: A, y: B): A
+end
+record Holder end
+function Holder:pick<|X, Y|>(x: X, y: Y): X return x end
+function check_alpha(h: Holder): PairMap return h end
+]==])
+
+  -- Independent owner vs callable scopes: substituting callable preserves unrelated owner parameter!
+  const fn_b = types.Binder("g", mod_o, types.BinderKind.method(), "map", 1)
+  const fn_s = types.Scheme(fn_b, {types.Parameter("V", nil)})
+  const v_param = types.rigid_arguments(fn_s)[1]
+  const sig = types.Signature({t_param, v_param}, v_param, {t_param:optional()}, v_param)
+  const inst_fn = types.instantiate(fn_s, {types.Type.string()}):signature(sig)
+  test.assert(inst_fn.inputs[1]:same(t_param) and inst_fn.inputs[2]:same(types.Type.string()))
+  test.assert(inst_fn.vararg:same(types.Type.string()) and inst_fn.flex:same(types.Type.string()))
+  -- Canonical option collapse on substitution (T? with T = integer? -> integer?; T = value -> value)
+  const opt_t = t_param:optional()
+  test.assert(types.instantiate(s1, {types.Type.integer():optional()}):rewrite(opt_t):same(types.Type.integer():optional()))
+  test.assert(types.instantiate(s1, {types.Type.value()}):rewrite(opt_t):same(types.Type.value()))
+  -- Map value collapses option via required() during substitution
+  const map_t = types.Type.map(types.Type.string(), t_param)
+  test.assert(types.instantiate(s1, {types.Type.integer():optional()}):rewrite(map_t):same(types.Type.map(types.Type.string(), types.Type.integer())))
+
+  -- L3335: recursively constrained generic parameters (C: J, B: I<|C|>) retain applied bound before core erasure to I
+  const j_o = types.Owner("g", "J", types.OwnerKind.interface_type())
+  const i_o = types.Owner("g", "I", types.OwnerKind.interface_type())
+  const b_rec2 = types.Binder("g", mod_o, types.BinderKind.nominal(), "Box", 2)
+  const p_c = types.Type.parameter(b_rec2, 0, "C")
+  const p_b = types.Type.parameter(b_rec2, 1, "B")
+  const sc_rec2 = types.Scheme(b_rec2, {
+    types.Parameter("C", types.Type.nominal(j_o, {})),
+    types.Parameter("B", types.Type.nominal(i_o, {p_c})),
+  })
+  test.assert(types.erase(p_c, sc_rec2, nil):same(types.Type.nominal(j_o, {})))
+  test.assert(types.erase(p_b, sc_rec2, nil):same(types.Type.nominal(i_o, {})))
+  const _ = check_ok([==[
+interface J function tag(): integer end
+interface I<|T|> item: T end
+record Box2<|C: J, B: I<|C|>|> const b: B end
+function read_tag<|C: J, B: I<|C|>|>(x: Box2<|C, B|>): integer return x.b.item:tag() end
+]==])
+
+  -- L3268: constructor-preserving generic record alias
+  const _ = check_ok([==[
+record Crate<|T|> const item: T end
+type MyCrate = Crate
+function make_alias(): Crate<|integer|>
+  const a = MyCrate(42)
+  const b = MyCrate<|integer|>(a.item)
+  return b
+end
+]==])
+
+  -- Applied nominals are invariant (shallow value consistency only); rigid parameter relates only to its erased constraint carrier;
+  -- alpha-closing generic methods for Interface matching
+  const _ = check_ok([==[
+interface Render function render(): string end
+interface Mapper
+  function map<|A|>(x: A): A
+end
+record Box<|T|> const item: T end
+function Box:map<|B|>(x: B): B return x end
+function use_gen<|T: Render|>(x: T, b: Box<|integer|>): (string, value, Mapper)
+  const r: Render = x
+  const v: value = b
+  const m: Mapper = b
+  return r:render(), v, m
+end
+]==])
+  -- Shallow value carrier consistency (Box<|integer|> <-> Box<|value|>) is allowed, while deep/different args are invariant!
+  const _ = check_ok("record Box<|T|> const item: T end\nfunction ok_shallow(b: Box<|integer|>): Box<|value|> return b end\n")
+  check_fail("record Box<|T|> const item: T end\nfunction bad(b: Box<|{integer}|>): Box<|{value}|> return b end\n", "do not match")
+  check_fail("record Box<|T|> const item: T end\nfunction bad(b: Box<|integer|>): Box<|float|> return b end\n", "do not match")
+
+  -- generic_validation L194: recovered constraint visibility across an ACTUAL serialized TTMD boundary
+  const spec = make_spec()
+  const owner_chk = ok(check_sources({
+    ["src/priv_owner.titan"] = [==[
+interface Renderable function render(): string end
+record Private end
+local function Private:render(): string return "ok" end
+record Box<|T: Renderable|> const item: T end
+local function inside(p: Private): Box<|Private|> return Box(p) end
+function keep(): integer local b = inside(Private()); return #b.item:render() end
+]==],
+  }, {"priv_owner"}, spec):checked("priv_owner"))
+  const owner_bytes = ok(metadata.encode_public(owner_chk:declared_interface(), spec))
+  const owner_dec = ok(metadata.read_public(owner_bytes, "priv_owner", spec, metadata.reader(), running))
+  test.assert(#owner_dec.exports == 4)
+  const cons_file = source.SourceFile("src/consumer.titan", "src/consumer.titan", [==[
+local o = import "priv_owner"
+function outside(p: o.Private): o.Box<|o.Private|> return o.Box(p) end
+]==], 0)
+  const cons_tree = ok(checker.assemble("consumer", {ok(parser.parse_request(cons_file, running))}))
+  const cons_res = ok(checker.check(cons_tree, {checker.Imported.public(owner_dec)}, spec, nil, running, nil, nil, nil))
+  test.assert(#cons_res.issues > 0 and strings.find(dump_issues(cons_res.issues), "does not satisfy constraint 'priv_owner.Renderable'", 1, true) ~= nil, dump_issues(cons_res.issues))
+
+  -- generic_validation L132 & types L3565: restricted map keys and nil callable tails after generic substitution
+  check_fail("record Box<|T|> const v: {T: integer} end\nfunction bad(p: Box<|integer?|>) end\n", "type of map key cannot be option type")
+  check_fail("record Box<|T|> const v: {T: integer} end\nfunction bad(p: Box<|nil|>) end\n", "type of map key cannot be nil")
+  check_fail("record X<|T|> const f: function(...: T) end\nfunction bad(p: X<|nil|>) end\n", "a variadic parameter cannot have type nil")
+  check_fail("record X<|T|> const f: function(): (...: T) end\nfunction bad(p: X<|nil|>) end\n", "a flexible return cannot have type nil")
+
+  -- symtab L6 (lexical block shadowing) & L23 (module-variable declaration frontier with exact messages)
+  const _ = check_ok([==[
+early: integer = 1
+record Rec x: integer end
+later: integer = Rec(2).x
+function shadow(): integer
+  const a: integer = 10
+  do
+    const a: string = "hi"
+    const b: integer = #a
+    if b ~= 2 then return 0 end
+  end
+  return a + early + later
+end
+]==])
+  check_fail("a: integer = b\nb: integer = 1\n", "variable 'b' not declared")
+  check_fail("a: integer = a\n", "variable 'a' not declared")
+end
+
+-- union_interface_spec L150-L1286: hostile TTMD & InterfaceSnapshot metadata validation (union, record, interface, generic).
+function test_union_record_interface_and_generic_metadata_validation(_: test.Context)
+  const spec = make_spec()
+  const t_int, t_str = types.Type.integer(), types.Type.string()
+  const snap = function(exports: const {types.Export}): types.InterfaceSnapshot
+    return types.InterfaceSnapshot("sample", spec.abi_key, exports, {}, {}, {}, {})
+  end
+
+  -- Union validations: wrong owner module, wrong owner kind, invalid variant count, non-dense public tag,
+  -- const union part, wrong variant constructor, variant constructor mismatch, union member collision, bad names
+  const u_owner = types.Owner("sample", "Choice", types.OwnerKind.union_type())
+  const u_ty = types.Type.nominal(u_owner, {})
+  const sig0 = types.Signature({}, nil, {u_ty}, nil)
+  const good_c = types.Callable("sample", u_owner, "A", {}, nil, sig0, sig0)
+  const good_v = types.Variant("A", 0, {}, good_c)
+
+  -- Public union with private variants (total=3, public tags 0..1) passes
+  const good_c2 = types.Callable("sample", u_owner, "B", {"x"}, nil, types.Signature({t_int}, nil, {u_ty}, nil), types.Signature({t_int}, nil, {u_ty}, nil))
+  const good_v2 = types.Variant("B", 1, {types.Field("x", t_int, false, 0)}, good_c2)
+  const u_ok = ok(metadata.read_public(ok(metadata.encode_public(snap({types.Export.union_type(u_owner, {good_v, good_v2}, 3)}), spec)),
+                                       "sample", spec, metadata.reader(), running))
+  test.assert(#u_ok.exports == 1)
+
+  -- L194: multi-part variant rejecting malformed *second* payload part and constructor position 2 (part 1 valid!)
+  const w_sig = types.Signature({t_str, t_int:optional()}, nil, {u_ty}, nil)
+  const w_ctor = types.Callable("sample", u_owner, "write", {"head", "count"}, nil, w_sig, w_sig)
+  const p1 = types.Field("head", t_str, false, 0)
+  const p2_ok = types.Field("count", t_int:optional(), false, 1)
+  const w_ok = ok(metadata.read_public(ok(metadata.encode_public(snap({
+    types.Export.union_type(u_owner, {types.Variant("write", 0, {p1, p2_ok}, w_ctor)}, 1),
+  }), spec)), "sample", spec, metadata.reader(), running))
+  case w_ok.exports[1]
+  when union_type(_, vs) then
+    test.assert(#vs == 1 and #vs[1].parts == 2 and vs[1].parts[2].name == "count" and vs[1].parts[2].ty:same(t_int:optional()))
+  else raise "lost write variant" end
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("write", 0, {p1, types.Field("$bad", t_int:optional(), false, 1)}, w_ctor)}, 1)}), spec), "invalid metadata name")
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("write", 0, {p1, types.Field("count", t_int:optional(), true, 1)}, w_ctor)}, 1)}), spec), "const union part")
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("write", 0, {p1, types.Field("count", t_int:optional(), false, 2)}, w_ctor)}, 1)}), spec), "hidden field")
+  const bad_w_ty = types.Callable("sample", u_owner, "write", {"head", "count"}, nil,
+    types.Signature({t_str, t_str}, nil, {u_ty}, nil), types.Signature({t_str, t_str}, nil, {u_ty}, nil))
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("write", 0, {p1, p2_ok}, bad_w_ty)}, 1)}), spec), "constructor does not match fields")
+  const bad_w_nm = types.Callable("sample", u_owner, "write", {"head", "other"}, nil, w_sig, w_sig)
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("write", 0, {p1, p2_ok}, bad_w_nm)}, 1)}), spec), "constructor does not match fields")
+
+  -- Wrong owner module / wrong kind / sparse public tag / const union part / mismatched constructor / collision / invalid name
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(types.Owner("other", "Choice", types.OwnerKind.union_type()), {good_v}, 1)}), spec), "wrong union owner")
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(types.Owner("sample", "Choice", types.OwnerKind.record_type()), {good_v}, 1)}), spec), "invalid union owner kind")
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("A", 1, {}, good_c)}, 2)}), spec), "invalid union variant tag")
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("B", 0, {types.Field("x", t_int, true, 0)}, good_c2)}, 1)}), spec), "const union part")
+  const bad_vctor = types.Callable("sample", u_owner, "B", {"y"}, nil, types.Signature({t_int}, nil, {u_ty}, nil), types.Signature({t_int}, nil, {u_ty}, nil))
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("B", 0, {types.Field("x", t_int, false, 0)}, bad_vctor)}, 1)}), spec), "constructor does not match fields")
+  const wrong_ret = types.Callable("sample", u_owner, "A", {}, nil, types.Signature({}, nil, {t_int}, nil), types.Signature({}, nil, {t_int}, nil))
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {types.Variant("A", 0, {}, wrong_ret)}, 1)}), spec), "non-nominal constructor result")
+  reject_meta(metadata.encode_public(snap({types.Export.union_type(u_owner, {good_v}, 1), types.Export.func(good_c)}), spec), "duplicate metadata declaration")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("1bad", t_int, false)}), spec), "invalid metadata name")
+  reject_meta(metadata.encode_public(snap({types.Export.func(types.Callable("sample", nil, "f", {"a", "a"}, nil,
+    types.Signature({t_int, t_int}, nil, {}, nil), types.Signature({t_int, t_int}, nil, {}, nil)))}), spec), "duplicate parameter name")
+  reject_meta(metadata.encode_public(snap({types.Export.func(types.Callable("sample", nil, "f", {"a"}, nil,
+    types.Signature({t_int, t_int}, nil, {}, nil), types.Signature({t_int, t_int}, nil, {}, nil)))}), spec), "parameter name count mismatch")
+
+  -- Record validations: hidden field on literal, constructor/field collision, absent constructor allowed for non-literal
+  const r_owner = types.Owner("sample", "Rec", types.OwnerKind.record_type())
+  test.assert(#ok(metadata.read_public(ok(metadata.encode_public(snap({
+    types.Export.record_type(r_owner, {types.Field("pub", t_int, false, 1)}, false, nil),
+  }), spec)), "sample", spec, metadata.reader(), running)).exports == 1)
+  reject_meta(metadata.encode_public(snap({
+    types.Export.record_type(r_owner, {types.Field("pub", t_int, false, 1)}, true, nil),
+  }), spec), "hidden field")
+  const r_ctor = types.Callable("sample", r_owner, "new", {}, nil, types.Signature({}, nil, {types.Type.nominal(r_owner, {})}, nil), types.Signature({}, nil, {types.Type.nominal(r_owner, {})}, nil))
+  reject_meta(metadata.encode_public(snap({
+    types.Export.record_type(r_owner, {types.Field("new", t_int, false, 0)}, false, r_ctor),
+  }), spec), "constructor conflicts with field")
+  const r_meth = types.Callable("sample", r_owner, "pub", {}, types.Type.nominal(r_owner, {}), types.Signature({}, nil, {}, nil), types.Signature({}, nil, {}, nil))
+  reject_meta(metadata.encode_public(snap({
+    types.Export.record_type(r_owner, {types.Field("pub", t_int, false, 0)}, false, nil),
+    types.Export.func(r_meth),
+  }), spec), "member conflicts with field")
+
+  -- L829: canonical Interface round-trip verifying recovered ordered fields, ordered methods, parameter names, and type-only vs value namespace independence
+  const i_owner = types.Owner("sample", "Stream", types.OwnerKind.interface_type())
+  const i_ty = types.Type.nominal(i_owner, {})
+  const i_read = types.Callable("sample", i_owner, "read", {"count"}, i_ty, types.Signature({t_int}, nil, {t_str}, nil), types.Signature({t_int}, nil, {t_str}, nil))
+  const i_close = types.Callable("sample", i_owner, "close", {}, i_ty, types.Signature({}, nil, {}, nil), types.Signature({}, nil, {}, nil))
+  const i_exp = types.Export.interface_type(i_owner, {types.Field("name", t_str, true, 0)}, {i_read, i_close})
+  const sep = ok(metadata.read_public(ok(metadata.encode_public(snap({
+    types.Export.variable("Stream", t_int, false), i_exp,
+  }), spec)), "sample", spec, metadata.reader(), running))
+  test.assert(#sep.exports == 2)
+  case sep.exports[2]
+  when interface_type(ro, rfields, rmethods) then
+    test.assert(ro:same(i_owner) and #rfields == 1 and rfields[1].name == "name" and rfields[1].is_const and rfields[1].logical_index == 0)
+    test.assert(#rmethods == 2 and rmethods[1].name == "read" and #rmethods[1].names == 1 and rmethods[1].names[1] == "count")
+    test.assert(rmethods[2].name == "close" and #rmethods[2].names == 0)
+  else raise "lost Stream Interface" end
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {}, {})}), spec), "invalid interface member count")
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(types.Owner("other", "Stream", types.OwnerKind.interface_type()), {types.Field("name", t_str, true, 0)}, {})}), spec), "wrong interface owner")
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {types.Field("name", t_str, true, 1)}, {})}), spec), "hidden field")
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {types.Field("read", t_str, true, 0)}, {i_read})}), spec), "duplicate interface member")
+  -- union_interface L854: mutable Interface field projection rejected
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {types.Field("name", t_str, false, 0)}, {})}), spec), "mutable interface field")
+  -- union_interface L1108: noncanonical optional type shapes Option(Option(T)) and Option(value) rejected
+  const opt_opt = types.Type.option(types.Type.option(t_str))
+  const opt_val = types.Type.option(types.Type.value())
+  const bad_opt1 = types.Callable("sample", i_owner, "read", {"a"}, types.Type.nominal(i_owner, {}),
+                                  types.Signature({opt_opt}, nil, {}, nil), types.Signature({opt_opt}, nil, {}, nil))
+  const bad_opt2 = types.Callable("sample", i_owner, "read", {"a"}, types.Type.nominal(i_owner, {}),
+                                  types.Signature({opt_val}, nil, {}, nil), types.Signature({opt_val}, nil, {}, nil))
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {}, {bad_opt1})}), spec), "option type has an invalid schema")
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {}, {bad_opt2})}), spec), "option type has an invalid schema")
+  -- driver_spec L3189, L3196, L3225: portable C99 compiled-interface validation
+  const c_int = cmodel.CType.integer(3, 32, true)
+  const c_void = cmodel.CType.void_type()
+  reject_meta(metadata.encode_public(snap({types.Export.variable("v", types.Type.foreign(c_void), false)}), spec), "void public C type")
+  const bad_cb_void = cmodel.CType.pointer(cmodel.CType.function_type(cmodel.Prototype({c_void}, {}, c_int, false, cmodel.CallConv.c(), {})))
+  reject_meta(metadata.encode_public(snap({types.Export.variable("cb", types.Type.foreign(bad_cb_void), false)}), spec), "void public C type")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("o", types.Type.owned(c_int), false)}), spec), "owned storage must be a pointer or counted array")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("oa", types.Type.owned(cmodel.CType.array(c_int, 4)), false)}), spec), "owned array has a fixed extent")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("ov", types.Type.owned(cmodel.CType.pointer(c_void)), false)}), spec), "void owned element")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("q0", types.Type.foreign(cmodel.CType.qualified(c_int, false, false)), false)}), spec), "missing C qualifier")
+  const bad_td_o = cmodel.Origin("", "", cmodel.Namespace.ordinary(), "file", "$bad")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("td", types.Type.foreign(cmodel.CType.typedef(bad_td_o, c_int)), false)}), spec), "invalid metadata name")
+  const no_recv = types.Callable("sample", i_owner, "bad", {}, nil, types.Signature({}, nil, {}, nil), types.Signature({}, nil, {}, nil))
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {}, {no_recv})}), spec), "interface method has no receiver")
+  reject_meta(metadata.encode_public(snap({i_exp, types.Export.func(i_read)}), spec), "interface method outside its owner shape")
+
+  -- Generic metadata validations: non-Interface constraint, wrong generic arity, wrong binder kind/name,
+  -- duplicate parameter name, out-of-range ordinal, renamed diagnostic parameter, hostile wire decode
+  const g_owner = types.Owner("sample", "Box", types.OwnerKind.record_type())
+  const g_binder = types.Binder("sample", g_owner, types.BinderKind.nominal(), "Box", 1)
+  const g_scheme = types.Scheme(g_binder, {types.Parameter("T", nil)})
+  const g_param = types.Type.parameter(g_binder, 0, "T")
+  const g_box = types.Export.record_type(g_owner, {types.Field("item", g_param, false, 0)}, false, nil, g_scheme)
+  const bad_constraint = types.Scheme(g_binder, {types.Parameter("T", types.Type.nominal(g_owner, {t_str}))})
+  reject_meta(metadata.encode_public(snap({types.Export.record_type(g_owner, {}, false, nil, bad_constraint)}), spec), "constraint is not an Interface")
+  reject_meta(metadata.encode_public(snap({g_box, types.Export.alias("BadArity", types.Type.nominal(g_owner, {}))}), spec), "inconsistent nominal arity")
+  const bad_kind_b = types.Binder("sample", g_owner, types.BinderKind.func(), "Box", 1)
+  reject_meta(metadata.encode_public(snap({types.Export.record_type(g_owner, {}, false, nil, types.Scheme(bad_kind_b, {types.Parameter("T", nil)}))}), spec), "wrong scheme binder")
+  const bad_ord = types.Type.parameter(g_binder, 1, "T")
+  reject_meta(metadata.encode_public(snap({types.Export.record_type(g_owner, {types.Field("item", bad_ord, false, 0)}, false, nil, g_scheme)}), spec), "invalid parameter ordinal")
+  const bad_name = types.Type.parameter(g_binder, 0, "WrongName")
+  reject_meta(metadata.encode_public(snap({types.Export.record_type(g_owner, {types.Field("item", bad_name, false, 0)}, false, nil, g_scheme)}), spec), "wrong parameter diagnostic name")
+  const dup_m_b = types.Binder("sample", g_owner, types.BinderKind.method(), "m", 1)
+  const dup_m_s = types.Scheme(dup_m_b, {types.Parameter("T", nil)})
+  const dup_m = types.Callable("sample", g_owner, "m", {}, types.Type.nominal(g_owner, {g_param}), types.Signature({}, nil, {}, nil), types.Signature({}, nil, {}, nil), dup_m_s)
+  reject_meta(metadata.encode_public(snap({g_box, types.Export.func(dup_m)}), spec), "duplicate type parameter name")
+
+  -- Hostile serialized generic wire packet (wrong scheme binder name on decode)
+  const sp = protobuf.serialize(metadata.StringPage({"T", "f", "other", "sample"}))
+  const hb = metadata.BinderRow(4, nil, types.BinderKind.func(), 3, 1)
+  const tp = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.parameter(hb, 0, 1),
+    metadata.TypeRow.callable({1}, nil, {1}, nil),
+    metadata.TypeRow.value(),
+    metadata.TypeRow.callable({3}, nil, {3}, nil),
+  }))
+  const dp = protobuf.serialize(metadata.DeclarationPage({
+    metadata.Declaration.func(metadata.CallableRow(4, nil, 2, {1}, nil, 2, 4,
+      metadata.SchemeRow(hb, {metadata.ParameterRow(1, nil)}))),
+  }))
+  reject_meta(metadata.read_public(packet("sample", spec, {
+    metadata.PageRef(2, 1, 4, #sp), metadata.PageRef(4, 1, 4, #tp), metadata.PageRef(5, 1, 1, #dp),
+  }, sp .. tp .. dp), "sample", spec, metadata.reader(), running), "wrong scheme binder")
+end
+
+local record FfiRelQueries
+  const spec: target.TargetSpec
+end
+
+function FfiRelQueries:destination(): target.TargetSpec return self.spec end
+function FfiRelQueries:close() end
+function FfiRelQueries:resolve(_: target.TargetSpec, _: cmodel.Environment, questions: const {cmodel.Query},
+                               _: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  const root = self.spec.abi_key .. "pack:1"
+  const cint = cmodel.CType.integer(3, 32, true)
+  const cdbl = cmodel.CType.floating(cmodel.FloatKind.f64())
+  const size_t = cmodel.CType.typedef(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "my_size"), cint)
+  const alias_s = cmodel.CType.typedef(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "my_alias"), size_t)
+  const c_uchar = cmodel.CType.integer(1, 8, false)
+  const byte_td = cmodel.CType.typedef(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "ffi_byte"), c_uchar)
+  const st_o = cmodel.Origin(root, "rel.h", cmodel.Namespace.tag(), "file", "Item")
+  const st_t = cmodel.CType.tag(st_o, cmodel.TagKind.c_struct(), true)
+  const st_l = cmodel.CRecordLayout(4, 4, {cmodel.CField("x", cint, 0, nil, 4, false)})
+  const inc_o = cmodel.Origin(root, "rel.h", cmodel.Namespace.tag(), "file", "Opaque")
+  const inc_t = cmodel.CType.tag(inc_o, cmodel.TagKind.c_struct(), false)
+  const u_ok_o = cmodel.Origin(root, "rel.h", cmodel.Namespace.tag(), "file", "NumUnion")
+  const u_ok_t = cmodel.CType.tag(u_ok_o, cmodel.TagKind.c_union(), true)
+  const u_ok_l = cmodel.CRecordLayout(8, 8, {cmodel.CField("i", cint, 0, nil, 4, false)})
+  const u_inc_o = cmodel.Origin(root, "rel.h", cmodel.Namespace.tag(), "file", "IncUnion")
+  const u_inc_t = cmodel.CType.tag(u_inc_o, cmodel.TagKind.c_union(), false)
+  const tv_o = cmodel.Origin(root, "lobject.h", cmodel.Namespace.tag(), "file", "TValue")
+  const tv_t = cmodel.CType.tag(tv_o, cmodel.TagKind.c_struct(), true)
+  const arr4_o = cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "int4_t")
+  const arr4_t = cmodel.CType.typedef(arr4_o, cmodel.CType.array(cint, 4))
+  const cb_p = cmodel.CType.pointer(cmodel.CType.function_type(cmodel.Prototype({cint}, {"a"}, cint, false, cmodel.CallConv.c(), {})))
+  const by_name: {string: cmodel.Declaration} = {
+    ["int"] = cmodel.Declaration(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "int"), cint, nil, nil, nil),
+    ["double"] = cmodel.Declaration(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "double"), cdbl, nil, nil, nil),
+    ["ffi_byte"] = cmodel.Declaration(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "ffi_byte"), byte_td, nil, nil, nil),
+    ["my_size"] = cmodel.Declaration(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "my_size"), size_t, nil, nil, nil),
+    ["my_alias"] = cmodel.Declaration(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "my_alias"), alias_s, nil, nil, nil),
+    ["Item"] = cmodel.Declaration(st_o, st_t, st_l, nil, nil),
+    ["Opaque"] = cmodel.Declaration(inc_o, inc_t, nil, nil, nil),
+    ["NumUnion"] = cmodel.Declaration(u_ok_o, u_ok_t, u_ok_l, nil, nil),
+    ["IncUnion"] = cmodel.Declaration(u_inc_o, u_inc_t, nil, nil, nil),
+    ["TValue"] = cmodel.Declaration(tv_o, tv_t, cmodel.CRecordLayout(16, 8, {}), nil, nil),
+    ["int4_t"] = cmodel.Declaration(arr4_o, arr4_t, nil, nil, nil),
+    ["cb_t"] = cmodel.Declaration(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "cb_t"),
+      cmodel.CType.typedef(cmodel.Origin(root, "rel.h", cmodel.Namespace.ordinary(), "file", "cb_t"), cb_p), nil, nil, nil),
+  }
+  const decls: {cmodel.Declaration} = {}
+  const seen: {string: boolean} = {}
+  for i = 1, #questions do
+    const name = questions[i].name
+    const d? = by_name[name]
+    if d and not seen[name] then seen[name] = true; decls[#decls + 1] = d end
+  end
+  return diagnostic.Result.ok(cmodel.Answer(decls as const {cmodel.Declaration},
+    {cmodel.Observation("rel.h", "/pack/rel.h", strings.rep("r", 32))}))
+end
+
+-- types_spec L2321-L2781: C structural vs nominal identity, typedef chains, nullable pointers vs owned userdata,
+-- owned option non-decay, guardable C through value, owned char[] as binary string, pointer conversions & void* GC casts.
+function test_c_ffi_type_relations_and_pointer_conversions(_: test.Context)
+  const spec = make_spec()
+  const cfg = checker.ForeignConfig({}, {}, strings.rep("q", 32))
+  const run_c = function(src: string): analysis.Analysis
+    const sess = ok(driver.open(driver.Config({"src"}, {}, FfiRelQueries(spec), nil, resolver.Options(cfg, nil, false)),
+                                resolver.memory({["src/c.titan"] = src}), spec))
+    defer sess:close()
+    return ok(sess:analyze(analysis.Request({"c"}, {}), running))
+  end
+
+  -- Direct cmodel structural identity vs nominal tag identity & typedef chain normalization
+  const cint = cmodel.CType.integer(3, 32, true)
+  const o1 = cmodel.Origin("r1", "a.h", cmodel.Namespace.ordinary(), "file", "t1")
+  const o2 = cmodel.Origin("r2", "b.h", cmodel.Namespace.ordinary(), "file", "t2")
+  const td1 = cmodel.CType.typedef(o1, cint)
+  const td2 = cmodel.CType.typedef(o2, td1)
+  test.assert(cmodel.normalized(td2):same(cint) and td1:same(td2))
+  const s1 = cmodel.CType.tag(cmodel.Origin("r1", "a.h", cmodel.Namespace.tag(), "file", "S"), cmodel.TagKind.c_struct(), true)
+  const s2 = cmodel.CType.tag(cmodel.Origin("r2", "b.h", cmodel.Namespace.tag(), "file", "S"), cmodel.TagKind.c_struct(), true)
+  test.assert(not s1:same(s2))
+  test.assert(types.Type.foreign(cmodel.CType.pointer(cint)):accepts_nil())
+  test.assert(not types.Type.owned(cmodel.CType.pointer(cint)):accepts_nil())
+
+  -- L2425: compare C function signatures through aliases and pointee/return qualifiers
+  const fn_a = cmodel.CType.function_type(cmodel.Prototype({td1}, {"x"}, td1, false, cmodel.CallConv.c(), {}))
+  const fn_b = cmodel.CType.function_type(cmodel.Prototype({td2}, {"y"}, cint, false, cmodel.CallConv.c(), {}))
+  test.assert(fn_a:same(fn_b) and cmodel.CType.pointer(fn_a):same(cmodel.CType.pointer(fn_b)))
+  const fn_mut_p = cmodel.CType.function_type(cmodel.Prototype({cmodel.CType.pointer(cint)}, {"p"}, cmodel.CType.void_type(), false, cmodel.CallConv.c(), {}))
+  const fn_cst_p = cmodel.CType.function_type(cmodel.Prototype({cmodel.CType.pointer(cmodel.CType.qualified(cint, true, false))}, {"p"}, cmodel.CType.void_type(), false, cmodel.CallConv.c(), {}))
+  test.assert(not fn_mut_p:same(fn_cst_p))
+  const fn_cst_r = cmodel.CType.function_type(cmodel.Prototype({td2}, {"y"}, cmodel.CType.qualified(cint, true, false), false, cmodel.CallConv.c(), {}))
+  test.assert(not fn_a:same(fn_cst_r))
+
+  -- Valid C FFI relations through checker: typedef chain, nil->ptr, owned option wrap/force/nil,
+  -- structural C containers through value (L2576), TValue-backed C options (L2605), guardable C scalars & owned through value (L2644),
+  -- counted owned char/signed char/unsigned char/ffi_byte arrays as binary strings (L2665), pointer conversions & void* GC casts,
+  -- transient generic round-trip frontier & aliased owned payloads (L3349, L3590)
+  const good = run_c([==[foreign import "rel.h"
+record Box n: integer end
+local function gid<|T|>(x: T): T return x end
+function ok_all(a: foreign my_alias, o: owned *int, s: string, box: Box, arr: {Box},
+                mp: {string: Box}, fn: function(), cb: foreign cb_t,
+                chars: owned char[], schars: owned signed char[], uchars: owned unsigned char[], bchars: owned ffi_byte[],
+                owners: {owned *int}, owner_map: {string: owned *int}, owner_cb: function(owned *int): owned *int,
+                v: value, u_own: owned *NumUnion, a_own: owned *my_alias)
+  const b: foreign int = a
+  const p: foreign *int = nil
+  const oo: (owned *int)? = o
+  const op: (foreign *int)? = p
+  const ocb: (foreign cb_t)? = cb
+  const oarr: ({owned *int})? = owners
+  const onil: (owned *int)? = nil
+  const forced: owned *int = oo
+  const vo: value = o
+  const back_o: owned *int = vo
+  const vi: value = b
+  const back_i: foreign int = vi
+  const v_owners: value = owners; const back_owners: {owned *int} = v_owners
+  const v_omap: value = owner_map; const back_omap: {string: owned *int} = v_omap
+  const v_ocb: value = owner_cb; const back_ocb: function(owned *int): owned *int = v_ocb
+  const cast_p: foreign *int = v as foreign *int
+  const cp: foreign const *int = p
+  const vp: foreign *void = p
+  const cvp: foreign const *void = s
+  const mvp: foreign *void = s as foreign *void
+  const g1: foreign *void = box as foreign *void
+  const g2: foreign *void = arr as foreign *void
+  const g3: foreign *void = mp as foreign *void
+  const g4: foreign *void = fn as foreign *void
+  const f1: foreign *void = cb as foreign *void
+  const f2: foreign cb_t = f1 as foreign cb_t
+  const bs1: string = chars as string
+  const bs2: string = schars as string
+  const bs3: string = uchars as string
+  const bs4: string = bchars as string
+  const t1: foreign int = gid<|foreign int|>(b)
+  const t2: owned *int = gid<|owned *int|>(o)
+  const t3: owned *NumUnion = gid<|owned *NumUnion|>(u_own)
+  const t4: owned *my_alias = gid<|owned *my_alias|>(a_own)
+  const _ = op; const _ = ocb; const _ = oarr; const _ = onil; const _ = forced; const _ = back_o; const _ = back_i
+  const _ = back_owners; const _ = back_omap; const _ = back_ocb; const _ = cast_p; const _ = cp; const _ = vp
+  const _ = cvp; const _ = mvp; const _ = g1; const _ = g2; const _ = g3; const _ = g4; const _ = f2
+  const _ = bs1; const _ = bs2; const _ = bs3; const _ = bs4; const _ = t1; const _ = t2; const _ = t3; const _ = t4
+end
+]==])
+  test.assert(#good.issues == 0, dump_issues(good.issues))
+
+  -- L2630 positive control: optional string decays cleanly to optional const *char
+  const opt_str_ok = run_c('foreign import "rel.h"\nfunction f(s: string?): (foreign const *char)? return s end\n')
+  test.assert(#opt_str_ok.issues == 0, dump_issues(opt_str_ok.issues))
+
+  -- Exact diagnostic assertions for every negative C FFI relation, option (L2605, L2630), guard,
+  -- binary-string, dynamic-address (L2687), transient generic (L3349), and callable-tail (L3565) boundary!
+  const reject_c = function(src: string, needle: string)
+    const an = run_c(src)
+    test.assert(#an.issues > 0, "expected rejection containing: " .. needle)
+    const txt = dump_issues(an.issues)
+    test.assert(strings.find(txt, needle, 1, true) ~= nil, "expected '" .. needle .. "', got: " .. txt)
+  end
+  reject_c('foreign import "rel.h"\nfunction f(): owned *int return nil end\n', "expected owned *int but found nil")
+  reject_c('foreign import "rel.h"\nfunction f(a: {foreign *int}): {value} return a end\n', "expected { value } but found { foreign *int }")
+  reject_c('foreign import "rel.h"\nfunction f(a: {value}): {foreign *int} return a end\n', "expected { foreign *int } but found { value }")
+  reject_c('foreign import "rel.h"\nfunction f(v: value): foreign *int return v end\n', "expected foreign *int but found value")
+  reject_c('foreign import "rel.h"\nrecord Box n: integer end\nfunction f(b: Box): foreign *void return b end\n', "expected foreign *void but found c.Box")
+  reject_c('foreign import "rel.h"\nrecord Box n: integer end\nfunction f(b: Box): foreign *int return b as foreign *int end\n', "cannot cast 'c.Box' to 'foreign *int'")
+  reject_c('foreign import "rel.h"\nrecord Box n: integer end\nfunction f(b: Box?): foreign *void return b as foreign *void end\n', "cannot cast 'c.Box?' to 'foreign *void'")
+  reject_c('foreign import "rel.h"\nfunction f(p: foreign const *int): foreign *int return p end\n', "unsafe C conversion from 'foreign const *int' to 'foreign *int' would discard const in return")
+  reject_c('foreign import "rel.h"\nfunction f(cb: foreign cb_t): foreign *int return cb end\n', "cannot convert function pointer 'foreign cb_t' to object pointer 'foreign *int' in return")
+  reject_c('foreign import "rel.h"\nfunction f(p: foreign *int): foreign cb_t return p end\n', "cannot convert object pointer 'foreign *int' to function pointer 'foreign cb_t' in return")
+  -- L2605: options allowed only for types with a TValue representation (reject C aggregate & fixed array)
+  reject_c('foreign import "rel.h"\nfunction f(x: (foreign Item)?) end\n', "has no TValue representation")
+  reject_c('foreign import "rel.h"\nfunction f(x: (foreign int4_t)?) end\n', "has no TValue representation")
+  -- L2630: optional owned storage does NOT decay into optional or non-optional raw pointer
+  reject_c('foreign import "rel.h"\nfunction f(o: (owned *int)?): (foreign *int)? return o end\n', "expected (foreign *int)? but found (owned *int)?")
+  reject_c('foreign import "rel.h"\nfunction f(o: (owned *int)?): foreign *int return o end\n', "expected foreign *int but found (owned *int)?")
+  -- L2644: unguardable raw C aggregate / fixed array cannot pass through value
+  reject_c('foreign import "rel.h"\nfunction f(x: foreign Item): value return x end\n', "expected value but found foreign Item")
+  reject_c('foreign import "rel.h"\nfunction f(v: value): foreign Item return v end\n', "expected foreign Item but found value")
+  reject_c('foreign import "rel.h"\nfunction f(x: foreign int4_t): value return x end\n', "expected value but found foreign int4_t")
+  -- L2665: only counted owned character arrays convert to string (not non-array owned *char or owned int[])
+  reject_c('foreign import "rel.h"\nfunction f(p: owned *char): string return p as string end\n', "cannot cast 'owned *char' to 'string'")
+  reject_c('foreign import "rel.h"\nfunction f(a: owned int[]): string return a as string end\n', "cannot cast 'owned int[]' to 'string'")
+  -- L2687: dynamic value does not take an automatic C address for const *void or const *TValue
+  reject_c('foreign import "rel.h"\nfunction f(v: value): foreign const *void return v end\n', "expected foreign const *void but found value")
+  reject_c('foreign import "rel.h"\nfunction f(v: value): foreign const *TValue return v end\n', "expected foreign const *TValue but found value")
+  -- L3349 & L3590: transient generic frontier rejects raw pointer, incomplete aggregate, and fixed-array owned
+  reject_c('foreign import "rel.h"\nlocal function gid<|T|>(x: T): T return x end\nfunction f(p: foreign *int) const _ = gid<|foreign *int|>(p) end\n', "has no sound transient round trip")
+  reject_c('foreign import "rel.h"\nlocal function gid<|T|>(x: T): T return x end\nfunction f(x: foreign Item) const _ = gid<|foreign Item|>(x) end\n', "has no sound transient round trip")
+  -- L3565: flexible return rejects foreign pointer, foreign void, and by-value foreign aggregate
+  reject_c('foreign import "rel.h"\nfunction f(): (...: foreign *int) end\n', "a flexible return cannot have a foreign pointer type")
+  reject_c('foreign import "rel.h"\nfunction f(): (...: foreign void) end\n', "void is not a value type")
+  reject_c('foreign import "rel.h"\nfunction f(): (...: foreign Item) end\n', "no supported variadic-value representation")
+end

@@ -1,0 +1,1053 @@
+-- Portable dual-host migration regressions for spec/driver_spec.lua Batch 3B:
+-- compiler module loader (151 baseline registrations):
+--   1. Provider root/format precedence, occupied shadowing, caching, and fallback
+--   2. Terminal container/metadata/symbol/I/O errors and dormant sibling isolation
+--   3. Source-first, explicit .titan imports, static archive overlap, and overlays
+--   4. Folder module assembly, privacy, initializers, attribution, and name validation
+local test = import "test"
+local path = import "path"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local driver = import "titan-compiler.driver"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function issue_message(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.message
+  when external(_, _, text) then return text
+  end
+end
+
+local function issue_file(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return path.to_slash(problem.span.file.canonical_path)
+  when external(filename) then return filename and path.to_slash(filename) or ""
+  end
+end
+
+local function issue_line_col(issue: diagnostic.Issue): (integer, integer)
+  case issue.reason
+  when located(problem) then return problem.span:line_column()
+  when external() then return 0, 0
+  end
+end
+
+local function has_issue(issues: const {diagnostic.Issue}, label: string, file: string?): boolean
+  for i = 1, #issues do
+    if issue_label(issues[i]) == label and (not file or issue_file(issues[i]) == file) then return true end
+  end
+  return false
+end
+
+local function dump_issues(issues: const {diagnostic.Issue}): string
+  local out = ""
+  for i = 1, #issues do
+    out = out .. (i > 1 and "; " or "") .. issue_label(issues[i]) .. "@" .. issue_file(issues[i]) .. ":" .. issue_message(issues[i])
+  end
+  return out
+end
+
+local function expect_ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then raise issue_label(issues[1]) .. ": " .. issue_message(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function expect_failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then
+    test.assert(#issues > 0 and issue_label(issues[1]) == code,
+      "expected " .. code .. ", got " .. issue_label(issues[1]) .. ": " .. issue_message(issues[1]))
+  else raise "expected failure " .. code end
+end
+
+local function elf_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function checked_of(g: resolver.Graph, name: string): checker.CheckedModule
+  for i = 1, #g.ordered do
+    if g.ordered[i].unit.name == name then return g.ordered[i].checked end
+  end
+  raise "missing checked module " .. name
+end
+
+local function mangle(name: string): string
+  return (strings.gsub(name, "[.-]", function(_: string): string return "_" end))
+end
+
+local function module_slash(name: string): string
+  return (strings.gsub(name, "\\.", function(_: string): string return "/" end))
+end
+
+local const protocol_suffixes: const {string} = {
+  "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols",
+}
+
+local function full_symbols(names: const {string}): const {string}
+  const syms: {string} = {}
+  for i = 1, #names do
+    const stem = mangle(names[i])
+    syms[#syms + 1] = "luaopen_" .. stem
+    for j = 1, #protocol_suffixes do syms[#syms + 1] = stem .. protocol_suffixes[j] end
+  end
+  return syms as const {string}
+end
+
+-- Build a structurally valid ELF64 relocatable object (ET_REL) or shared
+-- library (ET_DYN) carrying public TTMD metadata and exported symbols.
+local function build_elf(shared: boolean, public_meta: string, syms: const {string}): string
+  const str_w = strings.writer()
+  defer str_w:close()
+  str_w:write("\0")
+  const sym_offsets: {integer} = {}
+  local pos = 1
+  for i = 1, #syms do
+    sym_offsets[i] = pos
+    str_w:write(syms[i] .. "\0")
+    pos = pos + #syms[i] + 1
+  end
+  const strtab = str_w:drain()
+  const shstrtab = shared and "\0.text\0.titan.meta\0.dynsym\0.dynstr\0.shstrtab\0"
+                           or "\0.text\0.titan.meta\0.symtab\0.strtab\0.shstrtab\0"
+  const sym_w = strings.writer()
+  defer sym_w:close()
+  sym_w:write(strings.rep("\0", 24))
+  for i = 1, #syms do
+    sym_w:write(strings.pack("<I4BBI2I8I8", sym_offsets[i], 0x12, 0, 1, 0, 0))
+  end
+  const symtab = sym_w:drain()
+  const text_sec = "\0"
+  const o_text = 64
+  const o_meta = o_text + #text_sec
+  const o_sym = o_meta + #public_meta
+  const o_str = o_sym + #symtab
+  const o_shstr = o_str + #strtab
+  const o_shdr = o_shstr + #shstrtab
+  const etype = shared and 3 or 1
+  const sym_type = shared and 11 or 2
+  const ehdr = "\x7fELF\2\1\1" .. strings.rep("\0", 9) ..
+    strings.pack("<I2I2I4I8I8I8I4I2I2I2I2I2I2", etype, 62, 1, 0, 0, o_shdr, 0, 64, 0, 0, 64, 6, 5)
+  const sh0 = strings.rep("\0", 64)
+  const sh1 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 1, 1, 6, 0, o_text, #text_sec, 0, 0, 1, 0)
+  const sh2 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 7, 1, 2, 0, o_meta, #public_meta, 0, 0, 1, 0)
+  const sh3 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 19, sym_type, 0, 0, o_sym, #symtab, 4, 1, 8, 24)
+  const sh4 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 27, 3, 0, 0, o_str, #strtab, 0, 0, 1, 0)
+  const sh5 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 35, 3, 0, 0, o_shstr, #shstrtab, 0, 0, 1, 0)
+  return ehdr .. text_sec .. public_meta .. symtab .. strtab .. shstrtab .. sh0 .. sh1 .. sh2 .. sh3 .. sh4 .. sh5
+end
+
+local function make_ar(members: const {backend.ObjectFile}): string
+  const w = strings.writer()
+  defer w:close()
+  w:write("!<arch>\n")
+  for i = 1, #members do
+    const m = members[i]
+    const label = m.name .. "/"
+    const header = label .. strings.rep(" ", 16 - #label) ..
+      "0           0     0     100644  " ..
+      strings.format("%-10d", #m.bytes) .. "`\n"
+    w:write(header)
+    w:write(m.bytes)
+    if (#m.bytes & 1) == 1 then w:write("\n") end
+  end
+  return w:drain()
+end
+
+local function compile_meta(spec: target.TargetSpec, sources: {string: string}, name: string): string
+  const files = resolver.memory(sources)
+  const g = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({name}, {}), nil, active))
+  test.assert(#g:diagnostics() == 0, "fixture compile failed for " .. name)
+  return expect_ok(metadata.encode_public(checked_of(g, name):declared_interface(), spec))
+end
+
+local function elf_so(spec: target.TargetSpec, entries: const {{string}}): string
+  const names: {string} = {}
+  const meta_w = strings.writer()
+  defer meta_w:close()
+  const sources: {string: string} = {}
+  for i = 1, #entries do
+    sources["src/" .. module_slash(entries[i][1]) .. ".titan"] = entries[i][2]
+  end
+  for i = 1, #entries do
+    const name = entries[i][1]
+    names[i] = name
+    meta_w:write(compile_meta(spec, sources, name))
+  end
+  return build_elf(true, meta_w:drain(), full_symbols(names as const {string}))
+end
+
+local function elf_ar(spec: target.TargetSpec, entries: const {{string}}): string
+  const sources: {string: string} = {}
+  for i = 1, #entries do
+    sources["src/" .. module_slash(entries[i][1]) .. ".titan"] = entries[i][2]
+  end
+  const members: {backend.ObjectFile} = {}
+  for i = 1, #entries do
+    const name = entries[i][1]
+    const meta = compile_meta(spec, sources, name)
+    const obj = build_elf(false, meta, full_symbols({name}))
+    const clean = expect_ok(objects.for_link(backend.ObjectSet(backend.ObjectFile(mangle(name) .. ".o", obj), {}, nil), spec, name))
+    members[i] = backend.ObjectFile(mangle(name) .. ".o", clean.primary.bytes)
+  end
+  return make_ar(members as const {backend.ObjectFile})
+end
+
+local record RecordingQueries
+  const spec: target.TargetSpec
+  const recorded: {string}
+  const headers: {string}
+end
+
+function RecordingQueries:destination(): target.TargetSpec return self.spec end
+function RecordingQueries:close() end
+function RecordingQueries:resolve(_: target.TargetSpec, env: cmodel.Environment, questions: const {cmodel.Query},
+                                  _: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  for i = 1, #env.include_roots do self.recorded[#self.recorded + 1] = env.include_roots[i] end
+  for i = 1, #env.headers do
+    self.headers[#self.headers + 1] = env.module .. ":" .. path.to_slash(env.headers[i].origin) .. ":" .. env.headers[i].spelling
+  end
+  const decls: {cmodel.Declaration} = {}
+  for i = 1, #questions do
+    if questions[i].name == "VAL" then
+      decls[#decls + 1] = cmodel.Declaration(
+        cmodel.Origin("inc:1", "provider.h", cmodel.Namespace.ordinary(), "file", "VAL"),
+        cmodel.CType.integer(3, 32, true), nil, strings.pack("<i4", 42), cmodel.CValue.constant(), nil, nil)
+    end
+  end
+  return diagnostic.Result.ok(cmodel.Answer(decls as const {cmodel.Declaration}, {}))
+end
+
+-- Counting/fault-injecting Files wrapper so we can prove exact read counts
+-- and non-fallback on terminal I/O errors.
+local record TrackedFiles
+  const inner: resolver.Files
+  const reads: {string: integer}
+  const fail_read: {string: boolean}
+  const fail_list: {string: boolean}
+end
+
+function TrackedFiles:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  return self.inner:inspect(filename)
+end
+
+function TrackedFiles:list(directory: string): diagnostic.Result<|const {string}|>
+  const key = path.to_slash(path.normalize(directory))
+  if self.fail_list[key] then
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(directory, "FileAccess", "injected list failure"))})
+  end
+  return self.inner:list(directory)
+end
+
+function TrackedFiles:read(filename: string, limit: integer): diagnostic.Result<|string|>
+  const key = path.to_slash(path.normalize(filename))
+  self.reads[key] = (self.reads[key] or 0) + 1
+  if self.fail_read[key] then
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(filename, "FileAccess", "injected read failure"))})
+  end
+  return self.inner:read(filename, limit)
+end
+
+local function binding_provider(g: resolver.Graph, name: string): resolver.Provider?
+  for i = 1, #g.bindings do
+    if g.bindings[i].name == name then return g.bindings[i].provider end
+  end
+  return nil
+end
+
+local function has_binding(g: resolver.Graph, name: string): boolean
+  for i = 1, #g.bindings do
+    if g.bindings[i].name == name then return true end
+  end
+  return false
+end
+
+-- L12101, L12133, L12189, L12221, L12254, L12466, L12715, L12746, L12811:
+-- Root precedence ahead of shallowness, global .so vs .a format preference,
+-- occupied archive tracking, DSO/archive independence, occupied shadowing,
+-- first-claim short-circuit, single-read multi-module caching, and clean source fallback.
+function test_provider_precedence_shadowing_and_format_selection(_: test.Context)
+  const spec = elf_spec()
+  const so_r1 = elf_so(spec, {{"a.b", "function from_r1_so(): integer return 1 end\n"}})
+  const so_r2 = elf_so(spec, {{"a.b", "function from_r2_so(): integer return 2 end\n"}})
+  const ar_r1 = elf_ar(spec, {{"a.b", "function from_r1_ar(): integer return 3 end\n"}})
+  const ar_r2 = elf_ar(spec, {{"a.b", "function from_r2_ar(): integer return 4 end\n"}})
+  const so_nonclaim = elf_so(spec, {{"a.other", "function o(): integer return 0 end\n"}})
+  const ar_nonclaim = elf_ar(spec, {{"a.other", "function o(): integer return 0 end\n"}})
+
+  -- 1. L12101 + L12189: root precedence beats candidate shallowness for both .so and .a.
+  const f1 = resolver.memory({
+    ["r1/a/b.so"] = so_r1,
+    ["r2/a.so"] = so_r2,
+    ["r1/a/b.a"] = ar_r1,
+    ["r2/a.a"] = ar_r2,
+    ["src/use_so.titan"] = 'local m = import "a.b"\nfunction f(): integer return m.from_r1_so() end\n',
+    ["src/use_ar.titan"] = 'local m = import "a.b"\nfunction f(): integer return m.from_r1_ar() end\n',
+  })
+  const p_dyn = resolver.Providers(f1, {"r1", "r2"}, spec, false, metadata.reader())
+  const g_so = expect_ok(resolver.resolve(f1, {"src"}, spec, analysis.Request({"use_so"}, {}), nil, active, p_dyn))
+  test.assert(#g_so:diagnostics() == 0)
+  const prov_so? = binding_provider(g_so, "a.b")
+  test.assert(prov_so ~= nil and path.to_slash((prov_so as resolver.Provider).canonical_path) == "r1/a/b.so")
+
+  const p_stat = resolver.Providers(f1, {"r1", "r2"}, spec, true, metadata.reader())
+  const g_ar = expect_ok(resolver.resolve(f1, {"src"}, spec, analysis.Request({"use_ar"}, {}), nil, active, p_stat))
+  test.assert(#g_ar:diagnostics() == 0)
+  const prov_ar? = binding_provider(g_ar, "a.b")
+  test.assert(prov_ar ~= nil and path.to_slash((prov_ar as resolver.Provider).canonical_path) == "r1/a/b.a")
+
+  -- 2. L12133: global format preference (.so in r2 beats .a in r1 unless static_link = true).
+  const f2 = resolver.memory({
+    ["r1/a/b.a"] = ar_r1,
+    ["r2/a/b.so"] = so_r2,
+    ["src/u_so.titan"] = 'local m = import "a.b"\nfunction f(): integer return m.from_r2_so() end\n',
+    ["src/u_ar.titan"] = 'local m = import "a.b"\nfunction f(): integer return m.from_r1_ar() end\n',
+  })
+  const g_fmt_dyn = expect_ok(resolver.resolve(f2, {"src"}, spec, analysis.Request({"u_so"}, {}), nil, active,
+      resolver.Providers(f2, {"r1", "r2"}, spec, false, metadata.reader())))
+  test.assert(#g_fmt_dyn:diagnostics() == 0)
+  const g_fmt_st = expect_ok(resolver.resolve(f2, {"src"}, spec, analysis.Request({"u_ar"}, {}), nil, active,
+      resolver.Providers(f2, {"r1", "r2"}, spec, true, metadata.reader())))
+  test.assert(#g_fmt_st:diagnostics() == 0)
+
+  -- 3. L12221 + L12254 + L12466: occupied archive candidate shadows same relative path in later roots
+  -- and continues deeper; occupied DSO pathname does NOT shadow archive pathname!
+  const f3_raw = resolver.memory({
+    ["r1/a.so"] = so_nonclaim,
+    ["r1/a.a"] = ar_nonclaim,
+    ["r2/a.a"] = ar_r2,
+    ["r2/a/b.a"] = ar_r1,
+    ["src/u.titan"] = 'local m = import "a.b"\nfunction f(): integer return m.from_r1_ar() end\n',
+  })
+  const f3 = TrackedFiles(f3_raw, {}, {}, {})
+  const g3 = expect_ok(resolver.resolve(f3, {"src"}, spec, analysis.Request({"u"}, {}), nil, active,
+      resolver.Providers(f3, {"r1", "r2"}, spec, true, metadata.reader())))
+  test.assert(#g3:diagnostics() == 0)
+  test.assert((f3.reads["r2/a.a"] or 0) == 0, "occupied r1/a.a must shadow r2/a.a")
+  const p3? = binding_provider(g3, "a.b")
+  test.assert(p3 ~= nil and path.to_slash((p3 as resolver.Provider).canonical_path) == "r2/a/b.a")
+
+  -- Occupied r1/a.so nonclaim does NOT prevent r1/a.a from claiming a.b!
+  const f3b = resolver.memory({
+    ["r1/a.so"] = so_nonclaim,
+    ["r1/a.a"] = ar_r1,
+    ["src/u.titan"] = 'local m = import "a.b"\nfunction f(): integer return m.from_r1_ar() end\n',
+  })
+  const g3b = expect_ok(resolver.resolve(f3b, {"src"}, spec, analysis.Request({"u"}, {}), nil, active,
+      resolver.Providers(f3b, {"r1"}, spec, false, metadata.reader())))
+  test.assert(#g3b:diagnostics() == 0)
+  const p3b? = binding_provider(g3b, "a.b")
+  test.assert(p3b ~= nil and not (p3b as resolver.Provider).shared)
+
+  -- 4. L12715 + L12746: first valid claim does not probe later duplicate;
+  -- two logical modules in one archive read the archive exactly once.
+  const multi_ar = elf_ar(spec, {
+    {"pkg.left", "function l(): integer return 10 end\n"},
+    {"pkg.right", "function r(): integer return 20 end\n"},
+  })
+  const f4_raw = resolver.memory({
+    ["r1/pkg.a"] = multi_ar,
+    ["r2/pkg.a"] = multi_ar,
+    ["src/app.titan"] = 'local a = import "pkg.left"\nlocal b = import "pkg.right"\nfunction f(): integer return a.l() + b.r() end\n',
+  })
+  const f4 = TrackedFiles(f4_raw, {}, {}, {})
+  const g4 = expect_ok(resolver.resolve(f4, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f4, {"r1", "r2"}, spec, true, metadata.reader())))
+  test.assert(#g4:diagnostics() == 0)
+  test.assert((f4.reads["r1/pkg.a"] or 0) == 1)
+  test.assert((f4.reads["r2/pkg.a"] or 0) == 0)
+
+  -- 5. L12811: clean ancestor nonclaim falls back to source when no exact provider exists.
+  const f5 = resolver.memory({
+    ["r1/a.a"] = ar_nonclaim,
+    ["src/a/b.titan"] = "function from_src(): integer return 7 end\n",
+    ["src/app.titan"] = 'local m = import "a.b"\nfunction f(): integer return m.from_src() end\n',
+  })
+  const g5 = expect_ok(resolver.resolve(f5, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f5, {"r1"}, spec, true, metadata.reader())))
+  test.assert(#g5:diagnostics() == 0 and binding_provider(g5, "a.b") == nil)
+end
+
+-- L12286, L12307, L12356, L12436, L12505, L12529, L12553, L12584, L12667, L12694:
+-- Terminal exact nonclaims, malformed metadata/ABI/name claims, nonregular candidates,
+-- half/types-only protocol markers, open failures, and dormant archive sibling isolation.
+function test_provider_terminal_errors_and_malformed_containers(_: test.Context)
+  const spec = elf_spec()
+  const good_m = elf_ar(spec, {{"pkg.mod", "function v(): integer return 1 end\n"}})
+  const other_ar = elf_ar(spec, {{"pkg.other", "function v(): integer return 2 end\n"}})
+  const raw_meta = compile_meta(spec, {["src/pkg/mod.titan"] = "function v(): integer return 1 end\n"}, "pkg.mod")
+
+  -- 1. L12286: exact archive nonclaim is terminal MissingMarkers (never falls back to r2 or src).
+  const f_nonclaim = resolver.memory({
+    ["r1/pkg/mod.a"] = other_ar,
+    ["r2/pkg/mod.a"] = good_m,
+    ["src/pkg/mod.titan"] = "function v(): integer return 9 end\n",
+    ["src/app.titan"] = 'local m = import "pkg.mod"\nfunction f(): integer return m.v() end\n',
+  })
+  const g_nc = expect_ok(resolver.resolve(f_nonclaim, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_nonclaim, {"r1", "r2"}, spec, true, metadata.reader())))
+  test.assert(#g_nc:diagnostics() > 0 and issue_label(g_nc:diagnostics()[1]) == "MissingMarkers")
+
+  -- 2. L12307 + L12584: claimed malformed Interface in archive is terminal InvalidMetadata (never probes r2).
+  const flipped = strings.byte(raw_meta, 21) == 255 and "\0" or "\255"
+  const bad_checksum_meta = strings.sub(raw_meta, 1, 20) .. flipped .. strings.sub(raw_meta, 22)
+  const bad_meta_ar = make_ar({backend.ObjectFile("pkg_mod.o", build_elf(false, bad_checksum_meta, full_symbols({"pkg.mod"})))})
+  const f_badmeta_raw = resolver.memory({
+    ["r1/pkg/mod.a"] = bad_meta_ar,
+    ["r2/pkg/mod.a"] = good_m,
+    ["src/app.titan"] = 'local m = import "pkg.mod"\nfunction f(): integer return m.v() end\n',
+  })
+  const f_badmeta = TrackedFiles(f_badmeta_raw, {}, {}, {})
+  const g_bm = expect_ok(resolver.resolve(f_badmeta, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_badmeta, {"r1", "r2"}, spec, true, metadata.reader())))
+  test.assert(#g_bm:diagnostics() > 0 and issue_label(g_bm:diagnostics()[1]) == "InvalidMetadata", "bad checksum")
+  test.assert((f_badmeta.reads["r2/pkg/mod.a"] or 0) == 0, "terminal InvalidMetadata must not probe r2")
+
+  -- 3. L12553: wrong ABI field (bytes 7..8 = 2 instead of 3, valid SHA-256) is terminal InvalidMetadata.
+  const abi_prefix = strings.sub(raw_meta, 1, 6) .. "\2\0" .. strings.sub(raw_meta, 9, 16)
+  const abi_body = strings.sub(raw_meta, 49)
+  const wrong_abi_meta = abi_prefix .. sha256.digest(abi_prefix .. abi_body) .. abi_body
+  const wrong_abi_ar = make_ar({backend.ObjectFile("pkg_mod.o", build_elf(false, wrong_abi_meta, full_symbols({"pkg.mod"})))})
+  const f_abi = resolver.memory({
+    ["r1/pkg/mod.a"] = wrong_abi_ar,
+    ["r2/pkg/mod.a"] = good_m,
+    ["src/app.titan"] = 'local m = import "pkg.mod"\nfunction f(): integer return m.v() end\n',
+  })
+  const g_abi = expect_ok(resolver.resolve(f_abi, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_abi, {"r1", "r2"}, spec, true, metadata.reader())))
+  test.assert(#g_abi:diagnostics() > 0 and issue_label(g_abi:diagnostics()[1]) == "InvalidMetadata", "wrong ABI")
+  test.assert(strings.find(issue_message(g_abi:diagnostics()[1]), "ABI") ~= nil or
+              strings.find(issue_message(g_abi:diagnostics()[1]), "unsupported") ~= nil,
+              issue_message(g_abi:diagnostics()[1]))
+
+  -- 4. L12505 + L12529 + L13453: half metadata, types-only metadata, and missing ABI entry are
+  -- terminal InvalidObject refusals with zero fallback reads to r2 or source.
+  const half_elf = build_elf(false, raw_meta, {"luaopen_pkg_mod", "pkg_mod_abi"})
+  const types_elf = build_elf(false, raw_meta, {"pkg_mod_types"})
+  const no_abi_elf = build_elf(false, raw_meta, {"luaopen_pkg_mod", "pkg_mod_types", "pkg_mod_layouts",
+      "pkg_mod_runtime", "pkg_mod_init", "pkg_mod_symbols"})
+  const broken_ars: const {string} = {
+    make_ar({backend.ObjectFile("pkg_mod.o", half_elf)}),
+    make_ar({backend.ObjectFile("pkg_mod.o", types_elf)}),
+    make_ar({backend.ObjectFile("pkg_mod.o", no_abi_elf)}),
+  }
+  const broken_msgs: const {string} = {
+    "missing pkg_mod_abi_value",
+    "missing pkg_mod_abi",
+    "missing pkg_mod_abi",
+  }
+  for i = 1, #broken_ars do
+    const f_brk_raw = resolver.memory({
+      ["r1/pkg/mod.a"] = broken_ars[i],
+      ["r2/pkg/mod.a"] = good_m,
+      ["src/pkg/mod.titan"] = "function v(): integer return 9 end\n",
+      ["src/app.titan"] = 'local m = import "pkg.mod"\nfunction f(): integer return m.v() end\n',
+    })
+    const f_brk = TrackedFiles(f_brk_raw, {}, {}, {})
+    const g_brk = expect_ok(resolver.resolve(f_brk, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+        resolver.Providers(f_brk, {"r1", "r2"}, spec, true, metadata.reader())))
+    test.assert(#g_brk:diagnostics() > 0)
+    const msg = issue_message(g_brk:diagnostics()[1])
+    test.assert(issue_label(g_brk:diagnostics()[1]) == "InvalidObject", dump_issues(g_brk:diagnostics()))
+    test.assert(strings.find(msg, "incomplete Titan provider") ~= nil and
+                strings.find(msg, broken_msgs[i]) ~= nil, msg)
+    test.assert((f_brk.reads["r2/pkg/mod.a"] or 0) == 0, "must not fall back to r2")
+    test.assert((f_brk.reads["src/pkg/mod.titan"] or 0) == 0, "must not fall back to source")
+  end
+
+  -- 5. L12667: shallow ancestor bin/titan.so claiming titan.timer with titan.other metadata is
+  -- terminal InvalidObject and must NOT read the deeper exact candidate bin/titan/timer.so.
+  const other_meta = compile_meta(spec, {["src/titan/other.titan"] = "function v(): integer return 1 end\n"}, "titan.other")
+  const timer_so = elf_so(spec, {{"titan.timer", "function v(): integer return 2 end\n"}})
+  const shallow_mismatch_so = build_elf(true, other_meta, full_symbols({"titan.other", "titan.timer"}))
+  const f_wn_raw = resolver.memory({
+    ["bin/titan.so"] = shallow_mismatch_so,
+    ["bin/titan/timer.so"] = timer_so,
+    ["src/app.titan"] = 'local t = import "titan.timer"\nfunction f(): integer return t.v() end\n',
+  })
+  const f_wn = TrackedFiles(f_wn_raw, {}, {}, {})
+  const g_wn = expect_ok(resolver.resolve(f_wn, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_wn, {"bin"}, spec, false, metadata.reader())))
+  test.assert(#g_wn:diagnostics() > 0 and issue_label(g_wn:diagnostics()[1]) == "InvalidObject",
+              dump_issues(g_wn:diagnostics()))
+  test.assert(strings.find(issue_message(g_wn:diagnostics()[1]), "titan.timer") ~= nil,
+              issue_message(g_wn:diagnostics()[1]))
+  test.assert((f_wn.reads["bin/titan/timer.so"] or 0) == 0, "deeper exact candidate must not be read")
+
+  -- 6. L12356: directory at static candidate path rejected with ProviderKind without reading.
+  const f_dir_raw = resolver.memory({
+    ["r1/pkg.a/inside"] = "dir marker",
+    ["r2/pkg/mod.a"] = good_m,
+    ["src/app.titan"] = 'local m = import "pkg.mod"\nfunction f(): integer return m.v() end\n',
+  })
+  const f_dir = TrackedFiles(f_dir_raw, {}, {}, {})
+  const g_dir = expect_ok(resolver.resolve(f_dir, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_dir, {"r1", "r2"}, spec, true, metadata.reader())))
+  test.assert(#g_dir:diagnostics() > 0 and issue_label(g_dir:diagnostics()[1]) == "ProviderKind")
+  test.assert((f_dir.reads["r1/pkg.a"] or 0) == 0)
+
+  -- 7. L12694: candidate open/read failure is terminal FileAccess without falling through.
+  const f_io_raw = resolver.memory({
+    ["r1/pkg/mod.a"] = good_m,
+    ["r2/pkg/mod.a"] = good_m,
+    ["src/app.titan"] = 'local m = import "pkg.mod"\nfunction f(): integer return m.v() end\n',
+  })
+  const f_io = TrackedFiles(f_io_raw, {}, {["r1/pkg/mod.a"] = true}, {})
+  const g_io = expect_ok(resolver.resolve(f_io, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_io, {"r1", "r2"}, spec, true, metadata.reader())))
+  test.assert(#g_io:diagnostics() > 0 and issue_label(g_io:diagnostics()[1]) == "FileAccess")
+  test.assert((f_io.reads["r2/pkg/mod.a"] or 0) == 0)
+
+  -- 8. L12436: selecting one archive key does NOT import carried sibling into bindings.
+  const pair_ar = elf_ar(spec, {
+    {"pkg.used", "function u(): integer return 1 end\n"},
+    {"pkg.dormant", "function d(): integer return 2 end\n"},
+  })
+  const f_sib = resolver.memory({
+    ["bin/pkg.a"] = pair_ar,
+    ["src/app.titan"] = 'local u = import "pkg.used"\nfunction f(): integer return u.u() end\n',
+  })
+  const g_sib = expect_ok(resolver.resolve(f_sib, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_sib, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g_sib:diagnostics() == 0)
+  test.assert(has_binding(g_sib, "pkg.used") and not has_binding(g_sib, "pkg.dormant"))
+end
+
+-- L5627, L9977, L10117, L10159, L10192, L10281, L10314, L10565, L10674, L10713,
+-- L10874, L10895, L10919, L10947, L10967, L11006, L11044, L11090, L11110, L11139, L11208, L13439:
+-- Source/binary root rules, import-order invariance, static overlap refusal, explicit .titan
+-- source replacement & mismatch refusal, source-first fallback, blocked source terminal, overlays.
+function test_source_first_explicit_imports_static_overlap_and_overlays(_: test.Context)
+  const spec = elf_spec()
+  const dep_so = elf_so(spec, {{"dep", "function val(): integer return 11 end\n"}})
+  const dep_ar = elf_ar(spec, {{"dep", "function val(): integer return 11 end\n"}})
+  const dep_alt_ar = elf_ar(spec, {{"dep", "function val(): string return 'changed' end\n"}})
+
+  -- 1. L9977 + L13439: binary used for dependency; explicit build root requires source!
+  const f1 = resolver.memory({
+    ["bin/dep.a"] = dep_ar,
+    ["src/app.titan"] = 'local d = import "dep"\nfunction f(): integer return d.val() end\n',
+  })
+  const g1 = expect_ok(resolver.resolve(f1, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f1, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g1:diagnostics() == 0 and binding_provider(g1, "dep") ~= nil and binding_provider(g1, "app") == nil)
+  const g_root_bin = expect_ok(resolver.resolve(f1, {"src"}, spec, analysis.Request({"dep"}, {}), nil, active,
+      resolver.Providers(f1, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g_root_bin:diagnostics() > 0 and issue_label(g_root_bin:diagnostics()[1]) == "MissingModule")
+
+  -- 2a. L10159: compiled obligation selects the same compiled owner in either import order
+  -- even when an unrequested differing source file exists on disk.
+  const meter_src = "record Quantity count: integer end\n"
+  const via_src = 'local m = import "meter"\nfunction make(): m.Quantity return m.Quantity(3) end\n'
+  const meter_ar = elf_ar(spec, {{"meter", meter_src}})
+  -- Build standalone via.a carrying only via (with obligation meter) so meter resolves via bin/meter.a.
+  const via_only_meta = compile_meta(spec, {["src/meter.titan"] = meter_src, ["src/via.titan"] = via_src}, "via")
+  const via_only_obj = expect_ok(objects.for_link(backend.ObjectSet(
+      backend.ObjectFile("via.o", build_elf(false, via_only_meta, full_symbols({"via"}))), {}, nil), spec, "via"))
+  const via_only_ar = make_ar({backend.ObjectFile("via.o", via_only_obj.primary.bytes)})
+  const f_ord = resolver.memory({
+    ["bin/meter.a"] = meter_ar,
+    ["bin/via.a"] = via_only_ar,
+    ["src/meter.titan"] = "record Quantity alternative: integer end\n",
+    ["src/early.titan"] = 'local m = import "meter"\nlocal v = import "via"\nfunction f(): integer return v.make().count + m.Quantity(1).count end\n',
+    ["src/late.titan"] = 'local v = import "via"\nlocal m = import "meter"\nfunction f(): integer return v.make().count + m.Quantity(1).count end\n',
+  })
+  const order_roots: const {string} = {"early", "late"}
+  for i = 1, #order_roots do
+    const g_o = expect_ok(resolver.resolve(f_ord, {"src"}, spec, analysis.Request({order_roots[i]}, {}), nil, active,
+        resolver.Providers(f_ord, {"bin"}, spec, true, metadata.reader())))
+    test.assert(#g_o:diagnostics() == 0, order_roots[i])
+    const mp? = binding_provider(g_o, "meter")
+    test.assert(mp ~= nil and path.to_slash((mp as resolver.Provider).canonical_path) == "bin/meter.a")
+  end
+
+  -- 2b. L10192: independent required carrier (meas/meter.so vs meas.a carrying meas.meter+meas.extra)
+  -- AND forced source overlap both fail with DuplicateOwner in BOTH import orders!
+  const mm_src = "record Quantity count: integer end\n"
+  const mv_src = 'local m = import "meas.meter"\nfunction make(): m.Quantity return m.Quantity(3) end\n'
+  const mv_meta = compile_meta(spec, {["src/meas/meter.titan"] = mm_src, ["src/via.titan"] = mv_src}, "via")
+  const mv_obj = expect_ok(objects.for_link(backend.ObjectSet(
+      backend.ObjectFile("via.o", build_elf(false, mv_meta, full_symbols({"via"}))), {}, nil), spec, "via"))
+  const mv_ar = make_ar({backend.ObjectFile("via.o", mv_obj.primary.bytes)})
+  const meas_so = elf_so(spec, {{"meas.meter", mm_src}})
+  const meas_ar = elf_ar(spec, {{"meas.meter", mm_src}, {"meas.extra", "function e(): integer return 1 end\n"}})
+  for order = 1, 2 do
+    const imports = order == 1
+      and 'local e = import "meas.extra"\nlocal v = import "via"\n'
+      or  'local v = import "via"\nlocal e = import "meas.extra"\n'
+    const f_tr = resolver.memory({
+      ["bin/meas/meter.so"] = meas_so,
+      ["bin/meas.a"] = meas_ar,
+      ["bin/via.a"] = mv_ar,
+      ["src/app.titan"] = imports .. "function f(): integer return e.e() + v.make().count end\n",
+    })
+    expect_failed(resolver.resolve(f_tr, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+        resolver.Providers(f_tr, {"bin"}, spec, false, metadata.reader())), "DuplicateOwner")
+  end
+
+  -- 2c. Archive carrying {pkg.left, pkg.right} overlapping forced source pkg.right.titan:
+  -- rejected with DuplicateOwner in both import orders; also verify same-DSO origin claim (L10388).
+  const pair_ar = elf_ar(spec, {
+    {"pkg.left", "function l(): integer return 1 end\n"},
+    {"pkg.right", "function r(): integer return 2 end\n"},
+  })
+  for order = 1, 2 do
+    const imports = order == 1
+      and 'local a = import "pkg.left"\nlocal b = import "pkg.right.titan"\n'
+      or  'local b = import "pkg.right.titan"\nlocal a = import "pkg.left"\n'
+    const f_ov = resolver.memory({
+      ["bin/pkg.a"] = pair_ar,
+      ["src/pkg/right.titan"] = "function r(): integer return 2 end\n",
+      ["src/app.titan"] = imports .. "function f(): integer return a.l() + b.r() end\n",
+    })
+    expect_failed(resolver.resolve(f_ov, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+        resolver.Providers(f_ov, {"bin"}, spec, true, metadata.reader())), "DuplicateOwner")
+  end
+
+  -- L10388: same-DSO origin claim resolves carried owner from importing DSO before later roots.
+  const carried_so = elf_so(spec, {
+    {"bundle.owner", "record Item n: integer end\n"},
+    {"bundle.carried", 'local o = import "bundle.owner"\nfunction make(): o.Item return o.Item(7) end\n'},
+  })
+  const other_owner_so = elf_so(spec, {{"bundle.owner", "record Item different: string end\n"}})
+  const f_same_dso = resolver.memory({
+    ["r1/bundle.so"] = carried_so,
+    ["r2/bundle/owner.so"] = other_owner_so,
+    ["src/app.titan"] = 'local c = import "bundle.carried"\nfunction f(): integer return c.make().n end\n',
+  })
+  const g_sd = expect_ok(resolver.resolve(f_same_dso, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_same_dso, {"r1", "r2"}, spec, false, metadata.reader())))
+  test.assert(#g_sd:diagnostics() == 0)
+  const sd_owner? = binding_provider(g_sd, "bundle.owner")
+  test.assert(sd_owner ~= nil and path.to_slash((sd_owner as resolver.Provider).canonical_path) == "r1/bundle.so")
+
+  -- 3. L10281 + L10314 (both archive & DSO): reached member resolves its own transitive dependency
+  -- without pulling in an unreached sibling's missing dependency.
+  const leaf_src = "function k(): integer return 5 end\n"
+  const used_src = 'local l = import "leaf"\nfunction v(): integer return l.k() end\n'
+  const unused_src = 'local z = import "missing_dep"\nfunction w(): integer return z.x() end\n'
+  const used_meta = compile_meta(spec, {["src/leaf.titan"] = leaf_src, ["src/mid/used.titan"] = used_src}, "mid.used")
+  const unused_meta = compile_meta(spec, {["src/missing_dep.titan"] = "function x(): integer return 1 end\n",
+      ["src/mid/unused.titan"] = unused_src}, "mid.unused")
+  const used_clean = expect_ok(objects.for_link(backend.ObjectSet(
+      backend.ObjectFile("mid_used.o", build_elf(false, used_meta, full_symbols({"mid.used"}))), {}, nil), spec, "mid.used"))
+  const unused_clean = expect_ok(objects.for_link(backend.ObjectSet(
+      backend.ObjectFile("mid_unused.o", build_elf(false, unused_meta, full_symbols({"mid.unused"}))), {}, nil), spec, "mid.unused"))
+  const mid_ar = make_ar({backend.ObjectFile("mid_used.o", used_clean.primary.bytes),
+                          backend.ObjectFile("mid_unused.o", unused_clean.primary.bytes)})
+  const mid_so = build_elf(true, used_meta .. unused_meta, full_symbols({"mid.used", "mid.unused"}))
+  const leaf_ar = elf_ar(spec, {{"leaf", leaf_src}})
+  const leaf_so = elf_so(spec, {{"leaf", leaf_src}})
+  const f_reach = resolver.memory({
+    ["bin/leaf.a"] = leaf_ar,
+    ["bin/mid.a"] = mid_ar,
+    ["bin/leaf.so"] = leaf_so,
+    ["bin/mid.so"] = mid_so,
+    ["src/app.titan"] = 'local m = import "mid.used"\nfunction f(): integer return m.v() end\n',
+  })
+  const g_reach_ar = expect_ok(resolver.resolve(f_reach, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_reach, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g_reach_ar:diagnostics() == 0 and has_binding(g_reach_ar, "leaf") and not has_binding(g_reach_ar, "mid.unused"), "archive reachability")
+  const g_reach_so = expect_ok(resolver.resolve(f_reach, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_reach, {"bin"}, spec, false, metadata.reader())))
+  test.assert(#g_reach_so:diagnostics() == 0 and has_binding(g_reach_so, "leaf") and not has_binding(g_reach_so, "mid.unused"), "dso reachability")
+
+  -- 4. L10565 + L10874: explicit .titan import resolves flat & folder source, never falls back to binary!
+  const f_expl = resolver.memory({
+    ["bin/dep.a"] = dep_ar,
+    ["src/dir/dir.titan"] = "function a(): integer return 1 end\n",
+    ["src/dir/part.titan"] = "function b(): integer return 2 end\n",
+    ["src/ok.titan"] = 'local d = import "dir.titan"\nfunction f(): integer return d.a() + d.b() end\n',
+    ["src/no_fb.titan"] = 'local d = import "dep.titan"\nfunction f(): integer return d.val() end\n',
+  })
+  const g_expl = expect_ok(resolver.resolve(f_expl, {"src"}, spec, analysis.Request({"ok"}, {}), nil, active,
+      resolver.Providers(f_expl, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g_expl:diagnostics() == 0 and binding_provider(g_expl, "dir") == nil)
+  const g_nofb = expect_ok(resolver.resolve(f_expl, {"src"}, spec, analysis.Request({"no_fb"}, {}), nil, active,
+      resolver.Providers(f_expl, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g_nofb:diagnostics() > 0 and issue_label(g_nofb:diagnostics()[1]) == "MissingImport")
+
+  -- 5. L10674 + L10713: rejects source replacement when compiled interface differs from source!
+  -- top imports ordinary "dep" (depth 1 -> loads bin/dep.a first) AND "user_src" (depth 1 ->
+  -- its "dep.titan" at depth 2 upgrades dep to source and detects the interface mismatch).
+  const f_repl = resolver.memory({
+    ["bin/dep.a"] = dep_alt_ar,
+    ["src/dep.titan"] = "function val(): integer return 11 end\n",
+    ["src/user_src.titan"] = 'local d = import "dep.titan"\nfunction n(): integer return d.val() end\n',
+    ["src/top.titan"] = 'local d = import "dep"\nlocal b = import "user_src"\nfunction f(): integer return b.n() end\n',
+  })
+  const g_repl = expect_ok(resolver.resolve(f_repl, {"src"}, spec, analysis.Request({"top"}, {}), nil, active,
+      resolver.Providers(f_repl, {"bin"}, spec, true, metadata.reader())))
+  test.assert(has_issue(g_repl:diagnostics(), "InconsistentSelection", nil),
+              "expected InconsistentSelection, got: " .. dump_issues(g_repl:diagnostics()))
+
+  -- 6. L10895 + L10919 + L10947: source_first prefers authored source, falls back to .so (or .a if static).
+  const f_sf = resolver.memory({
+    ["bin/dep.so"] = dep_so,
+    ["bin/dep.a"] = dep_ar,
+    ["bin/onlybin.so"] = elf_so(spec, {{"onlybin", "function from_so(): integer return 1 end\n"}}),
+    ["bin/onlybin.a"] = elf_ar(spec, {{"onlybin", "function from_ar(): integer return 2 end\n"}}),
+    ["src/dep.titan"] = "function from_src(): integer return 99 end\n",
+    ["src/app_so.titan"] = 'local d = import "dep"\nlocal o = import "onlybin"\nfunction f(): integer return d.from_src() + o.from_so() end\n',
+    ["src/app_ar.titan"] = 'local d = import "dep"\nlocal o = import "onlybin"\nfunction f(): integer return d.from_src() + o.from_ar() end\n',
+  })
+  const opt_sf = resolver.Options(nil, nil, true)
+  const g_sf_so = expect_ok(resolver.resolve(f_sf, {"src"}, spec, analysis.Request({"app_so"}, {}), nil, active,
+      resolver.Providers(f_sf, {"bin"}, spec, false, metadata.reader()), opt_sf))
+  test.assert(#g_sf_so:diagnostics() == 0 and binding_provider(g_sf_so, "dep") == nil)
+  const po_so? = binding_provider(g_sf_so, "onlybin")
+  test.assert(po_so ~= nil and (po_so as resolver.Provider).shared)
+
+  const g_sf_ar = expect_ok(resolver.resolve(f_sf, {"src"}, spec, analysis.Request({"app_ar"}, {}), nil, active,
+      resolver.Providers(f_sf, {"bin"}, spec, true, metadata.reader()), opt_sf))
+  test.assert(#g_sf_ar:diagnostics() == 0 and binding_provider(g_sf_ar, "dep") == nil)
+  const po_ar? = binding_provider(g_sf_ar, "onlybin")
+  test.assert(po_ar ~= nil and not (po_ar as resolver.Provider).shared)
+
+  -- 7. L11090 + L10117: under source_first, a blocked folder constituent is terminal BEFORE probing
+  -- any compiled provider (zero binary reads), and a shared source error is reported once.
+  const f_blk_raw = resolver.memory({
+    ["bin/titan/sample.so"] = elf_so(spec, {{"titan.sample.child", "function x(): integer return 1 end\n"}}),
+    ["src/titan/sample/sample.titan"] = "local owner: integer = 1\n",
+    ["src/titan/sample/child.titan"] = "local constituent: integer = 1\n",
+    ["src/use_child.titan"] = 'local c = import "titan.sample.child"\nfunction f(): integer return 0 end\n',
+  })
+  const f_blk_sf = TrackedFiles(f_blk_raw, {}, {}, {})
+  const g_blk_sf = expect_ok(resolver.resolve(f_blk_sf, {"src"}, spec, analysis.Request({"use_child"}, {}), nil, active,
+      resolver.Providers(f_blk_sf, {"bin"}, spec, false, metadata.reader()), opt_sf))
+  test.assert(has_issue(g_blk_sf:diagnostics(), "FolderConstituent", nil), "blocked source terminal: " .. dump_issues(g_blk_sf:diagnostics()))
+  test.assert((f_blk_sf.reads["bin/titan/sample.so"] or 0) == 0, "blocked source must not probe binary provider")
+
+  -- L10117 x2 (plain checking + saved driver.Session): reports shared source error once across
+  -- a diamond AND rejects compiled archive members whose recorded obligations demand the failing source.
+  const leaf_good = "record Quantity\n  count: integer\nend\n"
+  const left_good = 'local leaf = import "leaf"\nrecord Wrap\n  q: leaf.Quantity\nend\nfunction make(): Wrap return Wrap(leaf.Quantity(1)) end\n'
+  const direct_src = 'local leaf = import "leaf"\nfunction make(): leaf.Quantity return leaf.Quantity(2) end\n'
+  const indirect_src = 'local left = import "left"\nfunction make(): left.Wrap return left.make() end\n'
+  const dia_sources: {string: string} = {
+    ["src/leaf.titan"] = leaf_good,
+    ["src/left.titan"] = left_good,
+    ["src/diamond/direct.titan"] = direct_src,
+    ["src/diamond/indirect.titan"] = indirect_src,
+  }
+  const direct_meta = compile_meta(spec, dia_sources, "diamond.direct")
+  const indirect_meta = compile_meta(spec, dia_sources, "diamond.indirect")
+  const diamond_ar = make_ar({
+    backend.ObjectFile("d_direct.o", build_elf(false, direct_meta, full_symbols({"diamond.direct"}))),
+    backend.ObjectFile("d_indirect.o", build_elf(false, indirect_meta, full_symbols({"diamond.indirect"}))),
+  })
+  const f_dia = resolver.memory({
+    ["bin/diamond.a"] = diamond_ar,
+    ["src/leaf.titan"] = "record Quantity\n  count: integer\nend\nconst broken: integer = 'not an integer'\n",
+    ["src/left.titan"] = left_good,
+    ["src/right.titan"] = 'local leaf = import "leaf"\nfunction r(): integer return leaf.Quantity(1).count end\n',
+    ["src/client.titan"] = 'local left = import "left"\nlocal right = import "right"\nfunction h(): integer return left.make().q.count + right.r() end\n',
+    ["src/use_direct.titan"] = 'local d = import "diamond.direct"\nfunction h(): integer return d.make().count end\n',
+    ["src/use_indirect.titan"] = 'local d = import "diamond.indirect"\nfunction h(): integer return d.make().q.count end\n',
+  })
+  const check_diamond = function(issues: const {diagnostic.Issue}, label_tag: string, dep_file: string?)
+    local leaf_hits = 0
+    for i = 1, #issues do
+      if issue_file(issues[i]) == "src/leaf.titan" and issue_label(issues[i]) == "TypeMismatch" then
+        leaf_hits = leaf_hits + 1
+      end
+    end
+    test.assert(leaf_hits == 1, label_tag .. ": " .. dump_issues(issues))
+    if dep_file then
+      test.assert(has_issue(issues, "DependencyFailed", dep_file), label_tag .. ": " .. dump_issues(issues))
+    end
+  end
+  -- Plain checking mode
+  const g_dia_cli = expect_ok(resolver.resolve(f_dia, {"src"}, spec, analysis.Request({"client"}, {}), nil, active,
+      resolver.Providers(f_dia, {"bin"}, spec, true, metadata.reader())))
+  check_diamond(g_dia_cli:diagnostics(), "plain client", nil)
+  const g_dia_dir = expect_ok(resolver.resolve(f_dia, {"src"}, spec, analysis.Request({"use_direct"}, {}), nil, active,
+      resolver.Providers(f_dia, {"bin"}, spec, true, metadata.reader())))
+  check_diamond(g_dia_dir:diagnostics(), "plain direct recorded demand", "src/use_direct.titan")
+  const g_dia_ind = expect_ok(resolver.resolve(f_dia, {"src"}, spec, analysis.Request({"use_indirect"}, {}), nil, active,
+      resolver.Providers(f_dia, {"bin"}, spec, true, metadata.reader())))
+  check_diamond(g_dia_ind:diagnostics(), "plain indirect recorded demand", "src/use_indirect.titan")
+  -- Saved analysis session mode
+  const sess_dia = expect_ok(driver.open(driver.Config({"src"}, {"bin"}, nil, nil), f_dia, spec))
+  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"client"}, {}), active)).issues, "session client", nil)
+  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"use_direct"}, {}), active)).issues, "session direct",
+      "src/use_direct.titan")
+  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"use_indirect"}, {}), active)).issues, "session indirect",
+      "src/use_indirect.titan")
+  sess_dia:close()
+
+  -- 8. L11110 + L11139 + L11208: overlays beat a prior cached driver.Session generation's
+  -- flat and folder interfaces (both replace and contributor remove) with full source provenance.
+  const f_ovl = resolver.memory({
+    ["src/lib.titan"] = "function answer(): integer return 1 end\n",
+    ["src/app.titan"] = 'local l = import "lib"\nfunction f(): integer return l.answer() end\n',
+    ["src/fld/fld.titan"] = "function top(): integer return helper() end\n",
+    ["src/fld/part.titan"] = "local function helper(): integer return 7 end\n",
+  })
+  const sess_ovl = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), f_ovl, spec))
+  const ovl_g1 = expect_ok(sess_ovl:analyze(analysis.Request({"app", "fld"}, {}), active))
+  test.assert(#ovl_g1.issues == 0, "gen 1 disk baseline must succeed")
+  const ovl_g2 = expect_ok(sess_ovl:analyze(analysis.Request({"app"}, {
+    analysis.Overlay.replace(source.SourceFile("src/lib.titan", path.normalize("src/lib.titan"),
+      "function answer(): string return 'ok' end\n", 2)),
+  }), active))
+  test.assert(has_issue(ovl_g2.issues, "TypeMismatch", "src/app.titan"),
+              "overlay on lib must beat gen 1 cached interface: " .. dump_issues(ovl_g2.issues))
+  const ovl_g3 = expect_ok(sess_ovl:analyze(analysis.Request({"app", "fld"}, {
+    analysis.Overlay.replace(source.SourceFile("src/lib.titan", path.normalize("src/lib.titan"),
+      "function answer(): string return 'ok' end\n", 3)),
+    analysis.Overlay.replace(source.SourceFile("src/app.titan", path.normalize("src/app.titan"),
+      'local l = import "lib"\nfunction f(): string return l.answer() end\n', 3)),
+    analysis.Overlay.remove(path.normalize("src/fld/part.titan")),
+  }), active))
+  test.assert(has_issue(ovl_g3.issues, "UndeclaredVariable", "src/fld/fld.titan") and
+              not has_issue(ovl_g3.issues, "TypeMismatch", "src/app.titan"),
+              "overlay replacement and contributor removal must beat gen 1: " .. dump_issues(ovl_g3.issues))
+  sess_ovl:close()
+
+  -- 9. L11245 + L11306: driver.Session preserves direct .titan private access across generations
+  -- and rechecks a transitive external.titan dependency when it changes.
+  const f_sess = resolver.memory({
+    ["src/external.titan"] = "local function secret(): integer return 41 end\nfunction pub(): integer return secret() end\n",
+    ["src/provider.titan"] = 'local e = import "external.titan"\nlocal function answer(): integer return e.secret() end\n',
+    ["src/consumer.titan"] = 'local p = import "provider.titan"\nfunction run(): integer return p.answer() end\n',
+  })
+  const sess = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), f_sess, spec))
+  const s1 = expect_ok(sess:analyze(analysis.Request({"consumer"}, {}), active))
+  test.assert(#s1.issues == 0, "clean session analysis")
+  const s2 = expect_ok(sess:analyze(analysis.Request({"consumer"}, {
+    analysis.Overlay.replace(source.SourceFile("src/external.titan", path.normalize("src/external.titan"),
+      "local function secret(): string return 'changed' end\n", 2)),
+  }), active))
+  test.assert(#s2.issues > 0, "changed transitive external.titan must fail recheck")
+  sess:close()
+
+  -- 10. L11875 + L11580: per-invocation ForeignConfig include directories stay isolated without
+  -- mutating global state, and cross-directory relative headers retain their authoring origin.
+  const q_capture_a: {string}, q_hdr_a: {string} = {}, {}
+  const q_capture_b: {string}, q_hdr_b: {string} = {}, {}
+  const f_inc = resolver.memory({
+    ["src/a/provider.titan"] = 'foreign import "provider.h"\nfunction f(): integer return ffi.VAL end\n',
+    ["src/b/consumer.titan"] = 'local p = import "a.provider.titan"\nfunction g(): integer return ffi.VAL end\n',
+  })
+  const make_q = function(out: {string}, hdrs: {string}): cmodel.Queries
+    const q = RecordingQueries(spec, out, hdrs)
+    return q
+  end
+  const cfg_a = checker.ForeignConfig({"inc_a"}, {}, strings.rep("a", 32))
+  const cfg_b = checker.ForeignConfig({"inc_b"}, {}, strings.rep("b", 32))
+  const ga = expect_ok(resolver.resolve(f_inc, {"src"}, spec, analysis.Request({"b.consumer"}, {}), make_q(q_capture_a, q_hdr_a), active, nil,
+      resolver.Options(cfg_a, nil, false)))
+  const gb = expect_ok(resolver.resolve(f_inc, {"src"}, spec, analysis.Request({"b.consumer"}, {}), make_q(q_capture_b, q_hdr_b), active, nil,
+      resolver.Options(cfg_b, nil, false)))
+  test.assert(#ga:diagnostics() == 0 and #gb:diagnostics() == 0, "isolated FFI include queries must succeed")
+  test.assert(#q_capture_a >= 1 and q_capture_a[1] == "inc_a", "isolated cfg_a includes")
+  test.assert(#q_capture_b >= 1 and q_capture_b[1] == "inc_b", "isolated cfg_b includes")
+  local saw_inherited = false
+  for i = 1, #q_hdr_a do
+    if q_hdr_a[i] == "b.consumer:src/a/provider.titan:provider.h" then saw_inherited = true end
+  end
+  test.assert(saw_inherited, "cross-directory consumer must inherit provider.h with authoring origin")
+end
+
+-- L12828, L12892, L12936, L12975, L13009, L13045, L13070, L13094, L13133, L13158,
+-- L13189, L13206, L13230, L13260, L13276, L13293, L13337, L13360, L13378, L13416:
+-- Folder module assembly, cross-constituent interfaces, root order, blocked constituents,
+-- binary child before folder privacy, terminal I/O errors, initializers, attribution, names.
+function test_folder_module_assembly_privacy_and_diagnostics(_: test.Context)
+  const spec = elf_spec()
+
+  -- 1. L12828 + L12892 + L13230 + L13293: deterministic assembly, shared Interface across
+  -- constituents, contributor imports in one closure, and protected main initializer after contributors.
+  const f1 = resolver.memory({
+    ["src/helper.titan"] = "function bonus(): integer return 5 end\n",
+    ["src/pkg/pkg.titan"] = [[
+interface Greeter
+  function score(): integer
+end
+local ready = 0
+function get(): integer return ready + make_box():score() end
+do
+  ready = make_box():score()
+catch
+  ready = -1
+end
+]],
+    ["src/pkg/impl.titan"] = [[
+local helper = import "helper"
+local record Box
+  n: integer
+end
+function Box:score(): integer return self.n + helper.bonus() end
+local function make_box(): Greeter return Box(10) end
+]],
+  })
+  const g1 = expect_ok(resolver.resolve(f1, {"src"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+  test.assert(#g1:diagnostics() == 0 and has_binding(g1, "helper"), "folder assembly & protected main init")
+  const pkg_files = g1.ordered[#g1.ordered].unit.files
+  test.assert(#pkg_files == 2 and path.basename(pkg_files[1].canonical_path) == "pkg.titan" and
+              path.basename(pkg_files[2].canonical_path) == "impl.titan")
+
+  -- 2. L12936: cross-constituent Interface mismatch across 3 files attributed to bridge.titan!
+  const f_iface_bad = resolver.memory({
+    ["src/titan/interface_mismatch/interface_mismatch.titan"] = "interface Counter\n  function step(delta: integer): integer\nend\n",
+    ["src/titan/interface_mismatch/provider.titan"] = "record Box end\nfunction Box:step(delta: string): integer return 0 end\n",
+    ["src/titan/interface_mismatch/bridge.titan"] = "function use(box: Box): Counter\n  return box\nend\n",
+  })
+  const g_ib = expect_ok(resolver.resolve(f_iface_bad, {"src"}, spec,
+      analysis.Request({"titan.interface_mismatch"}, {}), nil, active))
+  test.assert(#g_ib:diagnostics() == 1, dump_issues(g_ib:diagnostics()))
+  test.assert(issue_label(g_ib:diagnostics()[1]) == "InterfaceMismatch", dump_issues(g_ib:diagnostics()))
+  test.assert(issue_file(g_ib:diagnostics()[1]) == "src/titan/interface_mismatch/bridge.titan",
+              issue_file(g_ib:diagnostics()[1]))
+  test.assert(strings.find(issue_message(g_ib:diagnostics()[1]), "method 'step' has incompatible type") ~= nil,
+              issue_message(g_ib:diagnostics()[1]))
+
+  -- 3. L12975 + L13009 + L13045 + L13070: source-root order across flat/folder, blocked constituent,
+  -- deeper folder module permitted, no fallthrough on blocked constituent, later nested flat allowed if absent earlier.
+  const f_roots = resolver.memory({
+    ["r1/pkg/pkg.titan"] = "function top(): integer return 1 end\n",
+    ["r1/pkg/part.titan"] = "local function hidden(): integer return 2 end\n",
+    ["r1/pkg/sub/sub.titan"] = "function deep(): integer return 3 end\n",
+    ["r2/pkg.titan"] = "function shadow_flat(): integer return 9 end\n",
+    ["r2/pkg/part.titan"] = "function fallthrough(): integer return 9 end\n",
+    ["r2/pkg/extra.titan"] = "function later_flat(): integer return 4 end\n",
+    ["src/use_top.titan"] = 'local p = import "pkg"\nfunction f(): integer return p.top() end\n',
+    ["src/use_sub.titan"] = 'local s = import "pkg.sub"\nfunction f(): integer return s.deep() end\n',
+    ["src/use_extra.titan"] = 'local e = import "pkg.extra"\nfunction f(): integer return e.later_flat() end\n',
+    ["src/use_part.titan"] = 'local x = import "pkg.part"\nfunction f(): integer return 0 end\n',
+  })
+  test.assert(#expect_ok(resolver.resolve(f_roots, {"src", "r1", "r2"}, spec, analysis.Request({"use_top", "use_sub", "use_extra"}, {}), nil, active)):diagnostics() == 0)
+  const g_blk_part = expect_ok(resolver.resolve(f_roots, {"src", "r1", "r2"}, spec, analysis.Request({"use_part"}, {}), nil, active))
+  test.assert(has_issue(g_blk_part:diagnostics(), "FolderConstituent", nil), dump_issues(g_blk_part:diagnostics()))
+
+  -- 4. L13094: exact child binary takes precedence before folder-source privacy!
+  const child_ar = elf_ar(spec, {{"pkg.part", "function exported(): integer return 42 end\n"}})
+  const f_binchild = resolver.memory({
+    ["bin/pkg/part.a"] = child_ar,
+    ["r1/pkg/pkg.titan"] = "function top(): integer return 1 end\n",
+    ["r1/pkg/part.titan"] = "local function hidden(): integer return 2 end\n",
+    ["src/use.titan"] = 'local c = import "pkg.part"\nfunction f(): integer return c.exported() end\n',
+  })
+  const g_bc = expect_ok(resolver.resolve(f_binchild, {"src", "r1"}, spec, analysis.Request({"use"}, {}), nil, active,
+      resolver.Providers(f_binchild, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g_bc:diagnostics() == 0 and binding_provider(g_bc, "pkg.part") ~= nil)
+
+  -- 5. L13133 + L13158: folder enumeration and contributor read failures are terminal without fallback.
+  const f_io_base = resolver.memory({
+    ["r1/pkg/pkg.titan"] = "function a(): integer return 1 end\n",
+    ["r1/pkg/part.titan"] = "local function b(): integer return 2 end\n",
+    ["r2/pkg.titan"] = "function a(): integer return 9 end\n",
+  })
+  const f_list_fail = TrackedFiles(f_io_base, {}, {}, {["r1/pkg"] = true})
+  const g_lf = expect_ok(resolver.resolve(f_list_fail, {"r1", "r2"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+  test.assert(#g_lf:diagnostics() > 0 and issue_label(g_lf:diagnostics()[1]) == "FileAccess")
+  const f_read_fail = TrackedFiles(f_io_base, {}, {["r1/pkg/part.titan"] = true}, {})
+  const g_rf = expect_ok(resolver.resolve(f_read_fail, {"r1", "r2"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+  test.assert(#g_rf:diagnostics() > 0 and issue_label(g_rf:diagnostics()[1]) == "FileAccess")
+
+  -- 6. L13189 + L13206: contributor initializer (plain and protected) rejected with exact label & position!
+  const init_cases: const {string} = {
+    "do local x = 1 end\n",
+    "do local x = 1 catch local y = 2 end\n",
+  }
+  for i = 1, #init_cases do
+    const fi = resolver.memory({
+      ["src/pkg/pkg.titan"] = "function ok(): integer return 1 end\n",
+      ["src/pkg/contrib.titan"] = init_cases[i],
+    })
+    const gi = expect_ok(resolver.resolve(fi, {"src"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+    test.assert(#gi:diagnostics() == 1, dump_issues(gi:diagnostics()))
+    const iline, icol = issue_line_col(gi:diagnostics()[1])
+    test.assert(issue_label(gi:diagnostics()[1]) == "ContributorInitializer" and
+                issue_file(gi:diagnostics()[1]) == "src/pkg/contrib.titan" and
+                iline == 1 and icol == 1, dump_issues(gi:diagnostics()))
+  end
+
+  -- 7. L13260 + L13276 + L13337 + L13360 + L13378: contributor syntax error, type error,
+  -- self-import, blocked sibling import, and cross-file duplicate declaration.
+  const f_syn = resolver.memory({
+    ["src/pkg/pkg.titan"] = "function ok(): integer return 1 end\n",
+    ["src/pkg/bad.titan"] = "function broken( end\n",
+  })
+  const g_syn = expect_ok(resolver.resolve(f_syn, {"src"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+  test.assert(#g_syn:diagnostics() > 0 and issue_file(g_syn:diagnostics()[1]) == "src/pkg/bad.titan")
+
+  const f_typ = resolver.memory({
+    ["src/pkg/pkg.titan"] = "function ok(): integer return 1 end\n",
+    ["src/pkg/bad.titan"] = "function wrong(): integer\n  return 'nope'\nend\n",
+  })
+  const g_typ = expect_ok(resolver.resolve(f_typ, {"src"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+  test.assert(#g_typ:diagnostics() == 1, dump_issues(g_typ:diagnostics()))
+  const tline, tcol = issue_line_col(g_typ:diagnostics()[1])
+  test.assert(issue_label(g_typ:diagnostics()[1]) == "TypeMismatch" and
+              issue_file(g_typ:diagnostics()[1]) == "src/pkg/bad.titan" and
+              tline == 2 and tcol == 10, dump_issues(g_typ:diagnostics()))
+
+  const f_self = resolver.memory({
+    ["src/pkg/pkg.titan"] = 'local s = import "pkg"\nfunction ok(): integer return 1 end\n',
+    ["src/pkg/part.titan"] = 'local s2 = import "pkg"\nlocal function p(): integer return 2 end\n',
+  })
+  const g_self = expect_ok(resolver.resolve(f_self, {"src"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+  test.assert(#g_self:diagnostics() == 2, dump_issues(g_self:diagnostics()))
+  test.assert(has_issue(g_self:diagnostics(), "CircularImport", "src/pkg/pkg.titan") and
+              has_issue(g_self:diagnostics(), "CircularImport", "src/pkg/part.titan"),
+              dump_issues(g_self:diagnostics()))
+
+  const f_sib_blk = resolver.memory({
+    ["src/pkg/pkg.titan"] = "function ok(): integer return 1 end\n",
+    ["src/pkg/a.titan"] = 'local b = import "pkg.b"\nlocal function f(): integer return 1 end\n',
+    ["src/pkg/b.titan"] = "local function g(): integer return 2 end\n",
+  })
+  const g_sb = expect_ok(resolver.resolve(f_sib_blk, {"src"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+  test.assert(has_issue(g_sb:diagnostics(), "FolderConstituent", nil) and
+              has_issue(g_sb:diagnostics(), "DependencyFailed", "src/pkg/a.titan"),
+              dump_issues(g_sb:diagnostics()))
+
+  const f_dup = resolver.memory({
+    ["src/pkg/pkg.titan"] = "function clash(): integer return 1 end\n",
+    ["src/pkg/other.titan"] = "function clash(): integer return 2 end\n",
+  })
+  const g_dup = expect_ok(resolver.resolve(f_dup, {"src"}, spec, analysis.Request({"pkg"}, {}), nil, active))
+  test.assert(#g_dup:diagnostics() > 0 and issue_file(g_dup:diagnostics()[1]) == "src/pkg/other.titan" and
+              strings.find(issue_message(g_dup:diagnostics()[1]), "pkg.titan") ~= nil,
+              issue_message(g_dup:diagnostics()[1]))
+
+  -- 8. L13416: malformed module names rejected cleanly with ModuleName without crashing.
+  const bad_names: const {string} = {"", ".a", "a.", "a..b", "a/b", "1bad", "a b"}
+  const empty_f = resolver.memory({})
+  for i = 1, #bad_names do
+    const g_mn = expect_ok(resolver.resolve(empty_f, {"src"}, spec, analysis.Request({bad_names[i]}, {}), nil, active))
+    test.assert(#g_mn:diagnostics() > 0 and issue_label(g_mn:diagnostics()[1]) == "ModuleName", bad_names[i])
+  end
+end

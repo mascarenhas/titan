@@ -16,7 +16,7 @@ local plain_url = ""
 local cross_url = ""
 
 local function read_body(request: http.Request): string
-  local writer = string.writer()
+  const writer = string.writer()
   for chunk in request:read do writer:write(chunk) end
   return writer:drain()
 end
@@ -32,13 +32,13 @@ local function asset(response: http.Response, name: string, media_type: string)
 end
 
 local function websocket_session(request: http.Request, response: http.Response)
-  local path = request.url.path
-  local key = request.url.query or ""
+  const path = request.url.path
+  const key = request.url.query or ""
   websocket_opened[key] = (websocket_opened[key] or 0) + 1
   defer websocket_closed[key] = (websocket_closed[key] or 0) + 1
   if path == "/ws/deny-origin" then
     do
-      local connection = websocket.accept(request, response, websocket.AcceptOptions { allowed_origins = {} })
+      const connection = websocket.accept(request, response, websocket.AcceptOptions { allowed_origins = {} })
       connection:close()
     catch
       -- accept has already sent the deliberate cross-origin rejection.
@@ -46,10 +46,10 @@ local function websocket_session(request: http.Request, response: http.Response)
     end
     return
   end
-  local origins: {string} = {}
-  local origin? = request.headers:get("Origin")
+  const origins: {string} = {}
+  const origin? = request.headers:get("Origin")
   if origin ~= nil then origins[1] = origin end
-  local connection = websocket.accept(request, response,
+  const connection = websocket.accept(request, response,
     websocket.AcceptOptions { subprotocols = {"chat", "other"}, allowed_origins = origins })
   defer connection:close()
   if path == "/ws/origin" then connection:write(websocket.TEXT, origin or "") end
@@ -67,11 +67,11 @@ local function websocket_session(request: http.Request, response: http.Response)
 end
 
 local function handle(request: http.Request, response: http.Response)
-  local path = request.url.path
+  const path = request.url.path
   if string.sub(path, 1, 4) == "/ws/" then websocket_session(request, response); return end
   if path == "/ws-events" then
     response:set_header("Access-Control-Allow-Origin", "*")
-    local key = request.url.query or ""
+    const key = request.url.query or ""
     send(response, (websocket_opened[key] or 0) .. ":" .. (websocket_closed[key] or 0))
     return
   end
@@ -99,16 +99,16 @@ local function handle(request: http.Request, response: http.Response)
   elseif path == "/assets/http.wasm" then
     asset(response, "http.wasm", "application/wasm")
     return
-  elseif path == "/assets/http.wasm.trace" then
-    asset(response, "http.wasm.trace", "application/octet-stream")
+  elseif path == "/assets/http.wasm.trace.gz" then
+    asset(response, "http.wasm.trace.gz", "application/octet-stream")
     return
   end
-  local pieces: {string} = {}
+  const pieces: {string} = {}
   for piece in string.split(path, "/") do
     if #piece > 0 then pieces[#pieces + 1] = piece end
   end
-  local route? = pieces[1]
-  local key = pieces[2] or "default"
+  const route? = pieces[1]
+  const key = pieces[2] or "default"
   if route == "hits" then
     send(response, "" .. (hits[key] or 0) .. ":" .. (revalidations[key] or 0))
     return
@@ -124,12 +124,12 @@ local function handle(request: http.Request, response: http.Response)
     end
     send(response, "cached:" .. hits[key])
   elseif route == "redirect" then
-    local status = math.tointeger(key)
+    const status = math.tointeger(key)
     response:set_status(status)
     if pieces[3] == "with" then response:set_header("Location", "/inspect") end
     send(response, "redirect")
   elseif route == "chain" then
-    local remaining = math.tointeger(key)
+    const remaining = math.tointeger(key)
     if remaining > 0 then
       response:set_status(302)
       response:set_header("Location", "/chain/" .. (remaining - 1))
@@ -141,8 +141,8 @@ local function handle(request: http.Request, response: http.Response)
   elseif route == "inspect" then
     send(response, request.method .. "\n" .. (request.headers:get("Authorization") or "") .. "\n" .. read_body(request))
   elseif route == "header-snapshot" then
-    local hosts = request.headers:values("Host")
-    local lengths = request.headers:values("Content-Length")
+    const hosts = request.headers:values("Host")
+    const lengths = request.headers:values("Content-Length")
     send(response, #hosts .. "\n" .. (hosts[1] or "") .. "\n" ..
       #lengths .. "\n" .. (lengths[1] or "") .. "\n" .. read_body(request))
   elseif route == "header" then
@@ -172,7 +172,7 @@ local function listen(first_port: integer, certificate: string?, key: string?): 
     return http.listen("127.0.0.1", handle, port), port
   catch
     if not (error is async.OperationError) then raise end
-    local failure: async.OperationError = error
+    const failure: async.OperationError = error
     if failure.name ~= "EADDRINUSE" then raise end
   end
   raise "browser network fixture has no available loopback port"
@@ -180,7 +180,7 @@ end
 
 function main(args: {string}): integer
   asset_root = args[1]
-  local certificates = args[2]
+  const certificates = args[2]
   local plain, plain_port = listen(31000)
   defer plain:close()
   plain_url = "http://127.0.0.1:" .. plain_port
@@ -193,9 +193,9 @@ function main(args: {string}): integer
   defer untrusted:close()
   io.print("READY " .. plain_url .. " https://127.0.0.1:" .. valid_port ..
     " https://127.0.0.1:" .. wrong_port .. " https://127.0.0.1:" .. untrusted_port)
-  local first = async.run(function (): nil plain:serve(); return nil end)
-  local second = async.run(function (): nil valid:serve(); return nil end)
-  local third = async.run(function (): nil wrong:serve(); return nil end)
+  const first = async.run(function (): nil plain:serve(); return nil end)
+  const second = async.run(function (): nil valid:serve(); return nil end)
+  const third = async.run(function (): nil wrong:serve(); return nil end)
   untrusted:serve()
   async.join(first)
   async.join(second)

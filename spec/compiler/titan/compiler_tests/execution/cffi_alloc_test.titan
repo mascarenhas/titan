@@ -1,0 +1,110 @@
+-- Execution cases migrated from spec/coder/c_ffi_allocation_constructors_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _alloc_113 = import "compiler_tests.execution.cffi_alloc_113"
+local _alloc_167 = import "compiler_tests.execution.cffi_alloc_167"
+local _alloc_199 = import "compiler_tests.execution.cffi_alloc_199"
+local _alloc_28 = import "compiler_tests.execution.cffi_alloc_28"
+local _alloc_286 = import "compiler_tests.execution.cffi_alloc_286"
+local _alloc_386 = import "compiler_tests.execution.cffi_alloc_386"
+local _alloc_415 = import "compiler_tests.execution.cffi_alloc_415"
+local _alloc_73 = import "compiler_tests.execution.cffi_alloc_73"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_alloc_test", nil)
+  chunk()
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@28: constructor-selected C allocation code generation uses automatic objects and arrays and copies them into owners
+function test_uses_automatic_objects_and_arrays_and_copies_them_into_owners(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_28"
+local ok, err = pcall(function()
+assert(test.exercise() == 27)
+assert(test.nested_arrays() == 30)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@73: constructor-selected C allocation code generation allocates automatic and owned flexible tails with exact counts
+function test_allocates_automatic_and_owned_flexible_tails_with_exact_counts(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_73"
+local ok, err = pcall(function()
+assert(test.automatic() == 28)
+assert(test.dynamic_owned(5) == 16)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@113: constructor-selected C allocation code generation clears every byte of automatic unions and flexible tails at each declaration
+function test_clears_every_byte_of_automatic_unions_and_flexible_tails_at_each(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_113"
+local ok, err = pcall(function()
+assert(test.stale() == 0, test.stale())
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@167: constructor-selected C allocation code generation spills automatic object, array, and FAM backing across a caught raise
+function test_spills_automatic_object_array_and_fam_backing_across_a_caught_raise(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_167"
+local ok, err = pcall(function()
+assert(test.exercise() == 15)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@199: constructor-selected C allocation code generation keeps automatic pointer-view slots live through captured and deferred use
+function test_keeps_automatic_pointer_view_slots_live_through_captured_and_deferred(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_199"
+local ok, err = pcall(function()
+assert(test.plain() == 1)
+assert(test.ordinary() == 42)
+assert(test.captured(false) == 44)
+assert(test.captured(true) == 44)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@286: constructor-selected C allocation code generation preserves borrowed automatic array pointers across caught-error reassignments and C out-parameters
+function test_preserves_borrowed_automatic_array_pointers_across_caught_error(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_286"
+local ok, err = pcall(function()
+assert(test.reassigned() == 17232931)
+assert(test.out_param() == 41474353)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@386: constructor-selected C allocation code generation spills bare foreign function-pointer locals across caught errors
+function test_spills_bare_foreign_function_pointer_locals_across_caught_errors(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_386"
+local ok, err = pcall(function()
+assert(test.exercise() == 12)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@415: constructor-selected C allocation code generation keeps loop-scoped borrowed pointer slots live for deferred release after a caught error before decode
+function test_keeps_loop_scoped_borrowed_pointer_slots_live_for_deferred_release(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_415"
+local ok, err = pcall(function()
+assert(test.exercise() == 11727)
+end)
+assert(ok, err)
+]])
+end

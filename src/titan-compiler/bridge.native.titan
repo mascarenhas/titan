@@ -1,0 +1,117 @@
+--- One child per job. Each service owns its protocol and diagnostic labels.
+local async = import "async"
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local timer = import "timer"
+local diagnostic = import "titan-compiler.diagnostic"
+
+local const browser_ambient_env: const {string} = {
+  "CCC_OVERRIDE_OPTIONS",
+  "CPATH",
+  "C_INCLUDE_PATH",
+  "CPLUS_INCLUDE_PATH",
+  "OBJC_INCLUDE_PATH",
+  "OBJCPLUS_INCLUDE_PATH",
+  "LIBRARY_PATH",
+  "COMPILER_PATH",
+}
+
+local function spawn_bridge(executable: string, clean_clang_env: boolean?): os.Process
+  if not clean_clang_env then return os.spawn(executable, {}, os.with_parent_stderr) end
+  const present: {string} = {}
+  for i = 1, #browser_ambient_env do
+    const name = browser_ambient_env[i]
+    if os.getenv(name) ~= nil then present[#present + 1] = name end
+  end
+  if #present == 0 then return os.spawn(executable, {}, os.with_parent_stderr) end
+  if path.separator == "/" then
+    local env_ok = false
+    local exe_ok = false
+    do
+      const st? = fs.stat("/usr/bin/env")
+      env_ok = st ~= nil and st.kind == "file"
+    catch
+    end
+    if env_ok then
+      if strings.find(executable, "/") ~= nil then
+        const st? = fs.stat(executable)
+        exe_ok = st ~= nil and st.kind == "file"
+      catch
+      else
+        exe_ok = true
+      end
+      if exe_ok then
+        const args: {string} = {}
+        for i = 1, #present do
+          args[#args + 1] = "-u"
+          args[#args + 1] = present[i]
+        end
+        args[#args + 1] = executable
+        return os.spawn("/usr/bin/env", args, os.with_parent_stderr)
+      end
+      return os.spawn(executable, {}, os.with_parent_stderr)
+    end
+  end
+  const opts: {os.SpawnOption} = {os.with_parent_stderr}
+  for i = 1, #present do opts[#opts + 1] = os.with_env(present[i], "") end
+  return os.spawn(executable, {}, ...opts)
+end
+
+function exchange(executable: string, _: string, frame: string, limit: integer,
+                  cancel: diagnostic.Cancel, issue: function(boolean, string): diagnostic.Issue,
+                  clean_clang_env: boolean?): diagnostic.Result<|string|>
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const child = spawn_bridge(executable, clean_clang_env)
+
+  defer do
+    if child:is_running() then
+      child:kill("kill")
+      child:wait()
+    end
+  end
+  -- A quiet helper may spend the whole job in LLVM without an output chunk.
+  -- Keep cancellation live even while the other Task waits on pipe I/O.
+  const watcher = async.run<|nil, nil|>(function (): nil
+    while child:is_running() do
+      if cancel:cancelled() then
+        child:kill("kill")
+        break
+      end
+      timer.sleep(10)
+    end
+    return nil
+  end)
+  defer do
+    watcher:cancel()
+    case async.join(watcher) when failed(err) then err:raise() end
+  end
+  const input = child.stdin
+  defer input:close()
+  const output = child.stdout
+  defer output:close()
+  input:write(frame)
+  input:close()
+  const reply = strings.writer()
+  defer reply:close()
+  local size = 0
+  for bytes in output:read do
+    if cancel:cancelled() then return diagnostic.Result.cancelled() end
+    size = size + #bytes
+    if size > limit + 4 then return diagnostic.Result.failed({issue(true, "oversized worker reply")}) end
+    reply:write(bytes)
+  end
+  const status = child:wait()
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  if status.code ~= 0 or status.signal_number ~= 0 then
+    const detail = "worker failed (status " .. status.code .. ", signal " .. status.signal_number .. ")"
+    return diagnostic.Result.failed({issue(false, detail)})
+  end
+  return diagnostic.Result.ok(reply:drain())
+catch
+  if not (error is async.OperationError) then raise end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const problem: async.OperationError = error
+  return diagnostic.Result.failed({issue(false, problem.message)})
+end

@@ -1,0 +1,86 @@
+-- In-memory browser trace preparation, source-map remapping, and shared
+-- loader assembly for playground builds (zero host filesystem access).
+
+record TraceSources
+  const factory: string
+  const browser: string
+  const vfs: string?
+  const sql: string?
+  const worker: string?
+  const sqlite: string?
+  const process: string?
+  const threads: string?
+end
+
+record CompanionAsset
+  const name: string
+  const bytes: string
+end
+
+record PreparedTrace
+  const wasm: string
+  const map: string
+  const capabilities: browsertrace.Capabilities
+end
+
+record BuiltTrace
+  const mjs: string
+  const wasm: string
+  const trace: string
+  const map: string
+  const companions: const {CompanionAsset}
+  const capabilities: browsertrace.Capabilities
+end
+
+local function decode_hex_key(identity_hex: string): string?
+  if not is_hex(identity_hex, 64) then return nil end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, 64, 2 do
+    const hi = strings.byte(identity_hex, i)
+    const lo = strings.byte(identity_hex, i + 1)
+    const h = hi >= 97 and (hi - 87) or (hi - 48)
+    const l = lo >= 97 and (lo - 87) or (lo - 48)
+    out:write(strings.char(h * 16 + l))
+  end
+  return out:drain()
+end
+
+--- Prepare a linked Wasm image for Binaryen `wasm-opt -ism/-osm/-osu`:
+-- extracts pre-opt source map, strips DWARF, and detects linked capabilities.
+function prepare_trace(linked_wasm: string, cancel: diagnostic.Cancel): diagnostic.Result<|PreparedTrace|>
+  case browsertrace.prepare_trace(linked_wasm, cancel)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(prepared) then
+    return diagnostic.Result.ok(PreparedTrace(prepared.wasm, prepared.map, prepared.capabilities))
+  end
+end
+
+--- Build the final browser trace table, source map, shared loader module, and
+-- link-gated storage/process/thread companions from an optimized Wasm image.
+function build_trace(optimized_wasm: string, identity_hex: string, sources: TraceSources,
+                     post_opt_map: string?, cancel: diagnostic.Cancel): diagnostic.Result<|BuiltTrace|>
+  const key_bytes? = decode_hex_key(identity_hex)
+  if not key_bytes then return pg_failed("BrowserTrace", "expected a 64-character lowercase hex image identity") end
+  const built_res = post_opt_map and browsertrace.build_trace(optimized_wasm, post_opt_map, key_bytes, cancel)
+                    or browsertrace.build(optimized_wasm, key_bytes, cancel)
+  case built_res
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(assets) then
+    const loader_sources = browsertrace.LoaderSources(sources.factory, sources.browser, sources.vfs, sources.sql,
+                                                      sources.worker, sources.sqlite, sources.process, sources.threads)
+    case browsertrace.render_loader("app", identity_hex, assets.capabilities, loader_sources)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed(issues) then return diagnostic.Result.failed(issues)
+    when ok(loader) then
+      const companions: {CompanionAsset} = {}
+      for i = 1, #loader.companions do
+        companions[i] = CompanionAsset(loader.companions[i].name, loader.companions[i].bytes)
+      end
+      return diagnostic.Result.ok(BuiltTrace(loader.mjs, assets.wasm, assets.trace_gzip, assets.map,
+                                             companions as const {CompanionAsset}, assets.capabilities))
+    end
+  end
+end

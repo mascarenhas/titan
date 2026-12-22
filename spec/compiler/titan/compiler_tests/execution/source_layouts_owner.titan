@@ -1,0 +1,17 @@
+-- A provider whose entries hold a C struct by value. Its consumers import
+-- it as source and never write the struct's C type.
+foreign import "source_layouts.h"
+
+function make(v: integer): foreign sl_color return ffi.sl_make(v) end
+function red(c: foreign sl_color): integer return ffi.sl_red(c) as integer end
+function red_at(c: foreign const *sl_color): integer return ffi.sl_red(c[0]) as integer end
+function none(): foreign *sl_opaque return ffi.sl_none() end
+
+local record Holder const color: foreign sl_color end
+local union Choice
+  painted(color: foreign sl_color)
+  blank()
+end
+
+local function holder(v: integer): Holder return Holder(ffi.sl_make(v)) end
+local function painted(v: integer): Choice return Choice.painted(ffi.sl_make(v)) end

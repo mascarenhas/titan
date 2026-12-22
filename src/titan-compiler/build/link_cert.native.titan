@@ -1,0 +1,595 @@
+-- Final link certification under <output>/.titan-links/.
+-- Keeps the embedded browser image_key strictly path-independent while
+-- binding local reuse to compiler-derived canonical output inventories,
+-- regular-file mode/symlink checks, exact output SHA-256 bytes, pack/SDK
+-- input verification, and local linker/archiver/optimizer tool identities.
+
+local const link_cert_dir = ".titan-links"
+local const link_cert_magic = "TLC\1"
+local const link_cert_limit = 65536
+local const link_cert_max_outputs = 16
+
+local const browser_sdk_assets: const {string} = {
+  "titan-wasm-factory.mjs",
+  "titan-browser.mjs",
+  "titan-browser-vfs.mjs",
+  "titan-storage-worker.mjs",
+  "titan-browser-sql.mjs",
+  "titan-sqlite3-service.wasm",
+  "titan-browser-process.mjs",
+  "titan-browser-thread.mjs",
+}
+
+local const opaque_link_env: const {string} = {
+  "LIBRARY_PATH",
+  "COMPILER_PATH",
+  "LD_RUN_PATH",
+  "GCC_EXEC_PREFIX",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "DYLD_FALLBACK_LIBRARY_PATH",
+}
+
+local record CertRow
+  const path: string
+  const executable: boolean
+  const is_dir: boolean
+  const digest: string
+end
+
+local record DirBudget
+  remaining: integer
+end
+
+local function bytewise_less(a: string, b: string): boolean
+  const n = #a < #b and #a or #b
+  for i = 1, n do
+    const ba, bb = strings.byte(a, i), strings.byte(b, i)
+    if ba ~= bb then return ba < bb end
+  end
+  return #a < #b
+end
+
+local function sort_outputs(items: {LinkOutput}): const {LinkOutput}
+  const sorted: {LinkOutput} = {}
+  for i = 1, #items do sorted[i] = items[i] end
+  for i = 2, #sorted do
+    const cur = sorted[i]
+    local j = i - 1
+    while j >= 1 and bytewise_less(cur.path, sorted[j].path) do
+      sorted[j + 1] = sorted[j]
+      j = j - 1
+    end
+    sorted[j + 1] = cur
+  end
+  return sorted as const {LinkOutput}
+end
+
+local function canonical_leaf(filename: string): string
+  const full = absolute(filename)
+  const parent = raw_parent(full)
+  if parent == full then return path.normalize(full) end
+  return path.join(canonical_output(parent), path.basename(full))
+end
+
+local function has_opaque_link_env(format: target.ObjectFormat): boolean
+  case format when wasm() then return false end
+  for i = 1, #opaque_link_env do
+    const val? = os.getenv(opaque_link_env[i])
+    if val and #val > 0 then return true end
+  end
+  return false
+end
+
+local function link_target_id(root: string, product: Product, roots: const {string},
+                              format: target.ObjectFormat): (string, string)
+  const hash = sha256.Context()
+  token(hash, "titan.link.target.3.1")
+  local tag = ""
+  case product
+  when library() then
+    tag = "library"
+    token(hash, tag)
+    token(hash, canonical_leaf(path.join(root, slash(common_prefix(roots)))))
+  when program(filename) then
+    local target_name = filename
+    case format
+    when wasm() then tag = "browser-program"
+    when coff() then
+      tag = "program"
+      if strings.lower(strings.sub(target_name, -4)) ~= ".exe" then target_name = target_name .. ".exe" end
+    else tag = "program" end
+    token(hash, tag)
+    token(hash, canonical_leaf(target_name))
+  else
+    fail("InvalidProduct", "linking requires a program or provider")
+  end
+  return tag, hash:finish()
+end
+
+-- Derive the authoritative output inventory and executable bits directly from
+-- product, roots, and target format rather than trusting cached record rows.
+local function expected_outputs(root: string, product: Product, roots: const {string},
+                                format: target.ObjectFormat, row_count: integer): (const {LinkOutput})?
+  case product
+  when library() then
+    const stem = canonical_leaf(path.join(root, slash(common_prefix(roots))))
+    case format
+    when coff() then return {LinkOutput(stem .. ".dll", false, false)}
+    when wasm() then return {LinkOutput(stem .. ".a", false, false)}
+    when macho() then
+      return sort_outputs({
+        LinkOutput(stem .. ".a", false, false),
+        LinkOutput(stem .. ".so", false, false),
+        LinkOutput(stem .. ".so.dSYM", false, true),
+      })
+    else return sort_outputs({LinkOutput(stem .. ".a", false, false), LinkOutput(stem .. ".so", false, false)}) end
+  when program(filename) then
+    case format
+    when wasm() then
+      const leaf = canonical_leaf(filename)
+      const stem = strings.sub(leaf, 1, -5)
+      const items: {LinkOutput} = {
+        LinkOutput(leaf, false, false),
+        LinkOutput(stem .. ".wasm", false, false),
+        LinkOutput(stem .. ".wasm.map", false, false),
+        LinkOutput(stem .. ".wasm.trace.gz", false, false),
+      }
+      if row_count == 4 then return sort_outputs(items)
+      elseif row_count == 5 then
+        items[5] = LinkOutput(stem .. ".worker.mjs", false, false)
+        return sort_outputs(items)
+      elseif row_count == 6 then
+        items[5] = LinkOutput(stem .. ".worker.mjs", false, false)
+        items[6] = LinkOutput(stem .. ".sqlite3.wasm", false, false)
+        return sort_outputs(items)
+      else return nil end
+    when coff() then
+      local target_name = filename
+      if strings.lower(strings.sub(target_name, -4)) ~= ".exe" then target_name = target_name .. ".exe" end
+      return {LinkOutput(canonical_leaf(target_name), false, false)}
+    when macho() then
+      const leaf = canonical_leaf(filename)
+      return sort_outputs({
+        LinkOutput(leaf, true, false),
+        LinkOutput(leaf .. ".dSYM", false, true),
+      })
+    else
+      return {LinkOutput(canonical_leaf(filename), true, false)}
+    end
+  else return nil end
+end
+
+local function link_cert_path(root: string, target_id: string): string
+  return path.join(path.join(root, link_cert_dir), hex(target_id) .. ".cert")
+end
+
+local function prepare_link_cert_dir(root: string)
+  directory(path.join(root, link_cert_dir))
+end
+
+local function Transaction:guard_link_cert(target_id: string, mutating: boolean)
+  const dir = path.join(self.root, link_cert_dir)
+  const cert_file = link_cert_path(self.root, target_id)
+  const dir_canon = canonical_output(dir)
+  const cert_canon = canonical_output(cert_file)
+  if self.protected[cert_canon] or self.protected[dir_canon] then
+    fail("OutputCollision", "link certificate path overlaps a protected input: " .. cert_file)
+  end
+  if self.taken[cert_canon] or self.taken[dir_canon] then
+    fail("OutputCollision", "conflicting output path: " .. cert_file)
+  end
+  if mutating then
+    const dstat? = fs.lstat(dir)
+    if dstat and dstat.kind ~= "directory" then
+      fail("OutputKind", "cannot use non-directory link certificate path: " .. dir)
+    end
+    const fstat? = fs.lstat(cert_file)
+    if fstat and fstat.kind ~= "file" then
+      fail("OutputKind", "cannot replace non-regular link certificate: " .. cert_file)
+    end
+  end
+end
+
+local function remove_link_cert(root: string, target_id: string, cancel: diagnostic.Cancel)
+  checkpoint(cancel)
+  const filename = link_cert_path(root, target_id)
+  const info? = fs.lstat(filename)
+  if info and info.kind == "file" then fs.unlink(filename) end
+end
+
+local function Transaction:check_pack_assets(files: resolver.Files, assets: const {target.Asset},
+                                             cancel: diagnostic.Cancel)
+  for i = 1, #assets do
+    checkpoint(cancel)
+    const item = assets[i]
+    const filename = path.join(self.host.pack.root, path.from_slash(item.path))
+    const bytes = take(files:read(filename, file_limit))
+    if sha256.digest(bytes) ~= item.digest then fail("PackChanged", "pack asset digest does not match: " .. filename) end
+    self:protect_path(filename)
+    self:track_linked(filename, item.digest)
+  end
+end
+
+local function Transaction:verify_pack_assets(files: resolver.Files, product: Product, cancel: diagnostic.Cancel)
+  const pack = self.host.pack
+  case product
+  when program() then
+    self:check_pack_assets(files, pack.startup, cancel)
+    self:check_pack_assets(files, pack.runtime, cancel)
+  when library() then
+    case pack.spec.object_format
+    when wasm() then
+    else self:check_pack_assets(files, pack.runtime, cancel) end
+  end
+end
+
+local function Transaction:record_link_tool(files: resolver.Files, hash: sha256.Context, role: string,
+                                            program: string, cancel: diagnostic.Cancel): ResolvedTool?
+  const scrub = role == "cc" and is_wasm_format(self.host.pack.spec.object_format)
+  const tool? = resolve_tool(files, program, cancel, scrub)
+
+  if not tool then return nil end
+  token(hash, role)
+  token(hash, tool.identity)
+  self.link_tool_checks[#self.link_tool_checks + 1] = function(fs_files: resolver.Files, tok: diagnostic.Cancel)
+    check_c_tool(fs_files, tool, tok)
+  end
+  self:protect_path(tool.canonical)
+  return tool
+end
+
+local function Transaction:resolve_link_tools(files: resolver.Files, product: Product,
+                                              cancel: diagnostic.Cancel): string?
+  const host = self.host
+  const format = host.pack.spec.object_format
+  const hash = sha256.Context()
+  token(hash, "titan.link.tools.3.1")
+  case product
+  when library() then
+    case format
+    when wasm() then
+      if not self:record_link_tool(files, hash, "ar", host.tools.archiver, cancel) then return nil end
+    when coff() then
+      if not self:record_link_tool(files, hash, "cc", host.tools.clang, cancel) then return nil end
+      if #host.tools.linker > 0 then
+        if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
+      end
+    when macho() then
+      if not self:record_link_tool(files, hash, "ar", host.tools.archiver, cancel) then return nil end
+      if not self:record_link_tool(files, hash, "cc", host.tools.clang, cancel) then return nil end
+      if #host.tools.linker > 0 then
+        if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
+      end
+      const dsym_tool? = self:record_link_tool(files, hash, "dsymutil", dsymutil_program(host, cancel), cancel)
+      if not dsym_tool then return nil end
+      self.link_cert.dsymutil = dsym_tool.selected
+    else
+      if not self:record_link_tool(files, hash, "ar", host.tools.archiver, cancel) then return nil end
+      if not self:record_link_tool(files, hash, "cc", host.tools.clang, cancel) then return nil end
+      if #host.tools.linker > 0 then
+        if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
+      end
+    end
+  when program() then
+    const cc_tool? = self:record_link_tool(files, hash, "cc", host.tools.clang, cancel)
+    if not cc_tool then return nil end
+    case format
+    when wasm() then
+      if not self:record_link_tool(files, hash, "opt", host.optimizer, cancel) then return nil end
+      -- wasi-sdk's clang invokes its sibling wasm-ld directly (never --ld-path).
+      const sibling = path.join(path.dirname(cc_tool.canonical), "wasm-ld")
+      const sibling_stat? = fs.stat(sibling)
+      if sibling_stat and sibling_stat.kind == "file" then
+        if not self:record_link_tool(files, hash, "wasm-ld", sibling, cancel) then return nil end
+      end
+      for i = 1, #browser_sdk_assets do
+        checkpoint(cancel)
+        const name = browser_sdk_assets[i]
+        const filename = path.join(host.browser_sdk, name)
+        const info? = fs.stat(filename)
+        if info and info.kind == "file" then
+          const data = take(files:read(filename, file_limit))
+          const digest = sha256.digest(data)
+          token(hash, "sdk:" .. name)
+          token(hash, digest)
+          self:protect_path(filename)
+          self:track_linked(filename, digest)
+        else
+          token(hash, "sdk-absent:" .. name)
+        end
+      end
+    when macho() then
+      if #host.tools.linker > 0 then
+        if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
+      end
+      const dsym_tool? = self:record_link_tool(files, hash, "dsymutil", dsymutil_program(host, cancel), cancel)
+      if not dsym_tool then return nil end
+      self.link_cert.dsymutil = dsym_tool.selected
+    else
+      if #host.tools.linker > 0 then
+        if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
+      end
+    end
+  else return nil end
+  return hash:finish()
+end
+
+local function is_executable_mode(filename: string, mode: integer): boolean
+  if path.separator ~= "/" then return true end
+  if (mode & 0x49) == 0 then return false end
+  case executable_access(filename)
+  when allowed() then return true
+  else return false end
+end
+
+local function sort_names(items: {string}): const {string}
+  const sorted: {string} = {}
+  for i = 1, #items do sorted[i] = items[i] end
+  for i = 2, #sorted do
+    const cur = sorted[i]
+    local j = i - 1
+    while j >= 1 and bytewise_less(cur, sorted[j]) do
+      sorted[j + 1] = sorted[j]
+      j = j - 1
+    end
+    sorted[j + 1] = cur
+  end
+  return sorted as const {string}
+end
+
+local function hash_dir_entries(files: resolver.Files, hash: sha256.Context, dir: string,
+                                rel_prefix: string, budget: DirBudget, cancel: diagnostic.Cancel): boolean
+  const names = sort_names(fs.list(dir))
+  for i = 1, #names do
+    checkpoint(cancel)
+    const name = names[i]
+    const full = path.join(dir, name)
+    const rel = #rel_prefix == 0 and name or (rel_prefix .. "/" .. name)
+    const info? = fs.lstat(full)
+    if not info then return false end
+    if info.kind == "directory" then
+      token(hash, "d")
+      token(hash, rel)
+      const mode_bytes = strings.pack("<I4", info.mode & 0xfff)
+      hash:write(mode_bytes, 1, #mode_bytes)
+      if not hash_dir_entries(files, hash, full, rel, budget, cancel) then return false end
+    elseif info.kind == "file" then
+      if info.size > budget.remaining then return false end
+      case files:read(full, budget.remaining)
+      when cancelled() then raise Stop.cancelled()
+      when failed() then return false
+      when ok(data) then
+        budget.remaining = budget.remaining - #data
+        token(hash, "f")
+        token(hash, rel)
+        const mode_bytes = strings.pack("<I4", info.mode & 0xfff)
+        hash:write(mode_bytes, 1, #mode_bytes)
+        const file_digest = sha256.digest(data)
+        hash:write(file_digest, 1, #file_digest)
+      end
+    else
+      return false
+    end
+  end
+  return true
+end
+
+-- Hash a companion directory bundle (e.g. Mach-O .dSYM) recursively in
+-- locale-independent bytewise order, binding root/dir/file permission modes,
+-- member paths, kinds, and file digests while rejecting symlinks and non-regular entries.
+local function digest_directory(files: resolver.Files, root_dir: string, cancel: diagnostic.Cancel): string?
+  checkpoint(cancel)
+  const info? = fs.lstat(root_dir)
+  if not info or info.kind ~= "directory" then return nil end
+  const hash = sha256.Context()
+  token(hash, "titan.link.dir.1")
+  const root_mode = strings.pack("<I4", info.mode & 0xfff)
+  hash:write(root_mode, 1, #root_mode)
+  const budget = DirBudget(file_limit)
+  if not hash_dir_entries(files, hash, root_dir, "", budget, cancel) then return nil end
+  return hash:finish()
+end
+
+local function Transaction:verify_link_cert(files: resolver.Files, cert_file: string, expected_key: string,
+                                            product: Product, roots: const {string},
+                                            cancel: diagnostic.Cancel): (const {string})?
+  checkpoint(cancel)
+  const stat? = fs.lstat(cert_file)
+  if not stat then return nil end
+  if stat.kind ~= "file" then return nil end
+  if stat.size < 72 or stat.size > link_cert_limit then return nil end
+  -- Unreadable record files must raise an error rather than being silently ignored.
+  const bytes = fs.read_file(cert_file)
+  if #bytes < 72 or #bytes > link_cert_limit then return nil end
+  if strings.sub(bytes, 1, 4) ~= link_cert_magic then return nil end
+  const payload_len = #bytes - 32
+  const check = sha256.Context()
+  check:write(bytes, 1, payload_len)
+  if check:finish() ~= strings.sub(bytes, payload_len + 1) then return nil end
+  if strings.sub(bytes, 5, 36) ~= expected_key then return nil end
+  const n: integer = strings.unpack("<I4", bytes, 37)
+  if n < 1 or n > link_cert_max_outputs then return nil end
+
+  const expected? = expected_outputs(self.root, product, roots, self.host.pack.spec.object_format, n)
+  if not expected or #expected ~= n then return nil end
+
+  local pos = 41
+  const rows: {CertRow} = {}
+  for i = 1, n do
+    if pos + 4 > payload_len + 1 then return nil end
+    const plen: integer = strings.unpack("<I4", bytes, pos)
+    pos = pos + 4
+    if plen < 1 or pos + plen + 33 > payload_len + 1 then return nil end
+    const out_path = strings.sub(bytes, pos, pos + plen - 1)
+    pos = pos + plen
+    const kind_flag = strings.byte(bytes, pos)
+    pos = pos + 1
+    if kind_flag ~= 0 and kind_flag ~= 1 and kind_flag ~= 2 then return nil end
+    const expected_digest = strings.sub(bytes, pos, pos + 31)
+    pos = pos + 32
+    const want = expected[i]
+    const row_is_dir = kind_flag == 2
+    const row_exec = kind_flag == 1
+    if out_path ~= want.path or row_is_dir ~= want.is_dir or row_exec ~= want.executable then return nil end
+    rows[i] = CertRow(out_path, row_exec, row_is_dir, expected_digest)
+  end
+  if pos ~= payload_len + 1 then return nil end
+
+  local is_wasm_prog = false
+  local mjs_path = ""
+  case product
+  when program(filename) then
+    case self.host.pack.spec.object_format
+    when wasm() then
+      is_wasm_prog = true
+      mjs_path = canonical_leaf(filename)
+    end
+  end
+
+  local mjs_data: string?
+  const verified: {string} = {}
+  for i = 1, n do
+    const row = rows[i]
+    checkpoint(cancel)
+    const info? = fs.lstat(row.path)
+    if row.is_dir then
+      if not info or info.kind ~= "directory" then return nil end
+      const digest? = digest_directory(files, row.path, cancel)
+      if not digest or digest ~= row.digest then return nil end
+    else
+      if not info or info.kind ~= "file" then return nil end
+      if row.executable and not is_executable_mode(row.path, info.mode) then return nil end
+      case files:read(row.path, file_limit)
+      when cancelled() then raise Stop.cancelled()
+      when failed() then return nil
+      when ok(data) then
+        if sha256.digest(data) ~= row.digest then return nil end
+        if is_wasm_prog and row.path == mjs_path then mjs_data = data end
+      end
+      verified[#verified + 1] = row.path
+    end
+  end
+
+  if is_wasm_prog then
+    if not mjs_data then return nil end
+    const needs_worker = strings.find(mjs_data, "\nfunction titanBrowserStorage(") ~= nil
+    const needs_sql = strings.find(mjs_data, "\nfunction titanBrowserSql(") ~= nil
+    if needs_worker ~= (n >= 5) or needs_sql ~= (n == 6) then return nil end
+    const stem = strings.sub(mjs_path, 1, -5)
+    if not needs_worker and fs.lstat(stem .. ".worker.mjs") ~= nil then return nil end
+    if not needs_sql and fs.lstat(stem .. ".sqlite3.wasm") ~= nil then return nil end
+  end
+
+  for i = 1, #rows do
+    const row = rows[i]
+    const canon = canonical_output(row.path)
+    if not row.is_dir and self.protected[canon] then
+      fail("OutputCollision", "output path overlaps a protected input: " .. row.path)
+    end
+    self:claim_existing(row.path, row.is_dir)
+    self:track_linked(row.path, row.digest, row.is_dir)
+  end
+  return verified as const {string}
+end
+
+function Transaction:link_reuse(product: Product, roots: const {string}, image_key: string, cacheable: boolean,
+                                cancel: diagnostic.Cancel,
+                                archive_members: (const {string})?,
+                                coverage_output: string?): diagnostic.Result<|(const {string})?|>
+  return guarded<|(const {string})?|>(diagnostic.Stage.link(), self.root, function(): (const {string})?
+    checkpoint(cancel)
+    if coverage_output then self.coverage_dir = coverage_output end
+    const format = self.host.pack.spec.object_format
+    const tag, target_id = link_target_id(self.root, product, roots, format)
+    self.link_cert:reset(target_id, nil, false)
+    if not cacheable or has_opaque_link_env(format) then return nil end
+    const files = resolver.filesystem()
+    const tools_digest? = self:resolve_link_tools(files, product, cancel)
+    if not tools_digest then return nil end
+    const hash = sha256.Context()
+    token(hash, "titan.link.cert.3.1")
+    token(hash, image_key)
+    token(hash, tag)
+    token(hash, target_id)
+    token(hash, tools_digest)
+    -- Local library archives embed C object member basenames; bind them into
+    -- the local archive certificate without polluting the path-free image_key.
+    case product
+    when library() then
+      if archive_members then strings_key(hash, archive_members) end
+    end
+    const cert_key = hash:finish()
+    self.link_cert.cert_key = cert_key
+    const cert_file = link_cert_path(self.root, target_id)
+    const reused? = self:verify_link_cert(files, cert_file, cert_key, product, roots, cancel)
+    if reused then
+      -- Re-verify pack assets on warm hits identically to clean links.
+      self:verify_pack_assets(files, product, cancel)
+      for i = 1, #reused do
+        if self.protected[canonical_output(reused[i])] then
+          fail("OutputCollision", "output path overlaps a protected input: " .. reused[i])
+        end
+      end
+      self.link_cert:reset(target_id, cert_key, true)
+      return reused
+    end
+    return nil
+  end)
+end
+
+local function write_link_cert(root: string, target_id: string, cert_key: string,
+                               outputs: {LinkOutput}, cancel: diagnostic.Cancel)
+  const files = resolver.filesystem()
+  const raw: {LinkOutput} = {}
+  for i = 1, #outputs do
+    raw[i] = LinkOutput(canonical_leaf(outputs[i].path), outputs[i].executable, outputs[i].is_dir)
+  end
+  const sorted = sort_outputs(raw)
+  const buf = strings.writer()
+  defer buf:close()
+  buf:write(link_cert_magic)
+  buf:write(cert_key)
+  buf:write(strings.pack("<I4", #sorted))
+  for i = 1, #sorted do
+    checkpoint(cancel)
+    const item = sorted[i]
+    const info? = fs.lstat(item.path)
+    buf:write(strings.pack("<I4", #item.path))
+    buf:write(item.path)
+    if item.is_dir then
+      if not info or info.kind ~= "directory" then
+        fail("OutputKind", "published output is not a directory: " .. item.path)
+      end
+      const digest? = digest_directory(files, item.path, cancel)
+      if not digest then
+        fail("OutputKind", "published output directory contains invalid entries: " .. item.path)
+      end
+      buf:write(strings.char(2))
+      buf:write(digest)
+    else
+      if not info or info.kind ~= "file" then
+        fail("OutputKind", "published output is not a regular file: " .. item.path)
+      end
+      const data = take(files:read(item.path, file_limit))
+      buf:write(strings.char(item.executable and 1 or 0))
+      buf:write(sha256.digest(data))
+    end
+  end
+  const payload = buf:drain()
+  const record_bytes = payload .. sha256.digest(payload)
+  const dir = path.join(root, link_cert_dir)
+  directory(dir)
+  const probe = fs.tmpname()
+  defer fs.unlink(probe)
+  const tmp = path.join(dir, ".tmp-" .. path.basename(probe))
+  local renamed = false
+  defer do if not renamed then
+    const st? = fs.lstat(tmp)
+    if st and st.kind == "file" then fs.unlink(tmp) end
+  end end
+  fs.write_file(tmp, record_bytes)
+  checkpoint(cancel)
+  fs.rename(tmp, link_cert_path(root, target_id))
+  renamed = true
+end

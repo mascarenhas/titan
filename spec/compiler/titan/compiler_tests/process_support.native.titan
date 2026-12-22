@@ -1,0 +1,357 @@
+-- Shared native process and filesystem harness for runtime/packaging tests.
+-- Drains child stdout and stderr concurrently via titan.async so large stderr
+-- writes never deadlock on pipe capacity.
+local async = import "async"
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+
+record RunResult
+  const code: integer
+  const signal_number: integer
+  const stdout: string
+  const stderr: string
+end
+
+local function drain_stream(stream: os.InputStream): string
+  const out = strings.writer()
+  defer out:close()
+  for chunk in stream:read do out:write(chunk) end
+  stream:close()
+  return out:drain()
+end
+
+local function unwrap_stream(status: async.TaskStatus<|string, string|>): string
+  case status
+  when succeeded(text) then return text
+  when failed(err) then raise err.error
+  else raise "subprocess stream drain cancelled"
+  end
+end
+
+function spawn_capture(program: string, args: {string},
+                       env: {string: string}?, cwd: string?): RunResult
+  local cmd, argv = program, args
+  if cwd then
+    cmd = "/bin/sh"
+    const wrapped: {string} = {"-c", "cd \"$1\" && shift && exec \"$@\"", "sh", cwd}
+    if env then
+      wrapped[#wrapped + 1] = "/usr/bin/env"
+      wrapped[#wrapped + 1] = "-i"
+      for k, v in iter.pairs(env) do wrapped[#wrapped + 1] = k .. "=" .. v end
+    end
+    wrapped[#wrapped + 1] = program
+    for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+    argv = wrapped
+  elseif env then
+    cmd = "/usr/bin/env"
+    const wrapped: {string} = {"-i"}
+    for k, v in iter.pairs(env) do wrapped[#wrapped + 1] = k .. "=" .. v end
+    wrapped[#wrapped + 1] = program
+    for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+    argv = wrapped
+  end
+  const child = os.spawn(cmd, argv)
+  child.stdin:close()
+  const out_task = async.run<|string, string|>(function (): string
+    return drain_stream(child.stdout)
+  end)
+  const err_task = async.run<|string, string|>(function (): string
+    return drain_stream(child.stderr)
+  end)
+  const out_status, err_status = async.join_two(out_task, err_task)
+  const status = child:wait()
+  return RunResult(status.code, status.signal_number,
+                   unwrap_stream(out_status), unwrap_stream(err_status))
+end
+
+function remove_tree(target: string)
+  const st? = fs.lstat(target)
+  if not st then return end
+  if st.kind == "directory" then
+    const entries = fs.list(target)
+    for i = 1, #entries do remove_tree(path.join(target, entries[i])) end
+    fs.rmdir(target)
+  else
+    fs.unlink(target)
+  end
+end
+
+function mkdir_p(dir: string)
+  if fs.lstat(dir) then return end
+  const parent = path.dirname(dir)
+  if parent ~= dir and #parent > 0 then mkdir_p(parent) end
+  fs.mkdir(dir)
+end
+
+function temp_dir(): string
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  return fs.realpath(dir)
+end
+
+function copy_exec(src: string, dst: string)
+  mkdir_p(path.dirname(dst))
+  fs.write_file(dst, fs.read_file(src))
+  const res = spawn_capture("/bin/chmod", {"0755", dst})
+  test.assert(res.code == 0, "chmod failed: " .. res.stderr)
+end
+
+function clean_env(extra: {string: string}?): {string: string}
+  const env: {string: string} = {
+    ["PATH"] = "/usr/bin:/bin",
+    ["HOME"] = os.getenv("HOME") or "/tmp",
+  }
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+function abi3_prefix(): string
+  const explicit? = os.getenv("TITAN_ABI3_PREFIX")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  const root? = os.getenv("TITAN_ROOT")
+  if root and #root > 0 then return fs.realpath(root) end
+  raise "set TITAN_ABI3_PREFIX to an installed ABI 3 Titan prefix"
+end
+
+function lua_prefix(): string
+  const explicit? = os.getenv("TITAN_LUA_PREFIX")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  return abi3_prefix()
+end
+
+function clang_bin(): string
+  const explicit? = os.getenv("TITAN_CLANG")
+  if explicit and #explicit > 0 then return explicit end
+  const llvm_prefix? = os.getenv("LLVM_PREFIX")
+  if llvm_prefix and #llvm_prefix > 0 then return path.join(llvm_prefix, "bin", "clang") end
+  return "clang"
+end
+
+function node_bin(): string
+  const explicit? = os.getenv("TITAN_NODE")
+  if explicit and #explicit > 0 then return explicit end
+  return "node"
+end
+
+-- Shared strict Wasm import validator against scripts/browser_imports.lua.
+-- Checks module, name, exact import kind/signature (rejecting non-function
+-- imports under function signatures and vice versa), optional required import,
+-- and optional Emscripten invoke_* prohibition.
+function check_browser_imports_raw(lua_exe: string, wasm_or_mjs: string, classes: const {string},
+                                   required_name: string?, forbid_invoke: boolean?): RunResult
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #classes do
+    if i > 1 then w:write(",") end
+    w:write('"' .. classes[i] .. '"')
+  end
+  const class_list = w:drain()
+  const script = [==[
+local manifest = dofile("scripts/browser_imports.lua")
+local wasm_path = assert(arg[1])
+local required = arg[2] or ""
+local forbid_invoke = arg[3] == "1"
+if wasm_path:sub(-4) == ".mjs" then wasm_path = wasm_path:sub(1, -5) .. ".wasm" end
+local f = assert(io.open(wasm_path, "rb"))
+local data = assert(f:read("a")); f:close()
+assert(data:sub(1, 8) == "\0asm\1\0\0\0", "not a Wasm module: " .. wasm_path)
+local pos = 9
+local function uleb()
+  local v, s = 0, 0
+  while true do
+    local b = assert(data:byte(pos)); pos = pos + 1
+    v = v | ((b & 0x7f) << s)
+    if b < 0x80 then return v end
+    s = s + 7
+  end
+end
+local function str()
+  local n = uleb(); local s = data:sub(pos, pos + n - 1); pos = pos + n; return s
+end
+local valtypes = { [0x7f]="i32", [0x7e]="i64", [0x7d]="f32", [0x7c]="f64", [0x7b]="v128", [0x70]="funcref", [0x6f]="externref", [0x69]="exnref" }
+local function vt()
+  local b = assert(data:byte(pos)); pos = pos + 1
+  return assert(valtypes[b], "unknown valtype " .. b)
+end
+local types, imports = {}, {}
+while pos <= #data do
+  local id = data:byte(pos); pos = pos + 1
+  local sz = uleb(); local after = pos + sz
+  if id == 1 then
+    local n = uleb()
+    for i = 0, n - 1 do
+      assert(data:byte(pos) == 0x60); pos = pos + 1
+      local np = uleb(); local ps = {}
+      for j = 1, np do ps[j] = vt() end
+      local nr = uleb(); local rs = {}
+      for j = 1, nr do rs[j] = vt() end
+      types[i] = "(" .. table.concat(ps, ",") .. ")->(" .. table.concat(rs, ",") .. ")"
+    end
+  elseif id == 2 then
+    local n = uleb()
+    for _ = 1, n do
+      local m, nm = str(), str()
+      local kind = data:byte(pos); pos = pos + 1
+      if kind == 0 then
+        local ti = uleb()
+        imports[#imports + 1] = { m, nm, "function", assert(types[ti]) }
+      elseif kind == 1 then
+        pos = pos + 1; local fl = data:byte(pos); pos = pos + 1; uleb(); if (fl & 1) == 1 then uleb() end
+        imports[#imports + 1] = { m, nm, "table", "table" }
+      elseif kind == 2 then
+        local fl = data:byte(pos); pos = pos + 1; uleb(); if (fl & 1) == 1 then uleb() end
+        imports[#imports + 1] = { m, nm, "memory", "memory" }
+      elseif kind == 3 then
+        pos = pos + 2
+        imports[#imports + 1] = { m, nm, "global", "global" }
+      elseif kind == 4 then
+        pos = pos + 1; local ti = uleb()
+        imports[#imports + 1] = { m, nm, "tag", "tag" .. assert(types[ti]) }
+      else
+        error("unsupported import kind " .. kind)
+      end
+    end
+  end
+  pos = after
+end
+local wanted = {}
+for _, c in ipairs({]==] .. class_list .. [==[}) do wanted[c] = true end
+local allowed = {}
+for _, row in ipairs(manifest.imports) do
+  if wanted[row[1]] then
+    local key = row[2] .. "\0" .. row[3]
+    allowed[key] = row[4]
+  end
+end
+local saw_required = (required == "")
+for _, imp in ipairs(imports) do
+  if forbid_invoke and imp[2]:sub(1, 7) == "invoke_" then
+    error("forbidden Emscripten invoke_* import " .. imp[1] .. "." .. imp[2] .. " in " .. wasm_path)
+  end
+  if imp[2] == required then saw_required = true end
+  local key = imp[1] .. "\0" .. imp[2]
+  local expect = allowed[key]
+  assert(expect, "disallowed Wasm import " .. imp[1] .. "." .. imp[2] .. " (" .. imp[3] .. ") in " .. wasm_path)
+  local actual = imp[3] == "function" and imp[4] or imp[3]
+  assert(expect == actual, "import kind/signature mismatch for " .. imp[1] .. "." .. imp[2] .. ": " .. actual .. " vs " .. expect)
+end
+assert(saw_required, "missing required Wasm import " .. required .. " in " .. wasm_path)
+]==]
+  const dir = temp_dir()
+  defer remove_tree(dir)
+  const f = path.join(dir, "check_imp.lua")
+  fs.write_file(f, script)
+  return spawn_capture(lua_exe, {"-E", f, wasm_or_mjs, required_name or "", forbid_invoke and "1" or "0"}, clean_env())
+end
+
+function check_browser_imports(lua_exe: string, wasm_or_mjs: string, classes: const {string},
+                               required_name: string?, forbid_invoke: boolean?)
+  const r = check_browser_imports_raw(lua_exe, wasm_or_mjs, classes, required_name, forbid_invoke)
+  test.assert(r.code == 0 and r.signal_number == 0,
+              "browser import check failed (" .. wasm_or_mjs .. "):\n" .. r.stdout .. r.stderr)
+end
+
+-- Pure-Lua evidence verifier against canonical scripts/browser_stdlib_inventory.lua.
+-- Counts only passed cases with zero failed/skipped descendants, parses
+-- OS-STREAMS names, verifies every inventory reference for `owner`, and
+-- optionally asserts an exact count of distinct `<owner>.*` passed cases.
+function require_browser_evidence(lua_exe: string, output: string, owner: string, exact_prefix_count: integer?)
+  const script = [==[
+local inventory = dofile("scripts/browser_stdlib_inventory.lua")
+local out_path = assert(arg[1])
+local target_owner = assert(arg[2])
+local exact_n = tonumber(arg[3] or "") or 0
+local f = assert(io.open(out_path, "rb"))
+local output = assert(f:read("a")); f:close()
+
+local function test_reference(t)
+  if type(t) ~= "string" then return nil end
+  if t:match("^os%.browser_tests:[^%s]+$") then return "harness" end
+  if not t:match("^[%w_]+%.[%w_.]*[%w_]$") or t:find("..", 1, true) then return nil end
+  return select(2, t:gsub("%.", "")) == 1 and "owner" or "case"
+end
+
+local refs = {}
+local function add(t, label)
+  local kind = test_reference(t)
+  if kind then
+    refs[#refs + 1] = {
+      test = t, kind = kind, label = label,
+      owner = kind == "harness" and "os.browser_tests" or t:match("^[%w_]+%.[%w_]+"),
+    }
+  end
+end
+for _, row in ipairs(inventory.modules) do add(row.test, row[1]) end
+for modname, rows in pairs(inventory.members) do
+  for _, row in ipairs(rows) do add(row[3], modname .. "." .. row[1]) end
+end
+for _, row in ipairs(inventory.stock_lua or {}) do add(row[3], "stock Lua " .. row[1]) end
+
+local passed, unfinished = {}, {}
+for raw in (output .. "\n"):gmatch("([^\n]*)\n") do
+  local line = raw:gsub("\r$", "")
+  local name = line:match("^%[       OK %] (.-) %(%d+%.%d%d ms%)$")
+  if name then passed[name] = true end
+  local other = line:match("^%[  SKIPPED %] (.*)$") or line:match("^%[  FAILED  %] (.*)$")
+  if other then unfinished[#unfinished + 1] = other end
+end
+for name in pairs(passed) do
+  local prefix = name .. "."
+  for _, text in ipairs(unfinished) do
+    if text:sub(1, #prefix) == prefix then passed[name] = nil; break end
+  end
+end
+local summary = output:match("OS%-STREAMS (%b{})")
+if summary and summary:find('"verdict":"PASS"', 1, true) then
+  for name in (summary:match('"names":(%b[])') or ""):gmatch('"([^"]*)"') do
+    passed["os.browser_tests:" .. name] = true
+  end
+end
+
+local missing, checked = {}, 0
+for _, ref in ipairs(refs) do
+  if ref.owner == target_owner then
+    checked = checked + 1
+    local found = passed[ref.test]
+    if ref.kind == "owner" then
+      local prefix = ref.test .. "."
+      for name in pairs(passed) do
+        if name:sub(1, #prefix) == prefix then found = true; break end
+      end
+    end
+    if not found then missing[#missing + 1] = ref.label .. ": " .. ref.test end
+  end
+end
+if #missing > 0 then
+  table.sort(missing)
+  error("inventory tests that did not pass for " .. target_owner .. ":\n" .. table.concat(missing, "\n"))
+end
+if exact_n > 0 then
+  local prefix = target_owner .. "."
+  local count = 0
+  for name in pairs(passed) do
+    if name:sub(1, #prefix) == prefix then count = count + 1 end
+  end
+  assert(count == exact_n, "expected " .. exact_n .. " distinct passing " .. target_owner .. " cases, got " .. count)
+else
+  assert(checked > 0, "no canonical inventory references found for " .. target_owner)
+end
+]==]
+  const dir = temp_dir()
+  defer remove_tree(dir)
+  const f = path.join(dir, "check_ev.lua")
+  const out_f = path.join(dir, "output.log")
+  fs.write_file(f, script)
+  fs.write_file(out_f, output)
+  const r = spawn_capture(lua_exe, {"-E", f, out_f, owner, exact_prefix_count and ("" .. exact_prefix_count) or "0"},
+                          clean_env())
+  test.assert(r.code == 0 and r.signal_number == 0,
+              "browser inventory evidence check failed (" .. owner .. "):\n" .. r.stdout .. r.stderr)
+end

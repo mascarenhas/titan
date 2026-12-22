@@ -1,0 +1,25 @@
+-- S0 c_ffi_counted_strings_spec.lua@89: counted C pointer-to-string code generation accepts zero-length NULL and non-NULL copies without reading the pointer
+function empty_null(): string
+    const pointer: foreign *char = nil
+    return pointer as string(0)
+end
+function empty_present(): string
+    const pointer: foreign const *void = "x"
+    return pointer as string(0)
+end
+function null_copy(length: integer): string
+    const pointer: foreign *char = nil
+    return pointer as string(length)
+end
+function null_accepts(length: integer): boolean
+    const pointer: foreign *char = nil
+    return pointer is string(length)
+end
+function present_accepts(length: integer): boolean
+    const pointer: foreign const *char = "x"
+    return pointer is string(length)
+end
+function legacy_null_accepts(): boolean
+    const pointer: foreign *char = nil
+    return pointer is string
+end

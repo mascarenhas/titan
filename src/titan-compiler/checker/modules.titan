@@ -1,0 +1,493 @@
+--- Combine original declarations in resolver order without joining source
+-- bytes. Only the selected main file may contribute a module initializer.
+function assemble(name: string, files: const {syntax.FileSyntax}): diagnostic.Result<|syntax.ModuleSyntax|>
+  if #files == 0 then
+    const reason = diagnostic.Reason.external(nil, "MissingMain", "no main source for module '" .. name .. "'")
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(), reason)})
+  end
+  const main = files[1]
+  if #files == 1 then return diagnostic.Result.ok(syntax.ModuleSyntax(name, files, main.declarations, main.initializer)) end
+  const declarations: {syntax.Decl} = {}
+  for i = 1, #files do
+    const tree = files[i]
+    if i > 1 and tree.initializer then
+      const start = tree.initializer.span.first
+      const problem = diagnostic.Diagnostic(source.Span(tree.file, start, start + 2), "ContributorInitializer",
+          "module initializer is only allowed in the folder main source '" .. main.file.display_path .. "'")
+      return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                                                        diagnostic.Reason.located(problem))})
+    end
+    for j = 1, #tree.declarations do declarations[#declarations + 1] = tree.declarations[j] end
+  end
+  return diagnostic.Result.ok(syntax.ModuleSyntax(name, files, declarations as const {syntax.Decl}, main.initializer))
+end
+
+local function identifier(decl: syntax.Decl): syntax.Identifier?
+  case decl.kind
+  when variable(_, binding) then return binding.name
+  when func(name) then return name
+  when import_module(name) then return name
+  when import_header() then return nil
+  when c_alias() then return nil
+  when raw_func(name) then return name
+  when record_type(name) then return name
+  when union_type(name) then return name
+  when interface_type(name) then return name
+  when alias(name) then return name
+  when method() then return nil
+  when static() then return nil
+  end
+end
+
+local function State:reserve()
+  const decls = self.module.declarations
+  for i = 1, #decls do
+    const decl = decls[i]
+    case decl.kind
+    when alias() then
+    when interface_type() then
+    else
+      const id? = identifier(decl)
+      if id then self:reserve_name(decl, id.text) end
+    end
+  end
+  self:reserve_types()
+end
+
+local function State:reserve_name(decl: syntax.Decl, name: string)
+  const first? = self.first[name]
+  if first then
+    const line, col = first.span:line_column()
+    self:problem(decl.span, "DuplicateDeclaration", "duplicate declaration for " .. name .. ", previous one at " ..
+                 first.span.file.display_path .. ":" .. line .. ":" .. col)
+  else
+    self.first[name] = decl
+    case decl.kind
+    when record_type(id, _, binders) then self:owner_header(decl, id, types.OwnerKind.record_type(), binders)
+    when union_type(id, _, binders) then self:owner_header(decl, id, types.OwnerKind.union_type(), binders)
+    end
+  end
+end
+
+-- Paired source shapes also contain public constructors. Their deserialized
+-- instances need not be pointer-identical to those in the public view.
+local function State:source_entry(item: types.Export)
+  case item
+  when func(fn) then self.source_calls[fn] = true
+  when variable() then self.source_variables[item] = true
+  when alias() then self.source_aliases[item] = true
+  when record_type(owner, _, _, ctor) then
+    if not ctor then return end
+    const public? = self.owners[owner_key(owner)]
+    if public then
+      case public when record_type(_, _, _, visible) then if visible then return end end
+    end
+    self.source_calls[ctor] = true
+  when union_type(owner, variants) then
+    local visible = 0
+    const public? = self.owners[owner_key(owner)]
+    if public then case public when union_type(_, exported) then visible = #exported end end
+    for i = 1, #variants do
+      if variants[i].tag >= visible then self.source_calls[variants[i].constructor] = true end
+    end
+  end
+end
+
+local function State:import_entries(members: Scope?, module: string, entries: const {types.Export},
+                                     docs: {string: types.Document}?, owners: {string: types.Export})
+  for i = 1, #entries do
+    const item = entries[i]
+    if owners == self.private_owners then self:source_entry(item) end
+    const name = item:name()
+    const label = declaration_key(item)
+    local publish = true
+    case item
+    when record_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
+    when union_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
+    when interface_type(owner) then
+      owners[owner_key(owner)] = item
+      if members then members:add_type(item); publish = members.names[name] == nil end
+    when alias() then
+      if members then members:add_type(item); publish = members.names[name] == nil end
+    when raw(entry) then
+      if members then
+        const raw = raw_symbol(entry.module, entry.name, false, entry.prototype)
+        members:put(Symbol(name, SymbolKind.raw(raw), nil, docs[name], #members.ordered + 1))
+        publish = false
+      end
+    when func(fn) then
+      if fn.owner then
+        const index = owners == self.owners and self.defs.members or self.defs.private_members
+        const key = member_key(fn.owner, fn.name)
+        if not index[key] then self.member_order[#self.member_order + 1] = fn end
+        index[key] = fn
+        publish = false
+      end
+    end
+    if publish and members then
+      members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[label], #members.ordered + 1))
+    end
+  end
+end
+
+local function import_view(imported: Imported, required: boolean): (types.InterfaceSnapshot?, (const {types.Export})?)
+  case imported
+  when public(snapshot) then
+    if required then return nil, nil end
+    return snapshot, nil
+  when source(snapshot, entries) then
+    if required then return snapshot, entries end
+    return snapshot, nil
+  end
+end
+
+local function State:import_module(alias: syntax.Identifier, path: string, span: source.Span,
+                                   order: integer, imported: Imported?)
+  const name, required = syntax.normalize_import(path)
+  if imported == nil then
+    self:problem(span, "MissingImport", (required and "source module '" or "module '") .. name .. "' not found")
+    return
+  end
+  const view?, private? = import_view(imported, required)
+  if view == nil then self:problem(span, "SourceRequired", "source required for module '" .. name .. "'"); return end
+  if view.name ~= name or view.abi_key ~= self.destination.abi_key then
+    self:problem(span, "ImportMismatch", "incompatible interface for module '" .. name .. "'")
+    return
+  end
+  const members = scope(nil)
+  const docs: {string: types.Document} = {}
+  for i = 1, #view.docs do docs[view.docs[i].key] = view.docs[i].document end
+  self:import_entries(members, name, view.exports, docs, self.owners)
+  if private then
+    case imported when source(_, _, _, _, hidden) then
+      if hidden then for i = 1, #hidden do docs[hidden[i].key] = hidden[i].document end end
+    end
+    const first = self.source_orders[name] == nil
+    if first then
+      self.source_orders[name] = order
+      for i = 1, #private do
+        const entry = private[i]
+        case entry
+        when record_type() then self.imported_shapes[#self.imported_shapes + 1] = entry
+        when union_type() then self.imported_shapes[#self.imported_shapes + 1] = entry
+        end
+      end
+    end
+    self:import_entries(members, name, private, docs, self.private_owners)
+    case imported
+    when source(_, _, headers, raw) then
+      if #headers > 0 or #raw > 0 then
+        self:foreign_unit():inherit(name, members, first, headers, raw)
+        if first then
+          const entries: {types.Export} = {}
+          for i = 1, #view.exports do entries[i] = view.exports[i] end
+          for i = 1, #private do entries[#entries + 1] = private[i] end
+          self.c_imports[#self.c_imports + 1] = CImport(name, entries as const {types.Export}, span, true)
+        end
+      end
+    end
+  end
+  if not private then self.c_imports[#self.c_imports + 1] = CImport(name, view.exports, span, false) end
+  self:include_layouts(view)
+  self.registered[name] = true
+  self.imports[#self.imports + 1] = types.Import(name, required)
+  if required or not self.docs.by_module[name] then self.docs.by_module[name] = docs end
+  const doc? = docs[types.DocKey.module_doc():pack()]
+  self.top:put(Symbol(alias.text, SymbolKind.namespace(name, members), alias.span, doc, order))
+  self.facts[#self.facts + 1] = {span = alias.span, definition = alias.span, ty = nil_type,
+    detail = "module " .. name, documentation = doc, owner = nil, member = nil}
+end
+
+local function State:include_layouts(view: types.InterfaceSnapshot)
+  for i = 1, #view.layouts do
+    const layout = view.layouts[i]
+    const key = owner_key(layout.owner)
+    if not self.layout_owners[key] then
+      self.layout_owners[key] = true
+      self.layouts[#self.layouts + 1] = layout
+    end
+  end
+end
+
+-- Keep the owner lookup independent of lexical imports. Memoize misses
+-- within this check only; even a completion probe sees just its own catalog.
+local function State:recover_owner(module: string)
+  if not self.catalog or module == self.module.name or self.registered[module] ~= nil then return end
+  self.registered[module] = false
+  const view? = self.catalog:public_view(module)
+  if not view or view.name ~= module or view.abi_key ~= self.destination.abi_key then return end
+  self:import_entries(nil, module, view.exports, nil, self.owners)
+  if #view.docs > 0 then
+    const docs: {string: types.Document} = {}
+    for i = 1, #view.docs do docs[view.docs[i].key] = view.docs[i].document end
+    self.docs.by_module[module] = docs
+  end
+  self:include_layouts(view)
+end
+
+local function State:load_imports(imports: const {Imported})
+  local index = 0
+  const decls = self.module.declarations
+  for i = 1, #decls do
+    const decl = decls[i]
+    case decl.kind
+    when import_module(alias, path, literal_span) then
+      index = index + 1
+      if self.first[alias.text] == decl then self:import_module(alias, path, literal_span, i, imports[index]) end
+    end
+  end
+  if index < #imports then raise "resolver supplied more interfaces than written imports" end
+end
+
+local function State:variable(decl: syntax.Decl, order: integer, is_const: boolean, binding: syntax.Binding,
+                              init: syntax.Expr?, stores: {Statement})
+  const name = binding.name
+  local ty: types.Type?, value_expr: Expression?
+  self.frontier = order
+  if binding.annotation then ty = self:resolve(binding.annotation) end
+  if init then
+    const frame = Frame(self, self.top, {}, false, {}, false, order, is_const, false, false)
+    const expr? = frame:expression(init, 1, ty)
+    if expr then
+      if ty == nil then ty = expr.ty:required() end
+      value_expr = self:adjust(expr, ty, "declaration of module variable " .. name.text)
+    end
+  end
+  self.frontier = nil
+  if not init and ty then
+    if not ty:accepts_nil() then
+      self:problem(name.span, "ModuleInitializer", (is_const and "const " or "") .. "module variable '" .. name.text ..
+                   "' cannot be initialized with nil because type '" .. ty:display() .. "' does not accept nil")
+      return
+    end
+    value_expr = self:adjust(literal(name.span, syntax.Literal.nil_value()), ty, "module initializer")
+  end
+  if ty == nil or value_expr == nil then return end
+  if not tvalue_representable(ty) then
+    self:problem(binding.annotation and binding.annotation.span or name.span, "SlotType", "module variable '" ..
+                 name.text .. "' in module '" .. self.module.name .. "' cannot have type '" .. ty:display() ..
+                 "' because it has no TValue representation")
+  end
+  if init then
+    const stored? = Initializer(self, init.span, false):visit(value_expr, false)
+    if is_const and stored then self.callable_constants[name.text] = stored end
+  end
+  self:require_nominal(ty)
+  if not decl.is_local then self:public_type(decl.span, ty) end
+  const item = types.Export.variable(name.text, ty, is_const)
+  const symbol = Symbol(name.text, SymbolKind.declaration(self.module.name, item), name.span, nil, order)
+  self.top:put(symbol)
+  self:fact(name.span, symbol, ty)
+  const place = PlacePlan.global(self.module.name, name.text)
+  stores[#stores + 1] = Statement(decl.span, StatementKind.assign({place}, {value_expr}))
+end
+
+local function State:body(decl: syntax.Decl, callable: types.Callable, params: const {syntax.Parameter},
+                          body: syntax.Block): Function
+  const sig = callable.declared
+  self.defs.current = self.defs.scopes[decl]
+  local sites: {const {Expression}}?
+  for i = 1, #sig.results do if mutable_array(sig.results[i]) then sites = {}; break end end
+  const frame = Frame(self, scope(self.top), {}, false, sig.results, false, nil, false, false, false,
+                      nil, nil, nil, nil, sig.vararg, sig.flex, nil, nil, sites)
+  local receiver: Binding?
+  if callable.receiver then
+    receiver = Binding("self", callable.receiver, false, StorageClass.local_value(), decl.span)
+    frame.current:put(Symbol("self", SymbolKind.binding(receiver, true), decl.span, nil, 1))
+  end
+  const bindings: {Binding} = {}
+  for i = 1, #params do bindings[i] = frame:declare(params[i].name, sig.inputs[i], false, true, false) end
+  const block = frame:block(body)
+  frame:check_return_coverage(decl.span)
+  if sites then self.linear:function_results(callable, sites) end
+  self.defs.current = nil
+  return Function(callable, bindings as const {Binding}, block, decl.span, receiver)
+end
+
+local function State:program(): CheckedModule?
+  const module = self.module
+  const decls = module.declarations
+  const stores: {Statement}, functions: {Function} = {}, {}
+  const exports: {types.Export}, private: {types.Export} = {}, {}
+  const surface: {types.Export} = {}
+  for i = 1, #decls do
+    if self:cancelled() then return nil end
+    const decl = decls[i]
+    case decl.kind
+    when variable(is_const, binding, init) then
+      if self.first[binding.name.text] == decl then self:variable(decl, i, is_const, binding, init, stores) end
+    end
+  end
+  for i = 1, #decls do
+    if self:cancelled() then return nil end
+    const decl = decls[i]
+    const id? = identifier(decl)
+    const symbol? = id and self.top.names[id.text]
+    case decl.kind
+    when alias(name) then
+      if self.defs.type_decls[name.text] == decl then
+        const target? = self.defs.aliases[name.text].resolved
+        const entries = decl.is_local and private or exports
+        if target then entries[#entries + 1] = types.Export.alias(name.text, target) end
+      end
+    when interface_type(name) then
+      if self.defs.type_decls[name.text] == decl then
+        const entry? = self.owners[owner_key(self.nominals[name.text])]
+        if entry then exports[#exports + 1] = entry end
+      end
+    when method(_, _, _, sig, body) then self:member_body(decl, sig, body, functions, exports, private)
+    when static(_, _, _, sig, body) then self:member_body(decl, sig, body, functions, exports, private)
+    end
+    if symbol and self.first[id.text] == decl then
+      case symbol.kind
+      when raw(entry) then
+        if not entry.is_local then
+          exports[#exports + 1] = types.Export.raw(types.RawEntry(module.name, entry.name, entry:prototype()))
+        end
+        case decl.kind
+        when raw_func(_, params, _, body) then self:raw_body(entry, params, body, decl.span)
+        end
+      when declaration(_, item) then
+        local projection: types.Export?
+        case item
+        when func(callable) then
+          case decl.kind
+          when func(_, params, _, body) then functions[#functions + 1] = self:body(decl, callable, params, body)
+          end
+        when record_type(owner, fields, generated, ctor) then
+          case decl.kind
+          when record_type(_, written) then
+            if generated then functions[#functions + 1] = constructor_body(ctor, written, decl.span) end
+            projection = self:public_record(owner, fields, written, item, ctor)
+          end
+        when union_type(owner, variants) then
+          case decl.kind
+          when union_type(_, written) then
+            projection = publish_union(item, owner, variants, written, functions)
+          end
+        end
+        if decl.is_local then
+          private[#private + 1] = item
+          if projection then surface[#surface + 1] = projection end
+        else
+          exports[#exports + 1] = projection or item
+          if projection and projection ~= item then private[#private + 1] = item end
+        end
+      end
+    end
+  end
+  local init: Block?
+  if module.initializer then
+    const frame = Frame(self, scope(self.top), {}, false, {}, true, nil, false, false, false)
+    frame:statements(module.initializer, stores)
+    init = Block(stores as const {Statement}, module.initializer.span)
+  elseif #stores > 0 then
+    init = Block(stores as const {Statement}, stores[1].span)
+  end
+  if not self.probe then self:required_layouts() end
+  const unit? = self.c
+  if unit then
+    unit:finish(self)
+    if unit.pending then return nil end
+  end
+  if #self.issues > 0 or self.probe then return nil end
+  if not self:public_constraints(exports) then return nil end
+  self:retain_declarations(exports)
+  self:retain_declarations(private)
+  const snapshot = types.InterfaceSnapshot(module.name, self.destination.abi_key,
+      exports as const {types.Export}, self.imports as const {types.Import}, {}, {}, self.docs.public as const {types.NamedDoc})
+  return {
+    name = module.name, target = self.destination, functions = functions as const {Function},
+    initializer = init, requirements = self.requirements as const {types.Requirement},
+    witnesses = self.witnesses as const {types.Witness},
+    environment = unit and unit.environment,
+    raw_functions = unit and (unit.raw as const {RawFunction}) or {},
+    c_declarations = unit and unit.answer and unit.answer.declarations or {},
+    observations = unit and unit.answer and unit.answer.observations or {},
+    declared = snapshot, private_entries = private as const {types.Export},
+    local_nominals = surface as const {types.Export},
+    private_docs = self.docs.private as const {types.NamedDoc},
+    dependencies = self.layouts as const {types.Layout},
+    imported_shapes = self.imported_shapes as const {types.Export},
+    method_spans = self.defs.method_spans,
+    cells = self:boxed_bindings(), inlined = self.capture.inlined,
+    consumes = self.linear.consume,
+  }
+end
+
+local function run(module: syntax.ModuleSyntax, imports: const {Imported}, destination: target.TargetSpec,
+                   probe: Probe?, cancel: diagnostic.Cancel, config: ForeignConfig?,
+                   catalog: cmodel.Answer?, public_catalog: Catalog?,
+                   previous: (const {cmodel.Query})?, visibility: LocalVisibility?): (State, CheckedModule?)
+  const state: State = {
+    module = module, destination = destination, cancel = cancel, top = scope(nil), first = {}, defs = definitions(),
+    docs = documents(), member_order = {}, local_methods = {}, callable_constants = {},
+    issues = {}, facts = {}, imports = {}, c_imports = {}, layouts = {}, layout_owners = {},
+    witnesses = {}, checking_pairs = {}, frontier = nil, capture = CaptureState({}, {}, {}, {}), linear = Linearity({}, {}, {}),
+    requirements = {}, required = {}, nominals = {}, owners = {},
+    private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
+    source_aliases = {},
+    catalog = public_catalog, visibility = visibility, foreign_config = config, registered = {}, retained = {},
+    flexible_counts = {}, probe = probe, c = nil, stopped = false,
+  }
+  if state:cancelled() then return state, nil end
+  state:reserve()
+  for i = 1, #module.files do state.docs:file(module.files[i], i == 1, state) end
+  if state:cancelled() then return state, nil end
+  state:load_imports(imports)
+  if state:cancelled() then return state, nil end
+  state:headers(config, catalog, previous)
+  if not probe then
+    for i = 1, #state.c_imports do state:imported_declarations(state.c_imports[i]) end
+  end
+  if #state.issues > 0 and not probe then
+    -- The C questions asked so far are still answered, so a later round can
+    -- report what depends on them alongside these errors.
+    if state.c then state.c:finish(state) end
+    return state, nil
+  end
+  state:prepare_types()
+  state:signatures()
+  state:finish_applications()
+  if state:cancelled() then return state, nil end
+  return state, state:program()
+end
+
+--- Ordinary source errors are a completed check without a publishable graph.
+-- The optional query service is borrowed; scalar syntax never opens a C job.
+function check(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
+               queries: cmodel.Queries?, cancel: diagnostic.Cancel,
+               foreign_config: ForeignConfig?, public_catalog: Catalog?,
+               visibility: LocalVisibility?): diagnostic.Result<|Check|>
+  local catalog: cmodel.Answer?, previous: (const {cmodel.Query})?
+  while true do
+    const state, checked? = run(module, imports, target, nil, cancel, foreign_config, catalog, public_catalog, previous, visibility)
+    if state:cancelled() then return diagnostic.Result.cancelled() end
+    if checked then return diagnostic.Result.ok(Check(checked, {}, state.facts as const {Fact})) end
+    const unit? = state.c
+    if not unit or not unit.pending then
+      return diagnostic.Result.ok(Check(nil, state.issues as const {diagnostic.Issue}, {}))
+    end
+    if not queries then
+      const reason = diagnostic.Reason.external(nil, "MissingQueries", "C declarations require a query service")
+      return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(), reason)})
+    end
+    -- Each batch supersedes the complete previous TU. No part of a provisional
+    -- check (including its diagnostics and navigation facts) is published.
+    if previous and #previous == #unit.questions then
+      const issue = diagnostic.Reason.external(nil, "IncompleteCAnswer", "C service omitted a requested declaration")
+      return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(), issue)})
+    end
+    previous = unit.questions as const {cmodel.Query}
+    case queries:resolve(target, unit.environment, previous, cancel)
+    when ok(answer) then catalog = answer
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed(issues) then
+      if cancel:cancelled() then return diagnostic.Result.cancelled() end
+      case issues[1].reason
+      when located() then return diagnostic.Result.ok(Check(nil, issues, {}))
+      when external() then return diagnostic.Result.failed(issues)
+      end
+    end
+  end
+end

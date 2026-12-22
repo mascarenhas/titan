@@ -23,7 +23,7 @@ let browser;
 async function nodeDefault() {
   const {default: create} = await import(pathToFileURL(join(workspace, 'site/hello.mjs')).href);
   const stdout = [], stderr = [];
-  const instance = create({stdout: bytes => { stdout.push(...bytes); }, stderr: bytes => { stderr.push(...bytes); }});
+  const instance = create({requireTrace: true, stdout: bytes => { stdout.push(...bytes); }, stderr: bytes => { stderr.push(...bytes); }});
   try {
     await instance.initialize();
     assert.equal(instance.trace.state, 'ready', instance.trace.reason);
@@ -117,9 +117,9 @@ async function documented(label, folder, location) {
 async function viteAssets() {
   const assets = await readdir(join(workspace, 'vite-app/dist/assets'));
   assert.ok(assets.some(name => /^hello-[^.]+\.wasm$/.test(name)), `no hashed Wasm in ${assets}`);
-  assert.ok(assets.some(name => /^hello\.wasm-[^.]+\.trace$|^hello-[^.]+\.wasm\.trace$/.test(name)),
+  assert.ok(assets.some(name => /^hello\.wasm\.trace-[^.]+\.gz$|^hello(?:\.wasm)?-[^.]+\.(?:wasm\.)?trace\.gz$/.test(name)),
     `no hashed trace table in ${assets}`);
-  assert.ok(!assets.includes('hello.wasm') && !assets.includes('hello.wasm.trace'), `unhashed assets in ${assets}`);
+  assert.ok(!assets.includes('hello.wasm') && !assets.includes('hello.wasm.trace.gz'), `unhashed assets in ${assets}`);
 }
 
 // The page's requireTrace makes a deployment without the trace table fail.
@@ -137,12 +137,12 @@ try {
   await nodeDefault();
   browser = await chromium.launch({headless: true,
     ...(process.env.TITAN_CHROME ? {executablePath: process.env.TITAN_CHROME} : {})});
-  await documented('site', 'site', {module: /^\/hello\.mjs$/, wasm: /^\/hello\.wasm$/, trace: /^\/hello\.wasm\.trace$/});
+  await documented('site', 'site', {module: /^\/hello\.mjs$/, wasm: /^\/hello\.wasm$/, trace: /^\/hello\.wasm\.trace\.gz$/});
   await documented('locateFile', 'site-assets',
-    {module: /^\/hello\.mjs$/, wasm: /^\/assets\/hello\.wasm$/, trace: /^\/assets\/hello\.wasm\.trace$/});
+    {module: /^\/hello\.mjs$/, wasm: /^\/assets\/hello\.wasm$/, trace: /^\/assets\/hello\.wasm\.trace\.gz$/});
   await viteAssets();
   await documented('vite', 'vite-app/dist',
-    {module: /^\/assets\/index-[^/]+\.js$/, wasm: /^\/assets\/hello-[^/]+\.wasm$/, trace: /^\/assets\/[^/]+\.trace$/});
+    {module: /^\/assets\/index-[^/]+\.js$/, wasm: /^\/assets\/hello-[^/]+\.wasm$/, trace: /^\/assets\/[^/]+\.gz$/});
   await missingTrace();
   process.stdout.write(JSON.stringify({verdict: 'PASS', browser: browser.version(), vite: vite.version,
     nodeDefault: true, missingTrace: 'failed', pages: pages.length, requests: pages}) + '\n');

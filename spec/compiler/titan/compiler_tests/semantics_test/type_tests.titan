@@ -1,0 +1,103 @@
+-- S0 type_tests_spec.lua@17: types an admitted test as boolean
+function test_types_an_admitted_test_as_boolean(_: test.Context)
+  diagnoses([[function is_integer(v: value): boolean
+    return v is integer
+end
+]], [[]], nil)
+end
+
+-- S0 type_tests_spec.lua@31: admits exactly the ordinary value cast targets
+function test_admits_exactly_the_ordinary_value_cast_targets(_: test.Context)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is {integer}
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is {integer: string}
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is boolean
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is float
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is integer
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is integer?
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is nil
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is string
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is Record
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function test(v: value): boolean
+    return v is function (integer): integer
+end
+]], [[]], nil)
+end
+
+-- S0 type_tests_spec.lua@53: accepts identity and exact option unwrap tests
+function test_accepts_identity_and_exact_option_unwrap_tests(_: test.Context)
+  diagnoses([[function identities(i: integer, maybe: integer?): boolean
+    return (i is integer) and (maybe is integer)
+end
+]], [[]], nil)
+end
+
+-- S0 type_tests_spec.lua@61: does not narrow the operand in the true branch
+function test_does_not_narrow_the_operand_in_the_true_branch(_: test.Context)
+  diagnoses([[function plus_one(v: value): integer
+    if v is integer then
+        return v + 1
+    end
+    return 0
+end
+]], [[test.titan:3:16: type error: left hand side of arithmetic expression is a value instead of a number
+]], nil)
+end
+
+-- S0 type_tests_spec.lua@73: rejects the same statically inadmissible relations as 'as'
+function test_rejects_the_same_statically_inadmissible_relations_as_as(_: test.Context)
+  diagnoses([[function test(v: boolean): boolean
+    return v is integer
+end
+]], [[test.titan:2:12: type error: cannot cast 'boolean' to 'integer'
+]], nil)
+end
+
+-- S0 type_tests_spec.lua@85: admits the same written numeric coercions as 'as'
+function test_admits_the_same_written_numeric_coercions_as_as(_: test.Context)
+  diagnoses([[function scalar(v: float): boolean
+    return v is integer
+end
+
+function optional(v: float?): boolean
+    return v is integer?
+end
+]], [[]], nil)
+end
+

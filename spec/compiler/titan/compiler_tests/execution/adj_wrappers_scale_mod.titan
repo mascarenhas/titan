@@ -1,0 +1,72 @@
+-- Scale open-run tests for closure_adjustment_wrappers_spec.lua (@733, @795, @845).
+
+local function make(n: integer): function (integer): integer
+  return function (x: integer): integer return n + x end
+end
+
+local function actual(x: integer): integer
+  return x
+end
+
+local function produce80(): (...: function (integer): integer)
+  return make(1), make(2), make(3), make(4), make(5), make(6), make(7), make(8), make(9), make(10), make(11), make(12), make(13), make(14), make(15), make(16), make(17), make(18), make(19), make(20), make(21), make(22), make(23), make(24), make(25), make(26), make(27), make(28), make(29), make(30), make(31), make(32), make(33), make(34), make(35), make(36), make(37), make(38), make(39), make(40), make(41), make(42), make(43), make(44), make(45), make(46), make(47), make(48), make(49), make(50), make(51), make(52), make(53), make(54), make(55), make(56), make(57), make(58), make(59), make(60), make(61), make(62), make(63), make(64), make(65), make(66), make(67), make(68), make(69), make(70), make(71), make(72), make(73), make(74), make(75), make(76), make(77), make(78), make(79), make(80)
+end
+
+local function use_adj(...: function (integer, value): value): integer
+  local total = 0
+  for i = 1, #... do
+    const cb = ...[i]
+    total = total + (cb(1, "ignored") as integer)
+  end
+  return total
+end
+
+local function forward_adj(...: function (integer): integer): integer
+  return use_adj(...)
+end
+
+function from_dots80(): integer
+  return forward_adj(make(1), make(2), make(3), make(4), make(5), make(6), make(7), make(8), make(9), make(10), make(11), make(12), make(13), make(14), make(15), make(16), make(17), make(18), make(19), make(20), make(21), make(22), make(23), make(24), make(25), make(26), make(27), make(28), make(29), make(30), make(31), make(32), make(33), make(34), make(35), make(36), make(37), make(38), make(39), make(40), make(41), make(42), make(43), make(44), make(45), make(46), make(47), make(48), make(49), make(50), make(51), make(52), make(53), make(54), make(55), make(56), make(57), make(58), make(59), make(60), make(61), make(62), make(63), make(64), make(65), make(66), make(67), make(68), make(69), make(70), make(71), make(72), make(73), make(74), make(75), make(76), make(77), make(78), make(79), make(80))
+end
+
+function from_flexible80(): integer
+  return use_adj(produce80())
+end
+
+local function seed(): (...: function (integer): integer)
+  return actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual
+end
+
+local function grow_99(...: function (integer): integer): (...: function (integer): integer)
+  return actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, actual, ...
+end
+
+local function grow_1(...: function (integer): integer): (...: function (integer): integer)
+  return actual, ...
+end
+
+local function produce200(): (...: function (integer): integer)
+  return grow_1(grow_99(seed()))
+end
+
+function open_target200(): {function (integer, value): value}
+  const adjusted: function (): (...: function (integer, value): value) = produce200
+  return { adjusted() }
+end
+
+local function add_one_then_forward(...: function (integer): integer): integer
+  return use_adj(actual, ...)
+end
+
+function at_limit200(): integer
+  return forward_adj(produce200())
+end
+
+function over_limit201(): boolean
+  do
+    const _ = add_one_then_forward(produce200())
+  catch
+    return true
+  end
+  return false
+end

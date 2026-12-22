@@ -1,0 +1,36 @@
+-- Portable FFI raw-box capture module for closures_spec.lua@1151, @1242, @1275.
+
+foreign import "closures_ffi_runtime.h"
+foreign import "string.h"
+
+function make_ptr_box(present: integer): function (integer): boolean
+  local file = ffi.ffi_closure_open(present as foreign int)
+  return function (next: integer): boolean
+    local was_open = false
+    if file then was_open = true end
+    file = ffi.ffi_closure_open(next as foreign int)
+    return was_open
+  end
+end
+
+function make_size_box(): function (): boolean
+  local step: integer = 0
+  local number = ffi.ffi_closure_next_number(step as foreign int)
+  step = step + 1
+  return function (): boolean
+    const next_number = ffi.ffi_closure_next_number(step as foreign int)
+    step = step + 1
+    const same = number == next_number
+    number = next_number
+    return same
+  end
+end
+
+function make_strlen_box(s: string): function (string): boolean
+  local n = ffi.strlen(s)
+  return function (next: string): boolean
+    const same = (n == ffi.strlen(next))
+    n = ffi.strlen(next)
+    return same
+  end
+end

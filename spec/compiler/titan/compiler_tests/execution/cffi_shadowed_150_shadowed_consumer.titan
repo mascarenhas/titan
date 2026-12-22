@@ -1,0 +1,13 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@150: C type names shadowed by function-like macros shares the aliases with a source importer through its generated header
+local provider = import "compiler_tests.execution.cffi_shadowed_150_shadowed_provider.titan"
+
+local foreign function call(maker: BoxCallback): int
+    local box: cui_box = maker(3, 4)
+    return box.width * box.height
+end
+
+function run(): integer
+    const status: foreign StatCallback = ffi.shadow_stat_make
+    return call(provider.choose(true)) + call(provider.choose(false))
+        + status(5).size + ffi.cui_box_area(1, 1)
+end

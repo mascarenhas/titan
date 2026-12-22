@@ -1,0 +1,166 @@
+local function variadic(params: string, count: integer, expected: string)
+  case parse("function foo(" .. params .. "): nil end").declarations[1].kind
+  when func(name, fixed, _, _, _, tail) then
+    test.assert(name.text == "foo" and #fixed == count and type_shape(tail.annotation) == expected)
+    if count == 1 then test.assert(fixed[1].name.text == "a" and type_shape(fixed[1].annotation) == "integer") end
+  else raise "expected a function declaration" end
+end
+
+function test_variadic_parameter(_: test.Context)
+  variadic("a: integer, ...: integer", 1, "integer")
+end
+
+function test_sole_vararg(_: test.Context)
+  variadic("...: string", 0, "string")
+end
+
+function test_variadic_method(_: test.Context)
+  case parse("function Record:m(a: integer, ...: integer): nil end").declarations[1].kind
+  when method(owner, _, name, sig) then
+    test.assert(owner.text == "Record" and name.text == "m" and #sig.parameters == 1 and sig.parameters[1].name.text == "a")
+    test.assert(type_shape(sig.vararg.annotation) == "integer")
+  else raise "missing variadic method" end
+end
+
+function test_synthesized_parameters(_: test.Context)
+  const module = checked(parse("record Point x:integer y:integer end"))
+  const fn = module.functions[1]
+  test.assert(fn.symbol:qualified_name() == "Point.new" and not fn.symbol.declared.flex and not fn.symbol.declared.vararg)
+  test.assert(#fn.parameters == 2 and fn.parameters[1].name == "x" and fn.parameters[2].name == "y")
+end
+
+local function variadic_lambda(text: string, prefixed: boolean, annotated: boolean, result: boolean)
+  const tree = parse("function f():integer local g = " .. text .. " return 1 end")
+  const params, tail, results? = lambda(initial(function_body(tree.declarations[1]).statements[1]))
+  if prefixed then test.assert(#params == 1 and params[1].name.text == "a" and not params[1].annotation)
+  else test.assert(#params == 0) end
+  if annotated then test.assert(type_shape(tail.annotation) == "integer") else test.assert(not tail.annotation) end
+  if result then test.assert(type_list(results.fixed, results.tail) == "integer") else test.assert(not results) end
+end
+
+function test_variadic_lambda(_: test.Context)
+  variadic_lambda("function(a, ...: integer) return a end", true, true, false)
+end
+
+function test_nonfinal_vararg(_: test.Context)
+  reject("function foo(...: integer, a: integer): nil end", "RParPList")
+end
+
+function test_nonfinal_lambda_vararg(_: test.Context)
+  reject("function f(): nil local g = function(...: integer, a) return a end end", "RParPList")
+end
+
+function test_untyped_vararg(_: test.Context)
+  reject("function foo(...): nil end", "VarargColon")
+end
+
+function test_vararg_colon(_: test.Context)
+  reject("function foo(...integer): nil end", "VarargColon")
+end
+
+function test_lambda_tail_colon(_: test.Context)
+  reject("function f(): nil local g = function(...integer) return 1 end end", "RParPList")
+end
+
+function test_inferred_lambda_tail(_: test.Context)
+  variadic_lambda("function(a, ...) return a end", true, false, false)
+end
+
+function test_inferred_sole_tail(_: test.Context)
+  variadic_lambda("function(...) return 1 end", false, false, false)
+end
+
+function test_lambda_result_colon(_: test.Context)
+  variadic_lambda("function(...): integer return 1 end", false, false, true)
+end
+
+function test_lambda_element_colon(_: test.Context)
+  variadic_lambda("function(...: integer) return 1 end", false, true, false)
+end
+
+function test_untyped_function_tail(_: test.Context)
+  reject("function f(g: function(...): integer): nil end", "VarargColon")
+end
+
+function test_function_tail_element(_: test.Context)
+  variadic("...: function (): (integer)", 0, "fn()->(integer)")
+end
+
+function test_grouped_function_tail_element(_: test.Context)
+  const text = "function foo(...: function (): (integer)): nil end"
+  case parse(text).declarations[1].kind when func(_, params, _, _, _, vararg) then
+    test.assert(#params == 0)
+    case vararg.annotation.kind when callable(inputs, results) then
+      test.assert(#inputs.fixed == 0 and not inputs.tail and not results.tail and type_list(results.fixed) == "integer")
+    else raise "lost callable element" end
+  else raise "lost variadic declaration" end
+  variadic("...: (function (): (integer))", 0, "fn()->(integer)")
+end
+
+function test_variadic_signature(_: test.Context)
+  expect_type("function (integer, ...: string): (integer)", "fn(integer,...string)->(integer)")
+end
+
+function test_sole_variadic_signature(_: test.Context)
+  expect_type("function (...: integer): (integer)", "fn(...integer)->(integer)")
+end
+
+function test_fixed_signature(_: test.Context)
+  expect_type("function (integer, string): (integer)", "fn(integer,string)->(integer)")
+end
+
+function test_flexible_result(_: test.Context)
+  case parse("function names(): (...: string) end").declarations[1].kind
+  when func(name, _, results, _, _, _, tail) then
+    test.assert(name.text == "names" and #results == 0 and type_shape(tail.annotation) == "string")
+  else raise "missing flexible result" end
+end
+
+function test_flexible_members(_: test.Context)
+  const decls = parse([[function Box.make(): (boolean, ...: integer) end
+function Box:items(): (string, ...: value) end]]).declarations
+  case decls[1].kind when static(owner, _, name, sig) then
+    test.assert(owner.text == "Box" and name.text == "make" and type_list(sig.results.fixed, sig.results.tail) == "boolean,...integer")
+  else raise "missing flexible static" end
+  case decls[2].kind when method(owner, _, name, sig) then
+    test.assert(owner.text == "Box" and name.text == "items" and type_list(sig.results.fixed, sig.results.tail) == "string,...value")
+  else raise "missing flexible method" end
+end
+
+function test_flexible_lambda(_: test.Context)
+  const stats = statements("local f = function(): (boolean, ...: integer) return true end return nil")
+  const _, _?, result = lambda(initial(stats[1]))
+  test.assert(type_list(result.fixed, result.tail) == "boolean,...integer")
+end
+
+function test_flexible_callable(_: test.Context)
+  expect_type("function (integer, ...: string): (boolean, ...: value)", "fn(integer,...string)->(boolean,...value)")
+  expect_type("function (): (...: integer)", "fn()->(...integer)")
+  expect_type("function (): (...: function (): (integer))", "fn()->(...fn()->(integer))")
+end
+
+function test_fixed_empty_vs_inferred(_: test.Context)
+  const stats = statements("local inferred = function() end local empty = function(): () end return nil")
+  const _, _?, inferred? = lambda(initial(stats[1]))
+  const _, _?, explicit = lambda(initial(stats[2]))
+  test.assert(not inferred and #explicit.fixed == 0 and not explicit.tail)
+end
+
+function test_flexible_tail_last(_: test.Context)
+  reject("function bad(): (...: integer, string) end", "FlexRetLast")
+  reject("function bad(): (integer, ...: string, ...: value) end", "FlexRetLast")
+end
+
+function test_flexible_separator(_: test.Context)
+  reject("function bad(): (integer ...: string) end", "RParenTypelist")
+end
+
+function test_flexible_punctuation(_: test.Context)
+  reject("function bad(): (... integer) end", "FlexRetColon")
+  reject("function bad(): (...:) end", "FlexRetType")
+end
+
+function test_flexible_parentheses(_: test.Context)
+  reject("function bad(): ...: integer end", "FlexRetParens")
+  reject_type("function(): ...: integer", "FlexRetParens")
+end

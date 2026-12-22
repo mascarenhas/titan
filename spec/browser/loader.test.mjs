@@ -110,6 +110,7 @@ export async function run(context) {
     context.assert(bundle.wasmModule instanceof WebAssembly.Module, 'compile() must return a WebAssembly.Module');
     context.assert(bundle.traceBytes instanceof Uint8Array && bundle.traceBytes.byteLength > 0,
       'compile() must return non-empty traceBytes when trace table exists');
+    context.equalBytes(bundle.traceBytes.subarray(0, 4), encode('TTRC'), 'compile() did not inflate the table');
 
     // Instantiate twice from the compiled bundle with throwing locateFile (zero fetch/locate!).
     const forbidLocate = name => { throw new Error(`unexpected locateFile(${name})`); };
@@ -209,7 +210,7 @@ export async function run(context) {
 
     // Missing trace table in compile() resolves to reusable traceBytes: null without failing.
     const missingTraceBundle = await compile({
-      locateFile: (name, dir) => name.endsWith('.wasm.trace') ? locateFile('missing-table-476.wasm.trace', dir) : locateFile(name, dir),
+      locateFile: (name, dir) => name.endsWith('.wasm.trace.gz') ? locateFile('missing-table-476.wasm.trace.gz', dir) : locateFile(name, dir),
     });
     context.assert(missingTraceBundle.wasmModule instanceof WebAssembly.Module && missingTraceBundle.traceBytes === null,
       'compile() with missing trace must resolve to traceBytes: null');
@@ -239,7 +240,7 @@ export async function run(context) {
     });
     try {
       await wasmOnly.initialize();
-      context.assert(seenWasmOnly.length === 1 && seenWasmOnly[0].endsWith('.wasm.trace'),
+      context.assert(seenWasmOnly.length === 1 && seenWasmOnly[0].endsWith('.wasm.trace.gz'),
         `wasmModule alone should only locate trace, saw: ${seenWasmOnly.join(',')}`);
     } finally {
       await wasmOnly.dispose();

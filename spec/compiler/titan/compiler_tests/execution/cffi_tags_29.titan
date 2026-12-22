@@ -1,0 +1,12 @@
+-- S0 c_ffi_tag_names_spec.lua@29: named C tag code generation uses exact struct and union specifiers without invented typedefs
+foreign import "cffi_tags_1.h"
+
+function item_value(): integer
+    local item: foreign Item = ffi.make_item(17)
+    return item.count as integer
+end
+
+function cell_value(): integer
+    local cell: foreign Cell = ffi.make_cell(23)
+    return cell.count as integer
+end

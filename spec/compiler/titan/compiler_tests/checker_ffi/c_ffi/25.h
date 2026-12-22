@@ -1,0 +1,24 @@
+typedef enum { FFI_SAFE_ZERO = 0,
+               FFI_SAFE_HIGH = 0xffffffffU } ffi_safe_enum;
+typedef enum { FFI_WIDE_ZERO = 0,
+               FFI_WIDE_HIGH = 0x8000000000000000ULL }
+    ffi_wide_enum;
+enum ffi_named_wide_enum {
+    FFI_NAMED_WIDE_ZERO = 0,
+    FFI_NAMED_WIDE_HIGH = 0x8000000000000000ULL
+};
+static enum { FFI_OBJECT_ZERO = 0,
+              FFI_OBJECT_ONE = 1 } ffi_enum_object;
+static ffi_safe_enum ffi_safe_take(ffi_safe_enum value) {
+    return value;
+}
+static ffi_wide_enum ffi_wide_take(ffi_wide_enum value) {
+    return value;
+}
+typedef ffi_wide_enum (*ffi_wide_callback)(void);
+static ffi_wide_enum ffi_wide_result(void) {
+    return FFI_WIDE_HIGH;
+}
+static ffi_wide_callback ffi_wide_pointer(void) {
+    return ffi_wide_result;
+}

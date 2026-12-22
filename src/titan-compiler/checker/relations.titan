@@ -1,0 +1,363 @@
+local const nil_type = types.Type.nil_type()
+local const boolean_type = types.Type.boolean()
+local const integer_type = types.Type.integer()
+local const float_type = types.Type.float()
+local const string_type = types.Type.string()
+local const value_type = types.Type.value()
+
+-- A qualifier on an owned shape itself is outer: on the shape or its typedef,
+-- on an array's elements (C qualifies such an array), and on a pointee when
+-- Titan syntax or a foreign type alias spells `const *T`. A header typedef of
+-- `const T *` and a pointee typedef naming a const type are the payload's own.
+local function outer_qualified(ty: cmodel.CType, written: boolean): boolean
+  case ty
+  when typedef(origin, base) then
+    return outer_qualified(base, written and strings.sub(origin.root, 1, 7) == "module:")
+  when qualified() then return true
+  when pointer(item) then if written then case item when qualified() then return true end end
+  when array(item) then case item when qualified() then return true end
+  end
+  return false
+end
+
+-- Why an owned buffer's element cannot be allocated, if it cannot.
+local function owned_payload(ty: cmodel.CType): string?
+  local item: cmodel.CType? = nil
+  case cmodel.normalized(ty)
+  when pointer(p) then item = p
+  when array(p) then item = p
+  end
+  if not item then return nil end
+  case cmodel.normalized(item)
+  when void_type() then return "cannot allocate C void type in this FFI version"
+  when array() then
+    case item when typedef() then return "cannot allocate C array typedefs as owned storage in this FFI version" end
+  when function_type() then
+    return "cannot allocate C function type '" .. types.Type.foreign(item):display() .. "' in this FFI version"
+  when tag(_, kind, complete) then
+    if not complete then
+      local kind_name = "struct"
+      case kind when c_union() then kind_name = "union" end
+      return "cannot allocate incomplete C " .. kind_name .. " type '" .. types.Type.foreign(item):display() ..
+             "' in this FFI version because its definition is incomplete or not yet visible"
+    end
+  end
+  return nil
+end
+
+-- A declared local names its own storage in `object`.
+local function State:resolve(annotation: syntax.TypeSyntax, object: syntax.Identifier?): types.Type?
+  case annotation.kind
+  when nil_type() then return nil_type
+  when boolean() then return boolean_type
+  when integer() then return integer_type
+  when float() then return float_type
+  when string() then return string_type
+  when value() then return value_type
+  when c_name() then return self:c_annotation(annotation, object)
+  when c_pointer() then return self:c_annotation(annotation, object)
+  when c_function() then return self:c_annotation(annotation, object)
+  when c_array() then return self:c_annotation(annotation, object)
+  when owned(storage) then
+    const ty? = self:c_type(storage)
+    if ty then
+      local shape = false
+      case cmodel.normalized(ty)
+      when pointer() then shape = true
+      when array() then shape = true
+      end
+      if not shape then
+        self:problem(annotation.span, "OwnedShape", "owned type requires a foreign pointer or array, not '" ..
+                     types.Type.foreign(ty):display() .. "'")
+      elseif outer_qualified(ty, true) then
+        self:problem(annotation.span, "OwnedShape", "owned type cannot have outer foreign pointer or array qualifiers")
+      else
+        const unallocatable? = owned_payload(ty)
+        if not unallocatable then return types.Type.owned(ty) end
+        self:problem(annotation.span, "OwnedShape", unallocatable)
+      end
+    end
+  when grouped(inner) then return self:resolve(inner)
+  when callable(inputs, results) then return self:function_type(inputs, results)
+  when qualified_array(element, view) then
+    const item? = self:resolve(element)
+    if item then return types.Type.array(view and types.Qualifier.view() or types.Qualifier.immutable(), item:required()) end
+  when applied(base, args) then
+    case base.kind
+    when named(name) then return self:local_type(name, args)
+    when qualified(module, name) then return self:qualified_type(module, name, args)
+    else self:problem(base.span, "TypeArity", "type '" .. base.span:text() .. "' has no type parameters")
+    end
+  when option(inner) then
+    const ty? = self:resolve(inner)
+    if ty and not tvalue_representable(ty) then
+      self:problem(annotation.span, "OptionType", "option type cannot contain '" .. ty:display() ..
+                   "' because it has no TValue representation")
+    elseif ty then return ty:optional() end
+  when array(element) then
+    const item? = self:resolve(element)
+    if item then return types.Type.array(types.Qualifier.mutable(), item:required()) end
+  when map(key, element) then
+    const key_type? = self:resolve(key)
+    const item? = self:resolve(element)
+    if key_type and item and self:map_key(key_type, key.span) then return types.Type.map(key_type, item:required()) end
+  when named(name) then return self:local_type(name, nil)
+  when qualified(module, name) then return self:qualified_type(module, name, nil)
+  end
+  return nil
+end
+
+local function conversion(from: types.Type, to: types.Type): types.Conversion?
+  if from:same(to) then return types.Conversion.identity() end
+  case to
+  when foreign(raw) then
+    if lua_tag(raw, "TValue") and lua_compatible(from) then return types.Conversion.to_tvalue(raw) end
+    if udata_pointer(raw) and userdata_type(from) then return types.Conversion.to_udata(raw) end
+  end
+  case from
+  when foreign(raw) then
+    if lua_tag(raw, "TValue") and lua_compatible(to) then return types.Conversion.from_tvalue(to) end
+    if udata_pointer(raw) and (to:same(value_type) or userdata_type(to)) then return types.Conversion.from_udata(to) end
+    case to
+    when foreign(target) then
+      -- Top-level qualifiers do not change a C value (C11 6.5.16.1).
+      if cmodel.normalized(raw):same(cmodel.normalized(target)) then return types.Conversion.foreign(target) end
+      if pointer_conversion(raw, target, false) then return types.Conversion.foreign(target) end
+    end
+    if to:same(value_type) and (guardable(from) or pointer_view_item(raw)) then return types.Conversion.wrap(to) end
+    return nil
+  end
+  case to
+  when foreign(ty) then
+    if accepts_c(from, ty) then return types.Conversion.foreign(ty) end
+    return nil
+  when value() then
+    if guardable(from) then return types.Conversion.wrap(to) end
+    return nil
+  when option(base) then
+    if from:same(nil_type) or from:same(base) then return types.Conversion.wrap(to) end
+  when boolean() then if not from:same(value_type) then return types.Conversion.test(to) end
+  when float() then if from:same(integer_type) then return types.Conversion.int_to_float() end
+  when integer() then if from:same(float_type) then return types.Conversion.strict(to) end
+  end
+  case from
+  when value() then if guardable(to) then return types.Conversion.strict(to) end
+  when option(inner) then if inner:same(to) then return types.Conversion.present() end
+  end
+  return nil
+end
+
+local function State:widening(from: types.Type, to: types.Type): boolean
+  case from
+  when array(_, a) then
+    case to
+    when array(qualifier, b) then
+      case qualifier when view() then return self:consistent(a, b) end
+    end
+  end
+  return false
+end
+
+-- A compound edge is not a chain of permissive scalar conversions. Option
+-- composition has named absence behavior; structural views use consistency.
+local function State:assignment(from: types.Type, to: types.Type, span: source.Span, publish: boolean): types.Adjustment?
+  case from
+  when foreign(raw) then if from_c(raw, to) then return types.Adjustment.from_foreign(to) end
+  end
+  const step? = conversion(from, to)
+  if step then
+    case step
+    when strict(target) then self:require_nominal(target)
+    when present() then self:require_nominal(to)
+    end
+    return types.Adjustment.scalar(step)
+  end
+  if self:widening(from, to) then return types.Adjustment.view(to) end
+  const a, b = from:required(), to:required()
+  if a ~= from or b ~= to then
+    const inner? = self:assignment(a, b, span, publish)
+    if not inner then return nil end
+    -- Wrapping or forcing an Option composes with scalar steps, never with
+    -- gradual consistency between distinct containers. Option to Option
+    -- keeps the structural view under a nil-preserving boundary.
+    case inner when view() then
+      if (a ~= from) ~= (b ~= to) then
+        case a
+        when array() then if not self:widening(a, b) then return nil end
+        when map() then return nil
+        end
+      end
+    end
+    const absent = b ~= to and types.Absence.keep_nil() or types.Absence.require_present()
+    return types.Adjustment.optional(absent, b ~= to, inner)
+  end
+  case a
+  when nominal(owner, args) then
+    case b when nominal(other, supplied) then
+      if owner:same(other) and self:same_application(owner, args, supplied) then
+        return types.Adjustment.view(b)
+      end
+    end
+    return self:wrapper(a, b, span, publish)
+  when parameter() then
+    const bound? = self:constraint(a)
+    if bound and bound:same(b) then return types.Adjustment.view(b) end
+  end
+  const plan? = self:component(a, b)
+  if plan then
+    case plan when callable() then self:require_nominal(a); self:require_nominal(b) end
+  end
+  return plan
+end
+
+local function State:constraint(ty: types.Type): types.Type?
+  case ty
+  when parameter(binder, index) then
+    local at? = self.defs.current
+    while at do
+      if at.binder:same(binder) and at.scheme then return at.scheme.parameters[index + 1].constraint end
+      at = at.parent
+    end
+  end
+  return nil
+end
+
+-- Advice for a rejected sink whose fix is a different spelling rather than a
+-- different value.
+local function sink_hint(from: types.Type, to: types.Type): string
+  const pointee? = pointer_view_item(as_foreign(to))
+  if from:same(string_type) and pointee and character_buffer(pointee) and not c_qualifiers(pointee) then
+    -- Only the missing `const` separates this sink from the implicit conversion.
+    return ": a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); " ..
+           "copy it into an 'owned char[]' for a writable buffer, or write 'as " .. to:display() ..
+           "' if the callee does not write"
+  end
+  const source? = as_foreign(from)
+  if not source then return "" end
+  const integral = c_integral((cmodel.normalized(source)))
+  const target? = as_foreign(to)
+  if target and integral and c_integral((cmodel.normalized(target))) then
+    return " (only compile-time C constants convert implicitly; write 'as " .. to:display() .. "')"
+  end
+  if to:same(boolean_type) and integral then
+    case cmodel.normalized(source) when c_bool() then return "" end
+    return " (a C integer is not a boolean; compare with '~= 0')"
+  end
+  return ""
+end
+
+-- The qualifier a C pointer conversion, or an array decay, would drop from
+-- its pointee.
+local function discarded(from: types.Type, to: types.Type): string?
+  const source? = as_foreign(from)
+  const p?, q? = source and c_element(source), pointer_view_item(as_foreign(to))
+  if not p or not q then return nil end
+  return discarded_qualifier(p, q)
+end
+
+-- What a C pointer points to: an object, a function or void.
+local function pointer_category(ty: types.Type): string?
+  const item? = pointer_view_item(as_foreign(ty))
+  if not item then return nil end
+  if function_pointer(item) then return "function" end
+  if c_void(item) then return "void" end
+  return "object"
+end
+
+local function mismatch_text(context: string, from: types.Type, to: types.Type): string
+  const qualifier? = discarded(from, to)
+  if qualifier then
+    -- An array converts as the pointer it decays to.
+    local source = from
+    const raw? = as_foreign(from)
+    if raw then
+      case cmodel.normalized(raw) when array(item) then source = types.Type.foreign(cmodel.CType.pointer(item)) end
+    end
+    return "unsafe C conversion from '" .. source:display() .. "' to '" .. to:display() .. "' would discard " ..
+           qualifier .. " in " .. context
+  end
+  const source?, target? = pointer_category(from), pointer_category(to)
+  if source and target and source ~= target and source ~= "void" and target ~= "void" then
+    return "cannot convert " .. source .. " pointer '" .. from:display() .. "' to " .. target .. " pointer '" ..
+           to:display() .. "' in " .. context
+  end
+  return "types in " .. context .. " do not match, expected " .. to:display() .. " but found " .. from:display() ..
+         sink_hint(from, to)
+end
+
+local function State:match(span: source.Span, from: types.Type, to: types.Type,
+                           context: string, mismatch: string?): types.Adjustment?
+  const before = #self.issues
+  const plan? = self:assignment(from, to, span, true)
+  if not plan and before == #self.issues then
+    self:problem(span, "TypeMismatch", mismatch or mismatch_text(context, from, to))
+  end
+  return plan
+end
+
+local function apply_plan(expr: Expression, to: types.Type, plan: types.Adjustment): Expression
+  case plan
+  when from_foreign(target) then return Expression(target, expr.span, ExpressionKind.from_foreign(expr, target))
+  when scalar(step) then
+    case step when identity() then return expr end
+    return Expression(to, expr.span, ExpressionKind.convert(expr, step))
+  end
+  return Expression(to, expr.span, ExpressionKind.adjust(expr, plan))
+end
+
+local function State:adjustment(span: source.Span, from: types.Type, to: types.Type,
+                                context: string): types.Conversion?
+  const plan? = conversion(from, to)
+  if plan == nil then self:problem(span, "TypeMismatch", mismatch_text(context, from, to)) end
+  return plan
+end
+
+local function State:adjust(expr: Expression, to: types.Type, context: string, temporary_ok: boolean?,
+                            field: cmodel.CField?): Expression?
+  const proven? = self:constant_sink(expr, to, context, field)
+  if proven then return proven end
+  const freeze? = self:linear_freeze(expr, to)
+  if freeze then return freeze end
+  const pointer? = borrow_target(to)
+  if pointer then
+    const before = #self.issues
+    const address? = self:c_address(expr, pointer, context)
+    if address then return address end
+    if #self.issues > before then return nil end
+    const borrowed? = self:borrow(expr, to, false, temporary_ok == true, context, false)
+    if borrowed then return borrowed end
+    if #self.issues > before then return nil end
+  end
+  const copy? = self:owned_copy(expr, to)
+  if copy then return copy end
+  const plan? = self:match(expr.span, expr.ty, to, context)
+  if not plan then return nil end
+  return apply_plan(expr, to, plan)
+end
+
+-- Conditions observe Lua truthiness, not the strict boolean tag required
+-- when assigning a dynamic value to a typed sink.
+local function State:condition(expr: Expression): Expression?
+  case expr.ty
+  when boolean() then return expr
+  when parameter() then
+    self:problem(expr.span, "RigidCondition", "rigid type parameter '" .. expr.ty:display() .. "' cannot be used as a condition")
+    return nil
+  when foreign(raw) then
+    if c_numeric(raw) and not from_c(raw, boolean_type) then
+      return Expression(boolean_type, expr.span, ExpressionKind.convert(expr, types.Conversion.test(boolean_type)))
+    end
+    return self:adjust(expr, boolean_type, "condition")
+  else return Expression(boolean_type, expr.span, ExpressionKind.convert(expr, types.Conversion.test(boolean_type)))
+  end
+end
+
+local function literal(span: source.Span, item: syntax.Literal): Expression
+  case item
+  when nil_value() then return Expression(nil_type, span, ExpressionKind.constant(types.Constant.nil_value()))
+  when boolean(b) then return Expression(boolean_type, span, ExpressionKind.constant(types.Constant.boolean(b)))
+  when integer(n) then return Expression(integer_type, span, ExpressionKind.constant(types.Constant.integer(n)))
+  when float(n) then return Expression(float_type, span, ExpressionKind.constant(types.Constant.float(n)))
+  when string(s) then return Expression(string_type, span, ExpressionKind.constant(types.Constant.string(s)))
+  end
+end

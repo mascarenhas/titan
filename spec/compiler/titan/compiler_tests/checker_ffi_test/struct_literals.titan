@@ -1,0 +1,373 @@
+-- C struct literals: the 0.6 ffi_struct_literal_spec.lua checks over the fixture
+-- headers in checker_ffi/ffi_struct_literal/.
+function test_struct_literal_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 ffi_struct_literal_spec.lua@88: types a literal as an rvalue of its C type
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(...: integer): integer
+    local p = foreign sl_point { x = 1, y = ...[1] }
+    local empty = foreign sl_point {}
+    local r = foreign sl_rect { min = p, max = foreign sl_point { y = 2 } }
+    local n = foreign sl_number { d = 2.5 }
+    local alias_set = foreign sl_holder { px = 3, z = 1 }
+    local deep_set = foreign sl_rect { deep = 4, max = p }
+    local named = foreign sl_named { name = "x", id = 7, on = true, mode = 5 }
+    p.x = 5
+    return p.x as integer + r.min.y as integer + empty.y as integer
+        + alias_set.p.x as integer + deep_set.min.x as integer
+        + foreign sl_point { x = 9 }.x as integer
+        + sl_size(named) + (n.d as float) as integer
+end
+
+local function sl_size(n: foreign sl_named): integer
+    if n.on then return 1 end
+    return 0
+end
+]],
+    [[]])
+  -- S0 ffi_struct_literal_spec.lua@112: annotates each field with its C member for hover
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    return foreign sl_holder { px = 1, z = 2 }.z as integer
+end
+]],
+    [[]])
+  -- S0 ffi_struct_literal_spec.lua@131: sees locals and varargs of the enclosing scope
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(x: integer, ...: integer): integer
+    local y = 2
+    local p = foreign sl_point { x = x, y = y + ...[1] }
+    local q = foreign sl_point { x = p.y, y = #... }
+    return q.x as integer
+end
+]],
+    [[]])
+  -- S0 ffi_struct_literal_spec.lua@142: requires a complete struct or union without a flexible array member
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_flex { n = 1 } end
+]],
+    [[test.titan:2:24: type error: a C struct literal needs a complete struct or union type without a flexible array member, found foreign sl_flex
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_opaque {} end
+]],
+    [[test.titan:2:24: type error: a C struct literal needs a complete struct or union type without a flexible array member, found foreign sl_opaque
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign int { x = 1 } end
+]],
+    [[test.titan:2:24: type error: a C struct literal needs a complete struct or union type without a flexible array member, found foreign int
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign *sl_point {} end
+]],
+    [[test.titan:2:24: type error: a C struct literal needs a complete struct or union type without a flexible array member, found foreign *sl_point
+]])
+  -- S0 ffi_struct_literal_spec.lua@150: rejects unknown, repeated and overlapping members
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_point { z = 1 } end
+]],
+    [[test.titan:2:43: type error: field 'z' not found in C type 'foreign sl_point'
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_point { x = 1, x = 2 } end
+]],
+    [[test.titan:2:50: type error: field 'x' is set more than once in this C struct literal
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_holder { px = 1, px_again = 2 } end
+]],
+    [[test.titan:2:52: type error: field 'px_again' is set more than once in this C struct literal (as 'px')
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_holder { p = foreign sl_point {}, px = 2 } end
+]],
+    [[test.titan:2:69: type error: field 'px' is set more than once in this C struct literal (as 'p')
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_rect { min = foreign sl_point {}, deep = 1 } end
+]],
+    [[test.titan:2:69: type error: field 'deep' is set more than once in this C struct literal (as 'min')
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_number { i = 1, d = 2.0 } end
+]],
+    [[test.titan:2:51: type error: 'i' and 'd' are members of the same C union
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_named { arr = nil } end
+]],
+    [[test.titan:2:43: type error: array field 'arr' cannot be set in a C struct literal; bind the value to a local and assign its elements
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_anon_outer { first = 1, second = 2 } end
+]],
+    [[test.titan:2:59: type error: 'first' and 'second' are members of the same C union
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_anon_outer { first = 1, a = 2 } end
+]],
+    [[test.titan:2:59: type error: 'first' and 'a' are members of the same C union
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_anon_outer { u2_x = 1, u2_y = 2 } end
+]],
+    [[test.titan:2:58: type error: 'u2_x' and 'u2_y' are members of the same C union
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f() local _ = foreign sl_union_anon_struct { sa = 1, d = 2.0 } end
+]],
+    [[test.titan:2:63: type error: 'sa' and 'd' are members of the same C union
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    local o = foreign sl_anon_outer { tag = 1, a = 2, b = 3, u2_x = 4 }
+    local u = foreign sl_union_anon_struct { sa = 5, sb = 6 }
+    return o.a as integer + o.b as integer + o.u2_x as integer
+        + u.sa as integer + u.sb as integer
+end
+]],
+    [[]])
+  -- S0 ffi_struct_literal_spec.lua@186: checks each value with the ordinary store coercion
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(s: string, b: boolean): integer
+    local n = foreign sl_named { name = s, on = b, id = 1 }
+    return n.id as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    local p = foreign sl_point { x = "one" }
+    return p.x as integer
+end
+]],
+    [[test.titan:3:38: type error: types in field 'x' of C struct literal do not match, expected foreign int but found string
+test.titan:4:12: type error: variable 'p' not declared
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(p: foreign *int)
+    local _ = foreign sl_named { link = 3 }
+end
+]],
+    [[test.titan:3:41: type error: types in field 'link' of C struct literal do not match, expected foreign *int but found integer
+]])
+  -- S0 ffi_struct_literal_spec.lua@206: passes a literal by value and to a const pointer, never to a mutable one
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    return ffi.sl_by_value(foreign sl_point { x = 1 }) as integer
+        + ffi.sl_by_const(foreign sl_point { y = 2 }) as integer
+        + ffi.sl_const_ints(foreign sl_named {}.arr) as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    return ffi.sl_by_mutable(foreign sl_point { x = 1 }) as integer
+end
+]],
+    [[test.titan:3:30: type error: a C struct literal is a temporary; bind it to a local to pass it as a mutable 'foreign *sl_point'
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    local p = foreign sl_point { x = 1 }
+    return ffi.sl_by_mutable(p) as integer
+end
+]],
+    [[]])
+  -- S0 ffi_struct_literal_spec.lua@227: keeps the storage of a temporary from escaping
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    return ffi.sl_mutable_ints(foreign sl_named {}.arr) as integer
+end
+]],
+    [[test.titan:3:32: type error: 'foreign sl_named { ... }.arr' points into a temporary (a C struct literal) in argument 1 of call to function 'ffi.sl_mutable_ints'
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f()
+    local p: foreign const *int = foreign sl_named {}.arr
+end
+]],
+    [[test.titan:3:35: type error: 'foreign sl_named { ... }.arr' points into a temporary (a C struct literal) in declaration of local variable p
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): foreign const *int
+    return foreign sl_named {}.arr
+end
+]],
+    [[test.titan:3:12: type error: 'foreign sl_named { ... }.arr' points into a temporary (a C struct literal) in return
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f()
+    local p: foreign const *sl_point = foreign sl_point {}
+end
+]],
+    [[test.titan:3:40: type error: 'foreign sl_point { ... }' points into a temporary (a C struct literal) in declaration of local variable p
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f()
+    foreign sl_point {}.x = 3
+end
+]],
+    [[test.titan:3:25: type error: a C struct literal is a temporary; bind it to a local to assign its members
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(link: foreign *int): integer
+    local p: foreign *int = foreign sl_named { link = link }.link
+    return foreign sl_named {}.arr[1] as integer
+        + ffi.sl_mutable_ints(foreign sl_named { link = link }.link) as integer
+        + ffi.sl_mutable_ints(p) as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+local function take_const(p: foreign const *sl_point): integer
+    return p.x as integer
+end
+local function take_const_opt(p: (foreign const *sl_point)?): integer
+    if p then return p.x as integer end
+    return 0
+end
+function f(): integer
+    return take_const { p = foreign sl_point { x = 4 } }
+        + take_const_opt(foreign sl_point { x = 5 })
+        + take_const_opt { p = foreign sl_point { x = 6 } }
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+record StorePtr
+    ptr: foreign const *sl_point
+end
+function f(): StorePtr
+    return StorePtr(foreign sl_point { x = 1 })
+end
+]],
+    [[test.titan:6:21: type error: 'foreign sl_point { ... }' points into a temporary (a C struct literal) in argument 1 of call to function 'StorePtr.new'
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+record StoreArr
+    ptr: foreign const *int
+end
+function f(): StoreArr
+    return StoreArr { ptr = foreign sl_named {}.arr }
+end
+]],
+    [[test.titan:6:29: type error: 'foreign sl_named { ... }.arr' points into a temporary (a C struct literal) in named argument 'ptr' of function 'StoreArr.new'
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): (foreign const *int)?
+    return foreign sl_named {}.arr
+end
+]],
+    [[test.titan:3:12: type error: 'foreign sl_named { ... }.arr' points into a temporary (a C struct literal) in return
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f()
+    local p = foreign sl_point { x = 1 } as foreign const *sl_point
+end
+]],
+    [[test.titan:3:15: type error: 'foreign sl_point { ... }' points into a temporary (a C struct literal) in explicit C cast
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f()
+    local p = foreign sl_named {}.arr as (foreign const *int)?
+end
+]],
+    [[test.titan:3:15: type error: 'foreign sl_named { ... }.arr' points into a temporary (a C struct literal) in explicit C cast
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f()
+    (foreign sl_point { x = 1 } as foreign sl_point).x = 2
+end
+]],
+    [[test.titan:3:54: type error: a C struct literal is a temporary; bind it to a local to assign its members
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    return ffi.sl_by_mutable(foreign sl_point { x = 1 } as foreign sl_point) as integer
+end
+]],
+    [[test.titan:3:30: type error: a C struct literal is a temporary; bind it to a local to pass it as a mutable 'foreign *sl_point'
+]])
+  -- S0 ffi_struct_literal_spec.lua@322: treats a by-value call result as a temporary but not the storage its pointers name
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    local link: foreign *int = ffi.sl_make_named().link
+    return ffi.sl_mutable_ints(ffi.sl_make_named().link) as integer
+        + ffi.sl_mutable_ints(link) as integer
+        + ffi.sl_by_const(ffi.sl_make_point()) as integer
+        + ffi.sl_const_ints(ffi.sl_make_named().arr) as integer
+        + ffi.sl_make_named().arr[0] as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    return ffi.sl_mutable_ints(ffi.sl_make_named().arr) as integer
+end
+]],
+    [[test.titan:3:32: type error: 'ffi.sl_make_named(...).arr' points into a temporary (a by-value call result) in argument 1 of call to function 'ffi.sl_mutable_ints'
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f()
+    local p: foreign const *int = ffi.sl_make_named().arr
+end
+]],
+    [[test.titan:3:35: type error: 'ffi.sl_make_named(...).arr' points into a temporary (a by-value call result) in declaration of local variable p
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): integer
+    return ffi.sl_by_mutable(ffi.sl_make_point()) as integer
+end
+]],
+    [[test.titan:3:30: type error: a by-value call result is a temporary; bind it to a local to pass it as a mutable 'foreign *sl_point'
+]])
+  -- S0 ffi_struct_literal_spec.lua@352: rejects probe-backed pointer reinterpretation of a temporary's inline array
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f(): foreign const *unsigned char
+    return foreign sl_named {}.arr
+end
+]],
+    [[test.titan:3:12: type error: 'foreign sl_named { ... }.arr' points into a temporary (a C struct literal) in return
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+function f()
+    local p: foreign const *unsigned char = foreign sl_named {}.arr
+end
+]],
+    [[test.titan:3:45: type error: 'foreign sl_named { ... }.arr' points into a temporary (a C struct literal) in declaration of local variable p
+]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+local function take_bytes(p: foreign const *unsigned char): integer return 0 end
+function f(): integer
+    return take_bytes(foreign sl_named {}.arr)
+end
+]],
+    [[]])
+  -- S0 ffi_struct_literal_spec.lua@372: allows a literal inside a foreign function body
+  out:module([[foreign import "ffi_struct_literal/1.h"
+foreign function make(x: int): sl_point
+    local p: sl_point = foreign sl_point { x = x, y = x + 1 }
+    local r = foreign sl_rect { min = p, max = foreign sl_point { x = 2 } }
+    return r.max
+end
+
+foreign function constant(): sl_named
+    return foreign sl_named { id = 3, on = true }
+end
+
+foreign function pass(): int
+    return ffi.sl_by_const(foreign sl_point { y = 4 })
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_struct_literal/1.h"
+foreign function bad(): sl_point
+    return foreign sl_point { x = 1, x = 2 }
+end
+]],
+    [[test.titan:3:38: type error: field 'x' is set more than once in this C struct literal
+]])
+  if out.text ~= "" then raise out.text end
+end

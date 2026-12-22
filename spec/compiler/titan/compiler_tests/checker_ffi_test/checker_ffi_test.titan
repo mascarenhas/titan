@@ -1,0 +1,3194 @@
+-- scripts/check_frontend_ffi.mjs supplies a verified target pack and the same
+-- real Clang worker to both hosts. No synthetic declaration answers.
+local test = import "test"
+local os = import "os"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local parser = import "titan-compiler.parser"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local checker = import "titan-compiler.checker"
+local lint = import "titan-compiler.lint"
+local types = import "titan-compiler.types"
+
+local record Cancel
+  const stop: boolean
+end
+
+function Cancel:cancelled(): boolean return self.stop end
+local const running = Cancel(false)
+local manifest: target.TargetPack?
+
+local function setting(name: string): string
+  const data? = os.getenv("TITAN_FFI_" .. name)
+  if not data then raise "missing frontend FFI setting: " .. name end
+  return data
+end
+
+local function message(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem:format()
+  when external(_, _, text) then return text
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise message(issues[1])
+  end
+end
+
+-- Parent streams become available when the test runtime starts, not during
+-- module initialization. All cases in this process target the same pack.
+local function destination(): target.TargetPack
+  if manifest then return manifest end
+  const data = strings.writer()
+  defer data:close()
+  for chunk in os.stdin:read do data:write(chunk) end
+  const loaded = ok(target.load(data:drain(), setting("PACK")))
+  manifest = loaded
+  return loaded
+end
+
+local function client(): c.Queries
+  const system: {string} = {}
+  if setting("DESTINATION") == "linux" then
+    for item in strings.split(setting("SYSTEM"), ";") do
+      if #item > 0 then system[#system + 1] = item end
+    end
+  end
+  const tools = target.Toolchain(setting("DRIVER"), setting("WORKER"), "", "", "", setting("RESOURCES"),
+                                 setting("VERSION"), system as const {string})
+  return clang.open(destination(), tools)
+end
+
+local function config(): checker.ForeignConfig
+  return checker.ForeignConfig({}, {}, destination().spec.abi_key)
+end
+
+local function parse(name: string, text: string, backend: boolean?): syntax.ModuleSyntax
+  const dir = setting(backend and "BACKEND" or "FIXTURES")
+  const path = dir .. "/" .. name .. ".titan"
+  const file = source.SourceFile(name .. ".titan", path, text, 1)
+  const tree = ok(parser.parse_request(file, running))
+  return ok(checker.assemble(name, {tree}))
+end
+
+local function checked(result: checker.Check): checker.CheckedModule
+  if #result.issues > 0 then raise message(result.issues[1]) end
+  return result.checked
+end
+
+local function inspect(tree: syntax.ModuleSyntax, imports: const {checker.Imported}): checker.Check
+  const service = client()
+  defer service:close()
+  return ok(checker.check(tree, imports, destination().spec, service, running, config()))
+end
+
+local function program(body: string): checker.CheckedModule
+  return checked(inspect(parse("app", 'foreign import "adapter.h"\n' .. body, true), {}))
+end
+
+local function rejection(result: checker.Check, expected: string): diagnostic.Diagnostic
+  test.assert(result.checked == nil and #result.facts == 0 and #result.issues > 0)
+  case result.issues[1].reason
+  when located(problem) then
+    if problem.label ~= expected then raise "expected " .. expected .. ", got " .. problem:format() end
+    return problem
+  else raise "expected a located error"
+  end
+end
+
+local function declaration(module: checker.CheckedModule, name: string): c.Declaration
+  for i = 1, #module.c_declarations do
+    const item = module.c_declarations[i]
+    if item.origin.name == name then return item end
+  end
+  raise "missing detached declaration: " .. name
+end
+
+local function call(expr: checker.Expression): checker.CallPlan
+  case expr.kind
+  when call(plan) then return plan
+  when from_foreign(input, result) then test.assert(result:same(types.Type.integer())); return call(input)
+  else raise "expected a call"
+  end
+end
+
+local function returned(body: checker.Block): checker.Expression
+  case body.statements[#body.statements].kind
+  when return_values(values) then return values[1]
+  else raise "expected a return"
+  end
+end
+
+local function initializer(stmt: checker.Statement): checker.Expression
+  case stmt.kind when bind(_, values) then return values[1] else raise "expected a local" end
+end
+
+function test_generic_transient_argument(_: test.Context)
+  const source_text = [[foreign import "named.h"
+local function transient_id<|T|>(item:T):T return item end
+local function bad(pointer:foreign *ffi_intptr):value
+  return transient_id<|foreign *ffi_intptr|>(pointer)
+end]]
+  const issue = rejection(inspect(parse("test", source_text), {}), "TypeArgument")
+  test.assert(strings.find(issue.message, "has no sound transient round trip", 1, true) ~= nil, issue.message)
+  -- Inferred arguments: constraints, transient eligibility, the ordinary
+  -- check of a later argument, and formation of the closed signature.
+  const inferred = inspect(parse("test", [[foreign import "named.h"
+interface Show function show():string end
+local function render<|T:Show|>(item:T):string return item:show() end
+local function bad_constraint():string return render("no") end
+local function id<|T|>(item:T):T return item end
+local function bad_pointer(pointer:foreign *ffi_intptr) local copy=id(pointer) end
+local function same<|T|>(left:T, right:T):T return left end
+local function bad_ordered(pointer:foreign *ffi_intptr) local got=same(pointer, 42) end
+local function make<|K|>(key:K):{K:string} return {[key]="x"} end
+local function bad_key() local got=make(nil) end
+local function consume<|T|>(...:T) end
+local function bad_variadic() consume(nil) end
+local function produce<|T|>(item:T):(...:T) return item end
+local function bad_flexible() local got=produce(nil) end]]), {})
+  const wanted = {"does not satisfy constraint 'test.Show'", "has no sound transient round trip",
+                  "has no sound transient round trip", "argument 2 of call to 'same' do not match, expected foreign *",
+                  "cannot close", "cannot close", "cannot close"}
+  test.assert(#inferred.issues == #wanted, "expected seven inferred diagnostics")
+  for i = 1, #wanted do
+    const text = message(inferred.issues[i])
+    test.assert(strings.find(text, wanted[i], 1, true) ~= nil, text)
+  end
+  test.assert(strings.find(message(inferred.issues[4]), "ffi_intptr but found integer", 1, true) ~= nil)
+  -- C function references keep their declared callback through inference.
+  checked(inspect(parse("test", [[foreign import "generic.h"
+local function keep<|T|>(callback:foreign ffi_callback, item:T):T return item end
+function contextual():integer return keep(ffi.ffi_identity, 42) end
+function contextual_named():integer return keep { callback = ffi.ffi_identity, item = 42 } end
+function direct():integer return ffi.ffi_add1(41) as integer end]]), {}))
+end
+
+local function foreign_type(ty: types.Type): boolean
+  case ty when foreign() then return true else return false end
+end
+
+function test_interface_c_signatures(_: test.Context)
+  -- A public Interface signature may name a C typedef.
+  const exported = checked(inspect(parse("test", [[foreign import "generic.h"
+interface Foreign function use(input: foreign ffi_int): foreign ffi_int end]]), {}))
+  const exports = exported:declared_interface().exports
+  case exports[#exports] when interface_type(_, _, methods) then
+    const use = methods[1].declared
+    test.assert(foreign_type(use.inputs[1]) and foreign_type(use.results[1]))
+  else raise "missing Interface export" end
+  -- A visible local method adapts its C scalars through checked dynamic
+  -- slots; a raw pointer has no such view.
+  const adapter_text = [[foreign import "generic.h"
+interface DynamicC function adapt(input: value): value end
+record Concrete end
+local function Concrete:adapt(input: foreign ffi_int): foreign ffi_int return input end
+function wrap(value_: Concrete): DynamicC return value_ end]]
+  const module = checked(inspect(parse("test", adapter_text), {}))
+  const adapter? = module.witnesses[1].methods[1].adapter
+  if not adapter then raise "missing C scalar adapter" end
+  test.assert(#adapter.inputs == 1 and #adapter.outputs == 1)
+  case adapter.inputs[1] when slot(_, plan) then
+    case plan when scalar(step) then
+      case step when strict(ty) then test.assert(foreign_type(ty)) else raise "input is not guarded" end
+    else raise "input is not a scalar view" end
+  else raise "input is not a slot" end
+  case adapter.outputs[1] when slot(_, plan) then
+    case plan when scalar(step) then
+      case step when wrap(ty) then test.assert(ty:display() == "value") else raise "result is not injected" end
+    else raise "result is not a scalar view" end
+  else raise "result is not a slot" end
+  const pointer = [[foreign import "generic.h"
+interface DynamicC function adapt(input: value) end
+record Concrete end
+local function Concrete:adapt(input: foreign *ffi_int) end
+function wrap(value_: Concrete): DynamicC return value_ end]]
+  const issue = rejection(inspect(parse("test", pointer), {}), "InterfaceMismatch")
+  test.assert(strings.find(issue.message, "method 'adapt' has incompatible type", 1, true) ~= nil, issue.message)
+end
+
+local function raw_owner(): checker.CheckedModule
+  return checked(inspect(parse("dep", [[foreign import "./counter.h"
+local foreign function increment(): int
+  return ffi.next_val()
+end
+function by_owner(): integer
+  return increment() as integer
+end]]), {}))
+end
+
+function test_counter_calls(_: test.Context)
+  const dep = raw_owner()
+  test.assert(#dep.raw_functions == 1 and #dep:declared_interface().exports == 1)
+  const entry = dep.raw_functions[1].symbol
+  case entry.adapter when reverse(symbol, implementation, proto) then
+    test.assert(symbol == c.raw_entry("dep", "increment") and implementation == c.raw_body("dep", "increment", "dep"))
+    test.assert(#proto.inputs == 0 and proto.result:same(c.CType.integer(3, 32, true)))
+  else raise "raw entry is missing its reverse adapter" end
+  const direct = parse("consumer", [[local dep = import "dep.titan"
+function main(_: {string}): integer
+  local first = dep.increment() as integer
+  local second = dep.by_owner()
+  return first * 10 + second
+end]])
+  const addressed = parse("via_address", [[local dep = import "dep.titan"
+function main(_: {string}): integer
+  local fp: foreign function (): int = dep.increment
+  local first = fp() as integer
+  local second = dep.by_owner()
+  return first * 10 + second
+end]])
+  const local_view = dep:source_view()
+  const consumer = checked(inspect(direct, {local_view}))
+  test.assert(#consumer.raw_functions == 1 and consumer.raw_functions[1] == dep.raw_functions[1])
+  test.assert(consumer.environment.headers[1].origin == dep.environment.headers[1].origin)
+  test.assert(declaration(consumer, "next_val").origin.relative_path == "counter.h")
+  case call(initializer(consumer.functions[1].body.statements[1])).callee
+  when raw(symbol) then test.assert(symbol == entry)
+  else raise "private direct call lost its owner" end
+  case returned(consumer.functions[1].body).kind when add(first) then
+    case first.kind when mul() then else raise "lost counter result order" end
+  else raise "missing counter sum" end
+  const via = checked(inspect(addressed, {local_view}))
+  test.assert(#via.raw_functions == 0)
+  const body = via.functions[1].body.statements
+  case initializer(body[1]).kind when function_address(symbol) then test.assert(symbol == entry)
+  else raise "missing canonical address" end
+  case call(initializer(body[2])).callee when foreign(adapter, pointer) then
+    test.assert(pointer ~= nil)
+    case adapter when forward(_, callee, proto) then
+      test.assert(callee == nil and #proto.inputs == 0 and proto.result:same(entry:prototype().result))
+    else raise "indirect call must be a forward adapter" end
+  else raise "indirect call was rewritten to a private direct copy" end
+  const denied = parse("outside", [[local dep = import "dep"
+function f(): integer return dep.increment() as integer end]])
+  rejection(inspect(denied, {local_view}), "MissingMember")
+end
+
+local function declared(module: checker.CheckedModule, name: string): c.Declaration?
+  for i = 1, #module.c_declarations do
+    if module.c_declarations[i].origin.name == name then return module.c_declarations[i] end
+  end
+  return nil
+end
+
+-- A source import inherits its provider's headers, so its consumer lays out
+-- the C structs its entries hold by value, including those inside its local
+-- record and union, without writing their C types. An opaque pointee stays
+-- unasked.
+function test_source_import_layouts(_: test.Context)
+  const owner = checked(inspect(parse("owner", [[foreign import "source_layouts.h"
+function make(v: integer): foreign sl_color return ffi.sl_make(v) end
+function red(c: foreign sl_color): integer return ffi.sl_red(c) as integer end
+function none(): foreign *sl_opaque return ffi.sl_none() end
+local record Holder const color: foreign sl_color end
+local union Choice
+  painted(color: foreign sl_color)
+  blank()
+end]]), {}))
+  const uses = {"function f(): integer return o.red(o.make(1)) end",
+                "function f(h: o.Holder): o.Holder return h end",
+                "function f(): boolean return o.none() == nil end"}
+  for i = 1, #uses do
+    const consumer = checked(inspect(parse("app", "local o = import \"owner.titan\"\n" .. uses[i]), {owner:source_view()}))
+    const color? = declared(consumer, "sl_color")
+    test.assert(color ~= nil and color.layout ~= nil, uses[i] .. " lost the layout of sl_color")
+    test.assert(declared(consumer, "sl_opaque") == nil, uses[i] .. " asked for an opaque pointee")
+  end
+end
+
+local record Owners
+  const views: {string: types.InterfaceSnapshot}
+end
+
+function Owners:public_view(name: string): types.InterfaceSnapshot?
+  return self.views[name]
+end
+
+local function recovering(tree: syntax.ModuleSyntax, imports: const {checker.Imported}, owners: Owners): checker.Check
+  const service = client()
+  defer service:close()
+  return ok(checker.check(tree, imports, destination().spec, service, running, config(), owners))
+end
+
+-- A declaration required from a recovered owner, which this module never
+-- imports, can hold a C struct by value. It is laid out as if written, and a
+-- module without headers cannot see it. A scope token needs no header.
+function test_required_layouts(_: test.Context)
+  const a = checked(inspect(parse("a", [[foreign import "source_layouts.h"
+record Box const id: integer end
+function Box:make(): foreign sl_color return ffi.sl_make(self.id) end
+function Box:red(c: foreign sl_color): integer return ffi.sl_red(c) as integer end
+function box(v: integer): Box return Box(v) end]]), {}))
+  const owners = Owners({["a"] = a:declared_interface()})
+  const use = "function go(v: integer): integer const bx = b.box(v) return bx:red(bx:make()) end"
+  const source_b = checked(inspect(parse("b", [[local a = import "a.titan"
+function box(v: integer): a.Box return a.box(v) end]]), {a:source_view()}))
+  const through_source = checked(recovering(parse("c", "local b = import \"b.titan\"\n" .. use),
+                                            {source_b:source_view()}, owners))
+  const ordinary_b = checked(inspect(parse("b", [[foreign import "source_layouts.h"
+local a = import "a"
+function box(v: integer): a.Box return a.box(v) end]]), {checker.Imported.public(a:declared_interface())}))
+  const public_b = checker.Imported.public(ordinary_b:declared_interface())
+  const through_import = checked(recovering(parse("c", "foreign import \"source_layouts.h\"\nlocal b = import \"b\"\n" .. use),
+                                            {public_b}, owners))
+  const recovered = {through_source, through_import}
+  for i = 1, #recovered do
+    const color? = declared(recovered[i], "sl_color")
+    test.assert(color ~= nil and color.layout ~= nil, "a recovered method lost the layout of sl_color")
+  end
+  const hidden = rejection(recovering(parse("c", "local b = import \"b\"\n" .. use), {public_b}, owners), "ImportedCType")
+  test.assert(strings.find(hidden.message, "'foreign sl_color' from module 'a'", 1, true) ~= nil, hidden.message)
+  const tokens = checked(inspect(parse("tokens", [[function make(): foreign titan_scope_token
+  const s = foreign titan_scope.new()
+  return s.token
+end
+function accept(t: foreign titan_scope_token): integer return 7 end
+function plain(): integer return 1 end]]), {}))
+  const public_tokens = checker.Imported.public(tokens:declared_interface())
+  const passed = checked(inspect(parse("app", "local t = import \"tokens\"\nfunction go(): integer return t.accept(t.make()) end"),
+                                 {public_tokens}))
+  const token? = declared(passed, "titan_scope_token")
+  test.assert(token ~= nil and token.layout ~= nil, "a passed scope token lost its layout")
+  const unused = checked(inspect(parse("app", "local t = import \"tokens\"\nfunction go(): integer return t.plain() end"),
+                                 {public_tokens}))
+  test.assert(unused.environment == nil, "an unused scope token asked for its header")
+  const private_field = checked(inspect(parse("priv", [[foreign import "source_layouts.h"
+record PrivBox
+  const id: integer
+  local const color: foreign sl_color
+end
+function make(v: integer): PrivBox return PrivBox(v, ffi.sl_make(v)) end]]), {}))
+  const read = checked(inspect(parse("app", "local p = import \"priv\"\nfunction go(): integer return p.make(1).id end"),
+                               {checker.Imported.public(private_field:declared_interface())}))
+  test.assert(read.environment == nil, "a hidden C field asked for its header")
+end
+
+function test_transitive_copies(_: test.Context)
+  const dep = raw_owner()
+  const relay = checked(inspect(parse("relay", [[local dep = import "dep.titan"
+local foreign function read(): int return dep.increment() end]]), {dep:source_view()}))
+  const client_module = parse("app", [[local r = import "relay.titan"
+foreign import "invoke.h"
+function read(): integer return r.read() as integer end]])
+  const consumer = checked(inspect(client_module, {relay:source_view()}))
+  test.assert(#consumer.raw_functions == 2 and consumer.raw_functions[1].symbol.module == "relay")
+  test.assert(consumer.raw_functions[2] == dep.raw_functions[1])
+  const headers = consumer.environment.headers
+  test.assert(#headers == 2 and headers[1] == dep.environment.headers[1] and headers[2].spelling == "invoke.h")
+  const producer = program([[local foreign function value_of(): int
+  local p = foreign Pair { x=3, d=2.5 }
+  return p.x
+end]])
+  const caller = parse("caller", [[local lib = import "app.titan"
+function value_of(): integer return lib.value_of() as integer end]])
+  const copy = checked(inspect(caller, {producer:source_view()}))
+  test.assert(declaration(copy, "Pair").layout.fields[2].bit_offset == 64)
+  const denied = parse("outside", [[local r = import "relay.titan"
+function f(): integer return r.increment() as integer end]])
+  rejection(inspect(denied, {relay:source_view()}), "MissingMember")
+  -- S0 foreign_functions_spec.lua@259: a copied body that names a compiled
+  -- provider's public C entry requires that entry in its consumer too.
+  const provider = checked(inspect(parse("provider", [[foreign function add(left: int, right: int): int
+  return left + right
+end
+foreign function address(): function(int, int): int return add end]]), {}))
+  const public_provider = checker.Imported.public(provider:declared_interface())
+  const owner = checked(inspect(parse("owner", [[local provider = import "provider"
+local foreign function copied(value: int): int return provider.add(value, 2) end
+local foreign function imported_address(): function(int, int): int return provider.add end]]), {public_provider}))
+  const user = checked(inspect(parse("user", [[local owner = import "owner.titan"
+local provider = import "provider"
+function exercise(): integer
+  if owner.imported_address() ~= provider.address() then return -1 end
+  return owner.copied(40) as integer
+end]]), {owner:source_view(), public_provider}))
+  test.assert(#user.raw_functions == 2)
+  local required = false
+  for i = 1, #user.requirements do
+    case user.requirements[i] when raw(symbol) then
+      if symbol.module == "provider" and symbol.name == "add" then required = true end
+    end
+  end
+  test.assert(required, "a copied body lost its provider's public C entry")
+end
+
+local function check_promoted_fields()
+  const header = 'foreign import "invoke.h"\n'
+  const entry = checked(inspect(parse("app", header .. [[function make()
+    local x = foreign Choice {right=3, before=1, left=2}
+    x.left = x.right
+    ffi.CURRENT_CHOICE.before = x.before
+    local mask = ffi.MASK
+  end]]), {}))
+  const body = entry.functions[1].body
+  case initializer(body.statements[1]).kind when c_literal(_, fields) then
+    const right, left = fields[1].field, fields[3].field
+    test.assert(right.name == "right" and left.name == "left" and right.bit_offset == left.bit_offset + 32)
+    test.assert(#right.path == 3 and right.path[2].owner_union and not right.path[3].owner_union)
+    test.assert(right.path[2].ordinal == left.path[2].ordinal and right.path[3].ordinal ~= left.path[3].ordinal)
+  else raise "lost promoted anonymous paths" end
+  case body.statements[3].kind when assign(places) then
+    case places[1] when c_field(receiver) then
+      case receiver.kind when read(place) then
+        case place when c_value(decl) then
+          test.assert(decl.macro.origin.name == "CURRENT_CHOICE" and #decl.macro.digest == 32)
+          case decl.category when lvalue(readonly) then test.assert(not readonly) else raise "not an lvalue" end
+        else raise "lost macro lvalue" end
+      else raise "lost macro receiver" end
+    else raise "lost macro field store" end
+  else raise "missing macro store" end
+  case initializer(body.statements[4]).kind when read(place) then
+    case place when c_value(decl) then test.assert(decl.origin.name == "MASK" and decl.constant_bits ~= nil)
+    else raise "missing constant" end
+  else raise "lost typed C constant" end
+  const errors = {"UnionFields", "DuplicateCField", "ArrayCField", "ReadonlyCValue", "TemporaryCField"}
+  const invalid = {"local x=foreign Choice{right=1,alternative=3.0}", "local x=foreign Choice{left=2,left=3}",
+                   "local x=foreign Choice{bytes=0}", "ffi.CURRENT_CELL=2", "ffi.make_choice().left=1"}
+  for i = 1, #errors do
+    rejection(inspect(parse("app", header .. "function f() " .. invalid[i] .. " end"), {}), errors[i])
+  end
+end
+
+local function check_dotted_fields_and_enums()
+  const header = 'foreign import "invoke.h"\n'
+  const module = checked(inspect(parse("app", header .. [[local foreign function identity(x:Flag):Flag return x end
+function run(): integer
+  local t = foreign Dated { original=1, fraction_view=2 }
+  local mask = foreign Bits {low=ffi.FIELD_LIMIT}
+  local flag=ffi.FLAG_ALIAS
+  flag=ffi.LOW_FLAG
+  flag=7
+  local value=identity(flag)
+  local count:integer=3
+  local counted:foreign Flag=count
+  return t.secs as integer
+end]]), {}))
+  -- A local inferred from an enumerator keeps its enum, as in 0.6: it takes
+  -- Titan integers, but another C integer type still needs a written cast.
+  rejection(inspect(parse("bad", header .. "function f() local flag=ffi.LOW_FLAG local n:foreign int=flag end"), {}),
+            "TypeMismatch")
+  rejection(inspect(parse("bad", header .. "function f(v:foreign Flag) end"), {}), "PrivateCType")
+  rejection(inspect(parse("bad", header .. "foreign function f(v:Flag):Flag return v end"), {}), "PrivateCType")
+  const date = declaration(module, "Dated").layout
+  test.assert(date:physical_count()==2 and not date.fields[1].alias)
+  const member = date:lookup("original")
+  test.assert(member.alias.origin.name=="original" and member.path[1].name=="stamp")
+  test.assert(member.bit_offset==date:lookup("secs").bit_offset and member.bit_offset > 0)
+  const flag = declaration(module, "FLAG_ALIAS")
+  test.assert(flag.enum_owner ~= nil and flag.ty:same(c.CType.integer(3,32,true)))
+  case flag.enum_owner when tag(_,_,_,_,carrier) then
+    test.assert(carrier.bits==8 and not carrier.signed)
+  else raise "lost genuine enum owner" end
+  const bad = {"local t=foreign Dated {original=1,secs=2}", "local t=foreign Dated {secs=3,stamp=0}",
+               "local t=foreign Dated {fraction_view=2,scalar_view=ffi.FIELD_LIMIT}",
+               "local t=foreign Bits {low=ffi.TOO_LARGE}", "local t=foreign Bits{} t.low=ffi.TOO_LARGE",
+               "local t:foreign Partial", "local t:foreign Four",
+               "local b:foreign const *unsigned char=ffi.make_choice().bytes"}
+  const labels = {"DuplicateCField", "DuplicateCField", "UnionFields", "CConstantRange", "CConstantRange",
+                  "CObjectInitializer", "CArrayInitializer", "TemporaryCAddress"}
+  for i = 1, #bad do rejection(inspect(parse("app", header .. "function f() " .. bad[i] .. " end"), {}), labels[i]) end
+end
+
+local function check_direct_construction()
+  const header = 'foreign import "invoke.h"\n'
+  const lib = checked(inspect(parse("lib", header .. [[record Packet
+  const object:foreign Element
+  const words:foreign *int
+  const tag:integer
+end
+union Piece bytes(data:foreign *int) end]]), {}))
+  const usage = header .. [[local lib=import "lib"
+function make(n:integer):lib.Packet
+  return lib.Packet{words=foreign int.new_array(n), tag=n, object=foreign Element.new()}
+end
+function piece():lib.Piece return lib.Piece.bytes(foreign int.new_array(0)) end]]
+  const module = checked(inspect(parse("app", usage), {checker.Imported.public(lib:declared_interface())}))
+  const packet = call(returned(module.functions[1].body))
+  const piece = call(returned(module.functions[2].body))
+  case packet.construction when record_type(owner) then test.assert(owner.name=="Packet")
+  else raise "fresh fields became an ordinary call" end
+  case packet.actuals[1].expr.kind when allocate_c(_, count, storage) then
+    test.assert(count.span:text()=="n")
+    case storage when inline_tail(field) then test.assert(field.name=="words" and field.logical_index==1)
+    else raise "missing fresh tail" end
+  else raise "fresh tail was copied" end
+  case packet.actuals[3].expr.kind when allocate_c(_, count, storage) then
+    test.assert(not count)
+    case storage when inline_field(field) then test.assert(field.name=="object" and field.logical_index==0)
+    else raise "missing final payload slot" end
+  else raise "fresh field was copied" end
+  case piece.construction when variant(owner, variant) then
+    test.assert(owner.name=="Piece" and variant.name=="bytes")
+    case piece.actuals[1].expr.kind when allocate_c(_, count, storage) then
+      case storage when inline_tail(field) then test.assert(field==variant.parts[1] and count.span:text()=="0")
+      else raise "missing fused variant tail" end
+    else raise "missing zero-count preflight" end
+  else raise "lost generated union constructor" end
+  local literal = false
+  for i=1,#module.requirements do case module.requirements[i] when record_shape(_,_,allowed) then literal=allowed end end
+  test.assert(literal)
+end
+
+function test_aggregate_plans(_: test.Context)
+  check_promoted_fields()
+  check_dotted_fields_and_enums()
+  check_direct_construction()
+  const module = program([[function mix(): integer
+  local p = foreign Pair { x=3, d=2.5 }
+  p.x = 4
+  local q = ffi.combine { plus=true, p=p, n=1 }
+  local packed = foreign Packed { count=52, tag=9 }
+  return q.x as integer
+end]])
+  const body = module.functions[1].body
+  const pair = declaration(module, "Pair")
+  const packed = declaration(module, "Packed")
+  test.assert(pair.layout.fields[2].bit_offset == 64 and pair.layout.fields[2].alignment == 4)
+  test.assert(packed.layout.size == 5 and packed.layout.alignment == 1 and packed.layout.fields[2].bit_offset == 8)
+  case initializer(body.statements[1]).kind when c_literal(layout, fields) then
+    test.assert(layout == pair.layout and fields[1].field.name == "x" and fields[2].field.name == "d")
+    test.assert(fields[1].item.span:text() == "3" and fields[2].item.span:text() == "2.5")
+  else raise "missing C aggregate" end
+  case body.statements[2].kind when assign(places) then
+    case places[1] when c_field(receiver, field) then
+      test.assert(field.bit_offset == 64 and receiver.span:text() == "p")
+    else raise "missing field place" end
+  else raise "missing C field store" end
+  const plan = call(initializer(body.statements[3]))
+  test.assert(plan.actuals[1].expr.span:text() == "true" and plan.actuals[2].expr.span:text() == "p")
+  const formal = {2, 3, 1}
+  for i = 1, 3 do
+    case plan.slots[i] when take(actual, projection) then test.assert(actual == formal[i] and projection == 1)
+    else raise "missing named projection" end
+  end
+  case initializer(body.statements[4]).kind when c_literal(layout, fields) then
+    test.assert(layout == packed.layout and fields[1].field.name == "count")
+    const _, immutable = c.normalized(fields[1].field.ty)
+    test.assert(immutable)
+  else raise "lost const member initializer" end
+  case returned(body).kind when from_foreign(input) then
+    case input.kind when read(place) then
+      case place when c_field(_, field) then test.assert(field == pair.layout.fields[2])
+      else raise "missing projected field" end
+    else raise "missing C read" end
+  else raise "missing C-to-Titan conversion" end
+
+  const record_module = program([[record R x: integer end
+function make(): R return { x = ffi.next_count() } end]])
+  case returned(record_module.functions[2].body).kind
+  when record_literal(_, actuals) then
+    case actuals[1].expr.kind
+    when from_foreign(input, ty) then
+      test.assert(input.span:text() == "ffi.next_count()" and ty:same(types.Type.integer()))
+    else raise "record field missed its C-to-Titan conversion" end
+  else raise "expected a record literal" end
+end
+
+local function check_raw_aliases_and_loops()
+  const lib = checked(inspect(parse("lib", [[foreign type Callback = function (Number):Number
+foreign type Number = int
+foreign function walk(n:Number):Number
+  local total:Number=0
+  for i:Number=1,n do
+    if i == 3 then break end
+    total=total+i
+  end
+  while total>5 do total=total-1 end
+  repeat total=total+1 until total>1
+  return total
+end]]), {}))
+  test.assert(#lib.environment.headers == 2 and lib.environment.headers[1].typedef_decl.name == "Number")
+  test.assert(lib.environment.headers[2].typedef_decl.name == "Callback")
+  case lib:declared_interface().exports[1] when raw(entry) then
+    test.assert(entry.module == "lib" and entry.name == "walk" and entry.prototype.names[1] == "n")
+  else raise "public C entry was hidden" end
+  const block = lib.raw_functions[1].body
+  case block.statements[2].kind when numeric_for(index, first, last, step, _, mode) then
+    test.assert(index.is_const and first.ty:same(last.ty) and step.ty:same(index.ty))
+    case mode when c_integer() then else raise "raw loop used Titan arithmetic" end
+  else raise "lost numeric loop" end
+  case block.statements[3].kind when while_loop(condition) then
+    case condition.kind when c_truth(expr) then test.assert(expr.ty:display() == "foreign int")
+    else raise "raw zero was tested with Lua truthiness" end
+  else raise "missing C while" end
+  const consumer = checked(inspect(parse("app", [[local lib=import "lib.titan"
+function call():integer local fp:foreign Callback=lib.walk return fp(5) as integer end]]), {lib:source_view()}))
+  test.assert(#consumer.raw_functions == 0 and #consumer.requirements == 1)
+  case consumer.requirements[1] when raw(symbol) then test.assert(symbol.module == "lib")
+  else raise "indirect call lost its supplier requirement" end
+  const cb = declaration(consumer, "Callback")
+  test.assert(cb.origin.root == "module:lib" and cb.origin.relative_path == "lib.ffi.h")
+  rejection(inspect(parse("bad", "foreign type A=B foreign type B=A"), {}), "CyclicCAlias")
+  rejection(inspect(parse("bad", "local foreign function f(...) end"), {}), "ForeignVariadic")
+  rejection(inspect(parse("bad", "local foreign function f() for i=0,5,0 do end end"), {}), "ZeroCStep")
+end
+
+local function check_interior_anchors()
+  const module = checked(inspect(parse("app", [[foreign import "invoke.h"
+record Row native:foreign Element end
+function use(row:Row, items:owned int[], external:foreign *int):integer
+  local address:foreign *int=items[0] as foreign *int
+  local field:foreign *Element=row.native
+  local raw:foreign *int=external[1] as foreign *int
+  items=foreign int.new_array(4)
+  row=Row(foreign Element.new())
+  return (address[0] as integer)+(field.x as integer)+(raw[0] as integer)
+end
+function bare()
+  local s=foreign titan_scope.new()
+  in s do end
+end]]), {}))
+  const stats = module.functions[2].body.statements
+  case stats[1].kind when bind(bindings, exprs) then
+    test.assert(bindings[1].borrow.ty:display() == "owned int[]")
+    case exprs[1].kind when convert(address) then
+      case address.kind when c_address(place) then
+        case place when c_index(receiver) then test.assert(receiver.span:text()=="items") else raise "lost owner" end
+      else raise "not an indexed address" end
+    else raise "not a written address" end
+  else raise "missing interior borrow" end
+  case stats[2].kind when bind(bindings) then test.assert(bindings[1].borrow.ty:display() == "app.Row") end
+  case stats[3].kind when bind(bindings) then test.assert(not bindings[1].borrow) end
+  -- A C array read out of a temporary owner decays into that owner's storage;
+  -- scalar reads copy and keep nothing alive.
+  const temporaries = checked(inspect(parse("app", [[foreign import "invoke.h"
+local function make():owned *InlineBox return foreign InlineBox.new() end
+function decayed():integer
+  local data:foreign *int=make().data as foreign *int
+  local view:foreign *int=make().data
+  local item:foreign int=make().inner.x
+  local copy:foreign int=make().data[0]
+  return (data[0] as integer)+(view[0] as integer)+(item as integer)+(copy as integer)
+end]]), {}))
+  const reads = temporaries.functions[#temporaries.functions].body.statements
+  for i = 1, 4 do
+    case reads[i].kind when bind(bindings) then
+      if i <= 2 then test.assert(bindings[1].borrow.ty:display() == "owned *InlineBox")
+      else test.assert(not bindings[1].borrow) end
+    else raise "missing temporary read" end
+  end
+  const token = declaration(module, "titan_scope_token")
+  case c.normalized(token.ty) when tag(_, _, complete, role) then
+    test.assert(complete)
+    case role when scope_token() then else raise "wrong builtin" end
+  else raise "missing token declaration" end
+end
+
+local function flexible_bounds(stmt: checker.Statement): (string, integer?)
+  case stmt.kind when assign(places) then
+    case places[1] when c_index(_, _, _, bounds) then
+      case bounds when flexible(field, count) then return field.name, count end
+    end
+  end
+  raise "expected a flexible member index"
+end
+
+local function allocation(stmt: checker.Statement): (string, types.CStorage)
+  const value = initializer(stmt)
+  case value.kind when allocate_c(_, _, storage) then return value.ty:display(), storage end
+  raise "expected a C allocation"
+end
+
+local function copied(stmt: checker.Statement): (string, integer?)
+  const value = initializer(stmt)
+  case value.kind when own_c(_, count) then return value.ty:display(), count end
+  raise "expected an owned copy"
+end
+
+-- An absent string lends nothing: a non-Option C pointer sink requires it
+-- present, an Option sink keeps it absent, and an absent owner never lends.
+local function borrowed(expr: checker.Expression): (types.Absence?, boolean)
+  case expr.kind
+  when adjust(_, plan) then
+    case plan
+    when optional(absence, wrap, inner) then
+      case inner when borrow() then return absence, wrap end
+    end
+  end
+  return nil, false
+end
+
+function test_optional_string_borrows(_: test.Context)
+  const module = checked(inspect(parse("app", [[foreign import "optional_borrows.h"
+local function length(s: string?): integer return ffi.ob_length(s) as integer end
+local function first(s: string?): integer return ffi.ob_first(s) as integer end
+local function titled(s: string?)
+  local desc = foreign ob_desc {}
+  desc.title = s
+end
+local function kept(s: string?): (foreign const *char)? return s end]]), {}))
+  const present: {checker.Expression} = {call(returned(module.functions[1].body)).actuals[1].expr,
+                                         call(returned(module.functions[2].body)).actuals[1].expr}
+  case module.functions[3].body.statements[2].kind
+  when assign(_, values) then present[3] = values[1]
+  else raise "expected the field assignment" end
+  for i = 1, #present do
+    const absence?, wrap = borrowed(present[i])
+    test.assert(not wrap, "a non-Option sink became optional")
+    case absence when require_present() then else raise "a non-Option sink lost its presence check " .. i end
+  end
+  const absence?, wrap = borrowed(returned(module.functions[4].body))
+  test.assert(wrap, "an Option sink lost its wrap")
+  case absence when keep_nil() then else raise "an Option sink stopped keeping nil" end
+  const refused = {"local function f(o: (owned *int)?): integer return ffi.ob_take(o) end",
+                   "local function f(o: (owned *int)?): (foreign *int)? return o end"}
+  for i = 1, #refused do
+    rejection(inspect(parse("app", "foreign import \"optional_borrows.h\"\n" .. refused[i]), {}), "TypeMismatch")
+  end
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@28/@73: an owner sink copies a C
+-- aggregate or a fixed array of its element type; an automatic flexible
+-- object copies its literal count.
+function test_owned_copies(_: test.Context)
+  const stats = checked(inspect(parse("app", [[foreign import "owned_copies.h"
+local function use(): integer
+  local pair = foreign oc_pair.new()
+  local pairs = foreign oc_pair.new_array(2)
+  local packet = foreign oc_packet.new(3)
+  local cell = foreign oc_cell.new()
+  local a: owned *oc_pair = pair
+  local b: owned oc_pair[] = pairs
+  local c: owned *oc_packet = packet
+  local d: owned *oc_pair = ffi.oc_make()
+  local e: owned *oc_cell = cell
+  return #b + #c.items
+end]]), {})).functions[1].body.statements
+  const shown = {"owned *oc_pair", "owned oc_pair[]", "owned *oc_packet", "owned *oc_pair", "owned *oc_cell"}
+  const counts = {[2] = 2, [3] = 3}
+  for i = 1, #shown do
+    const ty, count? = copied(stats[i + 4])
+    test.assert(ty == shown[i] and count == counts[i])
+  end
+  const mismatches = {"local f: owned int[] = pairs", "local g: owned *oc_pair = cell",
+                      "local h: owned oc_pair[] = pair", "local k: owned *oc_flag = ffi.OC_LOW"}
+  for i = 1, #mismatches do
+    rejection(inspect(parse("mismatch", 'foreign import "owned_copies.h"\nlocal function use()\n' ..
+      "  local pair = foreign oc_pair.new()\n  local pairs = foreign oc_pair.new_array(2)\n" ..
+      "  local cell = foreign oc_cell.new()\n  " .. mismatches[i] .. "\nend"), {}), "TypeMismatch")
+  end
+end
+
+-- S0 ffi_bool_spec.lua@564: `and`/`or` over a C bool follow the boolean rules;
+-- an optional C bool keeps its own result types.
+function test_bool_logic_types(_: test.Context)
+  const prelude = [[foreign import "bool_logic.h"
+local function f(raw: foreign bool, q: foreign QB, b: boolean, v: value, i: integer, opt: (foreign bool)?,
+                 qopt: (foreign QB)?, io: integer?, bo: boolean?)
+  local x = ]]
+  const expected = {
+    {"raw and raw", "boolean"}, {"raw or raw", "boolean"}, {"raw and q", "boolean"}, {"q or raw", "boolean"},
+    {"raw and b", "boolean"}, {"b and raw", "boolean"}, {"raw or b", "boolean"}, {"b or raw", "boolean"},
+    {"raw and v", "value"}, {"v and raw", "boolean?"}, {"raw or v", "value"}, {"v or raw", "value"},
+    {"raw and i", "integer?"}, {"i and raw", "boolean"}, {"raw or i", "boolean"}, {"i or raw", "boolean"},
+    {"io and raw", "boolean?"}, {"io or raw", "boolean"}, {"bo and raw", "boolean?"}, {"bo or raw", "boolean"},
+    {"opt or raw", "foreign bool"}, {"opt and raw", "(foreign bool)?"},
+    {"qopt or q", "foreign QB"}, {"qopt and q", "(foreign QB)?"},
+    {"opt or opt", "(foreign bool)?"}, {"opt and opt", "(foreign bool)?"},
+    {"raw and opt", "(foreign bool)?"}, {"raw or opt", "boolean"},
+    {"opt or b", "boolean"}, {"b or opt", "boolean"}, {"opt and b", "boolean?"}, {"b and opt", "(foreign bool)?"},
+    {"opt or v", "value"}, {"v or opt", "value"},
+    {"not raw", "boolean"}, {"not opt", "boolean"}, {"opt == nil", "boolean"},
+  }
+  local wrong = ""
+  for i = 1, #expected do
+    const item = expected[i]
+    const body = checked(inspect(parse("app", prelude .. item[1] .. "\nend"), {})).functions[1].body
+    -- The local itself is required; its initializer keeps the operator's type.
+    local value = initializer(body.statements[1])
+    case value.kind when adjust(input) then value = input when convert(source) then value = source end
+    const shown = value.ty:display()
+    if shown ~= item[2] then wrong = wrong .. item[1] .. ": expected " .. item[2] .. ", got " .. shown .. "; " end
+  end
+  if wrong ~= "" then raise wrong end
+end
+
+-- S0 csemantics_spec.lua@900: unrelated object pointers compare for equality
+-- (as qualified void pointers) but are not ordered.
+function test_pointer_equality_decisions(_: test.Context)
+  checked(inspect(parse("app", [[foreign import "pointer_decisions.h"
+local function same(cells: foreign pd_cells, items: foreign pd_items): boolean
+  return cells == items or items ~= cells
+end]]), {}))
+  const problem = rejection(inspect(parse("app", [[foreign import "pointer_decisions.h"
+local function before(cells: foreign pd_cells, items: foreign pd_items): boolean
+  return cells < items
+end]]), {}), "Incomparable")
+  test.assert(strings.find(problem:format(), "pointer ordering requires qualification-compatible object types", 1, true) ~= nil)
+end
+
+-- S0 ffi_constant_conversion_spec.lua@95: a C constant is checked against the
+-- destination's own preprocessing; 300 does not fit a byte, 1 does.
+function test_target_constant(_: test.Context)
+  const program = parse("app", [[foreign import "target_constants.h"
+local function f(): foreign uint8_t
+  return ffi.FD_TARGET
+end]])
+  if setting("DESTINATION") == "browser" then
+    checked(inspect(program, {}))
+  else
+    const problem = rejection(inspect(program, {}), "CConstantRange")
+    test.assert(strings.find(problem:format(), "C constant 'FD_TARGET' (= 300) does not fit 'foreign uint8_t'", 1, true) ~= nil)
+  end
+end
+
+-- S0 csemantics_spec.lua@941: a C tag is nominal: the same spelling from
+-- another header is another type, so its pointers are not compatible.
+function test_same_spelled_tags_are_distinct(_: test.Context)
+  const tag = function(root: string): c.CType
+    return c.CType.tag(c.Origin(root, "tag.h", c.Namespace.tag(), "file", "prototype_tag"), c.TagKind.c_struct(), true,
+                       nil, nil)
+  end
+  const first, second = tag("a"), tag("b")
+  test.assert(first:same(tag("a")) and not first:same(second))
+  test.assert(not c.CType.pointer(first):same(c.CType.pointer(second)))
+end
+
+local function vararg_type(expr: checker.Expression): string
+  case call(expr).callee when foreign(adapter) then
+    case adapter when forward(_, _, _, extras) then return types.Type.foreign(extras[1]):display() end
+  end
+  raise "expected a C variadic call"
+end
+
+-- A read-only C array decays to a const pointer in a C variadic call, and a
+-- writable one to a mutable pointer (C11 6.3.2.1).
+function test_variadic_array_decay(_: test.Context)
+  const stats = checked(inspect(parse("app", [[foreign import "variadic_arrays.h"
+local function use(): integer
+  local const fixed = foreign int.new_array(2)
+  local const packet = foreign va_flex.new(2)
+  local const box = foreign va_box.new()
+  local writable = foreign int.new_array(2)
+  local const view: foreign int[] = writable
+  local a = ffi.va_first(1, fixed)
+  local b = ffi.va_first(1, packet.items)
+  local c = ffi.va_first(1, box.arr)
+  local d = ffi.va_first(1, writable)
+  local e = ffi.va_first(1, view)
+  return (a + b + c + d + e) as integer
+end]]), {})).functions[1].body.statements
+  -- A const uncounted view is a const pointer binding; its elements stay writable.
+  const shown = {"foreign const *int", "foreign const *int", "foreign const *int", "foreign *int", "foreign *int"}
+  for i = 1, #shown do test.assert(vararg_type(initializer(stats[i + 5])) == shown[i]) end
+end
+
+-- A numeral beside a C operand is written C: `~0xFFFFFFFF` complements an
+-- unsigned int constant rather than converting a negative Titan integer.
+function test_c_numeral_operands(_: test.Context)
+  const body = checked(inspect(parse("app", [[foreign import "variadic_arrays.h"
+local function mask(x: foreign unsigned int): foreign unsigned int
+  return x & (~0xFFFFFFFF)
+end]]), {})).functions[1].body
+  case returned(body).kind when binary(_, _, right) then
+    test.assert(right.ty:display() == "foreign unsigned int")
+    case right.kind when unary(_, input) then
+      case input.kind when constant() then test.assert(input.ty:display() == "foreign unsigned int")
+      else raise "expected a C constant" end
+    else raise "expected a C complement" end
+  else raise "expected a C binary operator" end
+  -- A non-literal Titan integer enters as lua_Integer, then takes the usual
+  -- conversions as a C value, not a written cast's range check.
+  const added = checked(inspect(parse("app", [[foreign import "variadic_arrays.h"
+local function add(u: foreign unsigned long long, x: integer): foreign unsigned long long
+  return u + x
+end]]), {})).functions[1].body
+  case returned(added).kind when binary(_, _, right) then
+    test.assert(right.ty:display() == "foreign unsigned long long")
+    case right.kind when convert(source) then
+      case source.ty when foreign() then else raise "a Titan integer skipped its C operand type" end
+      case source.kind when convert(input) then test.assert(input.ty:display() == "integer")
+      else raise "expected the Titan integer operand" end
+    else raise "expected a C conversion" end
+  else raise "expected a C binary operator" end
+end
+
+-- S0 c_ffi_owned_types_spec.lua@465: a literal count at a direct local is an
+-- automatic object; any other count is an owner.
+function test_flexible_provenance(_: test.Context)
+  const module = checked(inspect(parse("app", [[foreign import "c_ffi_owned_types/1.h"
+local function use(count: integer): integer
+  local automatic = foreign ffi_flexible.new(4)
+  local owner: owned *ffi_flexible = foreign ffi_flexible.new(count)
+  local dynamic = foreign ffi_flexible.new(count)
+  automatic.bytes[3] = 1
+  owner.bytes[0] = 2
+  return #automatic.bytes + #owner.bytes
+end]]), {}))
+  const stats = module.functions[1].body.statements
+  const shown, storage = allocation(stats[1])
+  test.assert(shown == "foreign ffi_flexible")
+  case storage when automatic_fam(count) then test.assert(count == 4) else raise "not an automatic flexible object" end
+  for i = 2, 3 do
+    const held_type, held = allocation(stats[i])
+    test.assert(held_type == "owned *ffi_flexible")
+    case held when owned() then else raise "a counted owner lost its storage" end
+  end
+  const automatic, extent? = flexible_bounds(stats[4])
+  test.assert(automatic == "bytes" and extent == 4)
+  const held, stored? = flexible_bounds(stats[5])
+  test.assert(held == "bytes" and stored == nil)
+  case returned(module.functions[1].body).kind when add(left, right) then
+    case left.kind when constant(item) then
+      case item when integer(n) then test.assert(n == 4) else raise "wrong literal length" end
+    else raise "automatic length is not its literal count" end
+    case right.kind when length(object) then test.assert(object.span:text() == "owner") else raise "owned length lost its owner" end
+  else raise "missing sum" end
+  -- A copy or a raw pointer no longer knows the allocation's count.
+  rejection(inspect(parse("copy", [[foreign import "c_ffi_owned_types/1.h"
+local function use(): integer
+  local automatic = foreign ffi_flexible.new(4)
+  local copy = automatic
+  return copy.bytes[0] as integer
+end]]), {}), "UnknownCLength")
+  rejection(inspect(parse("view", [[foreign import "c_ffi_owned_types/1.h"
+local function use(owner: owned *ffi_flexible): integer
+  local view: foreign *ffi_flexible = owner
+  return view.bytes[0] as integer
+end]]), {}), "UnknownCLength")
+  -- A const local's flexible member is its own inline storage; an owner's is not.
+  const writes = {"p.items[0].v = 1", "local q: foreign *flex_item = p.items[0] as foreign *flex_item",
+                  "local q: foreign *int64_t = w.items", "ffi.flex_take(w.items)"}
+  for i = 1, #writes do
+    rejection(inspect(parse("const_write", 'foreign import "flexible.h"\nlocal function use()\n' ..
+      "  local const p = foreign flex_items.new(4)\n  local const w = foreign flex_wide.new(4)\n  " ..
+      writes[i] .. "\nend"), {}), "ConstCField")
+  end
+  rejection(inspect(parse("raw_write", [[foreign import "flexible.h"
+local foreign function use(): void
+  local const p = foreign flex_items.new(4)
+  p.items[0].v = 1
+end]]), {}), "ConstCField")
+  checked(inspect(parse("writable", [[foreign import "flexible.h"
+local function use(n: integer)
+  local const owner: owned *flex_items = foreign flex_items.new(n)
+  local const w = foreign flex_wide.new(4)
+  owner.items[0].v = 1
+  local view: foreign const *int64_t = w.items
+end]]), {}))
+  -- A parenthesized literal or a proven C constant fixes the count too.
+  const counted = checked(inspect(parse("counted", [[foreign import "flexible.h"
+local function use(): integer
+  local named = foreign flex_items.new(ffi.FLEX_COUNT)
+  local grouped = foreign flex_items.new((4))
+  local empty = foreign flex_items.new(ffi.FLEX_ZERO)
+  return #named.items + #grouped.items + #empty.items
+end
+local foreign function raw(): int
+  local p = foreign flex_items.new(ffi.FLEX_COUNT)
+  return p.count
+end]]), {}))
+  const counts = {4, 4, 0}
+  for i = 1, #counts do
+    const _, storage = allocation(counted.functions[1].body.statements[i])
+    case storage
+    when automatic_fam(count) then test.assert(count == counts[i])
+    else raise "a constant count lost its automatic object" end
+  end
+  rejection(inspect(parse("wide", [[foreign import "flexible.h"
+local function use()
+  local p = foreign flex_wide.new(ffi.FLEX_BIG)
+end]]), {}), "CAllocationExtent")
+end
+
+-- A C value converts to its own type under different top-level qualifiers
+-- (C11 6.5.16.1), whatever typedef spells it; distinct C types still need a
+-- written cast.
+function test_qualified_value_identity(_: test.Context)
+  const module = checked(inspect(parse("app", [[foreign import "qualified_values.h"
+local record Holder
+  const point: foreign qv_view
+  value: foreign qv_const_int
+end
+local function take_b(b: foreign qv_b): integer return b as integer end
+local function take_view(p: foreign qv_view): integer return p.x as integer end
+local function take_point(p: foreign qv_point): integer return p.y as integer end
+local foreign function copied(value: qv_const_int): qv_const_int
+  local copy = value
+  return copy
+end
+local foreign function point_of(value: qv_view): qv_point
+  local copy = value
+  return copy
+end
+function use(): integer
+  local a: foreign qv_b = ffi.qv_a_value
+  local c: foreign qv_const_int = ffi.qv_a_value
+  local p: foreign qv_view = ffi.qv_point_value
+  local holder = Holder.new(ffi.qv_view_value, ffi.qv_const_value)
+  return take_b(c) + take_view(p) + take_point(point_of(ffi.qv_view_value)) + copied(a) as integer +
+    holder.point.x as integer
+end]]), {}))
+  const stats = module.functions[#module.functions].body.statements
+  const targets = {"foreign qv_const_int", "foreign qv_view"}
+  for i = 1, #targets do
+    const value = initializer(stats[i + 1])
+    case value.kind
+    when convert(_, plan) then
+      case plan when foreign() then test.assert(value.ty:display() == targets[i])
+      else raise "a qualified C value took a non-C conversion" end
+    else raise "a qualified C value lost its conversion" end
+  end
+  const distinct = {"local b: foreign long = ffi.qv_a_value", "local o: foreign qv_other = ffi.qv_point_value"}
+  for i = 1, #distinct do
+    rejection(inspect(parse("distinct", 'foreign import "qualified_values.h"\nfunction use()\n  ' .. distinct[i] ..
+      "\nend"), {}), "TypeMismatch")
+  end
+end
+
+function test_uncounted_array_views(_: test.Context)
+  const module = checked(inspect(parse("app", [[foreign import "array_views.h"
+function use(): integer
+  local reserved: foreign av_byte[] = ffi.av_startup().bytes
+  local present: boolean = reserved
+  local v: value = reserved
+  if not reserved then return 0 end
+  const fallback: foreign av_byte[] = ffi.av_fallback()
+  const chosen = reserved or fallback
+  const shifted = (chosen + 1) as foreign *void
+  const read = function(): integer return reserved[0] as integer end
+  const back = v as foreign av_byte[]
+  const untyped = ffi.av_untyped() as foreign av_byte[]
+  return read() + (back[0] as integer) + (untyped[0] as integer) + (shifted == nil and 1 or 0) + (present and 1 or 0)
+end]]), {}))
+  const stats = module.functions[#module.functions].body.statements
+  case initializer(stats[1]).kind
+  when convert(_, plan) then
+    case plan when foreign() then else raise "a pointer typedef took a non-C conversion into a view" end
+  else raise "a pointer typedef lost its conversion into a view" end
+  case initializer(stats[2]).kind when from_foreign() then else raise "a view did not test as a pointer" end
+  case initializer(stats[3]).kind
+  when convert(_, plan) then case plan when wrap() then else raise "a view did not box as a pointer" end
+  else raise "a view did not box" end
+  -- A view round-trips through Lua's own TValue as a pointer does.
+  const lua_stats = checked(inspect(parse("tvalue", [[foreign import "titan/ffi.h"
+foreign import "array_views.h"
+function use(): integer
+  local view: foreign av_byte[] = ffi.av_fallback()
+  local slot: foreign TValue = view
+  local back: foreign av_byte[] = slot
+  return back[0] as integer
+end]]), {})).functions[1].body.statements
+  case initializer(lua_stats[2]).kind
+  when convert(_, plan) then case plan when to_tvalue() then else raise "a view did not enter a TValue" end
+  else raise "a view lost its TValue conversion" end
+  case initializer(lua_stats[3]).kind
+  when convert(_, plan) then case plan when from_tvalue() then else raise "a view did not leave a TValue" end
+  else raise "a TValue lost its view conversion" end
+  -- A view is still an element pointer: it keeps its pointee's qualifiers,
+  -- takes `void *` only through a cast, and never becomes a fixed array or
+  -- a local with no storage.
+  const invalid = {
+    "local r: foreign av_byte[] = ffi.av_readonly()",
+    "local r: foreign av_byte[] = ffi.av_untyped()",
+    "local f: foreign av_four = ffi.av_untyped()",
+    "local b: foreign int[]",
+  }
+  const labels = {"TypeMismatch", "TypeMismatch", "TypeMismatch", "CArrayExtent"}
+  for i = 1, #invalid do
+    rejection(inspect(parse("invalid", 'foreign import "array_views.h"\nfunction use()\n  ' .. invalid[i] ..
+      "\nend"), {}), labels[i])
+  end
+  -- The linter reads a view's truth as a pointer's: it can fall through a
+  -- ternary, and it makes an `is boolean` test tautological.
+  const hinted = parse("hinted", [[foreign import "array_views.h"
+function use(present: boolean): integer
+  const view: foreign av_byte[] = ffi.av_fallback()
+  const other: foreign av_byte[] = ffi.av_fallback()
+  const chosen = present and view or other
+  return (chosen[0] as integer) + (view is boolean and 1 or 0)
+end]])
+  const result = inspect(hinted, {})
+  checked(result)
+  const report = ok(lint.check({lint.Unit(hinted, result)}, ok(lint.configure({lint.Directive.enable("all")})), running))
+  const text = report:human()
+  test.assert(report.hint_count == 2 and strings.find(text, "hint[falsy-ternary-branch]", 1, true) ~= nil and
+              strings.find(text, "hint[tautological-boolean-test]", 1, true) ~= nil, text)
+end
+
+local function check_state_scopes()
+  const lib = checked(inspect(parse("lib", [[local foreign function use(token:titan_scope_token, input:int):int
+  local result:int=0
+  in token do
+    result=input
+    result=result+1
+  catch
+    return 0
+  else
+    return -1
+  end
+  return result
+end
+local foreign function relay(token:titan_scope_token):int return use(token,2) end
+function publish():integer
+  local s=foreign titan_scope.new()
+  in s do return relay(s.token) as integer end
+end]]), {}))
+  const raw = lib.raw_functions[1]
+  case raw.body.statements[2].kind
+  when adopt(token, body, handler, refused, captures) then
+    test.assert(token.span:text() == "token" and #body.statements == 2 and handler.error_binding.is_const)
+    test.assert(#captures == 2 and captures[1].name == "result" and captures[2] == raw.parameters[2])
+    test.assert(returned(refused).span:text() == "-1")
+  else raise "raw callback was checked without an adoption boundary" end
+  case lib.functions[1].body.statements[2].kind when publish(place, _, body) then
+    case place when binding(storage) then test.assert(storage.name == "s") else raise "missing original storage" end
+    test.assert(returned(body).span:text() == "relay(s.token) as integer")
+  else raise "publication lifetime was dropped" end
+  -- S0 foreign_scope_callback_spec.lua@224: a module variable owns its scope,
+  -- and a const owner is never rebound while its storage stays mutable.
+  const owners = {"local s = foreign titan_scope.new()", "local const s = foreign titan_scope.new()"}
+  for i = 1, #owners do
+    const module = checked(inspect(parse("owner", owners[i] .. "\nfunction f(): integer\n  in s do return 1 end\n" ..
+                                         "  return 0\nend"), {}))
+    case module.functions[1].body.statements[1].kind when publish(place, storage) then
+      case place when global(_, name) then test.assert(name == "s") else raise "lost module scope storage" end
+      test.assert(storage:display() == "owned *titan_scope")
+    else raise "module scope was not published" end
+  end
+  const importer = checked(inspect(parse("app", [[local f=import "lib.titan"
+function call(t:foreign titan_scope_token):integer return f.relay(t) as integer end]]), {lib:source_view()}))
+  test.assert(#importer.raw_functions == 0)
+  case call(returned(importer.functions[1].body)).callee when foreign(_, pointer) then
+    case pointer.kind when function_address(entry) then test.assert(entry == lib.raw_functions[2].symbol)
+    else raise "wrong owner for transitive adoption" end
+  else raise "adoption-bearing helper was copied" end
+  const invalid = {"function f() local s=foreign titan_scope.new() local t=s end",
+    "function f() local s=foreign titan_scope.new() local o:owned *titan_scope=s end",
+    "function f(o:owned *titan_scope) local s=foreign titan_scope.new() in s do o=s end end",
+    "function f(p:foreign *titan_scope) in p do end end",
+    "function f(o:(owned *titan_scope)?) in o do end end",
+    "local s:(owned *titan_scope)? = foreign titan_scope.new()\nfunction f() in s do end end",
+    "local foreign function f(n:int) in n do catch end end",
+    "local foreign function f(t:titan_scope_token,n:int) in t do local fn=function() return n end catch end end",
+    "local foreign function f(t:titan_scope_token):const *char in t do return 'bytes' catch return nil else return nil end end",
+    "local foreign function f(t:titan_scope_token) local p:const *char=nil in t do p='bytes' catch end end"}
+  const labels = {"ScopeCopy", "TypeMismatch", "TypeMismatch", "PublishStorage", "PublishStorage", "PublishStorage",
+                  "AdoptToken", "AdoptCapture", "AdoptEscape", "AdoptEscape"}
+  for i = 1, #invalid do rejection(inspect(parse("bad", invalid[i]), {}), labels[i]) end
+end
+
+function test_callback_and_aliases(_: test.Context)
+  check_raw_aliases_and_loops()
+  check_state_scopes()
+  check_interior_anchors()
+  const consumer = checked(inspect(parse("app", [[foreign import "invoke.h"
+local foreign function identity(x: int): int return x end
+function f(): integer return ffi.invoke_now(identity, 7) as integer end]]), {}))
+  const entry = consumer.raw_functions[1].symbol
+  const invoke = call(returned(consumer.functions[1].body))
+  case invoke.actuals[1].expr.kind when function_address(symbol) then test.assert(symbol == entry)
+  else raise "a raw callback must be passed by canonical address" end
+  const module = program([[function jump(): integer
+  local home: foreign int = 0
+  do ffi.write_then_jump(home, home) catch return home as integer end
+  return 0
+end]])
+  const first = module.functions[1].body.statements
+  case first[1].kind when bind(bindings) then
+    const binding = bindings[1]
+    case binding.storage when stable() then else raise "missing stable addressable storage" end
+    case first[2].kind when protected(normal, handler) then
+      test.assert(handler ~= nil)
+      case normal.statements[1].kind when evaluate(expr) then
+        const args = call(expr).actuals
+        for i = 1, 2 do
+          case args[i].expr.kind when address(home) then test.assert(home == binding)
+          else raise "out parameter was copied" end
+        end
+      else raise "missing jumping call" end
+      case returned(handler.body).kind when from_foreign(input) then
+        case input.kind when read(place) then
+          case place when binding(home) then test.assert(home == binding) else raise "wrong home" end
+        else raise "expected a load" end
+      else raise "missing recovery read" end
+    else raise "missing protected call" end
+  else raise "missing home" end
+end
+
+local function check_borrowed_buffers()
+  const prefix = 'foreign import "invoke.h"\n'
+  const module = checked(inspect(parse("app", prefix .. [[function bytes(text:string, n:integer):integer
+  do
+    const p,q = text as foreign const *unsigned char, n
+    text = "other"
+    ffi.take_bytes(text, text .. "new", text as foreign const *unsigned char)
+    if q > 0 then return p[0] as integer end
+  end
+  return 0
+end
+function counted(n:integer):string
+  const slab:owned unsigned char[] = foreign unsigned char.new_array(n)
+  slab[0] = 65
+  const p:foreign *unsigned char = slab
+  return p as string(n)
+end
+function fixed():integer
+  local fixed = foreign int.new_array(4)
+  fixed[0] = 5
+  return fixed[0] as integer
+end
+function view(n:integer)
+  local p:foreign *int = foreign int.new_array(n)
+  local q:foreign *int = foreign int.new_array(8)
+  ffi.take_bytes("p", "q", "z")
+end]]), {}))
+  case module.functions[1].body.statements[1].kind
+  when scope(body) then
+    case body.statements[1].kind
+    when bind(bindings, values) then
+      test.assert(#bindings == 2 and #values == 2 and not bindings[2].borrow)
+      test.assert(bindings[1].borrow ~= nil and bindings[1].borrow.ty:same(types.Type.string()))
+      case values[1].kind
+      when borrow(owner, pointer) then
+        test.assert(owner.span:text() == "text" and bindings[1].ty:same(types.Type.foreign(pointer)))
+        test.assert(owner.ty:same(bindings[1].borrow.ty))
+      else raise "byte alias has no checked owner" end
+    else raise "lost lexical pointer binding" end
+    case body.statements[3].kind
+    when evaluate(exp) then
+      const actuals = call(exp).actuals
+      for i = 1, 3 do
+        case actuals[i].expr.kind
+        when borrow(owner, pointer) then
+          test.assert(owner.ty:same(types.Type.string()) and actuals[i].expr.ty:same(types.Type.foreign(pointer)))
+        else raise "calling a C byte consumer must pin its operand" end
+      end
+    else raise "missing byte consumer" end
+    case body.statements[4].kind
+    when branch(_, yes) then
+      case returned(yes).kind when from_foreign(item) then
+        case item.kind when read(place) then
+          case place when c_index(_, _, _, bounds) then
+            case bounds when unchecked() then else raise "pointer acquired fictitious bounds" end
+          else raise "missing C index" end
+        else raise "missing element read" end
+      else raise "C element lost representation" end
+    else raise "missing checked read" end
+  else raise "hidden owner escaped its lexical extent" end
+  const counted = module.functions[2].body
+  case counted.statements[2].kind
+  when assign(places) then
+    case places[1] when c_index(base, _, _, bounds) then
+      case bounds when owned() then test.assert(base.ty:display() == "owned unsigned char[]")
+      else raise "lost counted bounds" end
+    else raise "expected an owned write" end
+  else raise "lost counted store" end
+  case returned(counted).kind
+  when c_bytes(_, count, test_only) then test.assert(not test_only and count.span:text() == "n")
+  else raise "lost explicit byte count" end
+  case module.functions[3].body.statements[2].kind
+  when assign(places) then
+    case places[1] when c_index(_, _, _, bounds) then
+      case bounds when fixed(n) then test.assert(n == 4) else raise "automatic bounds lost" end
+    else raise "not a fixed index" end
+  else raise "missing fixed store" end
+  const statements = module.functions[4].body.statements
+  case statements[1].kind when bind(bindings, values) then
+    test.assert(bindings[1].borrow.ty:display() == "owned int[]")
+    case values[1].kind when borrow(input) then
+      case input.kind when allocate_c(_, count, storage) then
+        case storage when owned() then test.assert(count.span:text() == "n")
+        else raise "runtime count incorrectly placed in automatic storage" end
+      else raise "missing allocated owner" end
+    else raise "dynamic raw pointer has no owner" end
+  else raise "not a borrowed binding" end
+  case initializer(statements[2]).kind
+  when allocate_c(_, _, storage) then
+    case storage when automatic_view(n) then test.assert(n == 8) else raise "literal extent did not select automatic view" end
+  else raise "no automatic pointer backing" end
+  rejection(inspect(parse("app", "function f(x:string) local p:foreign *char = x end"), {}), "TypeMismatch")
+  rejection(inspect(parse("app", "function f():foreign *int return foreign int.new_array(3) end"), {}), "TemporaryOwner")
+  rejection(inspect(parse("app", "function f(p:foreign const *char) p[1]=4 end"), {}), "ConstCElement")
+end
+
+function test_character_identity(_: test.Context)
+  check_borrowed_buffers()
+  const prefix = 'foreign import "invoke.h"\n'
+  const module = checked(inspect(parse("app", prefix .. [[function read(p: foreign const *char,
+  s: foreign const *signed char, u: foreign const *unsigned char): integer
+  ffi.take_bytes(p, s, u)
+  local c: foreign char = 1
+  return ffi.echo_char(c) as integer
+end]]), {}))
+  const fn = module.functions[1]
+  const spellings = {"foreign const *char", "foreign const *signed char", "foreign const *unsigned char"}
+  for i = 1, #spellings do
+    const ty = fn.parameters[i].ty
+    test.assert(ty:display() == spellings[i])
+    for j = 1, #spellings do test.assert(ty:same(fn.parameters[j].ty) == (i == j)) end
+  end
+  case c.normalized(declaration(module, "echo_char").ty)
+  when function_type(proto) then
+    case proto.inputs[1]
+    when plain_char(signed) then test.assert(signed == destination().spec.runtime_layout:scalar("char").signed)
+    else raise "collapsed plain char parameter" end
+    test.assert(proto.result:same(proto.inputs[1]))
+  else raise "expected a C function" end
+  const callback = "local foreign function read(p: const *"
+  const suffix = "): int return 1 end\nfunction f(): integer return ffi.read_char(read) as integer end"
+  const valid = checked(inspect(parse("app", prefix .. callback .. "char" .. suffix), {}))
+  const actual = call(returned(valid.functions[1].body)).actuals[1].expr
+  case actual.kind
+  when function_address(entry) then test.assert(entry == valid.raw_functions[1].symbol)
+  else raise "lost the matching char callback" end
+  const mismatches = {"signed char", "unsigned char"}
+  for i = 1, #mismatches do
+    const invalid = parse("app", prefix .. callback .. mismatches[i] .. suffix)
+    const problem = rejection(inspect(invalid, {}), "TypeMismatch")
+    test.assert(problem.span:text() == "read")
+  end
+end
+
+local function inline_qualifiers(header: string)
+  const invalid = {
+    "p.inner.x=1",
+    "p.data[0]=1",
+    "ffi.modify(p.data)",
+    "ffi.modify(ffi.frozen_box.data)",
+    "ffi.modify(box.data)",
+    "local view=box.data as foreign *int",
+    "local view=box.data[0] as foreign *int",
+    "ffi.update_box(box)",
+    "ffi.modify(items)",
+  }
+  const prefix = header .. [[local function bad(p:foreign const *InlineBox)
+  const box=foreign InlineBox {}
+  const items=foreign int.new_array(2)
+]]
+  for i = 1, #invalid do
+    const result = inspect(parse("app", prefix .. invalid[i] .. " end"), {})
+    const issue = rejection(result, "ConstCField")
+    test.assert(#result.issues == 1, invalid[i])
+    if i >= 5 then
+      const name = i == 9 and "items" or "box"
+      const sink = i <= 7 and i >= 6 and "explicit C cast" or "argument 1 of call to function 'ffi." ..
+                   (i == 8 and "update_box" or "modify") .. "'"
+      test.assert(issue.message == "type error: cannot take a mutable C address of inline storage from const local '" ..
+                  name .. "' in " .. sink, issue.message)
+    end
+  end
+  -- Only a written cast takes the mutable address of a field or an element.
+  const unaddressable = {
+    "ffi.modify(p.inner.x)",
+    "ffi.modify(p.data[0])",
+    "ffi.modify(ffi.frozen_box.data[0])",
+    "ffi.modify(box.data[0])",
+    "ffi.modify(items[0])",
+  }
+  for i = 1, #unaddressable do
+    const result = inspect(parse("app", prefix .. unaddressable[i] .. " end"), {})
+    const issue = rejection(result, "TypeMismatch")
+    test.assert(#result.issues == 1, unaddressable[i])
+    test.assert(strings.find(issue.message, "expected foreign *int but found foreign int", 1, true) ~= nil, issue.message)
+  end
+  const accepted = checked(inspect(parse("app", header .. [[local function good(p:foreign const *InlineBox,q:foreign *InlineBox)
+  const box=foreign InlineBox {}
+  const items=foreign int.new_array(2)
+  ffi.inspect_box(box)
+  ffi.inspect_int(items)
+  ffi.inspect_int(p.inner.x)
+  ffi.inspect_int(p.data)
+  ffi.inspect_int(ffi.frozen_box.data[0])
+  box.pointer[0]=1
+  p.pointer[0]=2
+  const heap:owned *InlineBox=foreign InlineBox.new()
+  heap.inner.x=9
+  ffi.modify(heap.data)
+  const alias=q
+  alias.inner.x=3
+  ffi.modify(alias.data[0] as foreign *int)
+  ffi.modify(alias.data)
+end]]), {}))
+  const body = accepted.functions[1].body.statements
+  case body[#body].kind when evaluate(expr) then
+    case call(expr).actuals[1].expr.kind when borrow() then return end
+  end
+  raise "mutable pointee array lost its writable borrow"
+end
+
+function test_qualified_storage(_: test.Context)
+  const header = 'foreign import "invoke.h"\n'
+  inline_qualifiers(header)
+  const invalid = {
+    "function f() const a=foreign int.new_array(4) a[0]=3 end",
+    "function f() const a=foreign Element.new_array(4) a[0].x=3 end",
+    "function f() local xs:foreign Four=foreign int.new_array(8) end",
+    "function f() local xs:foreign Four=foreign int.new_array(4) end",
+    "function f(n:integer) local xs:foreign Four=foreign int.new_array(n) end",
+    "function f(a:foreign int[]):integer return #a end",
+    "function f(a:foreign Element):boolean return a==a end",
+    "function f() local x:foreign int=0 ffi.modify(x) local fn=function() x=3 end end",
+    "function f() local x:foreign int=0 local fn=function() x=3 end ffi.modify(x) end",
+    "local foreign function f(a:*int):int return #a end",
+  }
+  const errors = {"ConstCField", "ConstCField", "TypeMismatch", "TypeMismatch", "TypeMismatch", "LengthType",
+                  "Incomparable", "CapturedAddress", "CapturedAddress", "RawLength"}
+  for i = 1, #invalid do rejection(inspect(parse("app", header .. invalid[i]), {}), errors[i]) end
+  const arrays = checked(inspect(parse("app", header .. [[function extent():integer
+  local a=foreign int.new_array(4)
+  if a==a then a[0]=3 end
+  return #a
+end
+function view(n:integer):integer
+  local p:foreign int[]=foreign int.new_array(n)
+  return p[0] as integer
+end
+function logical(x:foreign bool,y:foreign bool):boolean return x and y end
+function captures()
+  local n:foreign int=0
+  ffi.inspect_int(n)
+  local fn=function() n=3 end
+  ffi.inspect_int(n)
+end]]), {}))
+  case initializer(arrays.functions[1].body.statements[1]).kind
+  when allocate_c(_, _, storage) then
+    case storage when automatic_array(n) then test.assert(n == 4) else raise "typed array lost its fixed extent" end
+  else raise "missing automatic array allocation" end
+  case arrays.functions[2].body.statements[1].kind
+  when bind(bindings) then test.assert(bindings[1].borrow.ty:display() == "owned int[]")
+  else raise "no hidden owner for dynamic raw array view" end
+  case returned(arrays.functions[3].body).kind
+  when logical(a, b, _, short_nil) then test.assert(not short_nil and a.ty:same(types.Type.boolean()) and b.ty:same(a.ty))
+  else raise "C booleans did not participate as Titan truth values" end
+  const captures = arrays.functions[4].body.statements
+  for i = 2, 4, 2 do
+    case captures[i].kind
+    when evaluate(invocation) then
+      const address = call(invocation).actuals[1].expr
+      test.assert(address.ty:display() == "foreign const *int")
+      case address.kind when address(binding) then
+        case arrays:storage(binding) when captured_cell() then test.assert(binding.name == "n")
+        else raise "captured const-address argument lost box classification" end
+      else raise "const read failed to select its scalar address" end
+    else raise "missing const inspection" end
+  end
+  const prefix = 'foreign import "invoke.h"\n'
+  const module = checked(inspect(parse("app", prefix .. [[function read(): integer
+  local view = foreign View {}
+  local a: foreign ReadOnly = 2
+  local b: foreign Watched = 3
+  return ffi.observe(a, b) as integer
+end]]), {}))
+  -- Neither typedef appears as a written type: both are reached through
+  -- qualified fields in the anonymous aggregate.
+  test.assert(declaration(module, "Element").layout.fields[1].name == "x")
+  case c.normalized(declaration(module, "Adjust").ty) when pointer() then
+  else raise "lost the qualified callback typedef" end
+  const actuals = call(returned(module.functions[1].body)).actuals
+  for i = 1, 2 do
+    case actuals[i].expr.kind
+    when address(home) then test.assert(home.name == (i == 1 and "a" or "b"))
+    else raise "qualified argument did not retain its storage" end
+  end
+  rejection(inspect(parse("app", prefix .. "function f() local a: foreign ReadOnly = 2 ffi.modify(a) end"), {}), "TypeMismatch")
+  rejection(inspect(parse("app", prefix .. "function f() local b: foreign Watched = 3 ffi.modify(b) end"), {}), "TypeMismatch")
+  rejection(inspect(parse("app", prefix .. "function f() local x = foreign Frozen {} x.x = 2 end"), {}), "ConstCField")
+  rejection(inspect(parse("app", prefix .. "function f() local x = foreign View {} x.item.x = 2 end"), {}), "ConstCField")
+end
+
+function test_variadic_and_layout_closure(_: test.Context)
+  const prefix = 'foreign import "invoke.h"\n'
+  const fixed = checked(inspect(parse("app", prefix .. [[function use(xs:{integer}):integer
+  return ffi.echo_char(...xs) as integer
+end
+function pass(...:integer):integer return ffi.echo_char(...) as integer end
+function text(xs:{string}) ffi.take_bytes(...xs) end]]), {}))
+  for i = 1, 2 do
+    const plan = call(returned(fixed.functions[i].body))
+    test.assert(#plan.actuals == 1 and #plan.slots == 1 and not plan.varargs)
+    case plan.actuals[1].expr.kind
+    when expand(_, slots, tail) then
+      test.assert(#slots == 1 and not tail and slots[1].target_type:display() == "foreign char")
+      test.assert(slots[1].source_type:display() == (i == 1 and "integer?" or "integer"))
+    else raise "a spread carrier cannot be passed as a C formal" end
+  end
+  case fixed.functions[3].body.statements[1].kind
+  when evaluate(expr) then
+    const args = call(expr)
+    test.assert(#args.slots == 3 and #args.actuals == 1)
+    case args.actuals[1].expr.kind
+    when expand(_, slots, tail) then
+      test.assert(not tail and #slots == 3)
+      for i = 1, #slots do
+        case slots[i].adjustment
+        when optional(_, _, step) then
+          case step when borrow() then else raise "C projection lost its original string root" end
+        else raise "unchecked optional C projection" end
+      end
+    else raise "not a spread" end
+  else raise "missing C projection consumer" end
+  const bad = parse("app", [[foreign import "adapter.h"
+function send(...:integer) ffi.promoted(1,...) end]], true)
+  rejection(inspect(bad, {}), "OpenCVararg")
+  const captured = parse("app", [[foreign import "adapter.h"
+function fail()
+  local n:foreign int=0
+  ffi.write_then_jump(n,n)
+  local f=function():integer return n as integer end
+end]], true)
+  rejection(inspect(captured, {}), "CapturedAddress")
+  const aggregate = parse("app", [[foreign import "adapter.h"
+function fail()
+  local p=foreign Pair{x=1}
+  local f=function():integer return p.x as integer end
+end]], true)
+  rejection(inspect(aggregate, {}), "CaptureAggregate")
+  const module = program([[function f(): integer
+  local p = foreign Packed { tag=9, count=52 }
+  local fp = ffi.callback_address()
+  local q = fp(foreign Pair {}, 1, true)
+  return ffi.promoted(123, -11 as foreign Small, 2.5 as foreign Real, p) as integer
+end]])
+  const body = module.functions[1].body
+  const pointer_type = declaration(module, "Transform").ty
+  case call(initializer(body.statements[3])).callee when foreign(_, pointer) then
+    case pointer.ty when foreign(ty) then test.assert(ty:same(pointer_type)) else raise "lost typedef" end
+  else raise "expected an indirect C call" end
+  const variadic = call(returned(body))
+  case variadic.actuals[2].expr.kind
+  when convert(input) then
+    case input.kind when constant(item) then
+      case item when integer(value) then test.assert(value == -11) else raise "missing signed integer" end
+    else raise "missing variadic constant" end
+  else raise "missing written C conversion" end
+  case variadic.callee when foreign(adapter) then
+    case adapter when forward(_, callee, proto, extras) then
+      test.assert(callee.name == "promoted" and proto.variadic and #extras == 3)
+      test.assert(extras[1]:same(c.CType.integer(1, 8, true)) and extras[2]:same(c.CType.floating(c.FloatKind.f32())))
+      test.assert(extras[3]:same(declaration(module, "Packed").ty))
+    else raise "expected forward adapter" end
+  else raise "expected C vararg call" end
+  const box = checked(inspect(parse("app", [[foreign import "invoke.h"
+function copy(b: foreign Box): foreign Box return ffi.round_trip(b) end]]), {}))
+  const layout = declaration(box, "Box").layout
+  test.assert(layout.size == destination().spec.long_bits // 8)
+  test.assert(layout.size == (setting("DESTINATION") == "browser" and 4 or 8))
+  const indirect = program([[function project(): integer
+  local result = ffi.callback_address()
+  return 1
+end]])
+  test.assert(declaration(indirect, "Pair").layout.fields[1].name == "d")
+end
+
+local function reject(body: string, label: string): diagnostic.Diagnostic
+  const tree = parse("app", 'foreign import "adapter.h"\n' .. body, true)
+  return rejection(inspect(tree, {}), label)
+end
+
+function test_foreign_diagnostics(_: test.Context)
+  const header = 'foreign import "titan/ffi.h"\n'
+  const predicate = "local function check(v:value):boolean return v is foreign TValue end"
+  const incomplete = inspect(parse("app", 'foreign import "lua_forward.h"\n' .. predicate), {})
+  const invalid_type = rejection(incomplete, "IncompleteType")
+  test.assert(invalid_type.message == "type error: incomplete C type 'TValue'")
+  const authorized = checked(inspect(parse("app", header .. predicate), {}))
+  case returned(authorized.functions[1].body).kind
+  when type_test(_, _, plan) then case plan
+    when scalar(step) then case step
+      when to_tvalue() then
+      else raise "expected the authenticated Lua value bridge" end
+    else raise "expected TValue conversion" end
+  else raise "missing TValue predicate" end
+  const explicit = parse("app", header .. "local function f():foreign *Udata return M as foreign *Udata end")
+  case returned(checked(inspect(explicit, {})).functions[1].body).kind
+  when module_ref() then
+  else raise "lost explicit module pointer" end
+  const implicit = parse("app", header .. "local function f():foreign *Udata return M end")
+  const module_error = rejection(inspect(implicit, {}), "ModuleAsValue")
+  test.assert(module_error.span:text() == "M")
+  const duplicate = reject("function f() local p = foreign Pair {x=2,x=3} end", "DuplicateCField")
+  test.assert(duplicate:format() == "app.titan:2:42: type error: field 'x' is set more than once in this C struct literal")
+  const missing = reject("function f() local p = foreign Pair {bad=2} end", "MissingCField")
+  test.assert(missing:format() == "app.titan:2:38: type error: field 'bad' not found in C type 'foreign Pair'")
+  reject("function test() const x: foreign int = 0 ffi.write_then_jump(x,x) end", "ConstAddress")
+  reject("function f() local p = foreign Packed {count=3} p.count = 3 end", "ConstCField")
+  const direct = reject("function f() const p = foreign Pair { x=3, d=2.5 } p.x = 4 end", "ConstCField")
+  const nested = reject("function f() const o = foreign Large {} o.p.x = 4 end", "ConstCField")
+  test.assert(direct.message == "type error: cannot mutate inline C storage of const local 'p'")
+  test.assert(nested.message == "type error: cannot mutate inline C storage of const local 'o'")
+  reject("function f() foreign Pair {}.x = 2 end", "TemporaryCField")
+  reject("function f() local x: foreign int = 1 ffi.notify(x,3) end", "CArity")
+  reject("function f() local p = foreign int { x=1 } end", "InvalidCRecord")
+  reject("function f() ffi.Pair() end", "MissingMember")
+  reject("local foreign function f(): int local x: int return 2 end", "RawInitializer")
+  const bad_field = reject("function f() local p = foreign Pair {x=true} end", "TypeMismatch")
+  test.assert(bad_field:format() == "app.titan:2:40: type error: types in field 'x' of C struct literal do not match, expected foreign int but found boolean")
+  reject("function f() end local foreign function g() f() end", "RawAccess")
+  const source_code = [[foreign import "invoke.h"
+function identity(x: integer): integer return x end
+function f(): integer return ffi.invoke_now(identity, 7) as integer end]]
+  rejection(inspect(parse("app", source_code), {}), "TypeMismatch")
+end
+
+local function named(body: string): checker.Check
+  return inspect(parse("app", 'foreign import "named.h"\n' .. body), {})
+end
+
+local function named_error(result: checker.Check, text: string)
+  test.assert(not result.checked and #result.facts == 0)
+  for i = 1, #result.issues do
+    if strings.find(message(result.issues[i]), text, 1, true) then return end
+  end
+  raise "missing " .. text .. "; first error: " .. message(result.issues[1])
+end
+
+function test_named_available(_: test.Context)
+  const module = checked(named([[function run(): integer
+  local a: integer = ffi.ffi_reordered { right = 2, left = 1 }
+  local b: integer = ffi.ffi_keyword { repeat = 3 }
+  local w: integer = ffi.ffi_when { when = 5 }
+  local z: integer = ffi.ffi_zero {}
+  local n: integer = ffi.ffi_nullable { required = 4 }
+  return a + b + w + z + n
+end]]))
+  const body = module.functions[1].body.statements
+  const reordered = call(initializer(body[1]))
+  case reordered.slots[1] when take(index) then test.assert(index == 2) else raise "lost right-to-left permutation" end
+  case reordered.slots[2] when take(index) then test.assert(index == 1) else raise "lost left-to-right permutation" end
+  test.assert(#call(initializer(body[4])).slots == 0)
+  case call(initializer(body[5])).slots[1] when omitted(ty) then
+    case ty when foreign() then else raise "missing C null pointer conversion" end
+  else raise "nullable pointer not omitted" end
+end
+
+function test_named_bad_labels(_: test.Context)
+  const result = named([[function unknown(): integer return ffi.ffi_named { left = 1, unknown = 2 } end
+function duplicate(): integer return ffi.ffi_named { left = 1, left = 2, right = 3 } end
+function required(): integer return ffi.ffi_nullable { pointer = nil } end]])
+  named_error(result, "function 'ffi.ffi_named' has no parameter named 'unknown'")
+  named_error(result, "named argument 'left' is supplied more than once")
+  named_error(result, "parameter 'required' of type foreign int cannot be omitted because it does not accept nil")
+end
+
+function test_named_unavailable(_: test.Context)
+  const result = inspect(parse("app", [[foreign import "named_unavailable.h"
+local function run()
+  ffi.ffi_old {}
+  ffi.ffi_unnamed {}
+  ffi.ffi_partial {}
+  ffi.ffi_duplicate {}
+  ffi.ffi_conflict {}
+end]]), {})
+  const names = {"ffi_old", "ffi_unnamed", "ffi_partial", "ffi_duplicate", "ffi_conflict"}
+  for i = 1, #names do
+    named_error(result, "parameter names are unavailable for foreign function 'ffi." .. names[i] ..
+                        "' because its prototypes do not provide one complete unambiguous list")
+  end
+  test.assert(#result.issues == #names)
+end
+
+function test_named_indirect(_: test.Context)
+  const result = named([[local function callback(cb: foreign ffi_callback): integer
+  return cb { value = 1 } as integer
+end
+local function constructors()
+  local one = foreign ffi_int.new {}
+  local many = foreign ffi_int.new_array { count = 2 }
+end]])
+  rejection(result, "NamedTarget")
+  test.assert(#result.issues == 3)
+  for i = 1, #result.issues do
+    test.assert(strings.find(message(result.issues[i]), "named arguments require a direct Titan module function", 1, true) ~= nil)
+  end
+end
+
+function test_named_variadic(_: test.Context)
+  const result = named("function run():integer return ffi.ffi_variadic {fixed=1} end")
+  named_error(result, "named arguments are not supported for variadic function 'ffi.ffi_variadic'")
+end
+
+function test_named_positional_arity(_: test.Context)
+  const result = named("function run():integer return ffi.ffi_strict(1) end")
+  named_error(result, "function 'ffi.ffi_strict' called with 1 arguments but expects 2")
+end
+
+function test_named_record_omissions(_: test.Context)
+  const module = checked(named([[record Inner note: string? enabled: boolean end
+record Outer child: Inner? enabled: boolean payload: value end
+local record PointerBox pointer: foreign *ffi_node end
+local function construct(): Outer
+  local empty: Outer = {}
+  local partial: Outer = {enabled=true}
+  local nested: Outer = {child={}}
+  local duplicate: Inner = {note="first", note="last"}
+  local pointer: PointerBox = {}
+  return partial
+end]]))
+  const body = module.functions[4].body.statements
+  case initializer(body[4]).kind
+  when record_literal(_, actuals, slots) then
+    test.assert(#actuals == 2 and #slots == 2)
+    test.assert(actuals[1].expr.span:text() == '"first"' and actuals[2].expr.span:text() == '"last"')
+    case slots[1] when take(i) then test.assert(i == 2) else raise "missing final note" end
+    case slots[2] when omitted() then else raise "missing enabled omission" end
+  else raise "not an Inner literal" end
+  case initializer(body[5]).kind when record_literal(_, _, slots) then
+    case slots[1] when omitted(step) then
+      case step when foreign() then else raise "pointer omission was not a C null" end
+    else raise "pointer was not omitted" end
+  else raise "not a PointerBox literal" end
+end
+
+function test_query_recovery(_: test.Context)
+  const service = client()
+  defer service:close()
+  const bad = parse("bad", [[foreign import "invoke.h"
+function f() ffi.unknown() end]])
+  const good = parse("ok", [[foreign import "invoke.h"
+function f(): integer return 2 end]])
+  const result = ok(checker.check(bad, {}, destination().spec, service, running, config()))
+  const problem = rejection(result, "CQueryRejected")
+  test.assert(problem.span:text() == "unknown")
+  case checker.check(good, {}, destination().spec, service, Cancel(true), config())
+  when cancelled() then else raise "cancellation published a header check" end
+  const valid = checked(ok(checker.check(good, {}, destination().spec, service, running, config())))
+  test.assert(#valid.c_declarations == 0 and #valid.observations > 0)
+  service:close()
+  case checker.check(good, {}, destination().spec, service, running, config())
+  when failed(issues) then
+    case issues[1].reason when external(_, label) then test.assert(label == "ClangClosed")
+    else raise "expected worker failure" end
+  else raise "closed service did not fail" end
+  const plain = parse("plain", "function f(): integer return 1 end")
+  const scalar = checked(ok(checker.check(plain, {}, destination().spec, service, running)))
+  test.assert(scalar.environment == nil and #scalar.observations == 0)
+end
+
+function test_closed_completion(_: test.Context)
+  const dep = raw_owner()
+  const tree = parse("dep", [[foreign import "./counter.h"
+function f() ffi.hole() end]])
+  const file = tree.files[1].file
+  const start = strings.find(file.bytes, "hole")
+  const hole = source.Span(file, start, start + 4)
+  const catalog = c.Answer(dep.c_declarations, dep.observations)
+  const observed = ok(checker.observe(tree, {}, destination().spec, hole, running, config(), catalog))
+  case observed.lookup when dot() then else raise "expected C member context" end
+  test.assert(#observed.suggestions == 1 and observed.suggestions[1].name == "next_val")
+  const unavailable = ok(checker.observe(tree, {}, destination().spec, hole, running, config()))
+  test.assert(#unavailable.suggestions == 0 and unavailable.lookup == nil)
+  const shadow = parse("app", [[foreign import "invoke.h"
+record R field: integer end
+function f(ffi: R): integer return ffi.field end]])
+  const ordinary = checked(inspect(shadow, {}))
+  test.assert(#ordinary.c_declarations == 0)
+end
+
+
+-- The names a hole offers against a catalog captured by an ordinary check.
+local function c_hole(catalog: c.Answer, text: string): ({string: boolean}, integer)
+  const tree = parse("chole", text)
+  const file = tree.files[1].file
+  const start = strings.find(file.bytes, "__titan_completion", 1, true)
+  const hole = source.Span(file, start, start + #"__titan_completion")
+  const observed = ok(checker.observe(tree, {}, destination().spec, hole, running, config(), catalog))
+  const names: {string: boolean} = {}
+  for i = 1, #observed.suggestions do names[observed.suggestions[i].name] = true end
+  return names, #observed.suggestions
+end
+
+local function c_offers(names: {string: boolean}, present: const {string}, absent: const {string})
+  for i = 1, #present do test.assert(names[present[i]], "missing C candidate " .. present[i]) end
+  for i = 1, #absent do test.assert(not names[absent[i]], "unexpected C candidate " .. absent[i]) end
+end
+
+function test_c_completion(_: test.Context)
+  const base = checked(inspect(parse("cbase", [[foreign import "completion.h"
+function touch(x: foreign *Outer, y: owned *Outer, z: foreign *Incomplete): integer
+  const literal = foreign Outer { plain = 1 }
+  const anonymous = foreign CompAnon { tag = 1 }
+  const point = foreign CompPt { x = 1 }
+  const inner = foreign Inner { leaf = 1 }
+  if z == nil then return 0 end
+  return (x.plain + y.PROJECTED + literal.plain + anonymous.cpx + point.y + inner.leaf) as integer
+end]]), {}))
+  const catalog = c.Answer(base.c_declarations, base.observations)
+  const outer = "foreign import \"completion.h\" function f(limit: integer) local x = foreign Outer { "
+  c_offers(c_hole(catalog, outer .. "__titan_completion = nil } end"), {"inner", "plain", "bits", "PROJECTED"}, {"items", "leaf"})
+  c_offers(c_hole(catalog, outer .. "plain = 1, __titan_completion = nil } end"), {"inner", "bits"}, {"plain"})
+  c_offers(c_hole(catalog, outer .. "__titan_completion = 1, bits = 2 } end"), {"plain", "inner"}, {"bits"})
+  c_offers(c_hole(catalog, outer .. "inner = foreign Inner { __titan_completion = nil } } end"), {"leaf"}, {"plain", "inner"})
+  c_offers(c_hole(catalog, outer .. "plain = __titan_completion } end"), {"limit"}, {"plain"})
+  const anonymous = "foreign import \"completion.h\" function f() local _ = foreign CompAnon { "
+  c_offers(c_hole(catalog, anonymous .. "first = 1, __titan_completion = nil } end"), {"tag", "p", "cpx"},
+           {"first", "second", "a", "b"})
+  c_offers(c_hole(catalog, anonymous .. "a = 1, __titan_completion = nil } end"), {"b", "tag"}, {"a", "first", "second"})
+  c_offers(c_hole(catalog, anonymous .. "p = foreign CompPt {}, __titan_completion = nil } end"), {"tag", "first"},
+           {"p", "cpx"})
+  c_offers(c_hole(catalog, anonymous .. "cpx = 1, __titan_completion = nil } end"), {"tag", "first"}, {"p", "cpx"})
+  const annotations = {"foreign *Outer", "owned *Outer"}
+  for i = 1, #annotations do
+    const prefix = "foreign import \"completion.h\" function f(x: " .. annotations[i] .. ") "
+    c_offers(c_hole(catalog, prefix .. "local v = x.__titan_completion end"), {"inner", "plain", "bits", "PROJECTED"}, {})
+    c_offers(c_hole(catalog, prefix .. "local v = x.inner.__titan_completion end"), {"leaf"}, {"plain", "inner"})
+  end
+  c_offers(c_hole(catalog, "foreign import \"completion.h\" function f() local x = foreign Outer {} " ..
+                  "local v = x.__titan_completion end"), {"plain"}, {})
+  const _, incomplete = c_hole(catalog, "foreign import \"completion.h\" function f(x: foreign *Incomplete) " ..
+                                "local v = x.__titan_completion end")
+  test.assert(incomplete == 0)
+end
+
+-- Every diagnostic of a callable program over "callable.h", in order.
+local function callable_problems(body: string): string
+  const result = inspect(parse("test", 'foreign import "callable.h"\n' .. body), {})
+  test.assert(result.checked == nil or #result.issues == 0)
+  local text = ""
+  for i = 1, #result.issues do text = text .. (i > 1 and "\n" or "") .. message(result.issues[i]) end
+  return text
+end
+
+local record Mismatches text: string end
+
+local function Mismatches:same(body: string, got: string, wanted: string)
+  if got ~= wanted then self.text = self.text .. "\nfor " .. body .. "\n  expected " .. wanted .. "\n  got      " .. got end
+end
+
+local function Mismatches:case(body: string, wanted: string)
+  self:same(body, callable_problems(body), wanted)
+end
+
+-- A module a case imports, listed before any module that imports it.
+local record Provider
+  const name: string
+  const text: string
+end
+
+-- The imports a module writes, from the providers checked before it: a
+-- ".titan" edge sees the provider's source, any other its public interface.
+local function written_imports(tree: syntax.ModuleSyntax, done: {string: checker.CheckedModule}):
+    const {checker.Imported}
+  const imports: {checker.Imported} = {}
+  for i = 1, #tree.declarations do
+    case tree.declarations[i].kind
+    when import_module(_, path) then
+      const name, required = syntax.normalize_import(path)
+      const provider? = done[name]
+      if not provider then raise "provider '" .. name .. "' must precede its importers" end
+      if required then imports[#imports + 1] = provider:source_view()
+      else imports[#imports + 1] = checker.Imported.public(provider:declared_interface()) end
+    end
+  end
+  return imports as const {checker.Imported}
+end
+
+-- Expected diagnostics name fixture headers through `<FIXTURES>`.
+local function located(text: string): string
+  const root = setting("FIXTURES")
+  local out, at = "", 1
+  while true do
+    const first?, last? = strings.find(text, "<FIXTURES>", at)
+    if not first or not last then return out .. strings.sub(text, at) end
+    out, at = out .. strings.sub(text, at, first - 1) .. root, last + 1
+  end
+end
+
+-- The issues of a check, including a C query rejected before checking.
+local function outcome(tree: syntax.ModuleSyntax, imports: const {checker.Imported}): const {diagnostic.Issue}
+  const service = client()
+  defer service:close()
+  case checker.check(tree, imports, destination().spec, service, running, config())
+  when ok(result) then
+    test.assert(result.checked == nil or #result.issues == 0)
+    return result.issues
+  when failed(issues) then return issues
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+-- Every diagnostic of a module over its providers, one line each.
+local function Mismatches:module(text: string, wanted: string, providers: (const {Provider})?)
+  const done: {string: checker.CheckedModule} = {}
+  if providers then
+    for i = 1, #providers do
+      const tree = parse(providers[i].name, providers[i].text)
+      done[providers[i].name] = checked(inspect(tree, written_imports(tree, done)))
+    end
+  end
+  const tree = parse("test", text)
+  const issues = outcome(tree, written_imports(tree, done))
+  local got = ""
+  for i = 1, #issues do got = got .. message(issues[i]) .. "\n" end
+  self:same(text, got, located(wanted))
+end
+
+-- C functions and C variadics at Titan's callable boundaries: decay only to
+-- a matching C function pointer, strict C arity, no open Titan runs into C
+-- varargs, and no Lua-written Array or flexible tail of raw C pointers.
+function test_callable_c_boundaries(_: test.Context)
+  const arity = "function 'ffi.callable_add' called with %d arguments but expects 2.\n" ..
+                "foreign function (callable_int, callable_int): callable_int"
+  const open = "type error: cannot pass a runtime-open Titan result sequence to a foreign (C) variadic function"
+  const out = Mismatches("")
+  -- A C function pointer and a Titan function are never adjusted into each other.
+  out:case("function a(p: foreign callable_unary) local f: function (integer): integer = p end",
+           "test.titan:2:78: type error: types in declaration of local variable f do not match, expected " ..
+           "function (integer): integer but found foreign callable_unary")
+  out:case("function b(f: function (integer): integer) local p: foreign callable_unary = f end",
+           "test.titan:2:78: type error: types in declaration of local variable p do not match, expected " ..
+           "foreign callable_unary but found function (integer): integer")
+  out:case("function use() local f = ffi:callable_abs end",
+                "test.titan:2:26: type error: trying to access module 'ffi' as a first-class value")
+  out:case("function g(): value return ffi.callable_abs end",
+                "test.titan:2:28: type error: a foreign (C) function cannot be used as a first-class value")
+  out:case("function h(): foreign callable_unary return ffi.callable_negate end", "")
+  out:case("function w(): foreign callable_unary return ffi.callable_abs end",
+                "test.titan:2:45: type error: a foreign (C) function cannot be used as a first-class value")
+  out:case("function run(): integer return ffi.callable_add(1) end",
+                "test.titan:2:48: type error: " .. strings.format(arity, 1))
+  out:case("function use(): nil ffi.callable_add(1, 2, 3) return nil end",
+                "test.titan:2:37: type error: " .. strings.format(arity, 3))
+  out:case("function zero(): () end function use(): nil ffi.callable_add(1, zero()) return nil end",
+                "test.titan:2:69: type error: a function returning no values cannot be used as a value\n" ..
+                "test.titan:2:61: type error: " .. strings.format(arity, 1))
+  out:case("function use(f: value): nil local xs: {foreign callable_int_ptr} = { f() } return nil end",
+                "test.titan:2:70: type error: a flexible return cannot have a foreign pointer type\n" ..
+                "test.titan:2:68: type error: cannot construct an array with element type foreign *int because " ..
+                "genuine Lua writes have no sound dynamic coercion for that type")
+  out:case("function use(): integer local xs: const {foreign callable_int_ptr} = {} " ..
+                "local ys: {function(foreign callable_int_ptr): integer} = {} return #xs + #ys end",
+                "test.titan:2:70: type error: cannot construct an array with element type foreign *int because " ..
+                "genuine Lua writes have no sound dynamic coercion for that type\n" ..
+                "test.titan:2:131: type error: cannot construct an array with element type function " ..
+                "(foreign callable_int_ptr): integer because genuine Lua writes have no sound dynamic coercion for that type")
+  out:case("function use(f: value): nil ffi.callable_add(1) ffi.callable_add(1, 2, 3) " ..
+                "ffi.callable_sum(1, f()) return nil end function valid(f: value): integer return ffi.callable_add(f()) end",
+                "test.titan:2:45: type error: " .. strings.format(arity, 1) .. "\n" ..
+                "test.titan:2:65: type error: " .. strings.format(arity, 3) .. "\n" .. "test.titan:2:95: " .. open)
+  out:case("function bad_pointer(): (...: foreign callable_int_ptr) end " ..
+                "function bad_scalar(): (...: foreign callable_int) end",
+                "test.titan:2:31: type error: a flexible return cannot have a foreign pointer type\n" ..
+                "test.titan:2:90: type error: a flexible return cannot use type foreign callable_int because it has " ..
+                "no supported variadic-value representation")
+  out:case("function run(): nil for n: foreign callable_int_ptr in ffi.callable_next, nil, nil do end return nil end", "")
+  out:case("function use() local item: value = ...ffi.callable_values end",
+                "test.titan:2:39: type error: spread subject must be an Array or integer-keyed Map, but found 'foreign int[4]'")
+  out:case("local function finite(items: {foreign callable_int}): foreign callable_int " ..
+                "return ffi.callable_add(...items) end", "")
+  out:case("function open(items: {foreign callable_int}) ffi.callable_sum(0, ...items) end", "test.titan:2:66: " .. open)
+  out:case("function open_input(...: foreign callable_int) ffi.callable_sum(0, ...[2,]) end",
+                "test.titan:2:26: type error: a variadic parameter cannot use type foreign callable_int because it has " ..
+                "no supported variadic-value representation\ntest.titan:2:68: " .. open)
+  if out.text ~= "" then raise out.text end
+  -- Lua's own TValue shares the input and output tail descriptor, so its
+  -- elements unpack, index and forward like boxed values.
+  checked(inspect(parse("test", [[foreign import "titan/ffi.h"
+local function take(...: foreign TValue): nil
+  return nil
+end
+local function give(): (...: foreign TValue)
+end
+local function sink(...: foreign TValue): integer
+  local a, b = ...
+  local c, d = ...[1], ...[2]
+  local x: value, y: value, z: value, w: value = a, b, c, d
+  return #{x, y, z, w}
+end
+local function relay(...: foreign TValue): (...: foreign TValue) return ... end
+local function pass(...: foreign TValue): integer
+  return sink(...) + sink(relay(...))
+end]]), {}))
+end
+
+-- Header-backed checker semantics: C locals and definite assignment, C keys
+-- and pointer elements in Lua containers, C iterator and close slots,
+-- target-evaluated array extents, foreign aliases across source imports and C
+-- type tests.
+function test_semantic_c_cases(_: test.Context)
+  const out = Mismatches("")
+  -- definite_assignment/160_1
+  out:module([[foreign import "semantics.h"
+function bad()
+    local unused_void: foreign void
+    local unused_void_alias: foreign da_void
+end
+]],
+             [[test.titan:3:11: type error: local variable 'unused_void' cannot have C void type
+test.titan:4:11: type error: local variable 'unused_void_alias' cannot have C void type
+]], nil)
+  out:module([[foreign import "semantics.h"
+function bad()
+    local unused_raw: foreign da_raw_fn
+end
+]],
+             [[test.titan:3:11: type error: local variable 'unused_raw' cannot have raw C function type
+]], nil)
+  -- definite_assignment/206_1
+  out:module([[foreign import "semantics.h"
+function bad()
+    local a: foreign da_arr
+    local b: foreign int[]
+    local c: foreign da_fam
+    local d: foreign da_const_plain
+    local e: foreign da_const_field
+    local f: foreign da_const_arr_field
+    local g: foreign da_nested_const
+    local h: foreign da_nested_fam
+    local i: foreign da_const_union
+end
+]],
+             [[test.titan:3:11: type error: local variable 'a' of C array type 'foreign da_arr' requires an initializer
+test.titan:4:11: type error: declaration of local variable 'b' requires a complete C array type, but 'foreign int[]' has no known extent
+test.titan:5:11: type error: local variable 'c' of non-assignable C aggregate type 'foreign da_fam' requires an initializer
+test.titan:6:11: type error: local variable 'd' of non-assignable C aggregate type 'foreign da_const_plain' requires an initializer
+test.titan:7:11: type error: local variable 'e' of non-assignable C aggregate type 'foreign da_const_field' requires an initializer
+test.titan:8:11: type error: local variable 'f' of non-assignable C aggregate type 'foreign da_const_arr_field' requires an initializer
+test.titan:9:11: type error: local variable 'g' of non-assignable C aggregate type 'foreign da_nested_const' requires an initializer
+test.titan:10:11: type error: local variable 'h' of non-assignable C aggregate type 'foreign da_nested_fam' requires an initializer
+test.titan:11:11: type error: local variable 'i' of non-assignable C aggregate type 'foreign da_const_union' requires an initializer
+]], nil)
+  -- definite_assignment/242_1
+  out:module([[foreign import "semantics.h"
+function bad()
+    local a: foreign da_inline_const
+    local b: foreign da_nested_inline_const
+    local c: foreign da_inline_const_union
+    local d: foreign da_nested_const_union
+    local e: foreign da_const_tag_member
+    local f: foreign da_const_ptr_member
+    local g: foreign da_const_ptr_to_const
+    local h: foreign da_const_fnptr
+    local i: foreign da_const_ptr_arr
+    local j: foreign da_anon_struct_const
+    local k: foreign da_anon_const_bitfield
+end
+]],
+             [[test.titan:3:11: type error: local variable 'a' of non-assignable C aggregate type 'foreign da_inline_const' requires an initializer
+test.titan:4:11: type error: local variable 'b' of non-assignable C aggregate type 'foreign da_nested_inline_const' requires an initializer
+test.titan:5:11: type error: local variable 'c' of non-assignable C aggregate type 'foreign da_inline_const_union' requires an initializer
+test.titan:6:11: type error: local variable 'd' of non-assignable C aggregate type 'foreign da_nested_const_union' requires an initializer
+test.titan:7:11: type error: local variable 'e' of non-assignable C aggregate type 'foreign da_const_tag_member' requires an initializer
+test.titan:8:11: type error: local variable 'f' of non-assignable C aggregate type 'foreign da_const_ptr_member' requires an initializer
+test.titan:9:11: type error: local variable 'g' of non-assignable C aggregate type 'foreign da_const_ptr_to_const' requires an initializer
+test.titan:10:11: type error: local variable 'h' of non-assignable C aggregate type 'foreign da_const_fnptr' requires an initializer
+test.titan:11:11: type error: local variable 'i' of non-assignable C aggregate type 'foreign da_const_ptr_arr' requires an initializer
+test.titan:12:11: type error: local variable 'j' of non-assignable C aggregate type 'foreign da_anon_struct_const' requires an initializer
+test.titan:13:11: type error: local variable 'k' of non-assignable C aggregate type 'foreign da_anon_const_bitfield' requires an initializer
+]], nil)
+  -- definite_assignment/242_2
+  out:module([[foreign import "semantics.h"
+function good(): integer
+    local a: foreign da_ptr_to_const
+    local b: foreign da_mut_fnptr
+    local c: foreign da_ptr_to_const_arr
+    local d: foreign da_anon_mut_bitfield
+    a = ffi.da_get_p2c()
+    b = ffi.da_get_fn()
+    c = ffi.da_get_pa()
+    d = ffi.da_get_bf()
+    local _ = b
+    local _ = c
+    return (a.x as integer) + (d.x as integer)
+end
+]],
+             [[]], nil)
+  -- definite_assignment/242_3
+  out:module([[local dep = import "dep.titan"
+function bad()
+    local s: foreign da_inline_const
+    local u: foreign da_inline_const_union
+    local b: foreign da_anon_const_bitfield
+    local _ = dep.Holder
+end
+]],
+             [[test.titan:3:11: type error: local variable 's' of non-assignable C aggregate type 'foreign da_inline_const' requires an initializer
+test.titan:4:11: type error: local variable 'u' of non-assignable C aggregate type 'foreign da_inline_const_union' requires an initializer
+test.titan:5:11: type error: local variable 'b' of non-assignable C aggregate type 'foreign da_anon_const_bitfield' requires an initializer
+test.titan:6:19: type error: trying to access record type 'dep.Holder' as a first-class value
+]], {Provider("dep", [[foreign import "semantics.h"
+record Holder
+    const item: foreign da_inline_const
+end
+]])})
+  -- definite_assignment/242_4
+  out:module([[foreign import "semantics.h"
+function ok(): integer return 1 end
+]],
+             [[]], nil)
+  -- definite_assignment/242_5
+  out:module([[foreign import "semantics.h"
+function bad()
+    local s: foreign da_inline_const
+    local b: foreign da_anon_const_bitfield
+end
+]],
+             [[test.titan:3:11: type error: local variable 's' of non-assignable C aggregate type 'foreign da_inline_const' requires an initializer
+test.titan:4:11: type error: local variable 'b' of non-assignable C aggregate type 'foreign da_anon_const_bitfield' requires an initializer
+]], nil)
+  -- definite_assignment/407_1
+  out:module([[foreign import "semantics.h"
+foreign function ok_ptr(): *da_int
+    local p: *da_int
+    return p
+end
+]],
+             [[]], nil)
+  -- definite_assignment/407_2
+  out:module([[foreign import "semantics.h"
+foreign function bad_int(): da_int
+    local x: da_int
+    x = 1
+    return x
+end
+]],
+             [[test.titan:3:11: type error: a local declaration inside a foreign function requires an initializer
+]], nil)
+  -- definite_assignment/407_3
+  out:module([[foreign import "semantics.h"
+foreign function bad_mixed(): da_int
+    local x: da_int, p: *da_int
+    x = 1
+    return x
+end
+]],
+             [[test.titan:3:11: type error: a local declaration inside a foreign function requires an initializer
+]], nil)
+  -- definite_assignment/536_1
+  out:module([[foreign import "semantics.h"
+function bad(): integer
+    local b: foreign da_box
+    return ffi.da_read(b) as integer
+end
+]],
+             [[test.titan:4:24: type error: local variable 'b' may be uninitialized when used
+]], nil)
+  -- definite_assignment/536_2
+  out:module([[foreign import "semantics.h"
+function bad()
+    local b: foreign da_box
+    ffi.da_fill(b)
+end
+]],
+             [[test.titan:4:17: type error: local variable 'b' may be uninitialized when used
+]], nil)
+  -- definite_assignment/56_1
+  out:module([[foreign import "titan/ffi.h" foreign import "semantics.h"
+record Box
+    const n: integer
+end
+union Tag
+    none()
+    some(integer)
+end
+interface Named
+    n: integer
+end
+function all_types<|T|>(t: T): integer
+    local i: integer
+    local f: float
+    local b: boolean
+    local s: string
+    local arr: {integer}
+    local carr: const {integer}
+    local marr: const? {integer}
+    local mp: {string: integer}
+    local fn: function(): integer
+    local rec: Box
+    local u: Tag
+    local iface: Named
+    local gen: T
+    local ci: foreign int
+    local ek: foreign da_kind
+    local st: foreign da_pair
+    local cp: foreign da_const_ptr_field
+    local cu: foreign da_num
+    local own: owned *da_pair
+    local tv: foreign TValue
+
+    i = 1
+    f = 2.0
+    b = true
+    s = "ok"
+    arr = {1}
+    carr = {2}
+    marr = arr
+    mp = {["k"] = 3}
+    fn = function(): integer return 4 end
+    rec = Box(5)
+    u = Tag.some(6)
+    iface = rec
+    gen = t
+    ci = 7 as foreign int
+    ek = ffi.da_make_kind()
+    st = ffi.da_make_pair()
+    cp = ffi.da_make_cp()
+    cu = ffi.da_make_num()
+    own = foreign da_pair.new()
+    tv = 1
+
+    local _ = gen
+    local _ = cp
+    local _ = cu
+    local _ = own
+    local _ = tv
+    local _ = carr
+    local _ = marr
+    local _ = mp
+    local _ = u
+    local _ = b
+    return i + (f as integer) + #s + #arr + fn() + iface.n
+        + (ci as integer) + (ek as integer) + (st.x as integer)
+end
+]],
+             [[]], nil)
+  -- dense_arrays/347_2
+  out:module([[foreign import "semantics.h"
+
+function noninteger_map(m: {float: string}): integer
+    return #m
+end
+
+local function c_integer_map(
+    m: {foreign ffi_int: string}
+): integer
+    return #m
+end
+]],
+             [[test.titan:4:12: type error: trying to take the length of a map with key type float instead of an integer-keyed map
+test.titan:10:12: type error: trying to take the length of a map with key type foreign ffi_int instead of an integer-keyed map
+]], nil)
+  -- for_in/327_1
+  out:module([[foreign import "semantics.h"
+
+function run(): nil
+    for p: foreign ffi_int_ptr in ffi.ffi_next, nil, nil, ffi.ffi_close do
+    end
+    return nil
+end
+]],
+             [[]], nil)
+  -- grammar_semantics/132_1
+  out:module([[foreign import "titan/ffi.h"
+local function pointer(): foreign *Udata
+    return M as foreign *Udata
+end
+]],
+             [[]], nil)
+  -- grammar_semantics/95_1
+  out:module([[foreign import "semantics.h"
+local function use()
+    local fixed = foreign int.new_array(ffi.COUNT)
+    local owner: owned int[] = foreign int.new_array(ffi.COUNT)
+    local zero = foreign int.new_array(ffi.ZERO)
+    local dynamic = foreign int.new_array(ffi.DYNAMIC)
+    local huge = foreign int.new_array(ffi.HUGE)
+    local negative = foreign int.new_array(ffi.NEGATIVE)
+    local cast_count = foreign int.new_array(ffi.TRUNCATED as foreign unsigned char)
+    local integer_count = foreign int.new_array(ffi.COUNT as integer)
+end
+]],
+             [[]], nil)
+  -- source_import_local_visibility/453_1
+  out:module([[local provider = import "source_alias_provider.titan"
+foreign type Pointer = *Wide
+local type Composite = provider.WideFunction?
+function inspect(): integer return 1 end
+]],
+             [[]], {Provider("source_alias_provider", [[foreign import "semantics.h"
+foreign type Wide = source_alias_wide_enum
+local type WideArray = {foreign Wide}
+local type WideMap = {string: WideArray}
+local type WideFunction = function (WideMap): integer
+]])})
+  -- source_import_local_visibility/453_2
+  out:module([[local provider = import "source_alias_provider.titan"
+function inspect(): integer
+    local items: provider.WideArray = {}
+    return #items
+end
+]],
+             [[test.titan:3:27: type error: C enum type 'foreign Wide' has no compiler-selected carrier whose full range fits in lua_Integer
+test.titan:4:13: type error: variable 'items' not declared
+]], {Provider("source_alias_provider", [[foreign import "semantics.h"
+foreign type Wide = source_alias_wide_enum
+local type WideArray = {foreign Wide}
+local type WideMap = {string: WideArray}
+local type WideFunction = function (WideMap): integer
+]])})
+  -- source_import_local_visibility/497_1
+  out:module([[local provider =
+    import "source_probe_input_provider.titan"
+
+function inspect(): integer
+    local right = provider.left() as foreign *Right
+    if right == nil then return -1 end
+    return 1
+end
+]],
+             [[]], {Provider("source_probe_input_provider", [[foreign import "semantics.h"
+foreign type Left = SourceProbeInputLeft
+foreign type Right = SourceProbeInputRight
+
+local function left(): foreign *Left
+    return ffi.source_probe_input_left()
+end
+]])})
+  -- type_aliases/392_1
+  out:module([[foreign import "semantics.h"
+type Public = (foreign ffi_int)
+foreign type Private = ffi_int
+
+local function keep(x: foreign Private): foreign Private
+    return x
+end
+]],
+             [[test.titan:2:6: type error: type alias 'Public' cannot name a direct foreign type; use 'foreign type'
+]], nil)
+  -- type_relations_soundness/236_1
+  out:module([[foreign import "semantics.h"
+
+function bridge(): integer
+    local source: {float} = {2.0}
+    local middle: {foreign ffi_double} = source
+    local final: {integer} = middle
+    return final[1]
+end
+]],
+             [[test.titan:5:42: type error: types in declaration of local variable middle do not match, expected { foreign ffi_double } but found { float }
+test.titan:6:30: type error: types in declaration of local variable final do not match, expected { integer } but found { foreign ffi_double }
+]], nil)
+  -- type_relations_soundness/437_1
+  out:module([[foreign import "semantics.h"
+
+function read_array(): integer
+    local one = 1 as foreign ffi_int
+    local xs: {foreign ffi_int} = {one}
+    return xs[1]
+end
+
+function read_map(): integer
+    local one = 1 as foreign ffi_int
+    local map: {string: foreign ffi_int} = {
+        ["one"] = one
+    }
+    return map["one"]
+end
+]],
+             [[]], nil)
+  -- type_relations_soundness/460_1
+  out:module([[foreign import "semantics.h"
+
+local function implicit(v: value): nil
+    local pointer: foreign *ffi_int = v
+end
+
+local function compare(
+    pointer: foreign *ffi_int,
+    dynamic: value
+): boolean
+    return pointer == dynamic
+end
+
+local function construct(
+    pointer: foreign *ffi_int
+): {foreign *ffi_int}
+    return {pointer}
+end
+
+local function raw(pointer: foreign *ffi_int): nil
+end
+
+local function expose(): value
+    return raw
+end
+]],
+             [[test.titan:4:39: type error: types in declaration of local variable pointer do not match, expected foreign *ffi_int but found value
+test.titan:11:12: type error: C binary operator '==' requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers (found 'foreign *ffi_int' and 'value')
+test.titan:17:12: type error: cannot construct an array with element type foreign *ffi_int because genuine Lua writes have no sound dynamic coercion for that type
+test.titan:24:12: type error: types in return do not match, expected value but found function (foreign *ffi_int): nil
+]], nil)
+  -- type_relations_soundness/498_1
+  out:module([[foreign import "semantics.h"
+
+local function read_array(
+    pointers: {foreign *ffi_int}
+)
+    local pointer = pointers[1]
+end
+
+local function read_map(
+    pointers: {string: foreign *ffi_int}
+)
+    local pointer = pointers["one"]
+end
+]],
+             [[test.titan:6:21: type error: cannot read array elements of type 'foreign *ffi_int' because the type has no sound runtime guard
+test.titan:12:21: type error: cannot read map values of type 'foreign *ffi_int' because the type has no sound runtime guard
+]], nil)
+  -- type_relations_soundness/521_1
+  out:module([[foreign import "semantics.h"
+
+local function write_array(
+    pointers: {foreign *ffi_int},
+    pointer: foreign *ffi_int
+)
+    pointers[1] = pointer
+end
+
+local function write_map(
+    pointer: foreign *ffi_int
+)
+    local pointers: {string: foreign *ffi_int} = {
+        ["one"] = pointer,
+    }
+    pointers["two"] = pointer
+end
+]],
+             [[]], nil)
+  -- type_tests/127_1
+  out:module([[foreign import "semantics.h"
+function array(v: value): boolean
+    return v is foreign test_array
+end
+]],
+             [[test.titan:3:12: type error: cannot cast 'value' to 'foreign test_array'
+]], nil)
+  -- type_tests/127_2
+  out:module([[foreign import "semantics.h"
+function aggregate(v: value): boolean
+    return v is foreign test_record
+end
+]],
+             [[test.titan:3:12: type error: cannot cast 'value' to 'foreign test_record'
+]], nil)
+  -- type_tests/97_1
+  out:module([[foreign import "titan/ffi.h" foreign import "semantics.h"
+
+function c_integer(v: value): boolean
+    return v is foreign ffi_int
+end
+function c_float(v: value): boolean
+    return v is foreign ffi_double
+end
+function c_pointer(v: value): boolean
+    return v is foreign ffi_void_ptr
+end
+function c_userdata(v: value): boolean
+    return v is foreign *Udata
+end
+function c_tvalue(v: value): boolean
+    return v is foreign TValue
+end
+]],
+             [[]], nil)
+  if out.text ~= "" then raise out.text end
+end
+
+-- A C enum value crosses into Titan through lua_Integer: every use of an
+-- enum type whose compiler-selected carrier is wider is refused, as is a C
+-- call or object read producing one, while an alias declaration, a pointer
+-- and a fitting enumerator of such an enum stay available.
+function test_wide_enum_carriers(_: test.Context)
+  const out = Mismatches("")
+  const wide = 'foreign import "wide.h"\n'
+  const carrier = "has no compiler-selected carrier whose full range fits in lua_Integer"
+  out:module(wide .. [[
+local function safe(): integer return ffi.ffi_safe_take(ffi.FFI_SAFE_HIGH) as integer end
+local function wide_zero(): integer return ffi.FFI_WIDE_ZERO as integer end
+local function named_zero(): integer return ffi.FFI_NAMED_WIDE_ZERO as integer end
+local function object_value(): integer return ffi.ffi_enum_object as integer end
+local function address_only(): integer
+  local callback: foreign ffi_wide_callback = ffi.ffi_wide_result
+  local returned_callback = ffi.ffi_wide_pointer()
+  return 1
+end
+]], "", nil)
+  out:module(wide .. [[
+local function high(): integer return ffi.FFI_WIDE_HIGH as integer end
+local function named_high(): integer return ffi.FFI_NAMED_WIDE_HIGH as integer end
+local function wide_value(): integer return ffi.ffi_wide_take(ffi.FFI_WIDE_ZERO) as integer end
+local function address_call(): integer
+  local callback: foreign ffi_wide_callback = ffi.ffi_wide_result
+  return callback() as integer
+end
+local function pointer_call(): integer
+  local callback = ffi.ffi_wide_pointer()
+  return callback() as integer
+end
+]], "test.titan:2:43: type error: C enumerator 'FFI_WIDE_HIGH' is outside the range of lua_Integer\n" ..
+    "test.titan:3:49: type error: C enumerator 'FFI_NAMED_WIDE_HIGH' is outside the range of lua_Integer\n" ..
+    "test.titan:4:62: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:7:18: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:11:18: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n", nil)
+  const alias = wide .. "foreign type Wide = ffi_pointer_wide_enum\n"
+  out:module(alias .. [[
+foreign type DirectWidePointer = *ffi_pointer_wide_enum
+foreign type AliasWidePointer = *Wide
+local type OptionalWide = (foreign Wide)?
+local type ArrayWide = {foreign Wide}
+local type MapWide = {string: foreign Wide}
+local type FunctionWide = function (foreign Wide): integer
+local function f(p: foreign *Wide): integer return 1 end
+]], "", nil)
+  out:module(alias .. [[
+local type Composite = {foreign Wide}
+function f(): integer
+  local items: Composite = { ffi.FFI_PTR_ZERO }
+  return #items
+end
+]], "test.titan:5:16: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
+    "test.titan:6:11: type error: variable 'items' not declared\n", nil)
+  out:module(alias .. [[
+local type OptionalWide = (foreign Wide)?
+function f(): integer
+  local item: OptionalWide = nil
+  return 1
+end
+]], "test.titan:5:15: type error: C enum type 'foreign Wide' " .. carrier .. "\n", nil)
+  out:module(alias .. [[
+function f(): integer
+  local item: foreign Wide = ffi.FFI_PTR_ZERO
+  return item as integer
+end
+local function p(x: foreign Wide): integer return 1 end
+local function r(): {foreign Wide} return {} end
+local function g(v: value): boolean return v is foreign Wide end
+]], "test.titan:7:21: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
+    "test.titan:8:22: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
+    "test.titan:4:15: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
+    "test.titan:5:10: type error: variable 'item' not declared\n" ..
+    "test.titan:9:49: type error: C enum type 'foreign Wide' " .. carrier .. "\n", nil)
+  -- C arrays and aggregates keep a wide enum in C storage; an array decays.
+  out:module(wide .. [[
+local function decayed(box: foreign *ffi_wide_box): integer
+  return (ffi.ffi_wide_count(box.items) + ffi.ffi_wide_count(ffi.ffi_wide_global_items)) as integer
+end
+local function fixed(items: foreign ffi_wide_pair): integer return 1 end
+local record Holder items: foreign ffi_wide_pair end
+local function other(box: foreign *ffi_wide_box): integer return box.ok as integer end
+local function allocated(): integer
+  local items = foreign ffi_wide_enum.new_array(2)
+  return ffi.ffi_wide_count(items) as integer
+end
+]], "", nil)
+  -- Indexing or reading a field moves the wide value itself into Titan.
+  out:module(wide .. [[
+local function pointer_read(p: foreign *ffi_wide_enum): integer return p[0] as integer end
+local function global_index(): integer return ffi.ffi_wide_global_pointer[0] as integer end
+local function items_read(box: foreign *ffi_wide_box): integer return box.items[0] as integer end
+local function field_read(box: foreign *ffi_wide_box): integer return box.field as integer end
+local function value_field(box: foreign ffi_wide_box): integer return box.field as integer end
+local function global_field(): integer return ffi.ffi_wide_global_box.field as integer end
+local function pointer_field(): integer return ffi.ffi_wide_global_box_pointer.field as integer end
+local function field_write(box: foreign *ffi_wide_box) box.field = ffi.FFI_WIDE_ZERO end
+local function allocated(): integer
+  local items = foreign ffi_wide_enum.new_array(2)
+  return items[0] as integer
+end
+]], "test.titan:2:72: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:3:47: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:4:71: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:5:75: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:6:75: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:7:71: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:8:80: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:9:60: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:12:10: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n", nil)
+  if out.text ~= "" then raise out.text end
+end
+
+-- S0 declaration_order_spec.lua: module-variable initializers over imported C
+-- constants, values and calls, which never reach this module's own
+-- declarations, including its local foreign functions.
+function test_initializer_c_cases(_: test.Context)
+  const out = Mismatches("")
+  -- declaration_order/235_1
+  out:module([[foreign import "limits.h"
+foreign import "stdlib.h"
+local maximum: integer = ffi.LLONG_MAX as integer
+const native_maximum = ffi.INT_MAX
+const magnitude: integer = ffi.abs(-7)
+const layout = foreign int.sizeof + foreign int.alignof
+local values = {ffi.abs(-1) as integer, ffi.INT_MAX as integer}
+foreign import "module_initializers.h"
+const enumeration: integer = ffi.INITIALIZER_ENUM
+local macro: integer = ffi.INITIALIZER_MACRO
+const foreign_value: integer = ffi.initializer_value
+local field: integer = ffi.initializer_object.number
+const element: integer = ffi.initializer_array[1]
+local indirect: integer = ffi.initializer_pointer(3)
+local pointer = ffi.initializer_pointer
+local owned = foreign int.new_array(ffi.initializer_count())
+]],
+             [[]], nil)
+  -- declaration_order/257_1
+  out:module([[foreign import "stdlib.h"
+const magnitude: integer = ffi.abs(-7)
+]],
+             [[]], nil)
+  -- declaration_order/405_1
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = seed
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_10
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+const bad = own
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_11
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = {own}
+]],
+             [[test.titan:11:14: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_12
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box.new
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_13
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box.make()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_14
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Alias.make()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_15
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Alias.make
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_16
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box(1):read()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_17
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box(seed)
+]],
+             [[test.titan:11:17: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_18
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box {number = seed}
+]],
+             [[test.titan:11:27: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_19
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = ffi.abs(seed)
+]],
+             [[test.titan:11:21: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_2
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = fixed
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_20
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = {...values}
+]],
+             [[test.titan:11:17: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_21
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = {...{1, 2}[seed, 2]}
+]],
+             [[test.titan:11:24: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_22
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = (...{1, 2}[1, seed])
+]],
+             [[test.titan:11:27: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_23
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = own_foreign()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_24
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = own_foreign as foreign function(): int
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_3
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = {seed + 1}
+]],
+             [[test.titan:11:14: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_4
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad: {integer: integer} = {[seed] = 1}
+]],
+             [[test.titan:11:35: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_5
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = seed as float
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_6
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = seed is integer
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_7
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad: integer = values[1]
+]],
+             [[test.titan:11:22: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_8
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad: integer = ({1, 2})[seed]
+]],
+             [[test.titan:11:31: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_9
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = own()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  if out.text ~= "" then raise out.text end
+end
+
+-- Header-backed checker cases from 0.6: preprocessing, C pointer and enum
+-- values, foreign variables and unsupported C types.
+function test_checker_c_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 checker_spec.lua@1576
+  out:module([[foreign import "checker_cases.h"
+local function compare(
+    left: foreign *ffi_file,
+    right: foreign *ffi_file
+): boolean
+    return left == right
+        and left ~= right
+        and left == nil
+        and left ~= nil
+        and nil == right
+        and nil ~= right
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@1600
+  out:module([[foreign import "stdio.h"
+function fn(): boolean
+    local f1 = ffi.fopen("a.txt", "w")
+    local f2 = ffi.fopen("a.txt", "w")
+    return f1 < f2
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@1600
+  out:module([[foreign import "stdio.h"
+function fn(): boolean
+    local f1 = ffi.fopen("a.txt", "w")
+    local f2 = ffi.fopen("a.txt", "w")
+    return f1 > f2
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@1600
+  out:module([[foreign import "stdio.h"
+function fn(): boolean
+    local f1 = ffi.fopen("a.txt", "w")
+    local f2 = ffi.fopen("a.txt", "w")
+    return f1 <= f2
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@1600
+  out:module([[foreign import "stdio.h"
+function fn(): boolean
+    local f1 = ffi.fopen("a.txt", "w")
+    local f2 = ffi.fopen("a.txt", "w")
+    return f1 >= f2
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2068
+  out:module([[foreign import "does_not_exist.h"
+foreign import "not_a_header_file"
+]],
+             [[test.ffi.h:4:10: 'does_not_exist.h' file not found
+]], nil)
+  -- S0 checker_spec.lua@2079
+  out:module([[foreign import "pragma_only.h"
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2079
+  out:module([[foreign import "bare_define.h"
+]],
+             "<FIXTURES>/bare_define.h:2:8: macro name missing\n", nil)
+  -- S0 checker_spec.lua@2122
+  out:module([[foreign import "stdio.h"
+local function greet()
+  ffi.printf("%d\n", 1 as foreign int)
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2138
+  out:module([[foreign import "checker_cases.h"
+local function use(
+    left: foreign *ffi_left,
+    right: foreign *ffi_right
+)
+    ffi.ffi_consume(left)
+    ffi.ffi_consume(right)
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2159
+  out:module([[foreign import "checker_cases.h"
+function f()
+    local mem = ffi.ffi_allocate()
+    local s = ffi.ffi_copy(mem, "Hello")
+end
+]],
+             [[test.titan:4:28: type error: types in argument 1 of call to function 'ffi.ffi_copy' do not match, expected foreign *char but found foreign *void
+]], nil)
+  -- S0 checker_spec.lua@2176
+  out:module([[foreign import "checker_cases.h"
+function f()
+    local mem = ffi.ffi_allocate()
+    local s = ffi.ffi_compare(mem as string, "Hello")
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2192
+  out:module([[foreign import "checker_cases.h"
+function accepted(): integer
+    return ffi.ffi_count
+end
+function rejected(): string
+    return ffi.ffi_count
+end
+]],
+             [[test.titan:6:12: type error: types in return do not match, expected string but found foreign int
+]], nil)
+  -- S0 checker_spec.lua@2208
+  out:module([[foreign import "checker_cases.h"
+function fun(): integer
+    return ffi.GREEN
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2208
+  out:module([[foreign import "checker_cases.h"
+function fun(): string
+    return ffi.GREEN
+end
+]],
+             [[test.titan:3:12: type error: types in return do not match, expected string but found foreign int
+]], nil)
+  -- S0 checker_spec.lua@2236
+  out:module([[foreign import "checker_cases.h"
+function f(x: integer): integer return ffi.dbl(x) end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2236
+  out:module([[foreign import "checker_cases.h"
+function f(x: integer): integer return ffi.frob(x) end
+]],
+             [[test.titan:2:44: unsupported C type: _Complex float
+]], nil)
+  -- S0 checker_spec.lua@246
+  out:module([[foreign import "titan/ffi.h"
+record R
+end
+
+function fn_l(): boolean
+    return L
+end
+
+function fn_m(): boolean
+    return M as foreign *Udata
+end
+
+function R:method(): boolean
+    return M as foreign *Udata
+end
+
+function lambda(): boolean
+    local f = function(): boolean
+        return M as foreign *Udata
+    end
+    return f()
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@582
+  out:module([[foreign import "checker_cases.h"
+function f() ffi.test_errno = 0 end
+]],
+             [[test.titan:2:18: type error: cannot assign to foreign variable 'test_errno'
+]], nil)
+  -- Any two object pointers compare for equality; ordering needs compatible
+  -- objects and function pointers only match their own type.
+  out:module([[foreign import "checker_cases.h"
+function f(): boolean
+    return ffi.cmp_int_ptr == ffi.cmp_double_ptr and ffi.cmp_left_ptr ~= ffi.cmp_right_ptr
+end
+function g(): boolean
+    return ffi.cmp_int_ptr < ffi.cmp_double_ptr
+end
+function h(): boolean
+    return ffi.cmp_u == ffi.cmp_b or ffi.cmp_u < ffi.cmp_u or ffi.cmp_u == ffi.cmp_int_ptr
+end
+]],
+             [[test.titan:6:12: type error: C binary operator '<' pointer ordering requires qualification-compatible object types (found 'foreign *int' and 'foreign *double')
+test.titan:9:12: type error: C binary operator '==' only matching function pointers support equality (found 'foreign cmp_unary' and 'foreign cmp_binary')
+test.titan:9:38: type error: C binary operator '<' only matching function pointers support equality (found 'foreign cmp_unary' and 'foreign cmp_unary')
+test.titan:9:63: type error: C binary operator '==' only matching function pointers support equality (found 'foreign cmp_unary' and 'foreign *int')
+]], nil)
+  -- A parameter's own qualifiers do not change a function type; its pointee's do.
+  out:module([[foreign import "checker_cases.h"
+function f(): boolean
+    return ffi.cmp_u == ffi.cmp_uc
+end
+function g(): boolean
+    return ffi.cmp_r == ffi.cmp_w
+end
+]],
+             [[test.titan:6:12: type error: C binary operator '==' only matching function pointers support equality (found 'foreign cmp_reader' and 'foreign cmp_writer')
+]], nil)
+  if out.text ~= "" then raise out.text end
+end

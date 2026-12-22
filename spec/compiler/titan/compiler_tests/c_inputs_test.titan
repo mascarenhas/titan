@@ -1,0 +1,245 @@
+-- Detached TCQ responses are metadata, not a second copy of the producer's
+-- translation unit. No worker, environment or caller state is required here.
+local test = import "test"
+local strings = import "string"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local targets = import "titan-compiler.target"
+
+local record Cancel
+  const stopped: boolean
+end
+function Cancel:cancelled(): boolean return self.stopped end
+
+local function destination(): targets.TargetSpec
+  const runtime = targets.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {targets.Scalar("char", 8, 1, 1, true)}, {})
+  return targets.TargetSpec(targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "generic", {},
+      "e-p:64:64", targets.ObjectFormat.elf(), 64, 64, true, 3, targets.Profile.validation(), runtime,
+      strings.rep("a", 32))
+end
+
+local function checked(headers: const {c.Header}, items: const {c.Declaration}, reason: string?)
+  case metadata.check_c_inputs(headers, items, destination(), metadata.reader(), Cancel(false))
+  when ok(result) then
+    if reason then raise "accepted invalid C evidence: " .. reason end
+    test.assert(result)
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, text) then
+      if not reason then raise text end
+      test.assert(strings.find(text, reason) ~= nil, "expected " .. reason .. ", got " .. text)
+    else raise "unexpected C evidence diagnostic" end
+  when cancelled() then raise "unexpected cancellation" end
+end
+
+local function origin(name: string, space: c.Namespace): c.Origin
+  return c.Origin(strings.rep("e", 32) .. "include:1", "model.h", space, "file", name)
+end
+
+local function shape(fields: const {c.CField}): c.Declaration
+  const owner = origin("Batch", c.Namespace.tag())
+  return c.Declaration(owner, c.CType.tag(owner, c.TagKind.c_struct(), true),
+                       c.CRecordLayout(16, 4, fields), nil)
+end
+
+local function field(name: string, bits: integer, path: const {c.FieldStep}): c.CField
+  return c.CField(name, c.CType.integer(3, 32, true), bits, nil, 1, false, path)
+end
+
+function test_promoted_fields_use_their_physical_parent(_: test.Context)
+  const lead = field("lead", 0, {})
+  const outer = c.FieldStep(1, nil, 32, false)
+  const inner = c.FieldStep(0, nil, 0, true)
+  const value = field("x", 32, {outer, inner, c.FieldStep(0, "x", 0, false)})
+  const tag = field("tag", 64, {outer, inner, c.FieldStep(1, "tag", 32, false)})
+  const bits = field("bits", 32, {outer, c.FieldStep(1, "bits", 0, true)})
+  checked({}, {shape({lead, value, tag, bits})})
+  checked({}, {shape({lead, field("x", 32, {outer})})}, "depth")
+  checked({}, {shape({lead, field("x", 32, {outer, c.FieldStep(-1, "x", 0, true)})})}, "ordinal")
+  checked({}, {shape({lead, field("x", 32, {outer, c.FieldStep(65535, "x", 0, true)})})}, "ordinal")
+  checked({}, {shape({lead, field("x", 32, {outer, c.FieldStep(1, "y", 0, true)})})}, "name")
+  checked({}, {shape({lead, field("x", 32, {c.FieldStep(1, "visible", 32, false), inner})})}, "name")
+  checked({}, {shape({lead, field("x", 32, {c.FieldStep(1, nil, 32, true), inner})})}, "union")
+  checked({}, {shape({lead, field("x", 64, {outer, c.FieldStep(0, "x", 32, true)})})}, "union")
+  checked({}, {shape({lead, field("x", 64, {outer, c.FieldStep(0, "x", 0, true)})})}, "offset")
+  checked({}, {shape({lead, value, field("bad", 32, {outer, c.FieldStep(1, "bad", 0, false)})})}, "union")
+  checked({}, {shape({lead, value, field("same", 32, {outer, inner, c.FieldStep(0, "same", 0, false)})})}, "ordinal")
+  checked({}, {shape({field("end", 104, {})})}, "extent")
+  checked({}, {shape({c.CField("too_wide", c.CType.integer(3, 32, true), 0, 33, 0, false)})}, "extent")
+  checked({}, {shape({c.CField("not_bits", c.CType.floating(c.FloatKind.f32()), 0, 1, 0, false)})}, "bit-field")
+end
+
+function test_dotted_alias_proves_its_physical_path(_: test.Context)
+  const word = c.CType.integer(3, 32, true)
+  const stamp = origin("Stamp", c.Namespace.tag())
+  const node = c.CType.tag(stamp, c.TagKind.c_struct(), true)
+  const anonymous = c.FieldStep(0, nil, 0, false)
+  const leaf = c.FieldStep(1, "sec", 0, true)
+  const nested = c.Declaration(stamp, node, c.CRecordLayout(4, 4, {field("sec", 0, {anonymous, leaf})}), nil)
+  const first = field("mtime", 0, {})
+  const container = c.CField("stamp", c.CType.qualified(node, true, false), 32, nil, 1, false)
+  const tail = c.CField("tail", c.CType.array(word, nil), 128, nil, 4, true)
+  const root = c.FieldStep(1, "stamp", 32, false)
+  const path: const {c.FieldStep} = {root, anonymous, leaf}
+  const fixed = c.CType.qualified(word, true, false)
+  const macro = c.Macro(origin("mtime", c.Namespace.macro()), strings.rep("m", 32))
+  const make = function(route: const {c.FieldStep}, witness: c.Macro, ty: c.CType): c.CField
+    return c.CField("mtime", ty, 32, nil, 1, false, route, witness)
+  end
+  const date = make(path, macro, fixed)
+  const related = c.CField("update", fixed, 32, nil, 1, false, path,
+                           c.Macro(origin("update", c.Namespace.macro()), macro.digest))
+  -- Both declarations of mtime survive. The preprocessor-visible alias
+  -- shadows the real member; neither alias displaces the flexible tail.
+  const outer = shape({first, container, tail, date, related})
+  checked({}, {outer, nested})
+  test.assert(outer.layout:physical_count() == 3 and outer.layout:lookup("mtime") == date)
+  checked({}, {shape({first, container, tail, related, date}), nested}, "unordered")
+  checked({}, {shape({first, container, date, tail}), nested}, "misplaced")
+  checked({}, {outer}, "missing C field alias layout")
+  const bad = function(item: c.CField, expected: string)
+    checked({}, {shape({first, container, tail, item}), nested}, expected)
+  end
+  bad(make(path, c.Macro(macro.origin, "bad"), fixed), "digest")
+  bad(make(path, c.Macro(origin("mtime", c.Namespace.ordinary()), macro.digest), fixed), "alias origin")
+  bad(make(path, c.Macro(origin("update", c.Namespace.macro()), macro.digest), fixed), "alias name")
+  bad(make({c.FieldStep(2, "stamp", 32, false), anonymous, leaf}, macro, fixed), "alias hop")
+  bad(make({c.FieldStep(1, "stamp", 32, true), anonymous, leaf}, macro, fixed), "alias hop")
+  bad(make({root, c.FieldStep(0, nil, 8, false), leaf}, macro, fixed), "promoted")
+  bad(make({root, anonymous, c.FieldStep(1, "sec", 0, false)}, macro, fixed), "promoted")
+  bad(make({root, anonymous, c.FieldStep(1, "hour", 0, true)}, macro, fixed), "component")
+  bad(make({root, leaf}, macro, fixed), "depth")
+  bad(c.CField("mtime", fixed, 32, nil, 4, false, path, macro), "overaligned")
+  bad(c.CField("mtime", fixed, 64, nil, 1, false, path, macro), "leaf")
+  bad(make(path, macro, word), "leaf")
+  bad(make(path, macro, c.CType.qualified(c.CType.integer(3, 32, false), true, false)), "leaf")
+end
+
+function test_value_witness_and_macro_identity(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const mutable = origin("counter", c.Namespace.ordinary())
+  const macro = origin("COUNT", c.Namespace.macro())
+  const bits = strings.pack("<i4", 23)
+  const witness = c.Macro(macro, strings.rep("\0", 32))
+  const constant = c.CValue.constant()
+  const fn = c.CType.function_type(c.Prototype({int}, {"x"}, int, false, c.CallConv.c(), {}))
+  checked({}, {c.Declaration(mutable, int, nil, nil, c.CValue.lvalue(false)),
+               c.Declaration(macro, int, nil, bits, constant, witness),
+               c.Declaration(macro, int, nil, nil, c.CValue.rvalue(), witness),
+               c.Declaration(macro, fn, nil, nil, c.CValue.function_decl(), witness)})
+  checked({}, {c.Declaration(macro, int, nil, bits, constant)}, "macro")
+  checked({}, {c.Declaration(macro, int, nil, bits, constant, c.Macro(macro, "bad"))}, "digest")
+  checked({}, {c.Declaration(macro, int, nil, bits, constant, c.Macro(mutable, witness.digest))}, "macro")
+  checked({}, {c.Declaration(mutable, int, nil, bits, constant, witness)}, "macro")
+  checked({}, {c.Declaration(mutable, int, nil, nil, constant)}, "constant")
+  checked({}, {c.Declaration(mutable, int, nil, "\0", constant)}, "width")
+  checked({}, {c.Declaration(mutable, int, nil, bits, c.CValue.lvalue(false))}, "constant")
+  checked({}, {c.Declaration(mutable, int, nil, nil, c.CValue.function_decl())}, "function")
+  checked({}, {c.Declaration(mutable, fn, nil, nil, c.CValue.lvalue(true))}, "function")
+  checked({}, {c.Declaration(mutable, c.CType.qualified(int, true, false), nil, nil, c.CValue.lvalue(false))}, "writable")
+end
+
+local function source(headers: const {c.Header}): metadata.SourceRecord
+  return metadata.SourceRecord("pkg.source", strings.rep("d", 32), {}, {}, {}, {}, {}, nil, nil, headers)
+end
+
+function test_inherited_headers_restore_the_ordered_translation_unit(_: test.Context)
+  const include = c.Header("/src/owner.titan", "model.h", true)
+  const int = c.CType.integer(3, 32, true)
+  const base = c.CType.pointer(c.CType.array(c.CType.qualified(int, true, false), 3))
+  const def = c.TypeDef("RowPointer", base, "pkg.source")
+  const alias = c.Header("/src/owner.titan", def.name, false, def)
+  const headers: const {c.Header} = {include, alias, include}
+  checked(headers, {})
+  const item = source(headers)
+  const digest = strings.rep("e", 32)
+  case metadata.encode_source(item, destination(), digest, digest)
+  when ok(bytes) then
+    case metadata.read_source(bytes, item.name, destination(), digest, digest, metadata.reader(), Cancel(false))
+    when ok(restored) then
+      const inherited = restored.inherited_headers
+      test.assert(#inherited == 3 and inherited[1].quoted and inherited[3].origin == include.origin)
+      const found = inherited[2].typedef_decl
+      test.assert(found.name == def.name and found.module == def.module and found.base:same(base))
+      test.assert(inherited[1].typedef_decl == nil and not inherited[2].quoted)
+    else raise "could not restore typed headers" end
+  else raise "could not encode typed headers" end
+  checked({c.Header(include.origin, "Aliased", false, def)}, {}, "typedef")
+  checked({c.Header(include.origin, def.name, true, def)}, {}, "typedef")
+  checked({c.Header(include.origin, "X\n#include <a.h>", false)}, {}, "header")
+  checked({c.Header(include.origin, "Self", false, c.TypeDef("Self", c.CType.pointer(int), "../bad"))}, {}, "name")
+  case metadata.check_c_inputs(headers, {}, destination(), metadata.reader(), Cancel(true))
+  when cancelled() then
+  else raise "C evidence ignored cancellation" end
+  case metadata.check_c_inputs(headers, {}, destination(), metadata.Reader(1, 0, 0, 5), Cancel(false))
+  when failed() then
+  else raise "C evidence escaped the shared allowance" end
+end
+
+function test_blocked_field_evidence_validation(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const owner = origin("Blocked", c.Namespace.tag())
+  const owner_ty = c.CType.tag(owner, c.TagKind.c_struct(), true)
+  const incomp = c.CType.tag(origin("Fwd", c.Namespace.tag()), c.TagKind.c_struct(), false)
+  const f1 = field("a_blk", 0, {})
+  const f2 = field("b_miss", 32, {})
+  const f3 = field("c_nonagg", 64, {})
+  const f4 = field("d_incomp", 96, {})
+  const make_decl = function(blocked: const {c.BlockedField}): c.Declaration
+    return c.Declaration(owner, owner_ty, c.CRecordLayout(16, 4, {f1, f2, f3, f4}, blocked), nil)
+  end
+  const b1 = c.BlockedField("a_blk", "42", c.BlockedFieldKind.unsupported())
+  const b2 = c.BlockedField("b_miss", "nested.leaf", c.BlockedFieldKind.missing_segment("nested", owner_ty))
+  const b3 = c.BlockedField("c_nonagg", "n.leaf", c.BlockedFieldKind.non_aggregate("leaf", int))
+  const b4 = c.BlockedField("d_incomp", "p.leaf", c.BlockedFieldKind.incomplete_owner("leaf", incomp))
+  const ok_decl = make_decl({b1, b2, b3, b4})
+  checked({}, {ok_decl})
+  test.assert(ok_decl.layout:lookup("a_blk") == nil and ok_decl.layout:blocked_field("a_blk") == b1)
+  test.assert(ok_decl.layout:lookup("b_miss") == nil and ok_decl.layout:blocked_field("b_miss") == b2)
+  test.assert(ok_decl.layout:lookup("c_nonagg") == nil and ok_decl.layout:blocked_field("c_nonagg") == b3)
+  test.assert(ok_decl.layout:lookup("d_incomp") == nil and ok_decl.layout:blocked_field("d_incomp") == b4)
+  checked({}, {make_decl({c.BlockedField("", "42", c.BlockedFieldKind.unsupported())})}, "missing blocked C field name")
+  checked({}, {make_decl({b2, b1})}, "unordered blocked C fields")
+  checked({}, {make_decl({b1, b1})}, "unordered blocked C fields")
+  checked({}, {make_decl({c.BlockedField("b_miss", "x.y", c.BlockedFieldKind.missing_segment("", owner_ty))})},
+    "missing blocked C field segment")
+  checked({}, {make_decl({c.BlockedField("c_nonagg", "x.y",
+    c.BlockedFieldKind.non_aggregate("y", c.CType.integer(99, 32, true)))})}, "invalid C integer evidence")
+  -- Blocked name colliding with a valid dotted alias must be rejected.
+  const stamp = origin("Stamp", c.Namespace.tag())
+  const node = c.CType.tag(stamp, c.TagKind.c_struct(), true)
+  const nested = c.Declaration(stamp, node, c.CRecordLayout(4, 4, {field("sec", 0, {})}), nil)
+  const container = c.CField("stamp", node, 0, nil, 4, false)
+  const macro = c.Macro(origin("mtime", c.Namespace.macro()), strings.rep("m", 32))
+  const route: const {c.FieldStep} = {c.FieldStep(0, "stamp", 0, false), c.FieldStep(0, "sec", 0, false)}
+  const alias_field = c.CField("mtime", int, 0, nil, 4, false, route, macro)
+  const collide = c.Declaration(owner, owner_ty,
+    c.CRecordLayout(4, 4, {container, alias_field}, {c.BlockedField("mtime", "42", c.BlockedFieldKind.unsupported())}), nil)
+  checked({}, {collide, nested}, "collides with alias")
+end
+
+function test_overaligned_typedef_record_layout_validation(_: test.Context)
+  const tag_orig = origin("over_aligned", c.Namespace.tag())
+  const td_orig = origin("over_aligned", c.Namespace.ordinary())
+  const tag_ty = c.CType.tag(tag_orig, c.TagKind.c_struct(), true)
+  const td_ty = c.CType.typedef(td_orig, tag_ty)
+  const val_field = field("value", 0, {})
+  -- Typedef with __attribute__((aligned(32))) keeps sizeof == 4 while raising alignment to 32.
+  checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 32, {val_field}), nil)})
+  checked({}, {c.Declaration(td_orig, c.CType.typedef(td_orig, c.CType.qualified(tag_ty, true, false)),
+                             c.CRecordLayout(4, 32, {val_field}), nil)})
+  checked({}, {c.Declaration(origin("g_over", c.Namespace.ordinary()), c.CType.qualified(td_ty, true, false),
+                             c.CRecordLayout(4, 32, {val_field}), nil, c.CValue.lvalue(true))})
+  -- Lowered typedef alignment (aligned(1)) is valid when field alignment is clamped <= layout alignment,
+  -- and rejected when any field claims stronger alignment than the enclosing storage guarantees.
+  const int = c.CType.integer(3, 32, true)
+  const f1 = c.CField("value", int, 0, nil, 1, false)
+  const f4 = c.CField("value", int, 0, nil, 4, false)
+  checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 1, {f1}), nil)})
+  checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 1, {f4}), nil)}, "invalid C field alignment")
+  -- Bare tag still requires size % alignment == 0, and non-power-of-2 alignments stay rejected.
+  checked({}, {c.Declaration(tag_orig, tag_ty, c.CRecordLayout(4, 32, {val_field}), nil)}, "invalid C record layout extent")
+  checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 6, {val_field}), nil)}, "invalid C record layout extent")
+end

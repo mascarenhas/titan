@@ -1,0 +1,3 @@
+typedef int ffi_public_number;
+typedef double ffi_replacement_number;
+#define ffi_public_number ffi_replacement_number

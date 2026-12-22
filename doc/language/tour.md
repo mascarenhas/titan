@@ -260,11 +260,11 @@ end
 ```
 
 Compile it and call it from Lua. Requiring `"titan"` installs Titan's package
-searcher, which locates compiled modules along `TITAN_PATH_0_6`:
+searcher, which locates compiled modules along `TITAN_PATH_0_7`:
 
 ```sh
 titanc -o out greeting
-TITAN_PATH_0_6='out;;' \
+TITAN_PATH_0_7='out;;' \
     lua -e 'require "titan"; print(require("greeting").make("Lua"))'
 ```
 

@@ -1,0 +1,300 @@
+function test_cast_priority(_: test.Context)
+  expect_shape("2 + foo as integer", "+(2,as(foo,integer))")
+  expect_shape("-foo is integer", "is(-(foo),integer)")
+  expect_shape("foo ^ 2 is integer", "is(^(foo,2),integer)")
+  expect_shape("foo ^ 2 as integer", "as(^(foo,2),integer)")
+  expect_shape("(foo as value) is integer", "is((as(foo,value)),integer)")
+  expect_shape("foo is function(integer): integer", "is(foo,fn(integer)->(integer))")
+  expect_shape("#... as value", "as(#...,value)")
+  reject_expression("x as T as U", "EndFunc")
+  reject_expression("x is T is U", "EndFunc")
+  reject_expression("x as T is U", "EndFunc")
+end
+
+function test_counted_casts(_: test.Context)
+  const tags = {"as", "is"}
+  for i = 1, 2 do
+    const op = tags[i]
+    expect_shape("pointer " .. op .. " string(length)", op .. "(pointer,string,length)")
+    expect_shape("pointer " .. op .. " Bytes(next_length() + 1)", op .. "(pointer,@Bytes,+(next_length(),1))")
+  end
+  expect_shape("pointer as string(length) .. suffix", "..(as(pointer,string,length),suffix)")
+  reject_expression("pointer as string()", "ExpSimpleExp")
+  reject_expression("pointer as string(1, 2)", "RParSimpleExp")
+  reject_expression("pointer is string(1", "RParSimpleExp")
+end
+
+local function function_body(decl: syntax.Decl): syntax.Block
+  case decl.kind when func(_, _, _, body) then return body else raise "expected function body" end
+end
+
+function test_counted_newlines(_: test.Context)
+  const first = function_body(parse([[function copy(pointer: foreign *char, length: integer)
+    local bytes = pointer as string
+    (length)
+end]]).declarations[1]).statements
+  test.assert(#first == 1 and shape(initial(first[1])) == "as(pointer,string,length)")
+  const second = function_body(parse([[function copy(pointer: foreign *char)
+    local bytes = pointer as string;
+    (consume)(bytes)
+end]]).declarations[1]).statements
+  test.assert(#second == 2 and shape(initial(second[1])) == "as(pointer,string)" and shape(called(second[2])) == "(consume)(bytes)")
+end
+
+function test_assignment_candidates(_: test.Context)
+  const candidates, values = assignment(statements("(x), f(), 1 = a,b,c")[1])
+  test.assert(expressions(candidates) == "(x),f(),1" and expressions(values) == "a,b,c")
+  test.assert(name_of(ungroup(candidates[1])) == "x" and #arguments(candidates[2]) == 0 and integer_value(candidates[3]) == 1)
+end
+
+function test_primitive_binders(_: test.Context)
+  const decls = parse([[function integer(boolean: integer): integer return boolean end
+local float = 1
+record value string: string end
+function f() local boolean = true end]]).declarations
+  case decls[1].kind when func(name, params, _, body) then
+    test.assert(name.text == "integer" and params[1].name.text == "boolean" and name_of(returns(body.statements[1])[1]) == "boolean")
+  else raise "missing contextual function" end
+  test.assert(variable(decls[2]).name.text == "float" and fields_of(decls[3], "value")[1].name.text == "string")
+  test.assert(local_decl(function_body(decls[4]).statements[1])[1].name.text == "boolean")
+end
+
+function test_primitive_selection(_: test.Context)
+  expect_shape("integer.new(1)", "integer.new(1)")
+end
+
+function test_union_labels(_: test.Context)
+  const decls = parse([[union Choice some(integer) end
+function f(x: Choice) case x when some(v) then return end end]], "labels.titan").declarations
+  position(variants_of(decls[1], "Choice")[1].name.span, "labels.titan", 1, 14)
+  const arm = case_arms(function_body(decls[2]).statements[1])[1]
+  position(arm.name.span, "labels.titan", 2, 35)
+  position(arm.bindings[1].name.span, "labels.titan", 2, 40)
+end
+
+local function raw_body(decl: syntax.Decl): syntax.Block
+  case decl.kind when raw_func(_, _, _, body) then return body else raise "expected raw function" end
+end
+
+local function check_raw_subset(block: syntax.Block)
+  const stats = block.statements
+  test.assert(#stats == 17)
+  const names = {"a", "b", "c", "d", "callback", "size", "item", "row", "n"}
+  const results = {"1", "p", "as(p,constptr(C:void))", "x,-(x)", "as(p,cfn(ptr(C:int),C:int)->ptr(C:void))",
+                   "C:Item.sizeof", "C:Item.new()", "C:int.new_array(4)", "+(+((f(x)),#(p)),item.count)"}
+  for i = 1, #names do
+    const bindings, values, immutable = local_decl(stats[i <= 5 and i or i + 7])
+    test.assert(bindings[1].name.text == names[i] and immutable == (i == 2))
+    test.assert(expressions(values) == results[i], "unexpected initializer for " .. names[i] .. ": " .. expressions(values))
+    if i == 1 then test.assert(type_shape(bindings[1].annotation) == "C:unsigned long long")
+    elseif i == 2 then test.assert(type_shape(bindings[1].annotation) == "ptr(C:int)")
+    else test.assert(not bindings[1].annotation) end
+    if i == 4 then test.assert(#bindings == 2 and bindings[2].name.text == "e" and not bindings[2].annotation)
+    else test.assert(#bindings == 1) end
+  end
+  case stats[6].kind when numeric_for(index, first, last, step, body) then
+    test.assert(index.name.text == "i" and type_shape(index.annotation) == "C:int")
+    test.assert(integer_value(first) == 0 and name_of(last) == "x" and integer_value(step) == 2)
+    const lhs, rhs = assignment(body.statements[1])
+    test.assert(expressions(lhs) == "p[i]" and expressions(rhs) == "~(i)")
+  else raise "missing C-typed loop" end
+  case stats[7].kind when numeric_for(index, first, last, step, body) then
+    test.assert(index.name.text == "j" and not index.annotation and not step and integer_value(first) == 1 and integer_value(last) == 2)
+    case body.statements[1].kind when break_loop() then else raise "missing break" end
+  else raise "missing plain loop" end
+  case stats[8].kind when while_loop(condition, body) then
+    const lhs, rhs = assignment(body.statements[1])
+    test.assert(shape(condition) == ">(x,0)" and expressions(lhs) == "x" and expressions(rhs) == "-(x,1)")
+  else raise "missing while" end
+  case stats[9].kind when repeat_loop(body, condition) then
+    const lhs, rhs = assignment(body.statements[1])
+    test.assert(expressions(lhs) == "x" and expressions(rhs) == "+(x,1)" and shape(condition) == ">=(x,3)")
+  else raise "missing repeat" end
+  case stats[10].kind when branch(arms, other) then
+    test.assert(#arms == 2 and shape(arms[1].condition) == "==(x,1)" and shape(arms[2].condition) == "~=(x,2)")
+    for i = 1, 2 do test.assert(integer_value(returns(arms[i].body.statements[1])[1]) == i) end
+    const lhs, rhs = assignment(other.statements[1])
+    test.assert(expressions(lhs) == "p[0]" and expressions(rhs) == "^(x,2)")
+  else raise "missing branch" end
+  const calls = inside(stats[11]).statements
+  test.assert(shape(called(calls[1])) == "f(x)" and shape(called(calls[2])) == "g{first=1,second=2}" and shape(called(calls[3])) == "h('text')")
+  const lhs, rhs = assignment(stats[12])
+  test.assert(expressions(lhs) == "p[0],p[1]" and expressions(rhs) == "<<(x,1),|(x,4)")
+  test.assert(expressions(returns(stats[17])) == "%(x,3)")
+end
+
+local function subset_body(prefix: string): string
+  return "local a: " .. prefix .. "unsigned long long = 1\nconst b: " .. prefix .. "*int = p\n" ..
+         "local c = p as " .. prefix .. "const *void\nlocal d, e = x, -x\n" ..
+         "local callback = p as " .. prefix .. "function (*int, int): (*void)\nfor i: " .. prefix .. [[int = 0, x, 2 do p[i] = ~i end
+for j = 1, 2 do break end
+while x > 0 do x = x - 1 end
+repeat x = x + 1 until x >= 3
+if x == 1 then return 1 elseif x ~= 2 then return 2 else p[0] = x ^ 2 end
+do f(x); g { first = 1, second = 2 }; h "text" end
+p[0], p[1] = x << 1, x | 4
+local size = foreign Item.sizeof
+local item = foreign Item.new()
+local row = foreign int.new_array(4)
+local n = (f(x)) + #p + item.count
+return x % 3
+end]]
+end
+
+function test_raw_subset(_: test.Context)
+  check_raw_subset(raw_body(parse("foreign function f(x: int, p: *int): int\n" .. subset_body("")).declarations[1]))
+  check_raw_subset(function_body(parse("function f()\n" .. subset_body("foreign ")).declarations[1]))
+end
+
+local function foreign_error(body: string, label: string, row: integer, col: integer)
+  const text = "foreign function probe(x: int, p: *int)\n" .. body .. "\nend\n"
+  position(reject(text, label).span, "bad.titan", row, col)
+end
+
+function test_foreign_restrictions(_: test.Context)
+  foreign_error("defer f()", "ForeignDefer", 2, 1)
+  foreign_error("f()\ncatch\nf()", "ForeignCatch", 3, 1)
+  foreign_error("do f() catch f() end", "ForeignCatch", 2, 8)
+  foreign_error('raise "x"', "ForeignRaise", 2, 1)
+  foreign_error("case x when a() then end", "ForeignCase", 2, 1)
+  foreign_error("for item in iterator do end", "ForeignForIn", 2, 1)
+  foreign_error("for k, v in iterator do end", "ForeignForIn", 2, 1)
+  foreign_error("for item: int in iterator do end", "ForeignForIn", 2, 15)
+  foreign_error("local callback = function () end", "ForeignLambda", 2, 18)
+  foreign_error("local values = {}", "ForeignConstructor", 2, 16)
+  foreign_error("f({ 1, 2 })", "ForeignConstructor", 2, 3)
+  foreign_error("local n = x:size()", "ForeignMethod", 2, 12)
+  foreign_error("local n = make<|int|>()", "ForeignTypeArguments", 2, 15)
+  foreign_error("local n = ffi.make<|int|>()", "ForeignTypeArguments", 2, 19)
+  foreign_error("f(...)", "ForeignDots", 2, 3)
+  foreign_error("local n = #...", "ForeignDots", 2, 12)
+  foreign_error("f(...items)", "ForeignDots", 2, 3)
+  foreign_error("local n = p[1, 2]", "ForeignRange", 2, 14)
+  foreign_error("local n = p[, 2]", "ForeignRange", 2, 13)
+  foreign_error("if x is int then end", "ForeignIs", 2, 6)
+  foreign_error("local s = p as string(4)", "ForeignCountedCast", 2, 22)
+  foreign_error('local s = "a" .. "b"', "ForeignConcat", 2, 15)
+  foreign_error("if x and p then end", "ForeignAnd", 2, 6)
+  foreign_error("if x or p then end", "ForeignOr", 2, 6)
+  foreign_error("if not x then end", "ForeignNot", 2, 4)
+  foreign_error("local y? = p", "ForeignOption", 2, 8)
+  foreign_error("local y: *int? = p", "ForeignOption", 2, 14)
+  foreign_error("return 1, 2", "ForeignReturnList", 2, 9)
+  foreign_error("local y: foreign int = 1", "ForeignBodyForeign", 2, 10)
+  foreign_error("local y = p as foreign *int", "ForeignBodyForeign", 2, 16)
+  foreign_error("for i: foreign int = 0, 1 do end", "ForeignBodyForeign", 2, 8)
+  foreign_error("local y: owned *int = p", "ForeignBodyOwned", 2, 10)
+  foreign_error("local y: {integer} = p", "ForeignBodyTitanType", 2, 10)
+  foreign_error("local y = p as {integer: string}", "ForeignBodyTitanType", 2, 16)
+  foreign_error("local y: const {integer} = p", "ForeignBodyTitanType", 2, 10)
+  foreign_error("local y = p as const? {integer}", "ForeignBodyTitanType", 2, 16)
+end
+
+function test_raw_type_names(_: test.Context)
+  const text = "foreign function probe(x: int) local count: integer = 1 local boxed = x as value end"
+  const stats = raw_body(parse(text).declarations[1]).statements
+  test.assert(type_shape(local_decl(stats[1])[1].annotation) == "C:integer" and shape(initial(stats[2])) == "as(x,C:value)")
+  reject("foreign function probe(p: *int) local y: function (*int): (int, int) = p end", "RParenTypelist")
+  reject("foreign function probe(p: *int) local y = p as function (*int) end", "ForeignReturnColon")
+end
+
+function test_ordinary_body_grammar(_: test.Context)
+  const tree = parse([[function ordinary(p: foreign *int, ...: integer): integer
+    local y: foreign int = p[0] as foreign int
+    defer release(p)
+    for index, item in ipairs({ ... }) do
+        if item is integer and not done or index > 2 then
+            raise "stop" .. index
+        end
+    end
+    return #... + (y as integer)
+catch
+    return 0
+end]])
+  const body, recovery = handler(function_body(tree.declarations[1]).statements[1])
+  test.assert(shape(initial(body.statements[1])) == "as(p[0],C:int)" and #deferred(body.statements[2]).statements == 1)
+  test.assert(expressions(returns(body.statements[4])) == "+(#...,(as(y,integer)))" and integer_value(returns(recovery.statements[1])[1]) == 0)
+end
+
+function test_malformed_generics(_: test.Context)
+  reject("record Empty<|> end", "NameTypeParam")
+  reject("record Trailing<|T,|> item: T end", "NameTypeParam")
+  reject("record Missing<|T:|> item: T end", "TypeParamConstraint")
+  reject("record Unclosed<|T item: T end", "RAngleTypeParams")
+  reject_type("Pair<|>", "TypeArgument")
+  reject_type("Pair<|T,|>", "TypeArgument")
+  reject_type("Pair<|T", "RAngleTypeArgs")
+end
+
+function test_illegal_binders(_: test.Context)
+  reject("foreign function callback<|T|>(item: T): T return item end", "GenericForeignFunc")
+  reject("function outer(): nil local callback = function<|T|>(item: T): T return item end end", "GenericLambda")
+  reject("type Identity<|T|> = T", "GenericTypeAlias")
+end
+
+function test_committed_type_arguments(_: test.Context)
+  reject_expression("f<|T,|>(x)", "TypeArgument")
+  reject_expression("f<|T(x)", "RAngleTypeArgs")
+  expect_shape("a < b > c", ">(<(a,b),c)")
+end
+
+function test_failure_labels(_: test.Context)
+  -- Frozen 0.6.7 grammar inventory, minus the unreachable ImportImport
+  -- (matching lookahead) and VariantUnion (zero-or-more list) fallbacks.
+  -- Include the unlabeled failure and both post-capture validation errors.
+  const labels = {
+    "AdoptCatch", "AssignAssign", "AssignCLiteralField", "AssignField", "AssignLocal", "AssignNamedArg", "AssignTypeAlias",
+    "AssignVar", "BoundForeignImport", "CastMissingType", "CatchBlock", "ColonVariantPayload", "CommaFor", "ConstMap", "DeclFor",
+    "DeclLocal", "DeclParList", "DeferDefer", "DeferStatement", "DoFor", "DoForIn", "DoScope", "DoWhile", "EndBlock", "EndCase",
+    "EndFor", "EndForIn", "EndFunc", "EndIf", "EndInterface", "EndRecord", "EndScope", "EndUnion", "EndWhile", "Exp1For", "Exp2For",
+    "Exp3For", "ExpAssign", "ExpCLiteralField", "ExpCase", "ExpElseIf", "ExpExpList", "ExpExpSuf", "ExpFieldList", "ExpForIn",
+    "ExpIf", "ExpLocal", "ExpNamedArg", "ExpRaiseTrace", "ExpRepeat", "ExpReturn", "ExpScope", "ExpSimpleExp", "ExpStat",
+    "ExpSuffix", "ExpVarDec", "ExpVarList", "ExpWhile", "FieldRecord", "FlexRetColon", "FlexRetLast", "FlexRetParens", "FlexRetType",
+    "ForeignAnd", "ForeignBodyForeign", "ForeignBodyOwned", "ForeignBodyTitanType", "ForeignCase", "ForeignCatch", "ForeignConcat",
+    "ForeignConstructor", "ForeignCountedCast", "ForeignDefer", "ForeignDots", "ForeignForIn", "ForeignIs", "ForeignLambda",
+    "ForeignLocalFunctionInBlock", "ForeignMethod", "ForeignNot", "ForeignOption", "ForeignOr", "ForeignRaise", "ForeignRange",
+    "ForeignReturnColon", "ForeignReturnList", "ForeignTypeArguments", "ForeignTypeMember", "GenericForeignFunc", "GenericLambda",
+    "GenericTypeAlias", "InFor", "InvalidEscape", "IsMissingType", "LParInterfaceMethod", "LParPList", "LParenCaseVariant", "LParenType",
+    "LParenVariant", "LocalFunctionInBlock", "LocalInterface", "MalformedEscape_decimal", "MalformedEscape_u", "MalformedEscape_x",
+    "MalformedNumber", "MemberInterface", "NameCLiteralField", "NameCaseBinding", "NameCasePart", "NameCaseVariant", "NameColonExpSuf",
+    "NameDotExpSuf", "NameFunc", "NameInterface", "NameInterfaceMethod", "NameMethod", "NameNamedArg", "NameRecord", "NameStatic",
+    "NameTypeAlias", "NameTypeParam", "NameUnion", "NameUnionVariant", "NameVariantPayload", "OpExp", "OwnedPayload", "ParamSemicolon",
+    "PublishElse", "QualName", "RAngleTypeArgs", "RAngleTypeParams", "RBracketCArray", "RBracketExpSuf", "RCurlyCLiteral",
+    "RCurlyCaseVariant", "RCurlyInitList", "RCurlyNamedArgs", "RCurlyType", "RParFuncArgs", "RParImport", "RParInterfaceMethod",
+    "RParPList", "RParSimpleExp", "RParenTypelist", "RParenVariant", "RParenVariantPayload", "Statement", "StringImport",
+    "StringLParImport", "ThenCase", "ThenElseIf", "ThenIf", "TopLevelDecl", "TypeArgument", "TypeConstArray", "TypeDecl", "TypeFunc",
+    "TypeInterfaceField", "TypeParamConstraint", "TypeRecordField", "TypeType", "TypeTypeAlias", "TypeUnionVariant", "TypelistType",
+    "UnclosedLongString", "UnclosedShortString", "UntilRepeat", "VarargColon", "fail", "DuplicateCasePart", "ListTooLong",
+  }
+  const file = source.SourceFile("label.titan", "/src/label.titan", "\n?", 1)
+  const prefix = "label.titan:2:1: syntax error: "
+  for i = 1, #labels do
+    const problem = parser.syntax_error(file, labels[i], 2)
+    const text = problem:format()
+    test.assert(problem.label == labels[i] and strings.sub(text, 1, #prefix) == prefix and #text > #prefix, labels[i])
+  end
+end
+
+function test_specific_labels(_: test.Context)
+  reject("function () end", "NameFunc")
+  reject("function R:() end", "NameMethod")
+  reject("function f(x) end", "ParamSemicolon")
+  reject("function f(: integer) end", "RParPList")
+  reject("function f(): , end", "TypeFunc")
+  reject("function f() return 1", "EndFunc")
+  reject("x =", "ExpVarDec")
+  reject("type Alias integer", "AssignTypeAlias")
+  reject("type Alias =", "TypeTypeAlias")
+  reject("record", "NameRecord")
+  reject("record R x: integer", "EndRecord")
+  reject("union U A(integer", "RParenVariantPayload")
+  reject("foreign function f(x) end", "ParamSemicolon")
+  reject("foreign type Callback = function(int) int", "ForeignReturnColon")
+  reject("local x: {integer", "RCurlyType")
+  reject("local x: {integer:}", "TypeType")
+  reject("function f() local = 1 end", "DeclLocal")
+  reject("function f() f(1, ) end", "ExpExpList")
+  reject("function f() if true return end end", "ThenIf")
+  reject("function f() while true return end end", "DoWhile")
+  reject("function f() for x=1 do end end", "CommaFor")
+end

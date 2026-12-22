@@ -102,6 +102,28 @@ typedef struct lua_longjmp {
 #define TITAN_STATUS_UNWIND ((TStatus)0x55)
 #define TITAN_STATUS_FLOOR ((TStatus)0x56)
 
+/* Outlined protection. The calling frame owns env and every recoverable
+** home; body may suspend but neither it nor env may escape. No Lua call
+** frame is pushed. Returns LUA_OK, a Lua error status, or TITAN_STATUS_UNWIND
+** (only when cleanup is nonzero). The caller rebases and publishes mutable
+** address-exposed roots, including nil, before any collecting recovery. */
+typedef void (*titan_protected_body)(lua_State *L, void *env);
+TITAN_RUNTIME_FUNC TITAN_NOINLINE int titan_protect(lua_State *L,
+    titan_protected_body body, void *env, int cleanup);
+/* For an ordinary error, close at the entry top, protecting a pending
+** cleanup against abandonment during __close. Returns the possibly
+** replaced error status, or TITAN_STATUS_UNWIND. On that jump republish
+** roots and discard the trace before titan_unwind_close. */
+TITAN_RUNTIME_FUNC TITAN_COLD int titan_protect_close(lua_State *L,
+    ptrdiff_t level, int status, int cleanup);
+/* All offsets are savestack bytes. The two distinct output slots below
+** level and the three interned strings must be rooted before entry.
+** No allocation. On abandonment during close, clear only the dropped trace
+** and pin; the remaining open Lua frames still need their stack slots. */
+TITAN_RUNTIME_FUNC TITAN_COLD void titan_protect_snapshot(lua_State *L,
+    ptrdiff_t level, int status, ptrdiff_t error_slot, ptrdiff_t trace_slot,
+    TString *trace_key, TString *pin_key, TString *empty_trace);
+
 /* The jump paired with TITAN_SETJMP, mirroring LUAI_THROW's selection: it must
 ** not restore a signal mask that TITAN_SETJMP did not save. glibc declares
 ** _longjmp only for __USE_MISC/__USE_XOPEN, unlike _setjmp, so a strict-ISO
@@ -149,8 +171,8 @@ TITAN_RUNTIME_FUNC TITAN_COLD l_noret titan_unwind_guard_failed(lua_State *L,
     lua_longjmp *guard, l_uint32 oldnC, CallInfo *oldci, lu_byte oldah,
     ptrdiff_t olderrfunc, ptrdiff_t level);
 
-/* The boundary of one adoption. A generated, never-inlined invoker owns it
-** and is the only function that calls setjmp for the adoption: the foreign
+/* The boundary of one adoption. A never-inlined invoker owns it and is
+** the only function that calls setjmp for the adoption: the foreign
 ** function's own locals (the block's C captures and its outcome) live in a
 ** frame without setjmp. titan_adopt_enter writes every field before the
 ** invoker's setjmp and nothing but `lj.status` changes until the matching
@@ -185,16 +207,35 @@ TITAN_RUNTIME_FUNC void titan_adopt_leave(titan_adopt_frame *frame);
 ** open on the thread, drops any error, and leaves the thread idle. */
 TITAN_RUNTIME_FUNC void titan_adopt_abort(titan_adopt_frame *frame);
 
+#ifdef TITAN_BUILD_ABI3
+/* Pass a pointer to the caller's immutable publication snapshot, not an
+** unclassified C aggregate by value. The private env contains by-reference
+** C captures and any typed return destination. Body returns DONE or RETURN;
+** only RETURN authorizes reading the destination. Nothing escapes the call. */
+typedef int (*titan_adopt_body)(lua_State *, Udata *, CClosure *, void *);
+TITAN_RUNTIME_FUNC TITAN_NOINLINE int titan_adopt_invoke(const titan_scope_token *snapshot,
+    const void *owner, int reserve, titan_adopt_body body, void *env);
+TITAN_RUNTIME_FUNC void titan_scope_unpublish(lua_State *L, titan_scope *place,
+    const titan_scope_token *snapshot);
+#endif
+
 /* TITAN_ABI_VERSION is the monotonic compiled-module compatibility integer,
    encoded as a canonical decimal string in module metadata. TITAN_VERSION is
    the compiler and standard-library semantic version.
    TITAN_LIBRARY_VERSION is its major/minor component and owns installed
    library paths plus the versioned TITAN_PATH override. */
 /* Implementation notes: doc/implementation/codegen-overview.md#compiled-module-abi */
+#ifndef TITAN_BUILD_ABI3
 #define TITAN_ABI_VERSION "2"
 #define TITAN_VERSION "0.6.7"
 #define TITAN_LIBRARY_VERSION "0.6"
 #define TITAN_LIBRARY_VERSION_SUFFIX "_0_6"
+#else
+#define TITAN_ABI_VERSION "3"
+#define TITAN_VERSION "0.7.0"
+#define TITAN_LIBRARY_VERSION "0.7"
+#define TITAN_LIBRARY_VERSION_SUFFIX "_0_7"
+#endif
 #define TITAN_PATH_VAR "TITAN_PATH"
 #define TITAN_PATH_SEP "/"
 /* Registry string: this Lua state's effective Titan path, a `;`-separated
@@ -487,6 +528,26 @@ static inline void titan_bt_record_permanent_base(lua_State *L, void *handle,
 */
 typedef void (*TitanInterfaceMethod)(void);
 
+#ifdef TITAN_BUILD_ABI3
+typedef void (*TitanInterfaceFactory)(lua_State *, Udata *emitter,
+                                      Udata *concrete, TValue *out);
+/* Register during init, emitter rooted at -1. Both dynamic and direct
+** conversion use the same erased metatable pair. Method ordinals are
+** zero-based. A predicate does not allocate or invoke a factory. */
+TITAN_RUNTIME_FUNC void titan_interface_witness(
+    lua_State *L, Udata *emitter, Table *concrete_mt, Table *interface_mt,
+    int fields, int methods, const TitanInterfaceMethod *entries,
+    TitanInterfaceFactory create);
+TITAN_RUNTIME_FUNC TitanInterfaceMethod titan_interface_method(
+    lua_State *L, Udata *wrapper, Table *expected_mt, int fields, int methods,
+    int ordinal);
+/* Keep source rooted across conversion. The factory writes a caller-owned
+** snapshot outside the Lua stack; publish it before any subsequent poll. */
+TITAN_RUNTIME_FUNC int titan_interface_coerce(
+    lua_State *L, const TValue *source, Table *expected_mt, int test_only,
+    TValue *out);
+#endif
+
 /* Implementation notes: doc/implementation/variadic-parameters.md#seven-titanvarg-structs-one-per-ctype */
 /* Variadic-parameter descriptors. One per `ctype` so `args` has the exact
 ** element pointer type. `n_args` is the TOTAL backing count; `start` is NOT a
@@ -678,17 +739,25 @@ typedef struct TitanLinkedModules {
 /* Prefer initialized state, a matching native preload descriptor, and the
 ** launcher's private linked-module set, in that order, before opening a
 ** fallback image. A NULL file permits only the initialized canonical lookup;
-** an empty file disables the caller's fallback. All successful lookups and
-** checks preserve the Lua stack. */
+** an empty file disables the caller's fallback. Native ABI 3 imports with an
+** empty file check the caller's own dynamic image for a co-linked provider
+** before falling back to the installed Titan package searcher when either no
+** launcher catalog is present or the caller lives in a dynamic DSO distinct
+** from both the main executable and the catalog entry owner. All successful
+** lookups and checks preserve the Lua stack. */
 TITAN_RUNTIME_FUNC TitanModuleProvider titan_module_provider(lua_State *L,
     const char *module, const char *file);
 TITAN_RUNTIME_FUNC void *titan_module_symbol(lua_State *L,
     TitanModuleProvider provider, const char *sym);
 TITAN_RUNTIME_FUNC void titan_check_module_abi(lua_State *L,
     TitanModuleProvider provider, const char *sym, const char *file);
+TITAN_RUNTIME_FUNC int titan_path_push_canonical_module(lua_State *L,
+    const char *name, size_t length);
+#ifndef TITAN_BUILD_ABI3
 TITAN_RUNTIME_FUNC void titan_check_module_compatibility(lua_State *L,
     TitanModuleProvider provider, const char *sym, const char *file,
     const char *verifier, size_t verifier_size);
+#endif
 /* Check one resolved ABI marker (`<m>_abi` on Unix, the plain-C
 ** `<m>_abi_value` query on Windows); raises unless it reports
 ** TITAN_ABI_VERSION. Implemented in titan_path.c. */
@@ -752,6 +821,11 @@ static l_inline Udata *titan_array_try_proxy(Table *backing, Table *metatable) {
     if (TITAN_LIKELY(ttisfulluserdata(&value))) {
       Udata *maybe_proxy = uvalue(&value);
       if (TITAN_LIKELY(maybe_proxy->metatable == metatable)) {
+#ifdef TITAN_BUILD_ABI3
+        if (!metatable || maybe_proxy->len != 0 || maybe_proxy->nuvalue != 2 ||
+            !ttistable(&maybe_proxy->uv[0].uv) || hvalue(&maybe_proxy->uv[0].uv) != backing)
+          return NULL;
+#endif
         return maybe_proxy;
       }
     }
@@ -777,6 +851,15 @@ static l_inline Table *titan_array_try_backing(const TValue *value,
   if (ttisfulluserdata(value)) {
     Udata *maybe_proxy = uvalue(value);
     if (TITAN_LIKELY(maybe_proxy->metatable == metatable)) {
+#ifdef TITAN_BUILD_ABI3
+      if (!metatable || maybe_proxy->len != 0 || maybe_proxy->nuvalue != 2 ||
+          !ttistable(&maybe_proxy->uv[0].uv))
+        return NULL;
+      Table *backing = hvalue(&maybe_proxy->uv[0].uv);
+      if (!backing->asize || *getArrTag(backing, 0) != ctb(LUA_VUSERDATA) ||
+          gco2u(getArrVal(backing, 0)->gc) != maybe_proxy)
+        return NULL;
+#endif
       return hvalue(&maybe_proxy->uv[0].uv);
     }
   }
@@ -793,7 +876,11 @@ static l_inline Table *titan_array_try_backing_either(const TValue *value,
     Udata *maybe_proxy = uvalue(value);
     if (TITAN_LIKELY(maybe_proxy->metatable == mutable_metatable ||
                      maybe_proxy->metatable == const_metatable)) {
+#ifdef TITAN_BUILD_ABI3
+      return titan_array_try_backing(value, maybe_proxy->metatable);
+#else
       return hvalue(&maybe_proxy->uv[0].uv);
+#endif
     }
   }
   return NULL;
@@ -923,12 +1010,16 @@ TITAN_RUNTIME_FUNC CClosure *titan_lua_entry_unwrap(lua_State *L,
                                                     void *native);
 static l_inline CClosure *titan_lua_entry_carrier(lua_State *L, void *native) {
   CClosure *fn = clCvalue(s2v(L->ci->func.p));
+#ifdef TITAN_BUILD_ABI3
+  return titan_lua_entry_unwrap(L, fn, native);
+#else
   if (TITAN_UNLIKELY(fn->nupvalues >= 6 &&
                      ttislightuserdata(&fn->upvalue[2]) &&
                      pvalue(&fn->upvalue[2]) != native)) {
     return titan_lua_entry_unwrap(L, fn, native);
   }
   return fn;
+#endif
 }
 
 TITAN_RUNTIME_FUNC CClosure *titan_strict_entry_carrier(
@@ -951,6 +1042,25 @@ static l_inline ptrdiff_t titan_lua_entry_pad_args(lua_State *L,
   return nargs;
 }
 
+#ifdef TITAN_BUILD_ABI3
+/* Non-allocating on success. `boxed` is rooted across this check and the
+** subsequent call. No function or key pointer in it is trusted on input. */
+TITAN_RUNTIME_FUNC CClosure *titan_checked_callable(
+    lua_State *L, const TValue *boxed, const TitanStringConst *key);
+
+/* `expected_mt_slot` is a zero-based metatable UV in the defining module.
+** Project pushes just the receiver. Restore takes a Lua stack index and
+** pushes the new closure, preserving all caller-owned slots. */
+TITAN_RUNTIME_FUNC void titan_transfer_project_bound(
+    lua_State *L, CClosure *fn, lua_CFunction coercive,
+    const TitanStringConst *key, void *native, lua_CFunction strict,
+    int expected_mt_slot, TitanModuleSymbols resolver);
+TITAN_RUNTIME_FUNC void titan_transfer_restore_bound(
+    lua_State *L, Udata *module, int capture_base, lua_CFunction coercive,
+    const TitanStringConst *key, void *native, lua_CFunction strict,
+    int expected_mt_slot, TitanModuleSymbols resolver);
+#endif
+
 TITAN_RUNTIME_FUNC void titan_transfer_project_empty(lua_State *L,
                                                      CClosure *fn,
                                                      lua_CFunction coercive);
@@ -972,17 +1082,139 @@ TITAN_RUNTIME_FUNC void titan_transfer_restore_adapter(lua_State *L,
 
 /* Single-owner per-module string-literal pool and compact direct nominal
 ** construction helpers used by generated native module C. */
-typedef struct TitanStringConst {
-  size_t len;
-  const char *data;
-} TitanStringConst;
-
 TITAN_RUNTIME_FUNC UValue *titan_init_string_pool(
     lua_State *L, Udata *mod, int slot,
     const TitanStringConst *consts, size_t count);
 
 TITAN_RUNTIME_FUNC Udata *titan_new_nominal_udata(
-    lua_State *L, size_t size, unsigned short nuv, Table *metatable,
+    lua_State *L, size_t size, int nuv, Table *metatable,
     ptrdiff_t base_off, int slot_depth, int union_tag);
+
+#ifdef TITAN_BUILD_ABI3
+
+/* These are target-native, image-lifetime data. Only identifiers and symbol
+** names are C strings. ABI and semantic keys may contain zero bytes; neither
+** keys nor any other field may point into a compiler metadata section. */
+#define TITAN_RUNTIME_FUNCTION 1u
+#define TITAN_RUNTIME_VARIABLE 2u
+#define TITAN_RUNTIME_RECORD   3u
+#define TITAN_RUNTIME_ALIAS    4u
+#define TITAN_RUNTIME_RAW      5u
+#define TITAN_RUNTIME_UNION    6u
+#define TITAN_RUNTIME_INTERFACE 7u
+#define TITAN_RUNTIME_CLOSED_COUNT 8u
+#define TITAN_RUNTIME_CONST    1u
+#define TITAN_RUNTIME_LITERAL  2u
+#define TITAN_RUNTIME_NO_SLOT  UINT32_MAX
+
+typedef struct TitanRuntimeType TitanRuntimeType;
+
+typedef struct TitanRuntimeBinder {
+  const char *name;
+  const TitanRuntimeType *constraint;  /* NULL erases to value */
+} TitanRuntimeBinder;
+
+struct TitanRuntimeType {
+  uint32_t kind;
+  uint32_t qualifier;  /* Array: mutable 0, immutable 1, view 2 */
+  const char *name;    /* qualified nominal name */
+  size_t argument_count;
+  const TitanRuntimeType *const *arguments;
+  const TitanRuntimeBinder *binder;  /* parameter identity, not its spelling */
+};
+
+typedef struct TitanRuntimeField {
+  const char *name;
+  const TitanRuntimeType *type;
+  uint32_t logical_index;  /* zero-based, including gaps for private fields */
+  uint32_t flags;
+  void (*access)(lua_State *, Udata *, Udata *, TValue *, int);
+} TitanRuntimeField;
+
+typedef struct TitanRuntimeSchema {
+  const char *name;
+  size_t binder_count;
+  const TitanRuntimeBinder *binders;
+  size_t declared_field_count;
+  size_t field_count;
+  const TitanRuntimeField *fields;
+  void (*project)(lua_State *, Udata *, lua_Integer, TValue *);
+  void (*construct)(lua_State *, Udata *, lua_Integer, TValue *, TValue *);
+  const TitanTransferCodec *codec;
+} TitanRuntimeSchema;
+
+typedef struct TitanRuntimeMember {
+  const char *name;
+  TitanStringConst key;
+  uint32_t kind;
+  uint32_t flags;
+  uint32_t slot;  /* changing a public UV slot does not change the key */
+  void *native;
+  const TitanRuntimeSchema *schema;
+  const TitanStringConst *callable_key;  /* structural, without parameter names */
+} TitanRuntimeMember;
+
+typedef struct TitanRuntimeModule {
+  const char *name;
+  TitanStringConst abi_key;
+  Udata *(*init)(lua_State *);
+  size_t member_count;
+  const TitanRuntimeMember *members;  /* sorted by name, then kind */
+  size_t schema_count;
+  const TitanRuntimeSchema *schemas;  /* sorted by qualified nominal name */
+  const TitanTransferModule *transfer;  /* required even without closures */
+} TitanRuntimeModule;
+
+typedef struct TitanRuntimeRequirement {
+  const char *name;
+  TitanStringConst key;
+  uint32_t kind;
+  uint32_t flags;
+  void **raw_binding;  /* image-local, initially NULL; raw functions only */
+} TitanRuntimeRequirement;
+
+typedef struct TitanRuntimeImport {
+  const char *name;
+  const char *file;
+  const char *abi_symbol;
+  const char *runtime_symbol;
+  TitanStringConst abi_key;
+  const TitanRuntimeModule *direct;  /* required physical owner, or NULL */
+  size_t requirement_count;
+  const TitanRuntimeRequirement *requirements;
+} TitanRuntimeImport;
+
+TITAN_RUNTIME_FUNC const TitanRuntimeSchema *titan_runtime_schema(
+    const TitanRuntimeModule *module, const char *name);
+TITAN_RUNTIME_FUNC int titan_runtime_open(lua_State *L,
+    const TitanRuntimeModule *module, lua_CFunction opener);
+/* A hit returns the canonical state with no stack change. A miss leaves a
+** private module root at -1, with a runtime-owned close guard immediately
+** below it for callables, reflection or a witness. Keep both slots undisturbed;
+** publish consumes the roots. payload_size includes the header. */
+TITAN_RUNTIME_FUNC Udata *titan_runtime_begin(lua_State *L,
+    const TitanRuntimeModule *view, TitanModuleSymbols resolver,
+    size_t payload_size, int nuv, int *fresh);
+TITAN_RUNTIME_FUNC Udata *titan_runtime_publish(lua_State *L,
+    const TitanRuntimeModule *view, Udata *module);
+/* Internal ABI 3 provider lookup carrying the caller's static import address
+** for same-DSO co-linked module resolution when no launcher catalog is active. */
+TITAN_RUNTIME_FUNC TitanModuleProvider titan_module_provider_at(lua_State *L,
+    const char *module, const char *file, const char *abi_symbol,
+    const void *caller_addr);
+/* The caller owns one per-state binding per requirement. No binding is
+** written until election, initialization and all checks have succeeded. */
+TITAN_RUNTIME_FUNC Udata *titan_runtime_import_at(lua_State *L,
+    const TitanRuntimeImport *edge, const void *caller_addr,
+    const TitanRuntimeMember **bindings);
+TITAN_RUNTIME_FUNC Udata *titan_runtime_import(lua_State *L,
+    const TitanRuntimeImport *edge, const TitanRuntimeMember **bindings);
+/* The caller roots table and a boxed key. The same slot holds the raw or
+** metamethod result; reload all stack-derived addresses after either call. */
+TITAN_RUNTIME_FUNC void titan_map_lookup(lua_State *L, Table *table,
+    ptrdiff_t key_slot);
+TITAN_RUNTIME_FUNC void titan_gc_poll(lua_State *L);
+
+#endif
 
 #endif

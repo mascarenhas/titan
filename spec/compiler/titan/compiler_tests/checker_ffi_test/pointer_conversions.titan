@@ -1,0 +1,243 @@
+-- C pointer conversions: the 0.6 c_ffi_pointer_conversions_spec.lua checks over the fixture
+-- headers in checker_ffi/c_ffi_pointer_conversions/.
+function test_pointer_conversion_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 c_ffi_pointer_conversions_spec.lua@137: shares one directional probe across every expression sink
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function convert(p: foreign *ffi_source, accept: foreign ffi_accept_fn): foreign *ffi_target
+    local q: foreign *ffi_target = p
+    q = p
+    ffi.ffi_take(p)
+    ffi.ffi_take_named { value = p }
+    accept(p)
+    return p
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@163: adjusts every value in a typed multi-local declaration
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function convert(p: foreign *ffi_source)
+    local first: foreign *ffi_target, second: foreign *ffi_target = p, p
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@185: adjusts a C aggregate field assignment
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function convert(p: foreign *ffi_source)
+    local holder = foreign ffi_holder.new()
+    holder.pointer = p
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@209: synthesizes omitted and explicit nil pointer arguments without probing
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function nil_arguments()
+    ffi.ffi_take_named {}
+    ffi.ffi_take_named { value = nil }
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@230: adjusts the fixed prefix of a C variadic call
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function convert(p: foreign *ffi_source)
+    ffi.ffi_variadic_target(p)
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@251: keeps pointer operator adjustment symmetric and probe-distinct
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function equal(source: foreign *ffi_source, target: foreign *ffi_target): boolean
+    return source == target
+end
+local function convert(source: foreign *ffi_source): foreign *ffi_target
+    return source
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@284: adjusts generic-for state at its C callable slot
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function iterate(next_value: foreign ffi_next_fn, state: foreign *ffi_source)
+    for item: foreign ffi_target_ptr in next_value, state do
+    end
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@310: keeps conversion direction in the cache identity
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function forward(p: foreign *ffi_source): foreign *ffi_target
+    return p
+end
+local function reverse(p: foreign *ffi_target): foreign *ffi_source
+    return p
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@334: adds qualifiers but rejects recursive const and volatile loss
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function add(p: foreign *ffi_source)
+    ffi.ffi_take_volatile(p)
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function remove_volatile()
+    ffi.ffi_take(ffi.ffi_volatile_source())
+end
+]],
+    [[test.titan:3:18: type error: unsafe C conversion from 'foreign volatile *ffi_source' to 'foreign *ffi_target' would discard volatile in argument 1 of call to function 'ffi.ffi_take'
+]])
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function remove_nested_const()
+    ffi.ffi_take_pointer_pointer(ffi.ffi_const_nested())
+end
+]],
+    [[test.titan:3:34: type error: unsafe C conversion from 'foreign *const *ffi_source' to 'foreign **ffi_target' would discard const in argument 1 of call to function 'ffi.ffi_take_pointer_pointer'
+]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@367: rejects object/function category crossings before probing
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function bad(p: foreign *ffi_source)
+    ffi.ffi_take_callback(p)
+end
+]],
+    [[test.titan:3:27: type error: cannot convert object pointer 'foreign *ffi_source' to function pointer 'foreign ffi_callback' in argument 1 of call to function 'ffi.ffi_take_callback'
+]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@382: distinguishes compiler rejection from a broken header baseline
+  out:module([[foreign import "c_ffi_pointer_conversions/1.h"
+local function bad(
+    p: foreign *ffi_source
+): foreign *ffi_target
+    return p
+end
+]],
+    [[<FIXTURES>/c_ffi_pointer_conversions/1.h:3:43: array has incomplete element type 'ffi_source' (aka 'struct ffi_source')
+]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@415: records address-then-reinterpretation for a local aggregate
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function use_local()
+    local object: foreign ffi_source = ffi.ffi_make_source()
+    ffi.ffi_take(object)
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@445: rejects a written mutable address of a C rvalue
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function bad(): foreign *ffi_source
+    return ffi.ffi_make_source() as foreign *ffi_source
+end
+]],
+    [[test.titan:3:12: type error: cannot take a mutable C address of non-addressable expression of type 'foreign ffi_source'
+]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@464: completes a rejected written pointer conversion with none
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function cast(p: foreign *ffi_source): foreign *ffi_target
+    return p as foreign *ffi_target
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@478: keeps inline C storage of a const local read-only
+  out:module([[foreign import "c_ffi_pointer_conversions/2.h"
+
+local function accepted()
+    const box: foreign ffi_box = ffi.ffi_make_box()
+    ffi.ffi_observe_box(box)
+    box.pointer[0] = 7
+
+    const items =
+        foreign ffi_int.new_array(2)
+    ffi.ffi_observe_ints(items)
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_pointer_conversions/2.h"
+
+local function rejected()
+    const box: foreign ffi_box = ffi.ffi_make_box()
+    box.field = 1
+    ffi.ffi_mutate_box(box)
+
+    const items =
+        foreign ffi_int.new_array(2)
+    items[0] = 1
+    ffi.ffi_mutate_ints(items)
+end
+]],
+    [[test.titan:5:9: type error: cannot mutate inline C storage of const local 'box'
+test.titan:6:24: type error: cannot take a mutable C address of inline storage from const local 'box' in argument 1 of call to function 'ffi.ffi_mutate_box'
+test.titan:10:5: type error: cannot mutate inline C storage of const local 'items'
+test.titan:11:25: type error: cannot take a mutable C address of inline storage from const local 'items' in argument 1 of call to function 'ffi.ffi_mutate_ints'
+]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@534: retains const and volatile array qualification through decay
+  out:module([[foreign import "c_ffi_pointer_conversions/4.h"
+local function accepted()
+    ffi.ffi_take_const(ffi.ffi_const_values)
+    ffi.ffi_take_volatile(ffi.ffi_volatile_values)
+    ffi.ffi_take_const(ffi.ffi_typedef_const_values)
+    ffi.ffi_take_volatile(ffi.ffi_typedef_volatile_values)
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_pointer_conversions/4.h"
+local function bad()
+    ffi.ffi_take(ffi.ffi_const_values)
+end
+]],
+    [[test.titan:3:18: type error: unsafe C conversion from 'foreign const *int' to 'foreign *int' would discard const in argument 1 of call to function 'ffi.ffi_take'
+]])
+  out:module([[foreign import "c_ffi_pointer_conversions/4.h"
+local function bad()
+    ffi.ffi_take(ffi.ffi_volatile_values)
+end
+]],
+    [[test.titan:3:18: type error: unsafe C conversion from 'foreign volatile *int' to 'foreign *int' would discard volatile in argument 1 of call to function 'ffi.ffi_take'
+]])
+  out:module([[foreign import "c_ffi_pointer_conversions/4.h"
+local function bad()
+    ffi.ffi_take(ffi.ffi_typedef_const_values)
+end
+]],
+    [[test.titan:3:18: type error: unsafe C conversion from 'foreign *ffi_const_int' to 'foreign *int' would discard const in argument 1 of call to function 'ffi.ffi_take'
+]])
+  out:module([[foreign import "c_ffi_pointer_conversions/4.h"
+local function bad()
+    ffi.ffi_take(ffi.ffi_typedef_volatile_values)
+end
+]],
+    [[test.titan:3:18: type error: unsafe C conversion from 'foreign *ffi_volatile_int' to 'foreign *int' would discard volatile in argument 1 of call to function 'ffi.ffi_take'
+]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@593: decays imported and local arrays before unsafe probing
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function arrays()
+    ffi.ffi_take(ffi.ffi_sources)
+    local local_sources = foreign ffi_source.new_array(2)
+    ffi.ffi_take(local_sources)
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@616: probes explicit casts in returns and typed C varargs in place
+  out:module([[foreign import "c_ffi_pointer_conversions/3.h"
+local function explicit(pointer: foreign *ffi_source): foreign *ffi_target
+    return pointer as foreign *ffi_target
+end
+local function typed_vararg(pointer: foreign *ffi_source)
+    ffi.ffi_variadic(1, pointer as foreign *ffi_target)
+end
+]],
+    [[]])
+  -- S0 c_ffi_pointer_conversions_spec.lua@656: proves synthetic nominal-prefix relations and direct calls
+  out:module([[foreign import "c_ffi_pointer_conversions/5.h"
+local function prefixes(tcp: foreign *ffi_tcp, pipe: foreign *ffi_pipe, fs: foreign *ffi_fs): integer
+    local handle: foreign *ffi_handle = tcp
+    local stream: foreign *ffi_stream = pipe
+    local request: foreign *ffi_request = fs
+    return 0
+end
+local function direct()
+    local tcp = foreign ffi_tcp.new()
+    local request = foreign ffi_fs.new()
+    ffi.ffi_close(tcp, nil)
+    ffi.ffi_cancel(request)
+end
+]],
+    [[]])
+  if out.text ~= "" then raise out.text end
+end

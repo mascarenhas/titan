@@ -1,0 +1,235 @@
+local record RawContext
+  const calls: {RawSymbol}
+  const entries: {types.RawEntry}
+  const questions: {cmodel.Query}
+  const requested: {string: boolean}
+  const locals: {Binding: boolean}
+  needs_owner: boolean
+end
+
+function RawSymbol:prototype(): cmodel.Prototype
+  case self.adapter
+  when reverse(_, _, proto) then return proto
+  when forward() then raise "a raw entry requires a reverse C adapter"
+  end
+end
+
+local function raw_symbol(module: string, name: string, private: boolean, proto: cmodel.Prototype): RawSymbol
+  const entry = private and cmodel.raw_entry(module, name) or cmodel.public_entry(module, name)
+  const body = cmodel.raw_body(module, name, module)
+  return RawSymbol(module, name, private, cmodel.Adapter.reverse(entry, body, proto, not private))
+end
+
+local function tag_kind(kind: cmodel.TagKind): string
+  case kind when c_union() then return "union" when c_enum() then return "enum" end
+  return "struct"
+end
+
+-- A foreign function takes each parameter by value as C does, so it must be a
+-- complete C scalar, pointer or aggregate; C would silently adjust an array or
+-- function to a pointer.
+local function State:raw_parameter(ty: cmodel.CType, param: syntax.Parameter, index: integer, owner: string): boolean
+  local direct = true
+  case cmodel.normalized(ty)
+  when void_type() then direct = false
+  when array() then direct = false
+  when function_type() then direct = false
+  when tag(_, kind, complete) then
+    case kind when c_enum() then else
+      if not complete then
+        self:problem(param.annotation.span, "IncompleteType", "parameter '" .. param.name.text .. "' of function '" ..
+                     owner .. "' requires complete C " .. tag_kind(kind) .. " type '" ..
+                     types.Type.foreign(ty):display() .. "', but its definition is incomplete or not yet visible")
+        return false
+      end
+    end
+  end
+  if not direct then
+    self:problem(param.annotation.span, "ForeignParameter", "parameter " .. index .. " of foreign function '" .. owner ..
+                 "' must be a direct C FFI type other than void, not '" .. types.Type.foreign(ty):display() .. "'")
+  end
+  return direct
+end
+
+-- C returns a result by value too, so it is void or a complete C scalar,
+-- pointer or aggregate.
+local function State:raw_result(ty: cmodel.CType, written: syntax.TypeSyntax, owner: string): boolean
+  local direct = true
+  case cmodel.normalized(ty)
+  when array() then direct = false
+  when function_type() then direct = false
+  when tag(_, kind, complete) then
+    case kind when c_enum() then else
+      if not complete then
+        self:problem(written.span, "IncompleteType", "return type 1 of function '" .. owner .. "' requires complete C " ..
+                     tag_kind(kind) .. " type '" .. types.Type.foreign(ty):display() ..
+                     "', but its definition is incomplete or not yet visible")
+        return false
+      end
+    end
+  end
+  if not direct then
+    self:problem(written.span, "ForeignResult", "return type of foreign function '" .. owner ..
+                 "' must be a direct C FFI type, not '" .. types.Type.foreign(ty):display() .. "'")
+  end
+  return direct
+end
+
+local function State:raw_signature(decl: syntax.Decl, order: integer, name: syntax.Identifier,
+                                   parameters: const {syntax.Parameter}, result: syntax.TypeSyntax?, dots: source.Span?)
+  if dots then
+    self:problem(dots, "ForeignVariadic", "foreign function '" .. name.text .. "' cannot have variadic parameters")
+    return
+  end
+  const args: {cmodel.CType}, names: {string} = {}, {}
+  const seen: {string: boolean} = {}
+  for i = 1, #parameters do
+    const param = parameters[i]
+    const key = param.name.text
+    if seen[key] and key ~= "_" then
+      self:problem(decl.span, "DuplicateParameter", "duplicate parameter '" .. key ..
+                   "' in declaration of function '" .. name.text .. "'")
+    end
+    seen[key] = true
+    const ty? = self:c_type(param.annotation)
+    if ty and self:raw_parameter(ty, param, i, name.text) then
+      if scope_storage(ty) then self:problem(param.name.span, "ScopeCopy", "a 'titan_scope' cannot be passed by value") end
+      args[#args + 1], names[i] = ty, key
+    end
+  end
+  local output: cmodel.CType? = cmodel.CType.void_type()
+  if result then
+    output = self:c_type(result)
+    if output and not self:raw_result(output, result, name.text) then output = nil end
+  end
+  if not output or #args ~= #parameters then return end
+  if scope_storage(output) then self:problem(result.span, "ScopeCopy", "a 'titan_scope' cannot be returned by value") end
+  const proto = cmodel.Prototype(args as const {cmodel.CType}, names as const {string}, output, false,
+                                 cmodel.CallConv.c(), {})
+  const owner = self.module.name
+  if not decl.is_local then self:public_c(decl.span, cmodel.CType.function_type(proto)) end
+  const raw = raw_symbol(owner, name.text, decl.is_local, proto)
+  const symbol = Symbol(name.text, SymbolKind.raw(raw), name.span, nil, order)
+  self.top:put(symbol)
+  self:fact(name.span, symbol, types.Type.foreign(c_pointer_type(proto)))
+end
+
+local function c_results(proto: cmodel.Prototype): const {types.Type}
+  if c_void(proto.result) then return {} end
+  return {types.Type.foreign(unqualified(proto.result))}
+end
+
+local function State:raw_body(entry: RawSymbol, parameters: const {syntax.Parameter},
+                              body: syntax.Block, span: source.Span)
+  const proto = entry:prototype()
+  const context = RawContext({}, {}, {}, {}, {}, false)
+  const frame = Frame(self, scope(self.top), {}, false, c_results(proto), false, nil, false, false, false, context)
+  const bindings: {Binding} = {}
+  for i = 1, #parameters do
+    bindings[i] = frame:declare(parameters[i].name, types.Type.foreign(proto.inputs[i]), false, true, false)
+  end
+  -- Calls and body-local C annotations both need declaration evidence when
+  -- this helper is reached through a source edge in a different module.
+  const unit = self:foreign_unit()
+  unit.collecting = context
+  const block = frame:block(body)
+  unit.collecting = nil
+  if not frame.dead and not c_void(proto.result) then
+    self:problem(span, "MissingRawReturn", "foreign function can reach its end without returning a value")
+  end
+  const functions = unit.raw
+  functions[#functions + 1] = {
+    symbol = entry, parameters = bindings as const {Binding}, body = block, span = span,
+    calls = context.calls as const {RawSymbol}, entries = context.entries as const {types.RawEntry},
+    questions = context.questions as const {cmodel.Query},
+    needs_owner = context.needs_owner,
+  }
+end
+
+-- A direct designator call copies the helper into the consuming TU. An
+-- address (even one called through a variable later) always denotes its owner.
+local function Frame:raw_designator(expr: syntax.Expr, call: boolean): RawSymbol?
+  local symbol: Symbol?
+  local occurrence = expr.span
+  case expr.kind
+  when name(name) then symbol = self:lookup(name.text)
+  when member(receiver, name) then
+    const members? = self:namespace(receiver)
+    if members then symbol = members.names[name.text] end
+    occurrence = name.span
+  end
+  if not symbol then return nil end
+  case symbol.kind
+  when raw(entry) then
+    const proto = entry:prototype()
+    self.state:fact(occurrence, symbol, types.Type.foreign(c_pointer_type(proto)))
+    if not entry.is_local then
+      const public = types.RawEntry(entry.module, entry.name, proto)
+      self.state:require_entry(entry.module, types.Export.raw(public))
+      if self.raw then self.raw.entries[#self.raw.entries + 1] = public end
+    elseif call then
+      const unit = self.state:foreign_unit()
+      if entry.module == self.state.module.name or not unit:producer_only(entry) then
+        unit:select(entry, self.state.module.name)
+        if self.raw then self.raw.calls[#self.raw.calls + 1] = entry end
+      elseif self.raw then self.raw.needs_owner = true end
+    end
+    return entry
+  end
+  return nil
+end
+
+-- A numeral in a foreign function, negated or parenthesized or not, takes the C
+-- arithmetic type its context expects when its exact value lies in that type,
+-- as a C constant does. Anything else keeps its own C type and meets the
+-- ordinary conversion.
+local function Frame:contextual_numeral(expr: syntax.Expr, expected: types.Type?): Expression?
+  const target? = as_foreign(expected)
+  if not target then return nil end
+  local leaf, negative, peeling = expr, false, true
+  while peeling do
+    peeling = false
+    case leaf.kind
+    when unary(op, operand) then
+      case op when negate() then leaf, negative, peeling = operand, not negative, true end
+    when group(inner) then leaf, peeling = inner, true
+    end
+  end
+  local value: types.Constant?
+  case leaf.kind when literal(item) then
+    case item
+    when integer(_, spelling) then value = contextual_integer(spelling, negative, target)
+    when float(n, spelling) then
+      if integer_token(spelling) then value = contextual_integer(spelling, negative, target)
+      else value = contextual_float(negative and -n or n, target) end
+    end
+  end
+  if not value then return nil end
+  return Expression(types.Type.foreign(target), expr.span, ExpressionKind.constant(value))
+end
+
+local function Frame:raw_literal(span: source.Span, item: syntax.Literal): Expression?
+  case item
+  when integer(n, spelling) then
+    const ty? = self.state:numeral_type(span, spelling)
+    if not ty then return nil end
+    return Expression(types.Type.foreign(ty), span, ExpressionKind.constant(types.Constant.integer(n)))
+  when float(n, spelling) then
+    -- A decimal token Lua read as a float exceeds every signed C99 candidate.
+    if integer_token(spelling) then
+      self.state:numeral_type(span, spelling)
+      return nil
+    end
+    const ty = types.Type.foreign(cmodel.CType.floating(cmodel.FloatKind.f64()))
+    return Expression(ty, span, ExpressionKind.constant(types.Constant.float(n)))
+  when boolean(b) then
+    const ty = types.Type.foreign(cmodel.CType.c_bool())
+    return Expression(ty, span, ExpressionKind.constant(types.Constant.boolean(b)))
+  when nil_value() then return literal(span, item)
+  when string(text) then
+    const char? = self.state:c_builtin("char", span)
+    if not char then return nil end
+    const pointer = cmodel.CType.pointer(cmodel.CType.qualified(char, true, false))
+    return Expression(types.Type.foreign(pointer), span, ExpressionKind.constant(types.Constant.string(text)))
+  end
+end

@@ -1,0 +1,301 @@
+local union SymbolKind
+  binding(decl: Binding, parameter: boolean, owner: CaptureContext?)
+  declaration(owner: string, item: types.Export)
+  namespace(owner: string, members: Scope)
+  raw(symbol: RawSymbol)
+end
+
+local record Symbol
+  const name: string
+  const kind: SymbolKind
+  const definition: source.Span?
+  const documentation: types.Document?
+  const order: integer
+end
+
+local record Scope
+  const parent: Scope?
+  const depth: integer
+  const ordered: {Symbol}
+  const names: {string: Symbol}
+  type_names: {string: types.Export}?
+  retains_owner: boolean?
+end
+
+local function Scope:type_item(name: string): types.Export?
+  return self.type_names and self.type_names[name]
+end
+
+local function Scope:add_type(item: types.Export)
+  if not self.type_names then self.type_names = {} end
+  self.type_names[item:name()] = item
+end
+
+local function scope(parent: Scope?): Scope
+  return Scope(parent, parent and parent.depth + 1 or 0, {}, {})
+end
+
+local function Scope:put(symbol: Symbol)
+  self.ordered[#self.ordered + 1] = symbol
+  self.names[symbol.name] = symbol
+end
+
+-- An import whose entries may name header C declarations. A source import
+-- inherits its provider's headers, so its entries include the private ones.
+local record CImport
+  const provider: string
+  const exports: const {types.Export}
+  const span: source.Span
+  const inherited: boolean
+end
+
+local record State
+  const module: syntax.ModuleSyntax
+  const destination: target.TargetSpec
+  const cancel: diagnostic.Cancel
+  const top: Scope
+  const first: {string: syntax.Decl}
+  const defs: Definitions
+  const docs: Documents
+  const member_order: {types.Callable}
+  const linear: Linearity
+  const local_methods: {string:boolean}
+  const callable_constants: {string:string}
+  const witnesses: {types.Witness}
+  const checking_pairs: {PendingPair}
+  const capture: CaptureState
+  frontier: integer?
+  const issues: {diagnostic.Issue}
+  const facts: {Fact}
+  const imports: {types.Import}
+  const c_imports: {CImport}
+  const layouts: {types.Layout}
+  const layout_owners: {string: boolean}
+  const requirements: {types.Requirement}
+  const required: {string: integer}
+  const nominals: {string: types.Owner}
+  const owners: {string: types.Export}
+  const private_owners: {string: types.Export}
+  const source_calls: {types.Callable: boolean}
+  const source_variables: {types.Export: boolean}
+  const source_aliases: {types.Export: boolean}
+  const imported_shapes: {types.Export}
+  const source_orders: {string: integer}
+  const catalog: Catalog?
+  const visibility: LocalVisibility?
+  const foreign_config: ForeignConfig?
+  const registered: {string: boolean}
+  const retained: {types.Type: boolean}
+  -- Automatic locals whose flexible array member holds a literal count.
+  const flexible_counts: {Binding: integer}
+  const probe: Probe?
+  c: ForeignUnit?
+  stopped: boolean
+end
+
+local function State:cancelled(): boolean
+  self.stopped = self.stopped or self.cancel:cancelled()
+  return self.stopped
+end
+
+local function State:problem(span: source.Span, label: string, message: string)
+  const problem = diagnostic.Diagnostic(span, label, "type error: " .. message)
+  self.issues[#self.issues + 1] = diagnostic.Issue(diagnostic.Stage.check(), diagnostic.Severity.error(),
+                                                 diagnostic.Reason.located(problem))
+end
+
+-- An alias or Interface can legally share its spelling with a value.
+-- As with parameter-label keys, NUL cannot occur in a written identifier.
+local function declaration_key(item: types.Export): string
+  case item
+  when alias(name) then return name .. "\0type"
+  when interface_type(owner) then return owner.name .. "\0type"
+  else return item:name()
+  end
+end
+
+local function State:fact(span: source.Span, symbol: Symbol, ty: types.Type)
+  local owner: string?, member: string?
+  case symbol.kind
+  when declaration(module, item) then owner, member = module, declaration_key(item)
+  when raw(entry) then owner, member = entry.module, entry.name
+  end
+  local doc? = symbol.documentation
+  if not doc and owner and member then doc = self:document(owner, member) end
+  self.facts[#self.facts + 1] = {
+    span = span, definition = symbol.definition, ty = ty,
+    detail = symbol.name .. ": " .. ty:display(), documentation = doc,
+    owner = owner, member = member,
+  }
+end
+
+local function State:projection(module: string, item: types.Export, literal: boolean): types.Requirement
+  case item
+  when func(symbol) then return types.Requirement.callable(symbol, self.source_calls[symbol] == true)
+  when variable(name, ty, is_const) then
+    return types.Requirement.variable(module, name, ty, is_const, self.source_variables[item] == true)
+  when record_type(owner, fields, _, _, scheme) then return types.Requirement.record_shape(owner, fields, literal, scheme)
+  when union_type(owner, variants, _, scheme) then return types.Requirement.union_shape(owner, variants, nil, scheme)
+  when interface_type(owner, fields, methods, scheme) then
+    return types.Requirement.interface_shape(owner, fields, methods, scheme)
+  when alias(name, ty) then return types.Requirement.alias(module, name, ty, self.source_aliases[item] == true)
+  when raw(entry) then return types.Requirement.raw(entry)
+  end
+end
+
+local function State:closed_union(owner: types.Owner, total: integer)
+  if owner.module == self.module.name then return end
+  const slot? = self.required[owner_key(owner)]
+  if not slot then return end
+  case self.requirements[slot]
+  when union_shape(_, variants, _, scheme) then
+    self.requirements[slot] = types.Requirement.union_shape(owner, variants, total, scheme)
+  end
+end
+
+local function State:dependency(module: string)
+  if not self.registered[module] then
+    -- Written imports were all recorded before checking declarations.
+    self.imports[#self.imports + 1] = types.Import(module, false)
+    self.registered[module] = true
+  end
+end
+
+local function State:require_entry(module: string, item: types.Export, literal: boolean?)
+  if module == self.module.name then return end
+  case item
+  when union_type(owner) then
+    -- Direct source authority can supply additional private members in
+    -- source_shapes(). Never widen the runtime compatibility row with them.
+    const public? = self.owners[owner_key(owner)]
+    if not public then return end
+    item = public
+  when record_type(owner) then
+    const public? = self.owners[owner_key(owner)]
+    if not public then return end
+    item = public
+    case public when record_type(_, _, allowed) then literal = literal == true and allowed end
+  end
+  const key = module .. "\0" .. declaration_key(item)
+  const previous? = self.required[key]
+  if previous and not literal then return end
+  self:dependency(module)
+  -- A field read requires the shape, but only raw allocation requires the
+  -- provider to retain literal construction authority.
+  const slot = previous or #self.requirements + 1
+  self.required[key] = slot
+  self.requirements[slot] = self:projection(module, item, literal == true)
+end
+
+-- Parameters and mutable locals share one lexical identity through every
+-- branch. Only declarations without a nil default enter the pending set.
+local record Frame
+  const state: State
+  const current: Scope
+  const pending: {Binding: boolean}
+  dead: boolean
+  const results: const {types.Type}
+  const root: boolean
+  const frontier: integer?
+  const const_initializer: boolean
+  const catching: boolean
+  const in_cleanup: boolean
+  const raw: RawContext?
+  const loop: ExitSet?
+  const break_barrier: boolean?
+  const lambda: CaptureContext?
+  const vararg: types.Type?
+  const flex: types.Type?
+  const hidden_vararg: boolean?
+  const adoption: Adoption?
+  const return_sites: {const {Expression}}?
+end
+
+local function Frame:visible(symbol: Symbol): boolean
+  if self.state.frontier == nil or symbol.order < self.state.frontier then return true end
+  case symbol.kind
+  when binding() then return true
+  when raw() then return true
+  when declaration(_, item) then
+    case item
+    when func() then return true
+    when record_type() then return true
+    when union_type() then return true
+    end
+  end
+  return false
+end
+
+local function Frame:lookup(name: string): Symbol?
+  local block: Scope? = self.current
+  while block do
+    const symbol? = block.names[name]
+    if symbol and self:visible(symbol) then return symbol end
+    block = block.parent
+  end
+  return nil
+end
+
+local function retains_gc(ty: types.Type): boolean
+  case ty
+  when nil_type() then return false
+  when boolean() then return false
+  when integer() then return false
+  when float() then return false
+  else return true end
+end
+
+local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: boolean,
+                            parameter: boolean, pending: boolean, control: boolean?, borrow: Binding?): Binding
+  if not self.raw and (name.text == "L" or name.text == "M") then
+    self.state:problem(name.span, "BuiltinShadow", "cannot declare " .. (parameter and "parameter" or "local") ..
+                       " '" .. name.text .. "' because it shadows a built-in local")
+  end
+  local storage = StorageClass.local_value()
+  case ty
+  when foreign() then storage = StorageClass.stable()
+  else
+    if self.raw then self.state:problem(name.span, "RawLocal", "a foreign function local must have a C type") end
+  end
+  if control == true then storage = StorageClass.loop_control() end
+  if borrow or (not parameter and not self.raw and retains_gc(ty)) then self.current.retains_owner = true end
+  const binding = Binding(name.text, ty, is_const, storage, name.span, borrow)
+  if self.raw then self.raw.locals[binding] = true end
+  const symbol = Symbol(name.text, SymbolKind.binding(binding, parameter, self.lambda), name.span, nil, #self.current.ordered + 1)
+  self.current:put(symbol)
+  if pending then self.pending[binding] = true end
+  self.state:fact(name.span, symbol, ty)
+  return binding
+end
+
+local function Frame:fork(enter_catch: boolean?, enter_cleanup: boolean?, loop: ExitSet?): Frame
+  const pending: {Binding: boolean} = {}
+  for binding in iteration.pairs(self.pending) do pending[binding] = true end
+  const catching = enter_catch == true or (self.catching and enter_cleanup ~= true)
+  local target? = loop or self.loop
+  local barrier = self.break_barrier == true
+  if enter_cleanup == true then barrier, target = barrier or target ~= nil, nil
+  elseif loop then barrier = false end
+  return Frame(self.state, scope(self.current), pending, self.dead, self.results, self.root, self.frontier,
+               self.const_initializer, catching, self.in_cleanup or enter_cleanup == true, self.raw, target, barrier,
+               self.lambda, self.vararg, self.flex, self.hidden_vararg, self.adoption, self.return_sites)
+end
+
+local function Frame:follow(child: Frame)
+  self.dead = child.dead
+  for binding in iteration.pairs(self.pending) do
+    if not child.pending[binding] then self.pending[binding] = nil end
+  end
+end
+
+-- A path that returns cannot contribute an unassigned local at the join.
+-- Query the original set only: declarations private to an arm never escape.
+local function Frame:meet(yes: Frame, no: Frame?)
+  const yes_live, no_live = not yes.dead, not self.dead and (no == nil or not no.dead)
+  if not yes_live and not no_live then self.dead = true; return end
+  for binding in iteration.pairs(self.pending) do
+    const missing_yes: boolean = yes_live and yes.pending[binding]
+    const missing_no: boolean = no_live and (no == nil or no.pending[binding])
+    if not missing_yes and not missing_no then self.pending[binding] = nil end
+  end
+end

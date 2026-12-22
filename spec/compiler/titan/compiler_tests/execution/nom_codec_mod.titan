@@ -1,0 +1,155 @@
+foreign import "titan/ffi.h"
+foreign import "nom_codec_ffi.h"
+
+-- L11: public hook-free nominals vs ineligible nominals
+record Point
+  x: integer
+  ratio: float
+  flag: boolean?
+  label: string?
+end
+
+union Shape
+  dot(Point)
+  none()
+end
+
+record Chain
+  name: string
+  next: Chain?
+end
+
+record Dynamic
+  item: value
+end
+
+record Listed
+  items: {integer}
+end
+
+record UsesListed
+  inner: Listed
+end
+
+record Hooked
+  x: integer
+end
+function Hooked:to_transfer_payload(): string
+  return "hook:" .. self.x
+end
+function Hooked.from_transfer_payload(payload: string): Hooked
+  return Hooked(#payload)
+end
+
+-- L111 & L136: mutually recursive eligible/ineligible record and union groups
+record Leaf
+  label: string
+  owner: Tree?
+end
+
+record Tree
+  root: Leaf
+  tags: {string}
+  index: {string: integer}
+end
+
+record PlainRec
+  next: PlainRec?
+  label: string
+end
+
+union Expr
+  lit(Literal)
+  list({Expr})
+end
+
+record Literal
+  parent: Expr?
+  text: string
+  callback: (function (): ())?
+end
+
+-- L182: wide 65-variant union
+union WideUnion
+  v1(integer); v2(integer); v3(integer); v4(integer); v5(integer)
+  v6(integer); v7(integer); v8(integer); v9(integer); v10(integer)
+  v11(integer); v12(integer); v13(integer); v14(integer); v15(integer)
+  v16(integer); v17(integer); v18(integer); v19(integer); v20(integer)
+  v21(integer); v22(integer); v23(integer); v24(integer); v25(integer)
+  v26(integer); v27(integer); v28(integer); v29(integer); v30(integer)
+  v31(integer); v32(integer); v33(integer); v34(integer); v35(integer)
+  v36(integer); v37(integer); v38(integer); v39(integer); v40(integer)
+  v41(integer); v42(integer); v43(integer); v44(integer); v45(integer)
+  v46(integer); v47(integer); v48(integer); v49(integer); v50(integer)
+  v51(integer); v52(integer); v53(integer); v54(integer); v55(integer)
+  v56(integer); v57(integer); v58(integer); v59(integer); v60(integer)
+  v61(integer); v62(integer); v63(integer); v64(integer); v65(integer)
+end
+
+-- L198: decoded strings in records, unions, and dynamic values
+record TextRec
+  required: string
+  optional: string?
+end
+
+union TextChoice
+  text(string)
+  empty()
+end
+
+-- L225: real runtime transfer.h TITAN_CODEC_HANDOFF_TYPE & TitanCodecHandoffEntry pin
+local function handoff_ok(a: value, b: value, c: value, d: value): value
+  return (a as integer) + (b as integer) + (c as integer) + (d as integer)
+end
+
+local function handoff_wrong(a: value, b: value, c: value): value
+  return (a as integer) + (b as integer) + (c as integer)
+end
+
+function verify_handoff_runtime_contract(): integer
+  const good: foreign TValue = handoff_ok
+  const bad: foreign TValue = handoff_wrong
+  if (ffi.nc_handoff_valid(L, good) as integer) == 0 then return -1 end
+  if (ffi.nc_handoff_valid(L, bad) as integer) ~= 0 then return -2 end
+  const va: foreign TValue = 10
+  const vb: foreign TValue = 20
+  const vc: foreign TValue = 30
+  const vd: foreign TValue = 40
+  local out: foreign TValue = nil
+  if (ffi.nc_handoff_invoke(L, good, va, vb, vc, vd, out) as integer) == 0 then return -3 end
+  const res: value = out
+  return res as integer
+end
+
+-- L243: fast paths for scalar arrays, owned primitive arrays, and fixed primitive C arrays
+record FastBatch
+  nums: {integer}
+  maybe_nums: const? {float}
+  -- titan-lint: allow(header-dependent-public-c-export)
+  raw: owned int64_t[]
+  -- titan-lint: allow(header-dependent-public-c-export)
+  fixed: foreign nc_fast_i32_4
+end
+
+-- titan-lint: allow(header-dependent-public-c-export)
+function make_fast_batch(): FastBatch
+  const raw: owned int64_t[] = foreign int64_t.new_array(3)
+  raw[0] = 10
+  raw[1] = -20
+  raw[2] = 30
+  local fixed = foreign int32_t.new_array(4)
+  fixed[0] = 1
+  fixed[1] = 2
+  fixed[2] = 3
+  fixed[3] = 4
+  return FastBatch({7, 8, 9}, {1.5, 2.5}, raw, fixed)
+end
+
+-- L274: opaque owned *int has no counted primitive payload
+record OnlyOpaque
+  p: owned *int
+end
+
+function touch_opaque(): owned *int
+  return foreign int.new()
+end

@@ -1,0 +1,32 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.stack_reloc_mod"
+
+local const MOD = "compiler_tests.execution.stack_reloc_mod"
+
+function test_stack_relocation_and_capacity_paths(_: test.Context)
+  test.assert(_m.w("a") == 301)
+  test.assert(_m.r("a") == 301)
+  test.assert(_m.f("a") == 301)
+  test.assert(_m.run_try("abc") == 24)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    collectgarbage("incremental", 1, 1, 1)
+    -- stack_relocation@90 & @103
+    for _ = 1, 100 do
+      collectgarbage("step", 1000)
+      assert(m.w("a") == 301)
+      assert(m.r("a") == 301)
+      assert(m.f("a") == 301)
+      assert(m.run_try("abc") == 24)
+    end
+    collectgarbage("incremental")
+
+    -- stack_capacity@71: representative stack-reserving paths (closures, bound methods, try, varargs, flex)
+    local a, b = m.flexible_cap()
+    assert(a == 1 and b == 2)
+    assert(m.exercise_cap(function() return 10 end, 5, 1, 2, 3) == 28)
+    assert(m.exercise_cap(function() return 10 end, -1) == 0)
+  ]], "stack_reloc_test")
+  const _ = chunk()
+end

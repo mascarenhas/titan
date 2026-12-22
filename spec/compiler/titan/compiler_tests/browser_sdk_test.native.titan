@@ -1,0 +1,885 @@
+-- Native ABI 3 browser SDK, lua-browser warm reuse & ambient isolation,
+-- browser semantic pack pure-Lua transport, uninstall-browser-sdk, portable peer,
+-- native coroutine stack without wasi-sdk/Binaryen, and live storage/process/thread
+-- link-gating tests covering spec/browser_sdk_spec.lua and spec/browser_semantic_pack_spec.lua.
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local targets = import "titan-compiler.target"
+local browsertrace = import "titan-compiler.browsertrace"
+local sha256 = import "titan-compiler.sha256"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+local const running = Running()
+
+local function issue_text(issue: diagnostic.Issue): string
+  case issue.reason
+  when external(_, _, text) then return text
+  when located(problem) then return problem:format()
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when failed(issues) then raise issue_text(issues[1])
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function wasi_sdk(): string
+  const explicit? = os.getenv("WASI_SDK_PATH")
+  if explicit and #explicit > 0 then return explicit end
+  raise "WASI_SDK_PATH must be set for browser_sdk_test"
+end
+
+local function run_checked(program: string, args: {string}, env: {string: string}?, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(program, args, env, cwd)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+local function abi3_browser_env(prefix: string): {string: string}
+  const cc = proc.clang_bin()
+  const wasi = wasi_sdk()
+  const node = proc.node_bin()
+  local search_path = path.join(wasi, "bin") .. ":" .. path.dirname(cc) .. ":" .. path.dirname(node) .. ":/usr/bin:/bin"
+  const wasm_opt? = os.getenv("WASM_OPT")
+  if wasm_opt and #wasm_opt > 0 then search_path = path.dirname(wasm_opt) .. ":" .. search_path end
+  const lld? = os.getenv("TITAN_LD_LLD")
+  if lld and #lld > 0 then search_path = path.dirname(lld) .. ":" .. search_path end
+  const env = proc.clean_env({
+    ["PATH"] = search_path,
+    ["TITAN_ROOT"] = prefix,
+    ["TITAN_CLANG"] = cc,
+    ["WASI_SDK_PATH"] = wasi,
+    ["TITAN_NODE"] = node,
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include/x86_64-linux-gnu;/usr/include",
+  })
+  if wasm_opt and #wasm_opt > 0 then env["WASM_OPT"] = wasm_opt end
+  if lld and #lld > 0 then env["TITAN_LLD"] = lld end
+  const ar? = os.getenv("TITAN_LLVM_AR")
+  if ar and #ar > 0 then env["TITAN_LLVM_AR"] = ar end
+  const res_dir = proc.spawn_capture(cc, {"-print-resource-dir"}, proc.clean_env())
+  if res_dir.code == 0 then
+    const trimmed? = strings.match(res_dir.stdout, "^([^\r\n]+)")
+    if trimmed then env["TITAN_CLANG_RESOURCES"] = trimmed:group(1) end
+  end
+  return env
+end
+
+local function run_clean_lua(body: string, extra_env: {string: string}?)
+  const lp = proc.lua_prefix()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const script_path = path.join(dir, "case.lua")
+  const header = [[
+local lfs = require "lfs"
+local uv = require "luv"
+local REPO = assert(os.getenv("TEST_REPO"))
+local WORK = assert(os.getenv("TEST_WORK"))
+local LUA_BIN = assert(os.getenv("TEST_LUA_BIN"))
+local forbidden_loads = {}
+local _orig_require = require
+_G.require = function(name)
+  if type(name) == "string" and (name:match("^titan%-compiler") or name:match("^c%-parser")) then
+    forbidden_loads[#forbidden_loads + 1] = name
+    error("forbidden legacy compiler module loaded: " .. name)
+  end
+  return _orig_require(name)
+end
+local function mkdir_p(p)
+  if lfs.attributes(p, "mode") == "directory" then return end
+  mkdir_p(assert(p:match("^(.*)/[^/]+$")))
+  assert(lfs.mkdir(p))
+end
+local function write_bytes(p, data)
+  mkdir_p(assert(p:match("^(.*)/[^/]+$")))
+  local f <close> = assert(io.open(p, "wb"))
+  assert(f:write(data))
+end
+local function read_bytes(p)
+  local f <close> = assert(io.open(p, "rb"))
+  return f:read("a")
+end
+]]
+  const footer = [[
+assert(#forbidden_loads == 0, "forbidden legacy loads: " .. table.concat(forbidden_loads, ", "))
+]]
+  fs.write_file(script_path, header .. "\n" .. body .. "\n" .. footer)
+  const env = proc.clean_env({
+    ["PATH"] = "/usr/bin:/bin",
+    ["LUA_PATH_5_5"] = path.join(lp, "share", "lua", "5.5", "?.lua") .. ";" ..
+                       path.join(lp, "share", "lua", "5.5", "?", "init.lua"),
+    ["LUA_CPATH_5_5"] = path.join(lp, "lib", "lua", "5.5", "?.so"),
+    ["TEST_REPO"] = os.cwd(),
+    ["TEST_WORK"] = dir,
+    ["TEST_LUA_BIN"] = path.join(lp, "bin", "lua"),
+  })
+  if extra_env then
+    for k, v in iter.pairs(extra_env) do env[k] = v end
+  end
+  run_checked(path.join(lp, "bin", "lua"), {"-E", script_path}, env, os.cwd())
+end
+
+-- =========================================================================
+-- 1. Pure-Lua archive transport & browser_extract_zip (scripts/archive_util.lua,
+--    scripts/browser_extract_zip.lua)
+-- =========================================================================
+
+function test_browser_semantic_pack_transport_and_rock_verification(_: test.Context)
+  run_clean_lua([[
+local archive_util = dofile(REPO .. "/scripts/archive_util.lua")
+local process = {
+  capture = function(argv)
+    local cmd_parts = {}
+    for i = 1, #argv do
+      cmd_parts[i] = "'" .. tostring(argv[i]):gsub("'", "'\\''") .. "'"
+    end
+    local p = assert(io.popen(table.concat(cmd_parts, " ") .. " 2>&1", "r"))
+    local out = p:read("a") or ""
+    local ok, _, code = p:close()
+    return { started = true, ok = ok == true, status = code or (ok and 0 or 1), output = out }
+  end,
+}
+
+-- Sorted, reproducible ustar gzip-9 archives with zero host metadata.
+local pa = { ["share/titan/LICENSE"] = "authoritative text\n", ["manifest.json"] = "{}\n" }
+local pb = { ["manifest.json"] = "{}\n", ["share/titan/LICENSE"] = "authoritative text\n" }
+local da = archive_util.gzip_deterministic(archive_util.write_ustar_tar(pa), WORK, process)
+local db = archive_util.gzip_deterministic(archive_util.write_ustar_tar(pb), WORK, process)
+assert(da == db, "tar.gz output not reproducible")
+assert(da:sub(1, 10) == "\31\139\8\0\0\0\0\0\2\255", "unexpected gzip-9 header")
+local entries = archive_util.read_ustar_tar(archive_util.gunzip(da, WORK, process))
+assert(#entries == 2 and entries[1].name == "manifest.json" and entries[2].name == "share/titan/LICENSE")
+for _, m in ipairs(entries) do
+  assert(m.is_reg and m.mode == tonumber("644", 8) and m.uid == 0 and m.gid == 0 and m.mtime == 0)
+  assert(m.uname == "" and m.gname == "" and m.data == pa[m.name])
+end
+
+-- Stored and deflated ZIP round-trip plus git_blob_id consistency.
+local files = {
+  { name = "titan-0.7.0-1.rockspec", data = "rock metadata" },
+  { name = "dir/source.c", data = "pinned object" },
+}
+local stored = archive_util.write_stored_zip(files)
+local read_s = archive_util.read_zip(stored)
+assert(#read_s == 2 and read_s[1].name == "titan-0.7.0-1.rockspec" and read_s[1]:read() == "rock metadata")
+assert(read_s[2].name == "dir/source.c" and read_s[2]:read() == "pinned object")
+assert(archive_util.git_blob_id(read_s[2]:read()) == archive_util.git_blob_id("pinned object"))
+assert(archive_util.git_blob_id(read_s[2]:read()) ~= archive_util.git_blob_id("different object"))
+local deflated = {}
+for i, rec in ipairs(files) do
+  deflated[i] = { name = rec.name, data = rec.data, method = 8,
+                  comp_data = archive_util.deflate_via_gzip(rec.data, WORK, process) }
+end
+local deflated_zip = archive_util.write_stored_zip(deflated)
+local read_d = archive_util.read_zip(deflated_zip)
+assert(#read_d == 2 and read_d[1].name == "titan-0.7.0-1.rockspec" and read_d[1]:read() == "rock metadata")
+assert(read_d[2].name == "dir/source.c" and read_d[2]:read() == "pinned object")
+
+-- write_file_checked preserves destination on /dev/full write failure.
+if lfs.attributes("/dev/full", "mode") == "char device" then
+  local fl = WORK .. "/dev-full-link"
+  assert(uv.fs_symlink("/dev/full", fl))
+  local ok_f, err_f = pcall(archive_util.write_file_checked, fl, "payload")
+  local exists = lfs.symlinkattributes(fl, "mode") ~= nil
+  os.remove(fl)
+  assert(not ok_f and tostring(err_f):find("cannot ", 1, true), tostring(err_f))
+  assert(exists, "write_file_checked must not unlink destination on failure")
+end
+
+-- browser_extract_zip.lua extracts valid ZIP, rejects zip-slip traversal, and rejects 0-arg CLI (exit 2).
+local zip_path = WORK .. "/sample.zip"
+local dest_dir = WORK .. "/extracted"
+write_bytes(zip_path, deflated_zip)
+local ext = process.capture({ LUA_BIN, "-E", REPO .. "/scripts/browser_extract_zip.lua", zip_path, dest_dir })
+assert(ext.ok, ext.output)
+assert(read_bytes(dest_dir .. "/titan-0.7.0-1.rockspec") == "rock metadata")
+assert(read_bytes(dest_dir .. "/dir/source.c") == "pinned object")
+
+local evil_path = WORK .. "/evil.zip"
+write_bytes(evil_path, archive_util.write_stored_zip({ { name = "../escape.txt", data = "bad" } }))
+local evil = process.capture({ LUA_BIN, "-E", REPO .. "/scripts/browser_extract_zip.lua", evil_path, WORK .. "/evil-dest" })
+assert(not evil.ok, "expected browser_extract_zip to reject zip-slip traversal")
+assert(lfs.attributes(WORK .. "/escape.txt", "mode") == nil)
+
+local zero = process.capture({ LUA_BIN, "-E", REPO .. "/scripts/browser_extract_zip.lua" })
+assert(not zero.ok and zero.status == 2 and zero.output:find("usage:", 1, true), zero.output)
+]])
+end
+
+-- =========================================================================
+-- 2. Browser SDK targets, archive hygiene, uninstall-browser-sdk, portable peer,
+--    and native coroutine stack without wasi-sdk/Binaryen
+--    Covers browser_sdk_spec L134, L158, L435, L495, L920, L1694.
+-- =========================================================================
+
+function test_browser_sdk_abi3_targets_layout_uninstall_and_portable_peer(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const lp = proc.lua_prefix()
+  const repo = os.cwd()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L134: scripts/abi3.mk exposes browser-sdk and install-browser-sdk targets cleanly.
+  const mk_browser = run_checked("/usr/bin/make", {
+    "--no-print-directory", "-n", "-f", path.join(repo, "scripts", "abi3.mk"),
+    "SEED_SHA256=" .. strings.rep("a", 64), "browser-sdk",
+  }, proc.clean_env(), repo)
+  test.assert(strings.find(mk_browser.stdout, "bootstrap_sdk.mjs") ~= nil and
+              strings.find(mk_browser.stdout, "browser") ~= nil, mk_browser.stdout)
+
+  -- L158 & L920: Installed ABI 3 browser SDK assets, target.tpk, 24-module titan.a + 5 PEG support,
+  -- liblua.a + titan-runtime.a, zero forbidden symbols (GOT.mem/GOT.func/dlopen/dlsym/dlerror/backtrace_*),
+  -- and exact titan_lpeglabel_* exports in titan.a.
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const required_assets: const {string} = {
+    "target.tpk", "build-profile", "titan.a",
+    "lib/liblua.a", "lib/titan-runtime.a",
+    "titan-wasm-factory.mjs", "titan-browser.mjs", "titan-browser-run",
+    "titan-browser-run.mjs", "titan-browser-node-worker.mjs", "titan-browser-page.mjs",
+    "titan-browser-vfs.mjs", "titan-browser-sql.mjs", "titan-storage-worker.mjs",
+    "titan-sqlite3-service.wasm", "titan-browser-process.mjs", "titan-browser-thread.mjs",
+    "titan-protobuf.mjs",
+  }
+  for i = 1, #required_assets do
+    const st? = fs.lstat(path.join(bsdk, required_assets[i]))
+    test.assert(st ~= nil and st.kind == "file", "missing browser SDK asset: " .. required_assets[i])
+  end
+  const bp_text = fs.read_file(path.join(bsdk, "build-profile"))
+  test.assert(bp_text == "production\n" or bp_text == "validation\n", bp_text)
+
+  const pack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const sp = pack.spec
+  -- Validate titan.a archive cleanly through ABI 3 objects.lookup (all 24 stdlib modules + 5 PEG).
+  const titan_a_bytes = fs.read_file(path.join(bsdk, "titan.a"))
+  const expected_mods: const {string} = {
+    "titan.async", "titan.browser", "titan.coroutine", "titan.fs", "titan.gc", "titan.http",
+    "titan.io", "titan.iteration", "titan.json", "titan.lua", "titan.math", "titan.os",
+    "titan.path", "titan.peg", "titan.protobuf", "titan.reflect", "titan.sqlite3", "titan.string",
+    "titan.test", "titan.thread", "titan.timer", "titan.transfer", "titan.url", "titan.websocket",
+  }
+  for i = 1, #expected_mods do
+    case ok(objects.lookup(titan_a_bytes, expected_mods[i], sp, running, metadata.reader(), true))
+    when public() then
+    else raise "missing browser stdlib module: " .. expected_mods[i] end
+  end
+  -- Audit symbols across titan.a, liblua.a, and titan-runtime.a via llvm-nm.
+  const nm = path.join(path.dirname(proc.clang_bin()), "llvm-nm")
+  const archives: const {string} = {
+    path.join(bsdk, "titan.a"),
+    path.join(bsdk, "lib", "liblua.a"),
+    path.join(bsdk, "lib", "titan-runtime.a"),
+  }
+  for i = 1, #archives do
+    const syms = run_checked(nm, {archives[i]}, proc.clean_env()).stdout
+    const forbidden: const {string} = {"GOT.mem", "GOT.func", " dlopen\n", " dlsym\n", " dlerror\n", " backtrace_"}
+    for j = 1, #forbidden do
+      test.assert(strings.find(syms, forbidden[j]) == nil, "forbidden symbol " .. forbidden[j] .. " in " .. archives[i])
+    end
+    if i == 1 then
+      test.assert(strings.find(syms, "titan_lpeglabel_open") ~= nil, "missing titan_lpeglabel_open in titan.a")
+    end
+  end
+
+  -- L435: scripts/titan_install.lua uninstall-browser-sdk removes only owned browser SDK files
+  -- (both 0.7 sdk-files pack receipt and legacy 0.6 browser_sdk_owned), preserves user app.a,
+  -- cleans empty dirs on second run, and refuses directory-at-owned-file before deleting anything.
+  run_clean_lua([[
+local installer = dofile(REPO .. "/scripts/titan_install.lua")
+-- 0.7 pack-receipt path (lib/titan-browser/0.7/sdk-files):
+local root7 = WORK .. "/uninst7"
+local bdir7 = root7 .. "/lib/titan-browser/0.7"
+write_bytes(bdir7 .. "/target.tpk", "tpk")
+write_bytes(bdir7 .. "/titan.a", "arch")
+write_bytes(bdir7 .. "/sdk-files", "lib/titan-browser/0.7/target.tpk\nlib/titan-browser/0.7/titan.a\n")
+write_bytes(bdir7 .. "/app.a", "user archive")
+assert(installer.uninstall_browser_sdk(root7, "0.7") == true)
+assert(lfs.symlinkattributes(bdir7 .. "/target.tpk") == nil)
+assert(lfs.symlinkattributes(bdir7 .. "/titan.a") == nil)
+assert(lfs.symlinkattributes(bdir7 .. "/sdk-files") == nil)
+assert(read_bytes(bdir7 .. "/app.a") == "user archive")
+-- 0.7 refusal: directory at an owned inventory path fails before deleting anything.
+write_bytes(bdir7 .. "/target.tpk", "tpk-keep")
+mkdir_p(bdir7 .. "/titan.a")
+write_bytes(bdir7 .. "/sdk-files", "lib/titan-browser/0.7/target.tpk\nlib/titan-browser/0.7/titan.a\n")
+local ok7, err7 = pcall(installer.uninstall_browser_sdk, root7, "0.7")
+assert(not ok7 and tostring(err7):find("not an ordinary file", 1, true), tostring(err7))
+assert(read_bytes(bdir7 .. "/target.tpk") == "tpk-keep")
+-- Legacy 0.6 browser_sdk_owned path:
+local root = WORK .. "/uninst6"
+local bdir = root .. "/lib/titan-browser/0.6"
+for _, name in ipairs(installer.browser_sdk_owned) do
+  write_bytes(bdir .. "/" .. name, name)
+end
+write_bytes(bdir .. "/app.a", "user archive")
+assert(installer.uninstall_browser_sdk(root, "0.6") == true)
+for _, name in ipairs(installer.browser_sdk_owned) do
+  assert(lfs.symlinkattributes(bdir .. "/" .. name) == nil, "left behind: " .. name)
+end
+assert(read_bytes(bdir .. "/app.a") == "user archive")
+assert(os.remove(bdir .. "/app.a"))
+assert(installer.uninstall_browser_sdk(root, "0.6") == true)
+assert(lfs.attributes(root .. "/lib/titan-browser") == nil)
+assert(lfs.attributes(root .. "/lib", "mode") == "directory")
+mkdir_p(bdir .. "/titan.a")
+write_bytes(bdir .. "/libtitan.a", "runtime")
+local ok, err = installer.uninstall_browser_sdk(root, "0.6")
+assert(not ok and tostring(err):find("browser SDK file is not a file", 1, true), tostring(err))
+assert(read_bytes(bdir .. "/libtitan.a") == "runtime")
+]])
+
+  -- L495: Run spec/fixtures/browser_bridge/portable-peer.mjs against installed titan-protobuf.mjs under Node 26.
+  const peer_file = path.join(bsdk, "titan-protobuf.mjs")
+  const peer_res = run_checked(proc.node_bin(), {
+    "--input-type=module", "-e",
+    "import {pathToFileURL} from 'node:url'; const {peerTests} = await import(pathToFileURL(process.argv[1])); " ..
+    "console.log(`portable peer: ${await peerTests(pathToFileURL(process.argv[2]))} assertions passed`);",
+    path.join(repo, "spec", "fixtures", "browser_bridge", "portable-peer.mjs"),
+    peer_file,
+  }, proc.clean_env(), repo)
+  test.assert(strings.find(peer_res.stdout, "assertions passed") ~= nil, peer_res.stdout .. peer_res.stderr)
+
+  -- L1694: Native static coroutine stack check (2 MiB TITAN_COROUTINE_STACK_SIZE + mco_create)
+  -- compiled with ZERO wasi-sdk or Binaryen in PATH or environment!
+  const probe_c = path.join(dir, "native_stack_probe.c")
+  const probe_exe = path.join(dir, "native_stack_probe")
+  fs.write_file(probe_c, [[
+#include "lua.h"
+#include "titan.h"
+#include "minicoro.h"
+static void entry(mco_coro *co) { (void)co; }
+int main(void) {
+  if (TITAN_COROUTINE_STACK_SIZE != 2 * 1024 * 1024) return 2;
+  mco_desc desc = mco_desc_init(entry, TITAN_COROUTINE_STACK_SIZE);
+  if (desc.stack_size != 2 * 1024 * 1024) return 3;
+  mco_coro *co = NULL;
+  if (mco_create(&co, &desc) != MCO_SUCCESS || co == NULL) return 4;
+  if (co->stack_size < 2 * 1024 * 1024) return 5;
+  mco_destroy(co);
+  return 0;
+}
+]])
+  const cc = proc.clang_bin()
+  const lld? = os.getenv("TITAN_LD_LLD")
+  const native_only_env = proc.clean_env({
+    ["PATH"] = path.dirname(cc) .. (lld and #lld > 0 and (":" .. path.dirname(lld)) or "") .. ":/usr/bin:/bin",
+    ["WASI_SDK_PATH"] = "",
+    ["BINARYEN_ROOT"] = "",
+    ["WASM_OPT"] = "",
+  })
+  const nsdk = path.join(ap, "lib", "titan", "0.7")
+  const cc_args: {string} = {
+    "-std=c99", "-DTITAN_BUILD_ABI3",
+    "-I" .. path.join(nsdk, "include", "lua"),
+    "-I" .. path.join(nsdk, "include", "runtime"),
+    probe_c,
+    path.join(nsdk, "lib", "titan-runtime.a"),
+    path.join(nsdk, "lib", "liblua.a"),
+    path.join(nsdk, "lib", "libbacktrace.a"),
+    "-lm", "-ldl", "-o", probe_exe,
+  }
+  if lld and #lld > 0 then cc_args[#cc_args + 1] = "--ld-path=" .. lld end
+  run_checked(cc, cc_args, native_only_env, dir)
+  const pr = proc.spawn_capture(probe_exe, {}, proc.clean_env(), dir)
+  test.assert(pr.code == 0, "native coroutine stack probe failed: " .. pr.code .. " " .. pr.stderr)
+  const _ = lp
+end
+
+-- =========================================================================
+-- 3. scripts/lua_browser.sh warm reuse, corruption recovery, flag rejection,
+--    and ambient clang isolation (browser_sdk_spec L671, L826)
+-- =========================================================================
+
+function test_lua_browser_warm_reuse_corruption_recovery_and_ambient_isolation(_: test.Context)
+  const wasi = wasi_sdk()
+  const repo = os.cwd()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const temp_lua = path.join(dir, "lua-5.5.1")
+  const temp_prefix = path.join(dir, "prefix")
+  proc.mkdir_p(temp_lua)
+  run_checked("/bin/cp", {"-R", path.join(repo, "lua-5.5.1", "Makefile"),
+                          path.join(repo, "lua-5.5.1", "src"),
+                          path.join(repo, "lua-5.5.1", "tools"), temp_lua})
+
+  const fork_rev = "bf74ad6ef643eba5b7c9724ffc5378d295a5edef"
+  const lua_browser_sh = path.join(repo, "scripts", "lua_browser.sh")
+  const base_env = proc.clean_env({
+    ["PATH"] = path.join(wasi, "bin") .. ":/usr/bin:/bin",
+    ["WASI_SDK_PATH"] = wasi,
+    ["PREFIX"] = temp_prefix,
+    ["LUA_DIR"] = temp_lua,
+    ["FORK_REVISION"] = fork_rev,
+    ["CCACHE_DISABLE"] = "1",
+  })
+
+  -- 1. Cold build into temp_prefix.
+  run_checked("/bin/sh", {lua_browser_sh}, base_env, dir)
+  const liblua = path.join(temp_prefix, "lib", "browser", "liblua.a")
+  const rec_file = path.join(temp_prefix, "lib", "browser", "liblua-config.txt")
+  const lua_h = path.join(temp_prefix, "lib", "browser", "include", "lua.h")
+  const clean_ar = fs.read_file(liblua)
+  const clean_rec = fs.read_file(rec_file)
+  test.assert(strings.find(clean_rec, "sjlj=wasm-exnref\n") ~= nil, clean_rec)
+  test.assert(strings.find(clean_rec, "+exception-handling") ~= nil, clean_rec)
+  const st1 = fs.stat(liblua)
+  const st_rec1 = fs.stat(rec_file)
+  const st_h1 = fs.stat(lua_h)
+
+  -- 2. Warm matching run reuses installation without modifying archive/record/headers,
+  --    and explicit empty LUA_BROWSER_MYCFLAGS="" overrides ambient MYCFLAGS=-fPIC.
+  const warm_env = proc.clean_env({
+    ["PATH"] = path.join(wasi, "bin") .. ":/usr/bin:/bin",
+    ["WASI_SDK_PATH"] = wasi,
+    ["PREFIX"] = temp_prefix,
+    ["LUA_DIR"] = temp_lua,
+    ["FORK_REVISION"] = fork_rev,
+    ["MYCFLAGS"] = "-fPIC",
+    ["LUA_BROWSER_MYCFLAGS"] = "",
+    ["CCACHE_DISABLE"] = "1",
+  })
+  run_checked("/bin/sh", {lua_browser_sh}, warm_env, dir)
+  const st2 = fs.stat(liblua)
+  const st_rec2 = fs.stat(rec_file)
+  const st_h2 = fs.stat(lua_h)
+  test.assert(st1.modified_seconds == st2.modified_seconds and st1.modified_nanoseconds == st2.modified_nanoseconds and
+              st_rec1.modified_seconds == st_rec2.modified_seconds and st_rec1.modified_nanoseconds == st_rec2.modified_nanoseconds and
+              st_h1.modified_seconds == st_h2.modified_seconds and st_h1.modified_nanoseconds == st_h2.modified_nanoseconds)
+
+  -- 3. Corrupted archive with forged matching SHA-256 is detected and cleanly rebuilt.
+  const corrupt = "!<arch>\ncorrupted-wasm-archive-bytes"
+  const forged_raw = sha256.digest(corrupt)
+  const hw = strings.writer()
+  defer hw:close()
+  for i = 1, #forged_raw do hw:write(strings.format("%02x", strings.byte(forged_raw, i))) end
+  const forged_hex = hw:drain()
+  const build_ar = path.join(temp_lua, "src", "browser", "liblua.a")
+  fs.write_file(build_ar, corrupt)
+  fs.write_file(liblua, corrupt)
+  const forged_rec = strings.gsub(clean_rec, "archive_sha256=[0-9a-f]+", function(_: string): string
+    return "archive_sha256=" .. forged_hex
+  end)
+  fs.write_file(rec_file, forged_rec)
+  run_checked("/bin/sh", {lua_browser_sh}, base_env, dir)
+  test.assert(fs.read_file(liblua) == clean_ar)
+  test.assert(fs.read_file(build_ar) == clean_ar)
+  test.assert(fs.read_file(rec_file) == clean_rec)
+
+  -- 4. Reject forbidden flags (-mno-exception-handling, legacy-eh=true, wasm32-wasip2, -fPIC)
+  --    in tools/install-browser.sh with exact diagnostics and unchanged installed archive/record.
+  const bad_flags: const {string} = {
+    "-mno-exception-handling",
+    "-mllvm=-wasm-use-legacy-eh=true",
+    "-mllvm -wasm-use-legacy-eh=true",
+    "--target=wasm32-wasip2",
+    "-fPIC",
+  }
+  const bad_expects: const {string} = {
+    "owns the target, ABI and Wasm exception lowering",
+    "owns the target, ABI and Wasm exception lowering",
+    "requires -mexception-handling, -mllvm -wasm-enable-sjlj and -mllvm -wasm-use-legacy-eh=false",
+    "must compile with --target=wasm32-wasip1",
+    "must not compile position-independent objects",
+  }
+  const cfg_file = path.join(dir, "rejected-config")
+  for i = 1, #bad_flags do
+    const cfg = run_checked("/usr/bin/make", {
+      "-s", "--no-print-directory", "-C", path.join(temp_lua, "src"),
+      "browser-config", "BROWSER_CC=" .. path.join(wasi, "bin", "clang"),
+      "MYCFLAGS=" .. bad_flags[i],
+    }, base_env, dir)
+    const lua_src_dir = path.join(temp_lua, "src")
+    const patched = strings.gsub(cfg.stdout, "browser_src= \\.\n", function(_: string): string
+      return "browser_src= " .. lua_src_dir .. "\n"
+    end)
+    fs.write_file(cfg_file, patched)
+    const rej = proc.spawn_capture("/bin/sh", {
+      "-c", 'exec sh "$1" "$2" < "$3"', "sh",
+      path.join(temp_lua, "tools", "install-browser.sh"),
+      path.join(temp_prefix, "lib", "browser"), cfg_file,
+    }, base_env, dir)
+    const msg = rej.stdout .. rej.stderr
+    test.assert(rej.code ~= 0 and strings.find(msg, bad_expects[i]) ~= nil,
+                "expected '" .. bad_expects[i] .. "' for " .. bad_flags[i] .. ", got: " .. msg)
+    test.assert(fs.read_file(rec_file) == clean_rec and fs.read_file(liblua) == clean_ar)
+  end
+
+  -- 5. L826: Guarded clang wrapper proves scripts/lua_browser.sh clears all 7 ambient clang env vars.
+  const guarded_bin = path.join(dir, "guarded-sdk", "bin")
+  proc.mkdir_p(guarded_bin)
+  fs.write_file(path.join(dir, "guarded-sdk", "VERSION"), fs.read_file(path.join(wasi, "VERSION")))
+  const guarded_cc = path.join(guarded_bin, "clang")
+  fs.write_file(guarded_cc, [[#!/bin/sh
+set -eu
+for v in CCC_OVERRIDE_OPTIONS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH; do
+  eval "val=\${$v:-}"
+  [ -z "$val" ] || { echo "ambient $v leaked to browser clang" >&2; exit 91; }
+done
+exec "$TITAN_TEST_REAL_CLANG" "$@"
+]])
+  run_checked("/bin/chmod", {"0755", guarded_cc})
+  const ambient_env = proc.clean_env({
+    ["PATH"] = guarded_bin .. ":" .. path.join(wasi, "bin") .. ":/usr/bin:/bin",
+    ["WASI_SDK_PATH"] = path.join(dir, "guarded-sdk"),
+    ["LUA_BROWSER_CC"] = guarded_cc,
+    ["LUA_BROWSER_AR"] = path.join(wasi, "bin", "llvm-ar") .. " rc",
+    ["LUA_BROWSER_RANLIB"] = path.join(wasi, "bin", "llvm-ranlib"),
+    ["TITAN_TEST_REAL_CLANG"] = path.join(wasi, "bin", "clang"),
+    ["PREFIX"] = temp_prefix,
+    ["LUA_DIR"] = temp_lua,
+    ["FORK_REVISION"] = fork_rev,
+    ["CCC_OVERRIDE_OPTIONS"] = "# +-DTITAN_AMBIENT_OVERRIDE=1",
+    ["C_INCLUDE_PATH"] = path.join(dir, "missing-include"),
+    ["CPATH"] = path.join(dir, "missing-cpath"),
+  })
+  run_checked("/bin/sh", {lua_browser_sh}, ambient_env, dir)
+end
+
+-- =========================================================================
+-- 4. Live ABI 3 browser storage, process, and thread link-gating
+--    Covers browser_sdk_spec L279, L1428, L1591, L1811, L1826.
+-- =========================================================================
+
+function test_browser_storage_process_and_thread_link_gating_live(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const env = abi3_browser_env(ap)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const src_dir = path.join(dir, "src")
+  const out_dir = path.join(dir, "out")
+  proc.mkdir_p(src_dir)
+
+  -- Fixtures covering pure, os.cwd/os.chdir/titan.lua storage demand, unmarked os/io,
+  -- synthetic SQLite import, and synthetic thread import.
+  fs.write_file(path.join(src_dir, "pure.titan"), [[
+local io = import "io"
+function main(_: {string}): integer
+  io.print("pure")
+  return 0
+end
+]])
+  fs.write_file(path.join(src_dir, "with_cwd.titan"), [[
+local os = import "os"
+function main(_: {string}): integer
+  local _ = os.cwd()
+  return 0
+end
+]])
+  fs.write_file(path.join(src_dir, "with_chdir.titan"), [[
+local os = import "os"
+function main(args: {string}): integer
+  if #args > 100 then os.chdir(".") end
+  return 0
+end
+]])
+  fs.write_file(path.join(src_dir, "with_cwd_ref.titan"), [[
+local os = import "os"
+function main(_: {string}): integer
+  const fn = os.cwd
+  const _ = fn
+  return 0
+end
+]])
+  fs.write_file(path.join(src_dir, "with_os_other.titan"), [[
+local os = import "os"
+local io = import "io"
+function main(_: {string}): integer
+  local _ = os.homedir() .. os.tmpdir()
+  local _ = os.getenv("HOME")
+  io.print("other")
+  return 0
+end
+]])
+  fs.write_file(path.join(src_dir, "withlua.titan"), [[
+local io = import "io"
+local lua = import "lua"
+function main(_: {string}): integer
+  local state = lua.new()
+  state:close()
+  io.print("lua")
+  return 0
+end
+]])
+  fs.write_file(path.join(src_dir, "sql_probe.h"), "#ifndef SQL_PROBE_H\n#define SQL_PROBE_H\nvoid sql_probe(int run);\n#endif\n")
+  fs.write_file(path.join(src_dir, "sql_probe.c"), [[
+#include <stdint.h>
+#include "sql_probe.h"
+__attribute__((import_module("env"), import_name("titan_browser_sql_retire_sync")))
+void titan_browser_sql_retire_sync(int32_t state, int64_t conn_id);
+void sql_probe(int run) { if (run > 1000) titan_browser_sql_retire_sync(0, 0); }
+]])
+  fs.write_file(path.join(src_dir, "withsql.titan"), [[
+local io = import "io"
+foreign import "sql_probe.h"
+function main(args: {string}): integer
+  ffi.sql_probe(#args)
+  io.print("sql")
+  return 0
+end
+]])
+  fs.write_file(path.join(src_dir, "thread_probe.h"), "#ifndef THREAD_PROBE_H\n#define THREAD_PROBE_H\nint thread_probe(int run);\n#endif\n")
+  fs.write_file(path.join(src_dir, "thread_probe.c"), [[
+#include <stdint.h>
+#include "thread_probe.h"
+__attribute__((import_module("env"), import_name("titan_browser_thread_channel_is_closed")))
+int32_t titan_browser_thread_channel_is_closed(int32_t id);
+int thread_probe(int run) { return run > 1000 ? titan_browser_thread_channel_is_closed(0) : 0; }
+]])
+  fs.write_file(path.join(src_dir, "withthread.titan"), [[
+local io = import "io"
+foreign import "thread_probe.h"
+function main(args: {string}): integer
+  local _ = ffi.thread_probe(#args)
+  io.print("thread")
+  return 0
+end
+]])
+
+  const app_mjs = path.join(out_dir, "app.mjs")
+  const app_wasm = path.join(out_dir, "app.wasm")
+  const app_worker = path.join(out_dir, "app.worker.mjs")
+  const app_sql = path.join(out_dir, "app.sqlite3.wasm")
+
+  const run_app_link = function(mod_name: string, c_src: string?): proc.RunResult
+    const args: {string} = {
+      "-v", "-T", "browser", "--incremental", "-t", src_dir, "-o", out_dir, "--exe", app_mjs,
+    }
+    if c_src then
+      args[#args + 1] = "--c-source"
+      args[#args + 1] = path.join(src_dir, c_src)
+    end
+    args[#args + 1] = mod_name
+    return proc.spawn_capture(titanc, args, env, dir)
+  end
+
+  const compile_app = function(mod_name: string, c_src: string?): boolean
+    const existed = fs.lstat(app_mjs) ~= nil
+    if existed then
+      run_checked("/usr/bin/touch", {"-t", "200801020304.05", app_mjs}, proc.clean_env(), dir)
+    end
+    const res = run_app_link(mod_name, c_src)
+    test.assert(res.code == 0 and res.signal_number == 0,
+                "titanc failed (" .. res.code .. "): " .. res.stdout .. res.stderr)
+    const st? = fs.lstat(app_mjs)
+    test.assert(st ~= nil)
+    return existed and st.modified_seconds < 1500000000
+  end
+
+  const inspect_caps = function(): browsertrace.Capabilities
+    const prep = ok(browsertrace.build_trace(fs.read_file(app_wasm),
+      '{"version":3,"sources":[],"names":[],"mappings":""}', strings.rep("\1", 32), running))
+    return prep.capabilities
+  end
+
+  -- 1. Pure image: 0 companions, 0 storage/process/thread runtime, runs "pure\n" on Node 26 JSPI, warm hit on rebuild.
+  test.assert(not compile_app("pure", nil), "cold pure link should miss")
+  const c_pure = inspect_caps()
+  case c_pure.storage when none() then else raise "pure unexpectedly linked storage" end
+  test.assert(not c_pure.process and not c_pure.threads)
+  test.assert(fs.lstat(app_worker) == nil and fs.lstat(app_sql) == nil)
+  const mjs_pure = fs.read_file(app_mjs)
+  test.assert(strings.find(mjs_pure, "titanBrowserStorage") == nil and
+              strings.find(mjs_pure, "titanBrowserSql") == nil and
+              strings.find(mjs_pure, "titanBrowserProcess") == nil and
+              strings.find(mjs_pure, "titanBrowserThreads") == nil)
+  const r_pure = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
+  test.assert(r_pure.stdout == "pure\n", r_pure.stdout)
+  test.assert(compile_app("pure", nil), "second pure link should hit")
+
+  -- 2. L1826: os.homedir/tmpdir/getenv + io.print stay unmarked (0 storage/process/thread).
+  test.assert(not compile_app("with_os_other", nil))
+  const c_other = inspect_caps()
+  case c_other.storage when none() then else raise "with_os_other unexpectedly linked storage" end
+  test.assert(not c_other.process and not c_other.threads)
+
+  -- 3. L1811: os.cwd(), os.chdir(), and taking os.cwd as a value each mark unit with Storage.vfs().
+  const vfs_mods: const {string} = {"with_cwd", "with_chdir", "with_cwd_ref"}
+  for i = 1, #vfs_mods do
+    test.assert(not compile_app(vfs_mods[i], nil))
+    const c_vfs = inspect_caps()
+    case c_vfs.storage when vfs() then else raise vfs_mods[i] .. " failed to link VFS storage" end
+    test.assert(not c_vfs.process and not c_vfs.threads)
+    test.assert(fs.lstat(app_worker) ~= nil and fs.lstat(app_sql) == nil)
+  end
+
+  -- 4. L1428: titan.lua links VFS + process + worker (no sqlite), runs "lua\n", warm hit & deleted-worker recovery.
+  test.assert(not compile_app("withlua", nil))
+  const c_lua = inspect_caps()
+  case c_lua.storage when vfs() then else raise "withlua failed to link VFS" end
+  test.assert(c_lua.process and not c_lua.threads)
+  test.assert(fs.lstat(app_worker) ~= nil and fs.lstat(app_sql) == nil)
+  const w_bytes = fs.read_file(app_worker)
+  test.assert(strings.find(w_bytes, "// Titan-Generated-Browser-Worker: ") == 1, w_bytes)
+  const r_lua = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
+  test.assert(r_lua.stdout == "lua\n", r_lua.stdout)
+  test.assert(compile_app("withlua", nil), "second withlua link should hit")
+  fs.unlink(app_worker)
+  test.assert(not compile_app("withlua", nil), "deleted worker must invalidate link cert")
+  test.assert(fs.read_file(app_worker) == w_bytes)
+
+  -- 5. L1428: SQLite import links VFS + SQL + worker + sqlite3.wasm matching SDK service, runs "sql\n".
+  test.assert(not compile_app("withsql", "sql_probe.c"))
+  const c_sql = inspect_caps()
+  case c_sql.storage when sql() then else raise "withsql failed to link SQL" end
+  test.assert(fs.lstat(app_worker) ~= nil and fs.lstat(app_sql) ~= nil)
+  const orig_svc = fs.read_file(path.join(bsdk, "titan-sqlite3-service.wasm"))
+  test.assert(fs.read_file(app_sql) == orig_svc)
+  const r_sql = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
+  test.assert(r_sql.stdout == "sql\n", r_sql.stdout)
+  -- Corrupting app.sqlite3.wasm must be refused by the browser worker digest check.
+  const last_b = (strings.byte(orig_svc, #orig_svc) + 1) & 255
+  fs.write_file(app_sql, strings.sub(orig_svc, 1, #orig_svc - 1) .. strings.char(last_b))
+  const r_bad_sql = proc.spawn_capture(runner, {"--engine", "node", app_mjs}, env, dir)
+  test.assert(r_bad_sql.code ~= 0 and strings.find(r_bad_sql.stdout .. r_bad_sql.stderr, "digest") ~= nil,
+              r_bad_sql.stdout .. r_bad_sql.stderr)
+  fs.write_file(app_sql, orig_svc)
+
+  -- 5b. L1428 / Item 34: dropping SQLite retires app.sqlite3.wasm; dropping VFS retires app.worker.mjs.
+  -- Verify commit-point order (retirements happen BEFORE final app.mjs rename) via live fs.watch,
+  -- and prove interruption before the final app.mjs commit recovers cleanly with zero orphaned SQLite.
+  const prev_sql_mjs = fs.read_file(app_mjs)
+  const watch_script = path.join(dir, "watch_retire.mjs")
+  fs.write_file(watch_script, [[
+import { spawn } from 'node:child_process';
+import { watch } from 'node:fs';
+import { once } from 'node:events';
+const [outDir, exe, ...argv] = process.argv.slice(2);
+const events = [];
+const w = watch(outDir, (evt, name) => { if (evt === 'rename' && name && name.startsWith('app.')) events.push(name); });
+const child = spawn(exe, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
+let stderr = '';
+child.stderr.on('data', d => { stderr += d.toString(); });
+const [code] = await once(child, 'exit');
+w.close();
+if (code !== 0) { console.error(stderr); process.exit(code || 1); }
+console.log('EVENTS:' + events.join(','));
+]])
+  const w_res = run_checked(proc.node_bin(), {
+    watch_script, out_dir, titanc, "-v", "-T", "browser", "--incremental", "-t", src_dir,
+    "-o", out_dir, "--exe", app_mjs, "pure",
+  }, env, dir)
+  const ev_line = w_res.stdout
+  test.assert(fs.lstat(app_worker) == nil and fs.lstat(app_sql) == nil,
+              "withsql -> pure must retire both storage companions")
+  const ev_m? = strings.match(ev_line, "EVENTS:([^\n]+)")
+  test.assert(ev_m ~= nil, ev_line)
+  const ev_s? = ev_m:group(1)
+  test.assert(ev_s ~= nil, ev_line)
+  -- app.mjs must be the final commit-point event (strictly after worker & sqlite3 retirements).
+  test.assert(strings.sub(ev_s, -7) == "app.mjs", "app.mjs was not the final commit point: " .. ev_s)
+  test.assert(strings.find(ev_s, "app.worker.mjs") ~= nil and strings.find(ev_s, "app.sqlite3.wasm") ~= nil,
+              "missing companion retirement events: " .. ev_s)
+
+  -- Reconstruct interruption during SQL->pure after retiring app.worker.mjs (or before retiring either)
+  -- while predecessor withsql app.mjs is still the committed loader: next pure retires cleanly and
+  -- subsequent withsql succeeds with zero unowned-file conflict!
+  fs.write_file(app_mjs, prev_sql_mjs)
+  fs.write_file(app_sql, orig_svc)
+  test.assert(not compile_app("pure", nil), "interrupted pre-commit pure must miss and retire sqlite3")
+  test.assert(fs.lstat(app_worker) == nil and fs.lstat(app_sql) == nil,
+              "interrupted SQL->pure recovery left orphan sqlite3.wasm")
+  test.assert(not compile_app("withsql", "sql_probe.c"), "subsequent withsql after interrupted recovery must succeed")
+  test.assert(fs.lstat(app_worker) ~= nil and fs.lstat(app_sql) ~= nil)
+
+  test.assert(not compile_app("withlua", nil))
+  test.assert(fs.lstat(app_sql) == nil, "dropping SQLite must retire Titan-owned sqlite3.wasm")
+  test.assert(fs.lstat(app_worker) ~= nil, "withlua keeps app.worker.mjs")
+  test.assert(not compile_app("pure", nil))
+  test.assert(fs.lstat(app_worker) == nil, "dropping VFS must retire Titan-owned worker.mjs")
+  test.assert(fs.lstat(app_sql) == nil)
+  test.assert(compile_app("pure", nil), "pure link after retirement should hit")
+
+  -- 5c. User-owned companion files stay untouched beside pure; a stale Titan worker is not up to date and retires.
+  fs.write_file(app_worker, "// the user's worker\n")
+  fs.write_file(app_sql, "the user's bytes")
+  test.assert(not compile_app("pure", nil), "unexpected companions must miss pure link cert")
+  test.assert(fs.read_file(app_worker) == "// the user's worker\n", "user worker must stay untouched")
+  test.assert(fs.read_file(app_sql) == "the user's bytes", "user sqlite file must stay untouched")
+  fs.unlink(app_sql)
+  fs.write_file(app_worker, w_bytes)
+  test.assert(not compile_app("pure", nil), "stale Titan worker must miss pure link cert")
+  test.assert(fs.lstat(app_worker) == nil, "stale Titan worker must be retired")
+  test.assert(fs.lstat(app_sql) == nil)
+  const r_pure2 = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
+  test.assert(r_pure2.stdout == "pure\n", r_pure2.stdout)
+
+  -- 5d. A link that would replace a non-Titan companion fails BEFORE touching any predecessor output.
+  const all_out: const {string} = {
+    app_mjs, app_wasm, app_wasm .. ".map", app_wasm .. ".trace.gz", app_worker, app_sql,
+  }
+  const snap_outputs = function(): {string}
+    const snap: {string} = {}
+    for i = 1, #all_out do
+      const st? = fs.lstat(all_out[i])
+      snap[i] = st and ("F:" .. fs.read_file(all_out[i])) or "ABSENT"
+    end
+    return snap
+  end
+  const assert_refused = function(mod_name: string, c_src: string?, conflict: string)
+    const before = snap_outputs()
+    const failed = run_app_link(mod_name, c_src)
+    test.assert(failed.code ~= 0, mod_name .. " unexpectedly succeeded over non-Titan " .. conflict)
+    const expected_msg = "browser output '" .. conflict ..
+      "' exists but Titan did not write it; move it away or link the image under another name"
+    test.assert(strings.find(failed.stdout .. failed.stderr, expected_msg) ~= nil,
+                "missing refusal message: " .. failed.stdout .. failed.stderr)
+    const after = snap_outputs()
+    for i = 1, #all_out do
+      test.assert(after[i] == before[i], "predecessor output changed on refusal: " .. all_out[i])
+    end
+  end
+
+  fs.write_file(app_worker, "// the user's worker\n")
+  assert_refused("withlua", nil, app_worker)
+  assert_refused("withsql", "sql_probe.c", app_worker)
+  fs.unlink(app_worker)
+  test.assert(not compile_app("withlua", nil))
+  fs.write_file(app_sql, "the user's bytes")
+  assert_refused("withsql", "sql_probe.c", app_sql)
+  -- Even bytes identical to the SDK SQLite service are refused unless predecessor app.mjs names their digest.
+  fs.write_file(app_sql, orig_svc)
+  assert_refused("withsql", "sql_probe.c", app_sql)
+  fs.unlink(app_sql)
+  test.assert(not compile_app("withsql", "sql_probe.c"))
+  -- A subsequent SQLite link replaces the service its predecessor app.mjs names.
+  fs.write_file(path.join(src_dir, "withsql.titan"), [[
+local io = import "io"
+foreign import "sql_probe.h"
+function main(args: {string}): integer
+  ffi.sql_probe(#args)
+  io.print("sql again")
+  return 0
+end
+]])
+  test.assert(not compile_app("withsql", "sql_probe.c"))
+  test.assert(fs.read_file(app_sql) == orig_svc)
+  const r_sql2 = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
+  test.assert(r_sql2.stdout == "sql again\n", r_sql2.stdout)
+
+  -- 6. L1591: Thread import embeds titanBrowserThreads + moduleUrl + boot?.(create), retires storage companions, passes node --check.
+  test.assert(not compile_app("withthread", "thread_probe.c"))
+  test.assert(fs.lstat(app_worker) == nil and fs.lstat(app_sql) == nil,
+              "switching from SQLite to thread-only must retire both storage companions")
+  const c_thr = inspect_caps()
+  test.assert(c_thr.threads)
+  const mjs_thr = fs.read_file(app_mjs)
+  test.assert(strings.find(mjs_thr, "function titanBrowserThreads(") ~= nil and
+              strings.find(mjs_thr, "threads: titanBrowserThreads") ~= nil and
+              strings.find(mjs_thr, "titanBrowserThreads.boot?.(create);") ~= nil, mjs_thr)
+  run_checked(proc.node_bin(), {"--check", app_mjs}, proc.clean_env(), dir)
+end

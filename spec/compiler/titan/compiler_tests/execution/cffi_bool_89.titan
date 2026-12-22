@@ -1,0 +1,60 @@
+-- S0 ffi_bool_spec.lua@89: C bool and Titan boolean tests C truth in every condition form
+foreign import "cffi_bool_1.h"
+            function branch(x: integer): string
+                if ffi.fb_is_pos(x as foreign int) then
+                    return "pos"
+                elseif ffi.fb_q_is_pos((x + 10) as foreign int) then
+                    return "near"
+                else
+                    return "neg"
+                end
+            end
+
+            function negate(x: integer): boolean
+                return not ffi.fb_is_pos(x as foreign int)
+            end
+
+            function count_up(start: integer): integer
+                local i = start
+                while not ffi.fb_is_pos(i as foreign int) do
+                    i = i + 1
+                end
+                return i
+            end
+
+            function count_down(start: integer): integer
+                local i = start
+                while ffi.fb_is_pos(i as foreign int) do
+                    i = i - 1
+                end
+                return i
+            end
+
+            function until_pos(start: integer): integer
+                local i = start
+                repeat
+                    i = i + 1
+                until ffi.fb_q_is_pos(i as foreign int)
+                return i
+            end
+
+            function field(x: integer): integer
+                local flags: foreign fb_flags = foreign fb_flags.new()
+                flags.on = x > 0
+                flags.q = x > 1
+                flags.bit = x > 2
+                local seen = 0
+                if flags.on then seen = seen + 1 end
+                if flags.q then seen = seen + 10 end
+                if flags.bit then seen = seen + 100 end
+                if not flags.bit then seen = seen + 1000 end
+                return seen
+            end
+
+            function evaluates_once(x: integer): integer
+                const before = ffi.fb_ticks as integer
+                if ffi.fb_tick(x as foreign int) then
+                    return ffi.fb_ticks as integer - before
+                end
+                return -(ffi.fb_ticks as integer - before)
+            end

@@ -1,0 +1,569 @@
+-- All resident keys, callable tags, typed rows and transfer descriptors are
+-- distinct constants. The resolver never references the compiler-only TTMD.
+local record Entry
+  const symbol: types.Callable
+  const span: source.Span
+  const native: Function
+  const lua: Function
+  const strict: Function
+  const key: integer
+  const bound: boolean?
+  const captures: (const {tir.Capture})?
+end
+
+local record Symbol
+  const name: string
+  const pointer: integer
+  const getter: Function?
+end
+
+local record RawTrace
+  const symbol: string
+  const display: string
+end
+
+local function mangle(name: string): string
+  return (strings.gsub(name, "[.-]", function (_: string): string return "_" end))
+end
+
+local function qualified(symbol: types.Callable): string
+  const owner? = symbol.owner
+  if owner then return owner.name .. "." .. symbol.name end
+  return symbol.name
+end
+
+local function trace_display(module_name: string, symbol: types.Callable,
+                             span: source.Span, is_lambda: boolean): string
+  if is_lambda then
+    const line = span:line_column()
+    return "anonymous function at " .. span.file.display_path .. ":" .. line
+  end
+  const owner? = symbol.owner
+  if owner then
+    const sep = symbol.receiver and ":" or "."
+    return module_name .. "." .. owner.name .. sep .. symbol.name
+  end
+  return module_name .. "." .. symbol.name
+end
+
+local function body_name(symbol: types.Callable): string
+  return cmodel.public_entry(symbol.module, qualified(symbol))
+end
+
+local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
+  local stem = prefix .. "\226\132\179_" .. name
+  local native: Function
+  local captures: (const {tir.Capture})?
+  case ir.role
+  when lambda(ordinal, environment, outer, member) then
+    captures = environment
+    if outer or member then
+      const erased: {tir.Capture} = {}
+      for i = 1, #environment do
+        const capture = environment[i]
+        erased[i] = tir.Capture(types.erase(capture.ty, outer, member), capture.boxed)
+      end
+      captures = erased as const {tir.Capture}
+    end
+    stem = prefix .. "lambda_" .. ordinal
+    native = self:native(stem .. "_titan", ir.signature, internal, #ir.regions > 0)
+  else native = self:native(body_name(ir.symbol), ir.signature, nil, #ir.regions > 0) end
+  const lua = self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, uwtable | noinline | nomerge)
+  const strict = self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
+  const key = self:global(self:counted(abi.callable_key(ir.symbol)), stem .. "_key", self.pointer_bytes)
+  return Entry(ir.symbol, ir.entry.span, native, lua, strict, key, false, captures)
+end
+
+local function Image:publish_bytes(fn: Function, bytes: integer, size: integer)
+  self:start(fn)
+  self:external("lua_pushlstring", ptr, {ptr, ptr, self.size_type}, {self:parameter(fn, 0), bytes, self:size(size)})
+  self:ret(self:int(1))
+end
+
+local function Image:accessors(prefix: string, envelope: string, symbols: {Symbol})
+  const blob = self:global(self:bytes(envelope), prefix .. "ttmd", 1, 1)
+  const accessor = self:declare(prefix .. "types", public, i32, {ptr})
+  const layouts = self:declare(prefix .. "layouts", public, i32, {ptr})
+  self:publish_bytes(accessor, blob, #envelope)
+  self:publish_bytes(layouts, blob, #envelope)
+  const query = self:declare(prefix .. "abi", public, i32, {ptr})
+  const marker = self:declare(prefix .. "abi_value", public, ptr, {})
+  const version = self:c_string("3")
+  self:publish_bytes(query, version, 1)
+  self:start(marker)
+  self:ret(version)
+  symbols[#symbols + 1] = Symbol(query.name, self:address(query))
+  symbols[#symbols + 1] = Symbol(marker.name, self:address(marker))
+end
+
+local function Image:resolver(fn: Function, symbols: const {Symbol})
+  self:start(fn)
+  const lookup = self:parameter(fn, 0)
+  for i = 1, #symbols do
+    const item = symbols[i]
+    const found, next_item = self:block(fn), self:block(fn)
+    const compared = self:external("strcmp", i32, {ptr, ptr}, {lookup, self:c_string(item.name)})
+    self:branch(self:binary(eq, compared, self:int(0)), found, next_item)
+    self:position(found)
+    if item.getter then self:ret(self:call(item.getter, {}))
+    else self:ret(item.pointer) end
+    self:position(next_item)
+  end
+  self:ret(self:none())
+end
+
+local function Image:string_pool(ir: tir.TirModule, slot: integer): const {integer}
+  const pool: {integer} = {}
+  for i = 1, #ir.functions do
+    const blocks = ir.functions[i].blocks
+    for j = 1, #blocks do
+      const code = blocks[j]:body().instructions
+      for k = 1, #code do
+        case code[k].op
+        when constant(item) then
+          case item
+          when string(text) then
+            if not self.pool[text] then
+              if #pool == 65535 then raise Failure("LLVMSize", "string literal pool is full") end
+              self.pool[text] = #pool
+              pool[#pool + 1] = self:counted(text)
+            end
+          end
+        end
+      end
+    end
+  end
+  if #pool > 0 then self.pool_slot = slot end
+  return pool as const {integer}
+end
+
+local function Image:method_slot(owner: types.Owner): integer
+  const key = record_name(owner)
+  case owner.kind
+  when record_type() then return self.records[key].metatable
+  when union_type() then return self.unions[key].metatable
+  when interface_type() then return self.interfaces[key].metatable end
+end
+
+-- A browser unit reaching the filesystem via os.cwd/os.chdir or titan.lua
+-- imports env.titan_browser_vfs_linked once on init; reaching virtual
+-- processes via os.spawn or titan.lua imports env.titan_browser_process_linked.
+local function browser_markers(ir: tir.TirModule): (boolean, boolean)
+  local vfs, process = false, false
+  for i = 1, #ir.declared.imports do
+    if ir.declared.imports[i].name == "titan.lua" then return true, true end
+  end
+  if ir.name ~= "titan.os" then
+    for i = 1, #ir.requirements do
+      case ir.requirements[i]
+      when callable(symbol) then
+        if symbol.module == "titan.os" and not symbol.owner then
+          if symbol.name == "cwd" or symbol.name == "chdir" then vfs = true
+          elseif symbol.name == "spawn" then process = true end
+        end
+      end
+    end
+  end
+  return vfs, process
+end
+
+local function Image:initialize(init: Function, resolver: Function, view: integer, closures: const {Entry},
+                                imports: const {Import}, payload: integer,
+                                plans: const {RecordPlan}, required: const {RecordPlan},
+                                pool: const {integer}, slots: integer, traced: const {Entry},
+                                raw_traced: const {RawTrace},
+                                unions: const {UnionPlan}, union_imports: const {UnionPlan},
+                                vfs_linked: boolean, process_linked: boolean)
+  self:start(init)
+  const state = self:parameter(init, 0)
+  const fresh = self:alloca(i32, 4)
+  const module = self:external("titan_runtime_begin", ptr, {ptr, ptr, ptr, self.size_type, i32, ptr},
+                              {state, view, self:address(resolver), self:size(payload), self:int(slots), fresh})
+  const create, cached = self:block(init), self:block(init)
+  self:branch(self:binary(ne, self:load(fresh, i32, 4), self:int(0)), create, cached)
+  self:position(cached)
+  self:ret(module)
+  self:position(create)
+  self:bind(state, module, imports)
+  self:install_storage(state, module)
+  self:initialize_interfaces(state, module)
+  for i = 1, #self.raw_imports do
+    const raw = self.raw_imports[i]
+    const owner = self:pointer(module, self.modules[raw.owner])
+    self:helper(abi.Helper.raw_bind(), {state, owner, self:c_string(raw.name), self:c_string(raw.name .. "_key"),
+                                       raw.key, raw.cell})
+  end
+  for i = 1, #required do
+    const plan = required[i]
+    if plan.required then
+      const owner = self:pointer(module, self.modules[plan.owner.module])
+      if plan.is_public then
+        const binding = self:binding(module,record_name(plan.owner))
+        self:helper(abi.Helper.record_bind(), {state, module, self:int(plan.metatable), owner, binding})
+      else self:helper(abi.Helper.bind_metatable(), {state, module, self:int(plan.metatable), owner,
+             self:c_string(mt_name(plan.owner)), self:int(3)}) end
+    end
+  end
+  for i = 1, #union_imports do
+    const plan = union_imports[i]
+    if plan.required then
+      const owner = self:pointer(module, self.modules[plan.owner.module])
+      if plan.is_public then
+        const binding = self:binding(module,record_name(plan.owner))
+        self:helper(abi.Helper.union_bind(), {state, module, self:int(plan.metatable), owner, binding})
+      else self:helper(abi.Helper.bind_metatable(), {state, module, self:int(plan.metatable), owner,
+             self:c_string(mt_name(plan.owner)), self:int(4)}) end
+    end
+  end
+  if #pool > 0 then
+    self:external("titan_init_string_pool", ptr, {ptr, ptr, i32, ptr, self.size_type},
+                  {state, module, self:int(self.pool_slot), self:array(pool, ".titan.pool"), self:size(#pool)})
+  end
+  for i = 1, #traced do
+    const entry = traced[i]
+    if entry.bound then
+      self:helper(abi.Helper.trace_function(),
+                  {state, self:none(), self:none(),
+                   self:address(entry.lua), self:address(entry.strict)})
+    else
+      const display = trace_display(self.name, entry.symbol, entry.span, entry.captures ~= nil)
+      self:helper(abi.Helper.trace_function(),
+                  {state, self:c_string(entry.native.name), self:c_string(display),
+                   self:address(entry.lua), self:address(entry.strict)})
+    end
+  end
+  for i = 1, #raw_traced do
+    const item = raw_traced[i]
+    self:helper(abi.Helper.trace_function(),
+                {state, self:c_string(item.symbol), self:c_string(item.display),
+                 self:none(), self:none()})
+  end
+  for i = 1, #self.relays do
+    const relay = self.relays[i]
+    self:helper(abi.Helper.trace_function(),
+                {state, self:c_string(relay.native.name), self:c_string(relay.display),
+                 self:none(), self:address(relay.strict)})
+  end
+  for i = 1, #self.pairs do
+    const pair = self.pairs[i]
+    for j = 1, #pair.witness.methods do
+      const fn? = pair.adapters[j]
+      if fn then
+        const mapping = pair.witness.methods[j]
+        const display = record_name(pair.target.owner) .. ":" .. mapping.target.name ..
+                        " [adapter for " .. record_name(pair.concrete) .. ":" .. mapping.source.name .. "]"
+        self:helper(abi.Helper.trace_function(),
+                    {state, self:c_string(fn.name), self:c_string(display), self:none(), self:none()})
+      end
+    end
+  end
+  if #closures > 0 then
+    self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(1), self:c_string("installing Titan closures")})
+    for i = 1, #closures do
+      const entry = closures[i]
+      self:helper(abi.Helper.restore_empty(),
+                  {state, module, self:address(entry.lua), entry.key, self:address(entry.native), self:address(entry.strict)})
+      self:external("lua_setiuservalue", i32, {ptr, i32, i32}, {state, self:int(-2), self:int(i)})
+    end
+  end
+  for i = 1, #plans do
+    const plan = plans[i]
+    self:helper(abi.Helper.record_install(),
+                  {state, module, plan.schema, self:int(plan.metatable), self:int(plan.statics),
+                   self:int(plan.constructor), self:int(flag(plan.is_public))})
+  end
+  for i = 1, #unions do
+    const plan = unions[i]
+    self:helper(abi.Helper.union_install(),
+                {state, module, self:c_string(record_name(plan.owner)), self:int(plan.metatable),
+                 self:int(plan.statics), self:int(flag(plan.is_public))})
+  end
+  self:register_witnesses(state, module)
+  for i = 1, self.public_count do
+    const symbol = closures[i].symbol
+    if symbol.owner then
+      const slot = self:method_slot(symbol.owner)
+      self:helper(abi.Helper.nominal_member(), {state, module, self:int(slot), self:c_string(symbol.name),
+                                              self:int(i - 1), self:int(flag(symbol.receiver ~= nil))})
+    end
+  end
+  for i = 1, #self.writer_order do
+    const writer = self.writer_order[i]
+    self:helper(abi.Helper.array_writer(), {state, module, self:int(writer.slot), self:address(writer.fn)})
+  end
+  if vfs_linked then self:call(self:declare("titan_browser_vfs_linked", imported, i32, {}, wasm_import), {}) end
+  if process_linked then self:call(self:declare("titan_browser_process_linked", imported, i32, {}, wasm_import), {}) end
+  const published = self:external("titan_runtime_publish", ptr, {ptr, ptr, ptr}, {state, view, module})
+  if self.initializer then
+    const run, done = self:block(init), self:block(init)
+    self:branch(self:binary(eq, published, module), run, done)
+    self:position(run)
+    self:call(self.initializer, {state, module, self:none()})
+    self:jump(done)
+    self:position(done)
+  end
+  self:ret(published)
+end
+
+local function Image:emit_coverage_reader(prefix: string, sites: const {tir.CoverageSite})
+  const n = #sites
+  local files_table, fids_table, lines_table, file_count = 0, 0, 0, 0
+  if n > 0 then
+    const files: {string} = {}
+    const file_ids: {string: integer} = {}
+    const fids: {integer} = {}
+    const lines: {integer} = {}
+    for i = 1, n do
+      const site = sites[i]
+      const key = site.file.canonical_path
+      local fid? = file_ids[key]
+      if not fid then
+        fid = #files + 1
+        files[fid] = key
+        file_ids[key] = fid
+      end
+      fids[i] = self:int(fid)
+      lines[i] = self:int(site.line)
+    end
+    const file_ptrs: {integer} = {}
+    for i = 1, #files do file_ptrs[i] = self:c_string(files[i]) end
+    file_count = #files
+    files_table = self:array(file_ptrs as const {integer}, prefix .. "cov_files")
+    fids_table = self:array(fids as const {integer}, prefix .. "cov_fids")
+    lines_table = self:array(lines as const {integer}, prefix .. "cov_lines")
+  end
+  const fn = self:declare(prefix .. "coverage_read", public, i32, {ptr}, uwtable)
+  self:start(fn)
+  const state = self:parameter(fn, 0)
+  if n == 0 then
+    self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(0), self:int(0)})
+    self:ret(self:int(1))
+    return
+  end
+  const counters = self.coverage_counters
+  const do_reset, do_read = self:block(fn), self:block(fn)
+  const want_reset = self:external("lua_toboolean", i32, {ptr, i32}, {state, self:int(1)})
+  self:branch(self:binary(ne, want_reset, self:int(0)), do_reset, do_read)
+  self:position(do_reset)
+  self:each_index(fn, self:integer(n), function(idx: integer)
+    self:atomic_zero(self:index(counters, idx, 8))
+  end)
+  self:ret(self:int(0))
+  self:position(do_read)
+  self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(8), self:c_string("coverage snapshot")})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(0), self:int(4)})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(file_count), self:int(0)})
+  self:each_index(fn, self:integer(file_count), function(idx: integer)
+    const fp = self:load(self:index(files_table, idx, self.pointer_bytes), ptr, self.pointer_bytes)
+    self:external("lua_pushstring", ptr, {ptr, ptr}, {state, fp})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-2), self:binary(add, idx, self:integer(1))})
+  end)
+  self:external("lua_setfield", void, {ptr, i32, ptr}, {state, self:int(-2), self:c_string("files")})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(n), self:int(0)})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(n), self:int(0)})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(n), self:int(0)})
+  self:each_index(fn, self:integer(n), function(idx: integer)
+    const one_based = self:binary(add, idx, self:integer(1))
+    const fid = self:cast(sext, self:load(self:index(fids_table, idx, 4), i32, 4), i64)
+    const line = self:cast(sext, self:load(self:index(lines_table, idx, 4), i32, 4), i64)
+    const count = self:atomic_load(self:index(counters, idx, 8))
+    self:external("lua_pushinteger", void, {ptr, i64}, {state, fid})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-4), one_based})
+    self:external("lua_pushinteger", void, {ptr, i64}, {state, line})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-3), one_based})
+    self:external("lua_pushinteger", void, {ptr, i64}, {state, count})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-2), one_based})
+  end)
+  self:external("lua_setfield", void, {ptr, i32, ptr}, {state, self:int(-4), self:c_string("counts")})
+  self:external("lua_setfield", void, {ptr, i32, ptr}, {state, self:int(-3), self:c_string("lines")})
+  self:external("lua_setfield", void, {ptr, i32, ptr}, {state, self:int(-2), self:c_string("file_ids")})
+  self:ret(self:int(1))
+end
+
+local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagnostic.Cancel): boolean
+  const stem = mangle(ir.name)
+  const prefix = stem .. "_"
+  const name = self:c_string(ir.name)
+  const nothing = self:none()
+  const symbols: {Symbol} = {}
+  const entries: {string: Entry} = {}
+  const traced: {Entry} = {}
+  const raw_traced: {RawTrace} = {}
+  self.c_declarations = ir.c_declarations
+  const physical = self:declare(prefix .. "source_owner", public, ptr, {}, hidden_symbol)
+  self.scope_identity = self:address(physical)
+  if ir.coverage_enabled and #ir.coverage > 0 then self.coverage_counters = self:counters(#ir.coverage) end
+  self:public_reverse(ir.adapters)
+  for i = 1, #ir.functions do
+    if cancel:cancelled() then return false end
+    const fn = ir.functions[i]
+    case fn.role
+    when raw(raw) then
+      self:declare_raw(fn, raw, symbols)
+      raw_traced[#raw_traced + 1] = RawTrace(fn.symbol.name, raw.module .. "." .. raw.name)
+    when adopt(ordinal) then
+      const helper = self:native(prefix .. "adopt_" .. ordinal, fn.signature, internal, true)
+      self.adopters[fn.symbol] = helper
+      raw_traced[#raw_traced + 1] = RawTrace(helper.name, ir.name .. "." .. fn.symbol.name)
+    when initializer() then self.initializer = self:native(prefix .. "initialize", fn.signature, internal, #fn.regions > 0)
+    else
+      const member = qualified(fn.symbol)
+      const entry = self:entry(fn, prefix, member)
+      entries[member] = entry
+      if entry.captures then self.lambdas[fn.symbol] = entry end
+      traced[#traced + 1] = entry
+    end
+  end
+  const rows = metadata.inventory(ir.declared)
+  const members: {integer} = {}
+  const closures: {Entry} = {}
+  for i = 1, #rows do
+    const row = rows[i]
+    if row.kind == 1 then
+      const entry? = entries[row.name]
+      if not entry then raise Failure("LLVMModule", "missing body for " .. row.name) end
+      self.closures[row.name] = #closures
+      closures[#closures + 1] = entry
+    end
+  end
+  self:plan_interfaces(ir, prefix, closures, traced)
+  self.public_count = #closures
+  for i = 1, #traced do
+    const entry = traced[i]
+    const member = entry.symbol:qualified_name()
+    if not entry.captures and self.closures[member] == nil then
+      self.closures[member] = #closures
+      closures[#closures + 1] = entry
+    end
+  end
+  for i = self.public_count + 1, #closures do
+    const entry = closures[i]
+    const member = entry.symbol:qualified_name()
+    const descriptor = self:structure({self:c_string(member), self:counted(abi.export_key(types.Export.func(entry.symbol))),
+        self:int(1), self:int(0), self:int(i - 1), self:address(entry.native), nothing, entry.key})
+    const address = self:global(descriptor, ".titan.private." .. i, self.pointer_bytes)
+    symbols[#symbols + 1] = Symbol(source_member(ir.name, member), address)
+  end
+  local slots = self:variable_slots(ir, #closures, symbols)
+  const plans, required = self:plans(ir, slots)
+  slots = slots + 2 * #plans + #required
+  const unions, union_imports = self:union_plans(ir, slots)
+  slots = slots + 2 * #unions + #union_imports
+  for i = 1, #plans do
+    const plan = plans[i]
+    if not plan.is_public then
+      const key = mt_name(plan.owner)
+      symbols[#symbols + 1] = Symbol(key, self:global(self:int(plan.metatable), key, 4))
+    end
+  end
+  for i = 1, #unions do
+    const plan = unions[i]
+    if not plan.is_public then
+      const key = mt_name(plan.owner)
+      symbols[#symbols + 1] = Symbol(key, self:global(self:int(plan.metatable), key, 4))
+    end
+  end
+  slots = self:interface_slots(slots, symbols)
+  slots = self:array_writers(ir, slots)
+  const pool = self:string_pool(ir, slots)
+  if #pool > 0 then slots = slots + 1 end
+  const imports, payload = self:import_plan(ir, slots)
+  slots = slots + #imports
+  self.owned_start = slots
+  if slots > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
+  self:plan_witnesses(ir)
+  const schemas = self:schemas(plans, prefix)
+  for i = 1, #rows do
+    const row = rows[i]
+    local slot, native, tag, schema = -1, nothing, nothing, nothing
+    if row.kind == 1 then
+      const entry = entries[row.name]
+      slot = self.closures[row.name]
+      native, tag = self:address(entry.native), entry.key
+      symbols[#symbols + 1] = Symbol(entry.native.name, native)
+      const owner? = entry.symbol.owner
+      if owner and entry.symbol.name == "new" then
+        case owner.kind when record_type() then self.records[record_name(owner)].constructor = slot end
+      end
+    elseif row.kind == 2 then
+      slot = self.variables[row.name]
+      if row.flags & 1 == 0 then
+        native = self:variable_accessor(prefix, row.name, slot, self.variable_types[row.name])
+      end
+    elseif row.kind == 3 then
+      const plan = self.records[ir.name .. "." .. row.name]
+      schema, slot = plan.schema, plan.statics
+    elseif row.kind == 5 then native = self.public_entries[cmodel.public_entry(ir.name, row.name)]
+    elseif row.kind == 6 then slot = self.unions[ir.name .. "." .. row.name].statics
+    elseif row.kind ~= 4 and row.kind ~= 7 and row.kind ~= 8 then
+      raise Failure("LLVMModule", "unsupported runtime member: " .. row.name)
+    end
+    members[i] = self:structure({self:c_string(row.name), self:counted(row.key), self:int(row.kind),
+                                 self:int(row.flags), self:int(slot), native, schema, tag})
+  end
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    case fn.role
+    when raw(raw) then
+      const native = self.declarations[fn.symbol.name]
+      if not self:body(fn, native, raw.module .. "." .. raw.name, cancel) then return false end
+      if ir.coverage_build and raw.module == ir.name then
+        const forward = self:declare(fn.symbol.name .. "_cov", public, native.result, native.params, hidden_symbol)
+        self:start(forward)
+        const fargs: {integer} = {}
+        for p = 1, #native.params do fargs[p] = self:parameter(forward, p - 1) end
+        const out = self:call(native, fargs as const {integer})
+        if native.result == void then self:ret() else self:ret(out) end
+      end
+    when adopt() then
+      if not self:body(fn, self.adopters[fn.symbol], ir.name .. "." .. fn.symbol.name, cancel) then return false end
+    when initializer() then
+      if not self:body(fn, self.initializer, ir.name .. " initialization", cancel) then return false end
+    else
+      const member = qualified(fn.symbol)
+      const entry = entries[member]
+      const display = trace_display(ir.name, entry.symbol, entry.span, entry.captures ~= nil)
+      if not self:body(fn, entry.native, display, cancel) then return false end
+      self:wrapper(entry, display, payload, false)
+      self:wrapper(entry, display, payload, true)
+    end
+  end
+  self:emit_interfaces(payload)
+  local fallback: source.Span?
+  if #ir.functions > 0 then fallback = ir.functions[1].entry.span end
+  self:emit_witnesses(fallback)
+  const table = self:array(members as const {integer}, prefix .. "members")
+  const init = self:declare(prefix .. "init", public, ptr, {ptr}, uwtable)
+  const resolver = self:declare(prefix .. "symbols", public, ptr, {ptr})
+  self:array_writer_bodies(resolver)
+  const manifest = self:manifest(name, prefix, payload, traced, symbols, resolver)
+  const reflection = self:reflection(ir, manifest, traced, prefix, symbols)
+  symbols[#symbols + 1] = Symbol("__titan_reflection", reflection)
+  slots = slots + #self.owned_order
+  if slots > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
+  self.module_slots = slots
+  symbols[#symbols + 1] = Symbol("__titan_transfer_manifest", manifest)
+  const info = self:structure({name, self:counted(self.spec.abi_key), self:address(init), self:size(#members),
+                               table, self:size(#plans), schemas, manifest})
+  const view = self:global(info, prefix .. "view", self.pointer_bytes)
+  self:start(physical)
+  self:ret(view)
+  const runtime = self:declare(prefix .. "runtime", public, ptr, {})
+  self:start(runtime)
+  self:ret(view)
+  const opener = self:declare("luaopen_" .. stem, public, i32, {ptr}, uwtable)
+  self:start(opener)
+  self:ret(self:external("titan_runtime_open", i32, {ptr, ptr, ptr}, {self:parameter(opener, 0), view, self:address(opener)}))
+  local vfs_linked, process_linked = false, false
+  case self.spec.source_label when browser() then vfs_linked, process_linked = browser_markers(ir) end
+  self:initialize(init, resolver, view, closures as const {Entry}, imports, payload, plans, required, pool, slots,
+                  traced as const {Entry}, raw_traced as const {RawTrace}, unions, union_imports,
+                  vfs_linked, process_linked)
+  if ir.coverage_enabled then self:emit_coverage_reader(prefix, ir.coverage) end
+  self:accessors(prefix, envelope, symbols)
+  symbols[#symbols + 1] = Symbol(runtime.name, self:address(runtime))
+  symbols[#symbols + 1] = Symbol(init.name, self:address(init))
+  symbols[#symbols + 1] = Symbol(opener.name, self:address(opener))
+  self:resolver(resolver, symbols as const {Symbol})
+  return true
+end

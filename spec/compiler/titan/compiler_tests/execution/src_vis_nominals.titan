@@ -1,0 +1,12 @@
+-- source_import_local_visibility_spec.lua@217 provider
+local record Pair
+  -- titan-lint: allow(prefer-const-local-field)
+  left: integer
+  -- titan-lint: allow(prefer-const-local-field)
+  right: integer
+end
+
+local union Outcome
+  ready(Pair)
+  failed(string)
+end

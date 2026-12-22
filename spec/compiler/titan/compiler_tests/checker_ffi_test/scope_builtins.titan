@@ -1,0 +1,213 @@
+-- State scope builtins: the 0.6 ffi_scope_builtin_spec.lua checks.
+function test_scope_builtin_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 ffi_scope_builtin_spec.lua@21: creates scope storage in place and reads its token
+  out:module([[record Owner
+    local scope: foreign titan_scope
+    active: foreign titan_scope_token
+end
+
+local function keep(token: foreign titan_scope_token): foreign titan_scope_token
+    return token
+end
+
+function f(): Owner
+    local scope = foreign titan_scope.new()
+    local typed: foreign titan_scope = foreign titan_scope.new()
+    local token = scope.token
+    local copy: foreign titan_scope_token = keep(typed.token)
+    local owner = Owner { scope = foreign titan_scope.new(), active = token }
+    owner.active = owner.scope.token
+    owner.active = copy
+    local zero = foreign titan_scope_token.new()
+    return owner
+end
+]],
+    [[]])
+  -- S0 ffi_scope_builtin_spec.lua@46: never copies a scope
+  out:module([[function f()
+    local scope = foreign titan_scope.new()
+    local other = scope
+end
+]],
+    [[test.titan:3:19: type error: a 'titan_scope' is storage for one publication and cannot be copied in declaration of local variable other; use it in place, or pass its '.token'
+]])
+  out:module([[function f()
+    local scope = foreign titan_scope.new()
+    local other: foreign titan_scope = scope
+end
+]],
+    [[test.titan:3:40: type error: a 'titan_scope' is storage for one publication and cannot be copied in declaration of local variable other; use it in place, or pass its '.token'
+]])
+  out:module([[function f()
+    local scope = foreign titan_scope.new()
+    local other = foreign titan_scope.new()
+    other = scope
+end
+]],
+    [[test.titan:4:13: type error: a 'titan_scope' is storage for one publication and cannot be copied in assignment; use it in place, or pass its '.token'
+]])
+  out:module([[local function take(scope: foreign titan_scope) end
+function f()
+    local scope = foreign titan_scope.new()
+    take(scope)
+end
+]],
+    [[test.titan:4:10: type error: a 'titan_scope' is storage for one publication and cannot be copied in argument 1 of call to function 'take'; use it in place, or pass its '.token'
+]])
+  out:module([[record Owner
+    local scope: foreign titan_scope
+end
+local function give(owner: Owner): foreign titan_scope
+    return owner.scope[0]
+end
+]],
+    [[test.titan:5:12: type error: a 'titan_scope' is storage for one publication and cannot be copied in return; use it in place, or pass its '.token'
+]])
+  -- S0 ffi_scope_builtin_spec.lua@83: exposes only the read-only token
+  out:module([[function f(token: foreign titan_scope_token)
+    local scope = foreign titan_scope.new()
+    scope.token = token
+end
+]],
+    [[test.titan:3:11: type error: the 'token' of a 'titan_scope' is read-only; publish the scope with 'in <scope> do ... end'
+]])
+  out:module([[function f()
+    local scope = foreign titan_scope.new()
+    local x = scope.publication
+end
+]],
+    [[test.titan:3:21: type error: C type 'foreign titan_scope' has no member 'publication' visible to Titan
+]])
+  out:module([[function f(token: foreign titan_scope_token)
+    local x = token.scope
+end
+]],
+    [[test.titan:2:21: type error: C type 'foreign titan_scope_token' has no member 'scope' visible to Titan
+]])
+  -- S0 ffi_scope_builtin_spec.lua@103: exports a token through public foreign signatures
+  out:module([[foreign type token_alias = titan_scope_token
+
+foreign function echo(token: titan_scope_token): titan_scope_token
+    return token
+end
+
+foreign function through_alias(token: token_alias, scope: *titan_scope): int
+    return 0
+end
+]],
+    [[]])
+  -- S0 ffi_scope_builtin_spec.lua@117: imports token and scope signatures from a compiled provider
+  out:module([[local p = import "provider"
+foreign function relay(token: titan_scope_token, scope: *titan_scope): titan_scope_token
+    local n = p.scoped(scope)
+    return p.echo(token)
+end
+]],
+    [[]],
+    {Provider("provider", [[foreign function echo(token: titan_scope_token): titan_scope_token
+    return token
+end
+foreign function scoped(scope: *titan_scope): int
+    return 0
+end
+]])})
+  -- S0 ffi_scope_builtin_spec.lua@141: rejects addresses of scalar, pointer, and array locals in adopting blocks (A6)
+  out:module([[local foreign function f(token: titan_scope_token, p: *int): const *int
+  in token do
+    local n: foreign int = 1
+    return n
+  catch
+  end
+  return p
+end
+]],
+    [[test.titan:4:12: type error: 'n' is kept alive only inside the 'in' block and cannot be stored in or returned to the foreign function; write a cast if the storage outlives the block
+]])
+  out:module([[foreign type IntPointer = *int
+local foreign function f(token: titan_scope_token, p: *int): *IntPointer
+  in token do
+    local q: foreign *int = p
+    return q
+  catch
+  end
+  return nil
+end
+]],
+    [[test.titan:5:12: type error: 'q' is kept alive only inside the 'in' block and cannot be stored in or returned to the foreign function; write a cast if the storage outlives the block
+]])
+  out:module([[local foreign function f(token: titan_scope_token, p: *int): const *int
+  in token do
+    local a = foreign int.new_array(4)
+    return a
+  catch
+  end
+  return p
+end
+]],
+    [[test.titan:4:12: type error: 'a' is kept alive only inside the 'in' block and cannot be stored in or returned to the foreign function; write a cast if the storage outlives the block
+]])
+  out:module([[local foreign function f(token: titan_scope_token, p: *int): const *int
+  in token do
+    local q: foreign *int = p
+    return q
+  catch
+  end
+  return p
+end
+]],
+    [[]])
+  out:module([[local foreign function f(token: titan_scope_token, p: *int): const *void
+  in token do
+    local q: foreign *int = p
+    return q
+  catch
+  end
+  return p
+end
+]],
+    [[]])
+  out:module([[local foreign function f(token: titan_scope_token, p: *int): *unsigned char
+  in token do
+    local a = foreign int.new_array(4)
+    return a
+  catch
+  end
+  return nil
+end
+]],
+    [[test.titan:4:12: type error: 'a' is kept alive only inside the 'in' block and cannot be stored in or returned to the foreign function; write a cast if the storage outlives the block
+]])
+  out:module([[local foreign function f(token: titan_scope_token, p: *int): *unsigned char
+  in token do
+    local n: foreign int = 1
+    return n
+  catch
+  end
+  return nil
+end
+]],
+    [[test.titan:4:12: type error: 'n' is kept alive only inside the 'in' block and cannot be stored in or returned to the foreign function; write a cast if the storage outlives the block
+]])
+  out:module([[local foreign function f(token: titan_scope_token, p: *int): *unsigned char
+  in token do
+    local q: foreign *int = p
+    return q
+  catch
+  end
+  return nil
+end
+]],
+    [[]])
+  out:module([[local foreign function f(token: titan_scope_token, p: *int): const *int
+  local outer: int = 1
+  in token do
+    return outer
+  catch
+  end
+  return p
+end
+]],
+    [[]])
+  if out.text ~= "" then raise out.text end
+end

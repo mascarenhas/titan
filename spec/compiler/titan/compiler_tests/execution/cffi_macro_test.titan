@@ -1,0 +1,35 @@
+-- Execution cases migrated from spec/coder/ffi_macro_aggregate_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _macro_49 = import "compiler_tests.execution.cffi_macro_49"
+local _macro_94 = import "compiler_tests.execution.cffi_macro_94"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_macro_test", nil)
+  chunk()
+end
+
+-- S0 ffi_macro_aggregate_spec.lua@49: compound-literal macro value code generation evaluates each macro value as C does
+function test_evaluates_each_macro_value_as_c_does(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_macro_49"
+local ok, err = pcall(function()
+assert(test.values() == 7, test.values())
+assert(test.copy() == 904)
+assert(test.borrowed() == 4)
+assert(test.by_value() == 230 + 41 + 55 + 255)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_macro_aggregate_spec.lua@94: compound-literal macro value code generation lowers macro values in foreign function bodies and under --target browser
+function test_lowers_macro_values_in_foreign_function_bodies_and_under_target_browser(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_macro_94"
+local ok, err = pcall(function()
+assert(test.call() == 4 + 41 + 4)
+end)
+assert(ok, err)
+]])
+end

@@ -1,0 +1,100 @@
+local test = import "test"
+local strings = import "string"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local parser = import "titan-compiler.parser"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local checker = import "titan-compiler.checker"
+local metadata = import "titan-compiler.metadata"
+
+local record Catalog
+  const owner: types.InterfaceSnapshot?
+  reads: integer?
+end
+
+function Catalog:cancelled(): boolean return false end
+function Catalog:public_view(name: string): types.InterfaceSnapshot?
+  self.reads = (self.reads or 0) + 1
+  if self.owner and name == self.owner.name then return self.owner end
+  return nil
+end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function located(issue: diagnostic.Issue): diagnostic.Diagnostic
+  case issue.reason
+  when located(problem) then return problem
+  when external(_, _, message) then raise message
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise located(issues[1]):format()
+  end
+end
+
+local function check(text: string, name: string?, imports: (const {checker.Imported})?,
+                     owner: types.InterfaceSnapshot?, lookup: Catalog?, visibility: checker.LocalVisibility?): checker.Check
+  const module = name or "test"
+  const file = source.SourceFile(module .. ".titan", "/src/" .. module .. ".titan", text, 1)
+  const catalog = lookup or Catalog(owner)
+  const tree = ok(checker.assemble(module, {ok(parser.parse_request(file, catalog))}))
+  return ok(checker.check(tree, imports or {}, destination(), nil, catalog, nil, catalog, visibility))
+end
+
+local function program(text: string, name: string?, imports: (const {checker.Imported})?, owner: types.InterfaceSnapshot?): checker.CheckedModule
+  const result = check(text, name, imports, owner)
+  if #result.issues > 0 then raise located(result.issues[1]):format() .. " in " .. text end
+  return result.checked
+end
+
+local function rejects(text: string, fragment: string, imports: (const {checker.Imported})?): diagnostic.Diagnostic
+  const result = check(text, nil, imports)
+  test.assert(not result.checked and #result.issues > 0, "unexpectedly accepted " .. text)
+  for i = 1, #result.issues do
+    const problem = located(result.issues[i])
+    if strings.find(problem.message, fragment, 1, true) then return problem end
+  end
+  raise "expected " .. fragment .. ", got " .. located(result.issues[1]):format() .. " in " .. text
+end
+
+local function decoded(module: checker.CheckedModule): types.InterfaceSnapshot
+  const spec = module.target
+  const bytes = ok(metadata.encode_public(module:declared_interface(), spec))
+  return ok(metadata.read_public(bytes, module.name, spec, metadata.reader(), Catalog(nil)))
+end
+
+local function find_fn(module: checker.CheckedModule, name: string): checker.Function
+  for i = 1, #module.functions do
+    const fn = module.functions[i]
+    if fn.symbol:qualified_name() == name then return fn end
+  end
+  raise "missing function " .. name
+end
+
+local function returned(fn: checker.Function): checker.Expression
+  const body = fn.body.statements
+  case body[#body].kind when return_values(values) then return values[1]
+  else raise "missing return in " .. fn.symbol.name end
+end
+
+local function binding(stmt: checker.Statement): (checker.Binding, checker.Expression)
+  case stmt.kind when bind(bindings, values) then return bindings[1], values[1]
+  else raise "missing binding: " .. stmt.span:text() end
+end
+
+local function application(expr: checker.Expression): types.Application
+  case expr.kind
+  when instantiate(_, use) then return use
+  when call(plan) then return plan.application
+  else raise "missing generic application: " .. expr.span:text()
+  end
+end

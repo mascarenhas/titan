@@ -1,0 +1,82 @@
+local function earlier(a: Finding, b: Finding): boolean
+  if a.at.file.display_path ~= b.at.file.display_path then return a.at.file.display_path < b.at.file.display_path end
+  if a.line ~= b.line then return a.line < b.line end
+  if a.column ~= b.column then return a.column < b.column end
+  if a.id ~= b.id then return a.id < b.id end
+  return a.text < b.text
+end
+
+local function sift(items: {Finding}, top: integer, limit: integer)
+  while top * 2 <= limit do
+    local child = top * 2
+    if child < limit and earlier(items[child], items[child + 1]) then child = child + 1 end
+    if not earlier(items[top], items[child]) then return end
+    items[top], items[child] = items[child], items[top]
+    top = child
+  end
+end
+
+local function issues(items: {Finding}): const {diagnostic.Issue}
+  for i = #items // 2, 1, -1 do sift(items, i, #items) end
+  for i = #items, 2, -1 do
+    items[1], items[i] = items[i], items[1]
+    sift(items, 1, i - 1)
+  end
+  const result: {diagnostic.Issue} = {}
+  for i = 1, #items do
+    const item = items[i]
+    const at = diagnostic.Diagnostic(item.at, item.id, item.text)
+    result[i] = diagnostic.Issue(diagnostic.Stage.lint(), item.level, diagnostic.Reason.located(at))
+  end
+  return result as const {diagnostic.Issue}
+end
+
+local function severity(item: Finding): string return item.level == warning and "warning" or "hint" end
+
+function Report:human(): string
+  const text = strings.writer()
+  defer text:close()
+  for i = 1, #self.details do
+    const item = self.details[i]
+    text:write(item.at.file.display_path .. ":" .. item.line .. ":" .. item.column .. ": " .. severity(item) ..
+               "[" .. item.id .. "]: " .. item.text .. "\n")
+  end
+  return text:drain()
+end
+
+-- Keep field order and the version-1 escaping contract, including DEL.
+local const escapes: {integer:string} = {
+  [34] = '\\"', [92] = "\\\\", [8] = "\\b", [12] = "\\f", [10] = "\\n", [13] = "\\r", [9] = "\\t",
+}
+local function quote(out: strings.StringWriter, text: string)
+  out:write('"')
+  local start = 1
+  for i = 1, #text do
+    const byte = strings.byte(text, i)
+    if byte == 34 or byte == 92 or byte < 32 or byte == 127 then
+      out:write(strings.sub(text, start, i - 1))
+      out:write(escapes[byte] or strings.format("\\u%04x", byte))
+      start = i + 1
+    end
+  end
+  out:write(strings.sub(text, start))
+  out:write('"')
+end
+
+function Report:json(): string
+  const out = strings.writer()
+  defer out:close()
+  out:write('{"version":' .. FORMAT_VERSION .. ',"diagnostics":[')
+  for i = 1, #self.details do
+    const item = self.details[i]
+    if i > 1 then out:write(",") end
+    out:write('{"file":')
+    quote(out, item.at.file.display_path)
+    out:write(',"line":' .. item.line .. ',"col":' .. item.column .. ',"severity":"' .. severity(item) ..
+              '","rule":"' .. item.id .. '","message":')
+    quote(out, item.text)
+    out:write(',"denied":' .. (item.denied and "true" or "false") .. '}')
+  end
+  out:write("]}\n")
+  return out:drain()
+end

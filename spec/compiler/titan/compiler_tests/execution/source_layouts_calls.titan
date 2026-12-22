@@ -1,0 +1,4 @@
+-- Passes the owner's C struct by value between two of its functions.
+local owner = import "compiler_tests.execution.source_layouts_owner.titan"
+
+function red_of(v: integer): integer return owner.red(owner.make(v)) end

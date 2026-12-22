@@ -1,0 +1,11 @@
+-- S0 c_ffi_owned_types_spec.lua@42: source-written owned C type code generation publishes owned-C metatables only after initialization succeeds
+foreign import "cffi_owned_1.h"
+local type Item = owned *ffi_item
+local item: Item = foreign ffi_item.new()
+function ready(): boolean
+    return true
+end
+function make(): value
+    const made: Item = foreign ffi_item.new()
+    return made
+end

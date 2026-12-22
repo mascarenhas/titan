@@ -265,9 +265,7 @@ native Titan frame outside `titan.test` and `titan.test.runner`, or
 
 Concise failure output prints the rendered error at the first frame owned by
 the test's logical module (falling back to the first external Titan frame).
-`-v`/`--verbose` appends the full raw traceback. Accurate frame attribution
-relies on normal `#line` directives and debug information; avoid
-`--no-line-directives` for test builds.
+`-v`/`--verbose` appends the full raw traceback. Accurate frame attribution relies on DWARF debug information emitted by `titanc`.
 
 ## Asynchronous tests
 

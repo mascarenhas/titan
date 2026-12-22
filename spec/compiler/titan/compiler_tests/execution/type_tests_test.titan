@@ -1,0 +1,110 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.type_tests_mod"
+
+local const MOD = "compiler_tests.execution.type_tests_mod"
+
+function test_type_tests_boxed_values_c_checks_and_aggregates(_: test.Context)
+  test.assert(_m.is_pair() and _m.is_number())
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+
+    -- L32
+    assert(m.is_integer(42))
+    assert(m.is_integer(42.0))
+    assert(not m.is_integer(42.5))
+    assert(not m.is_integer(math.huge))
+    assert(not m.is_integer(0 / 0))
+    assert(not m.is_integer(math.maxinteger + 0.0))
+    assert(not m.is_integer("42"))
+
+    assert(m.is_float(42))
+    assert(m.is_float(42.5))
+    assert(not m.is_float("42"))
+
+    assert(m.is_boolean(nil))
+    assert(m.is_boolean({}))
+    assert(m.is_function(nil))
+    assert(m.is_function("not callable"))
+    assert(m.is_function({}))
+
+    assert(m.is_nil(nil))
+    assert(not m.is_nil(false))
+    assert(m.is_string("text"))
+    assert(not m.is_string({}))
+
+    local arr = m.make_array()
+    assert(m.is_array(arr))
+    assert(not m.is_array({1, 2}))
+    assert(m.is_map({[1] = 2}))
+    assert(not m.is_map(arr))
+
+    local first = m.make_first()
+    local second = m.make_second()
+    assert(m.is_first(first))
+    assert(not m.is_first(second))
+    assert(not m.is_first(m))
+
+    assert(m.is_optional_integer(nil))
+    assert(m.is_optional_integer(42))
+    assert(m.is_optional_integer(42.0))
+    assert(not m.is_optional_integer(42.5))
+
+    assert(m.is_optional_boolean(nil))
+    assert(m.is_optional_boolean(false))
+    assert(m.is_optional_boolean(1))
+    assert(m.is_optional_boolean("truthy"))
+    assert(m.as_optional_boolean(nil) == nil)
+    assert(m.as_optional_boolean(false) == false)
+    assert(m.as_optional_boolean(1) == true)
+    assert(m.as_optional_boolean("truthy") == true)
+    assert(m.is_optional_function(nil))
+    assert(m.is_optional_function("not callable"))
+
+    assert(m.identity(1))
+    assert(m.constant_test())
+    assert(m.optional_int(1))
+    assert(not m.optional_int(nil))
+
+    local yes, yes_calls = m.once(42)
+    local no, no_calls = m.once("42")
+    assert(yes and yes_calls == 1)
+    assert(not no and no_calls == 1)
+
+    local ok, err = pcall(m.propagates_operand_error)
+    assert(not ok and tostring(err):find("operand failed", 1, true), tostring(err))
+
+    -- L190
+    assert(m.is_c_integer(42))
+    assert(m.is_c_integer(42.0))
+    assert(not m.is_c_integer(42.5))
+    assert(not m.is_c_integer("42"))
+    assert(m.is_c_float(42))
+    assert(m.is_c_float(42.5))
+    assert(not m.is_c_float("42"))
+
+    local ptr = m.sample_lightuserdata()
+    assert(m.is_c_pointer(nil))
+    assert(m.is_c_pointer(ptr))
+    assert(not m.is_c_pointer("pointer"))
+    assert(not m.as_c_pointer(nil))
+    assert(m.as_c_pointer(ptr))
+
+    assert(m.is_c_userdata(nil))
+    assert(m.is_c_userdata(m))
+    assert(m.is_c_userdata(first))
+    assert(not m.is_c_userdata({}))
+
+    assert(m.is_c_tvalue(nil))
+    assert(m.is_c_tvalue("anything"))
+    assert(m.is_c_tvalue({}))
+
+    assert(m.has_string(1))
+    assert(not m.has_string(0))
+
+    -- L262
+    assert(m.is_pair())
+    assert(m.is_number())
+  ]], "type_tests_test")
+  const _ = chunk()
+end

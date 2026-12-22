@@ -1,0 +1,29 @@
+--- A backend only consumes physical IR carrying the verifier's proof.
+local diagnostic = import "titan-compiler.diagnostic"
+local verifier = import "titan-compiler.verifier"
+
+record ObjectFile
+  const name: string
+  const bytes: string
+end
+
+record ObjectSet
+  const primary: ObjectFile
+  const companions: const {ObjectFile}
+  const ir_text: string?
+end
+
+--- A linked module has an in-image resolver. A dynamic one has an exact
+-- elected provider path, potentially shared by several logical modules.
+record Module
+  const name: string
+  const provider: string?
+end
+
+interface Backend
+  function emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|ObjectSet|>
+  function launcher(entry: string, modules: const {Module}, cancel: diagnostic.Cancel,
+                    image_key: string?, no_uv_bootstrap: boolean?,
+                    coverage_modules: (const {string})?): diagnostic.Result<|ObjectFile|>
+  function close()
+end

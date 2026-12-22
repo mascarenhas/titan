@@ -1,0 +1,46 @@
+-- A numeral beside a C operand computes in C, and a read-only C array
+-- decays to a const pointer in a C variadic call (doc/language/ffi.md).
+foreign import "c_numerals.h"
+
+function mask_not(x: foreign unsigned int): integer
+  const r: foreign unsigned int = x & (~0xFFFFFFFF)
+  return r as integer
+end
+
+function minus_u32_max(x: foreign unsigned int): integer
+  const r: foreign unsigned int = x + (-0xFFFFFFFF)
+  return r as integer
+end
+
+function minus_one(x: foreign unsigned int): integer
+  const r: foreign unsigned int = x + (-1)
+  return r as integer
+end
+
+function wraps_u64(x: foreign unsigned long long): boolean
+  return x + 0xFFFFFFFFFFFFFFFF == (0 as foreign unsigned long long)
+end
+
+-- A non-literal Titan integer enters as lua_Integer; the usual conversions
+-- then apply as in C, while a written cast keeps its range check.
+function add_u64(x: integer): integer
+  return ((5 as foreign unsigned long long) + x) as integer
+end
+
+function le_u64(x: integer): boolean
+  return x <= (11 as foreign unsigned long long)
+end
+
+function ge_u32(x: integer): boolean
+  return (11 as foreign unsigned int) >= x
+end
+
+function written_u64(x: integer): boolean
+  return (x as foreign unsigned long long) > (11 as foreign unsigned long long)
+end
+
+function read_only_arrays(): integer
+  local const fixed = foreign int.new_array(2)
+  local const box: foreign cn_box = ffi.cn_seed
+  return (ffi.cn_first(1, fixed) + ffi.cn_first(1, box.arr)) as integer
+end

@@ -1,0 +1,8 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@185: C type names shadowed by function-like macros probes C operators whose operands return the shadowed typedef
+foreign import "cffi_macro_shadowed.h"
+            function same(doubled: boolean): boolean
+                local left: foreign function (int, int): cui_box = ffi.cui_box_pick(0)
+                const right: foreign function (int, int): cui_box = ffi.cui_box_pick(1)
+                if doubled then left = right end
+                return left == right
+            end

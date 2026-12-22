@@ -1,0 +1,252 @@
+--- A caller selects the installation policy explicitly. No directory name
+-- changes the meaning of a file outside the installed-tree check.
+union ProviderPolicy
+  modules(root: string)
+  support()
+end
+
+record ProviderReport
+  const modules: const {types.InterfaceSnapshot}
+end
+
+local union CarrierKind
+  object()
+  archive()
+  shared()
+end
+
+local record Carrier
+  const support: boolean
+  const plan: (const {backend.ObjectFile})?
+  const modules: {types.InterfaceSnapshot}
+  const digests: {string: string}
+  const archive: ArchiveMap?
+  members: integer
+end
+
+local function classify(filename: string, spec: targets.TargetSpec): (CarrierKind, string)
+  if #filename == 0 or strings.find(filename, "\0") then reject("invalid provider path") end
+  const suffix = path.extension(filename)
+  const stem = strings.sub(filename, 1, #filename - #suffix)
+  if #stem == 0 or #path.basename(filename) == #suffix then reject("missing provider stem") end
+  if suffix == ".a" then return CarrierKind.archive(), stem end
+  if suffix == ".o" then return CarrierKind.object(), stem end
+  case spec.object_format
+  when elf() then if suffix == ".so" then return CarrierKind.shared(), stem end
+  when macho() then if suffix == ".so" or suffix == ".dylib" then return CarrierKind.shared(), stem end
+  when coff() then
+    if strings.lower(suffix) == ".dll" then return CarrierKind.shared(), stem end
+    if strings.lower(suffix) == ".obj" then return CarrierKind.object(), stem end
+  end
+  raise Refusal.invalid("incompatible provider suffix: " .. suffix)
+end
+
+-- This check is lexical only: the caller owns symlink and filesystem checks
+-- and supplies absolute, canonical names. A physical prefix may end in titan.
+local function installed_stem(root: string, stem: string): string
+  if #root == 0 or strings.find(root, "\0") or not path.is_absolute(root) or not path.is_absolute(stem) then
+    reject("expected absolute provider root and file")
+  end
+  local start = path.to_slash(path.normalize(root))
+  if strings.sub(start, -1) ~= "/" then start = start .. "/" end
+  const filename = path.to_slash(stem)
+  if path.to_slash(path.normalize(stem)) ~= filename or strings.sub(filename, 1, #start) ~= start then
+    reject("provider outside module root")
+  end
+  const tail = strings.sub(filename, #start + 1)
+  if #tail == 0 or strings.find(tail, ".") or strings.find(tail, "\\") then reject("invalid installed provider stem") end
+  return (strings.gsub(tail, "/", function (_: string): string return "." end))
+end
+
+-- Seeding every published root is essential: an archive can contain
+-- independent roots as well as private transitive dependencies outside that
+-- prefix. These additional objects do not become independently discoverable.
+local function Carrier:reachable(stem: string, budget: Budget)
+  const all: {string: types.InterfaceSnapshot}, seen: {string: boolean} = {}, {}
+  const queue: {types.InterfaceSnapshot} = {}
+  const prefix = stem .. "."
+  for i = 1, #self.modules do
+    budget:row()
+    const item = self.modules[i]
+    all[item.name] = item
+    if item.name == stem or strings.sub(item.name, 1, #prefix) == prefix then
+      queue[#queue + 1], seen[item.name] = item, true
+    end
+  end
+  if #queue == 0 then reject("no module matches installed prefix " .. stem) end
+  local next_item = 1
+  while next_item <= #queue do
+    const item = queue[next_item]
+    next_item = next_item + 1
+    for j = 1, #item.imports do
+      budget:row()
+      const name = item.imports[j].name
+      const dep? = all[name]
+      if dep and not seen[name] then queue[#queue + 1], seen[name] = dep, true end
+    end
+  end
+  if #queue ~= #self.modules then reject("unrelated member in installed provider " .. stem) end
+end
+
+-- The publication plan is external evidence. It includes repeated member
+-- names, split parts and metadata-free inputs. Never infer it from lib names
+-- or the compiler's private record, which cannot enter a published archive.
+local function Carrier:check_member(file: Slice, name: string, offset: integer)
+  self.members = self.members + 1
+  if self.archive then self.archive.offsets[offset] = true end
+  if not self.plan then return end
+  if self.members > #self.plan then reject("unplanned provider member: " .. name) end
+  const expected = self.plan[self.members]
+  if name ~= path.basename(expected.name) or file.size ~= #expected.bytes then
+    reject("provider member name, order or size mismatch: " .. name)
+  end
+  file.budget:spend(file.size, 0)
+  const actual = file.bytes as foreign const *unsigned char
+  const original = expected.bytes as foreign const *unsigned char
+  for start = 0, file.size - 1, 65536 do
+    file.budget:check()
+    local last = start + 65535
+    if last >= file.size then last = file.size - 1 end
+    for i = start, last do
+      if actual[file.base + i] ~= original[i] then reject("provider member bytes mismatch: " .. name) end
+    end
+  end
+end
+
+local function Carrier:publish(image: Image, envelope: string, view: types.InterfaceSnapshot, offset: integer)
+  if self.support then reject("Titan metadata in support-only carrier") end
+  self.modules[#self.modules + 1] = view
+  self.digests[view.name] = strings.sub(envelope, 17, 48)
+  if self.archive then
+    const stem = mangle(view.name)
+    for i = 1, #suffixes do self.archive:require_symbol(stem .. suffixes[i], offset) end
+    self.archive:require_symbol("luaopen_" .. stem, offset)
+  end
+  for i = 1, #view.exports do
+    image.file.budget:row()
+    case view.exports[i]
+    when raw(entry) then
+      const symbol = cmodel.public_entry(entry.module, entry.name)
+      if not image.exports[symbol] then reject("missing non-weak public raw entry " .. symbol) end
+      if self.archive then self.archive:require_symbol(symbol, offset) end
+    end
+  end
+end
+
+local function Carrier:finish(budget: Budget, root: string?, stem: string)
+  if self.members == 0 then reject("empty provider archive") end
+  if self.plan and #self.plan ~= self.members then reject("missing planned provider member or companion") end
+  if self.archive then self.archive:validate(self.support) end
+  if not self.support and #self.modules == 0 then reject("provider contains no public Titan module") end
+  if root then self:reachable(installed_stem(root, stem), budget) end
+end
+
+-- Different table orders in an archive and its DSO are harmless. Compare
+-- exact authenticated envelope digests, including docs and dormant modules.
+local record Receipt
+  const archive: boolean
+  const digests: {string: string}
+  const count: integer
+  paired: boolean
+end
+
+local function Receipt:match(other: Carrier, budget: Budget)
+  if self.paired or self.archive == (other.archive ~= nil) then reject("duplicate provider carrier") end
+  if self.count ~= #other.modules then reject("provider pair module count mismatch") end
+  for i = 1, #other.modules do
+    budget:row()
+    const name = other.modules[i].name
+    if self.digests[name] ~= other.digests[name] then reject("provider pair mismatch: " .. name) end
+  end
+  self.paired = true
+end
+
+local record Validation
+  const spec: targets.TargetSpec
+  const budget: Budget
+  const root: string?
+  const support: boolean
+  const modules: {types.InterfaceSnapshot}
+  const names: {string: boolean}
+  const pairs: {string: Receipt}
+  const planned: (const {backend.ObjectFile})?
+  checked_plan: boolean
+  remaining: integer
+end
+
+local function Validation:check(file: backend.ObjectFile)
+  self.budget:row()
+  if #file.bytes > self.remaining then reject("provider job exceeds byte limit") end
+  self.remaining = self.remaining - #file.bytes
+  const kind, stem = classify(file.name, self.spec)
+  local archive: ArchiveMap?, plan: (const {backend.ObjectFile})?
+  local expected: boolean?
+  local pair = true
+  case kind
+  when archive() then
+    local darwin = false
+    case self.spec.object_format when macho() then darwin = true end
+    expected, archive = true, ArchiveMap({}, {}, {}, 0, darwin)
+    if self.planned then
+      if self.checked_plan then reject("a publication plan requires a single archive") end
+      plan, self.checked_plan = self.planned, true
+    end
+  when shared() then
+    if self.support then reject("shared image in support-only validation") end
+    expected = false
+  when object() then pair = false
+  end
+  const carrier = Carrier(self.support, plan, {}, {}, archive, 0)
+  const index = scan(file.bytes, self.spec, self.budget.cancel, self.budget.reader, expected, carrier)
+  carrier:finish(self.budget, self.root, stem)
+  for i = 1, #index.names do
+    if index.orphans[mangle(index.names[i])] then reject("conflicting provider marker: " .. index.names[i]) end
+  end
+  if pair then
+    const previous? = self.pairs[stem]
+    if previous then
+      previous:match(carrier, self.budget)
+      return
+    end
+    self.pairs[stem] = Receipt(archive ~= nil, carrier.digests, #carrier.modules, false)
+  end
+  for i = 1, #carrier.modules do
+    const item = carrier.modules[i]
+    const mangled = mangle(item.name)
+    if self.names[mangled] then reject("duplicate provider claim: " .. item.name) end
+    self.names[mangled] = true
+    self.modules[#self.modules + 1] = item
+  end
+end
+
+--- Validate the complete supplied product without executing it. Optional
+-- planned inputs refer to a single archive, in non-index member order.
+function check_provider(files: const {backend.ObjectFile}, spec: targets.TargetSpec, reader: metadata.Reader,
+                        cancel: diagnostic.Cancel, policy: ProviderPolicy?,
+                        planned: (const {backend.ObjectFile})?): diagnostic.Result<|ProviderReport|>
+  local root: string?
+  local support = false
+  if policy then
+    case policy
+    when modules(directory) then root = directory
+    when support() then support = true
+    end
+  end
+  const job = Validation(spec, Budget(reader, cancel, 0, 0), root, support, {}, {}, {}, planned, false, 2 * file_limit)
+  if #files == 0 then return diagnostic.Result.failed({issue("provider", "no provider files")}) end
+  for i = 1, #files do
+    const file = files[i]
+    case protect<|boolean|>(file.name, function (): boolean
+      job:check(file)
+      return true
+    end)
+    when failed(issues) then return diagnostic.Result.failed(issues)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when ok() then
+    end
+  end
+  if planned and not job.checked_plan then
+    return diagnostic.Result.failed({issue("provider", "a publication plan requires an archive")})
+  end
+  return diagnostic.Result.ok(ProviderReport(job.modules as const {types.InterfaceSnapshot}))
+end

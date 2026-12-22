@@ -1,0 +1,374 @@
+foreign import "variadic_ffi_runtime.h"
+
+-- L36, L53, L90, L136: FFI C scalar boxing into value varargs
+local function check_c_one(...: value): boolean
+  if #... ~= 1 then return false end
+  const count: integer = ...[1]
+  return count == 2
+end
+function ffi_box_elem(): boolean
+  local counts = foreign int.new_array(1)
+  counts[0] = 2
+  return check_c_one(counts[0])
+end
+
+local function check_c_five(...: value): boolean
+  if #... ~= 5 then return false end
+  const count: integer = ...[1]
+  const field: integer = ...[2]
+  const total: integer = ...[3]
+  const fraction: float = ...[4]
+  const amount: float = ...[5]
+  return count == 2 and field == 3 and total == 3 and fraction == 2.5 and amount == 1.5
+end
+function ffi_box_fields(): boolean
+  local counts = foreign int.new_array(1)
+  counts[0] = 2
+  local item = foreign ffi_vararg_item.new()
+  item.count = 3
+  item.amount = 1.5
+  local fractions = foreign double.new_array(1)
+  fractions[0] = 2.5
+  return check_c_five(counts[0], item.count, counts[0] + 1, fractions[0], item.amount)
+end
+
+function ffi_collect3(...: value): (value, value, value) return ...[1], ...[2], ...[3] end
+local function ffi_fwd(counts: foreign *int, ...: integer): (value, value, value)
+  return ffi_collect3(counts[0], ...)
+end
+function ffi_direct3(): (value, value, value)
+  local counts = foreign int.new_array(1); counts[0] = 2
+  return ffi_collect3(counts[0], counts[0] + 1, counts[0] + 2)
+end
+function ffi_invoke3(callback: function (...: value): (value, value, value)): (value, value, value)
+  local counts = foreign int.new_array(1); counts[0] = 2
+  return callback(counts[0], counts[0] + 1, counts[0] + 2)
+end
+function ffi_forwarded3(): (value, value, value)
+  local counts = foreign int.new_array(1); counts[0] = 2
+  return ffi_fwd(counts, 3, 4)
+end
+function ffi_spread3(): (value, value, value)
+  local counts = foreign int.new_array(1); counts[0] = 2
+  const values: {value} = { counts[0], counts[0] + 1, counts[0] + 2 }
+  return ffi_collect3(...values)
+end
+
+local ffi_range_calls: integer = 0
+function get_ffi_range_calls(): integer return ffi_range_calls end
+local function consume_val(...: value) ffi_range_calls = ffi_range_calls + 1 end
+local function first_val(...: value): value return ...[1] end
+function ffi_rejected_range()
+  ffi_range_calls = 0
+  local numbers = foreign unsigned long long.new_array(1)
+  numbers[0] = ~(0 as foreign unsigned long long)
+  consume_val(numbers[0])
+end
+function ffi_wrapped_range(): value
+  local numbers = foreign unsigned long long.new_array(1)
+  numbers[0] = ~(0 as foreign unsigned long long)
+  return first_val(numbers[0] + 1)
+end
+
+-- L163..L470: Scalar varargs, parenthesized (...), bounds, static calls, adjust-up
+function int_sum(base: integer, ...: integer): integer
+  local s = base
+  for i = 1, #... do s = s + ...[i] end
+  return s
+end
+function paren_first(...: integer): integer? return (...) end
+function paren_sub_one(...: integer): integer return (...) - 1 end
+local function observe_opt(...: integer?): (integer, integer?) return #..., ...[1] end
+function paren_cardinality(...: integer): (integer, integer?) return observe_opt((...)) end
+local function gen_first<|T|>(...: T): T? return (...) end
+function paren_gen_opt(...: integer): integer? return gen_first<|integer|>(...) end
+function paren_gen_req(...: integer): integer return gen_first<|integer|>(...) end
+
+function flt_sum(...: float): float
+  local s = 0.0
+  for i = 1, #... do s = s + ...[i] end
+  return s
+end
+function bool_allset(...: boolean): boolean
+  for i = 1, #... do if not ...[i] then return false end end
+  return true
+end
+function int_count(...: integer): integer return #... end
+function int_first(...: integer): integer return ...[1] end
+function int_at(i: integer, ...: integer): integer return ...[i] end
+function static_int_caller(): integer return int_sum(100, 1, 2, 3, 4) end
+function static_int_empty(): integer return int_sum(50) end
+function static_flt_caller(): float return flt_sum(1.0, 2.0, 3.0) end
+function ret_pair(...: integer): (integer, integer) return ... end
+function hydrate_third(...: integer): integer const _, _, c = ...; return c end
+function opt_decl_i2v(...: integer): value
+  const x?: value = ...
+  if x then return x else return -1 end
+end
+
+-- L534..L1100: Collectable varargs, forwarding cases 1/2/3, recursion, cap 200/201
+local function churn300()
+  local junk: {integer} = {}
+  local k = 1
+  while k <= 300 do junk = { k, k + 1, k + 2 }; k = k + 1 end
+  if #junk ~= 3 then raise "unreachable" end
+end
+
+function str_totallen(...: string): integer
+  churn300()
+  local s = 0
+  for i = 1, #... do s = s + #(...[i]) end
+  return s
+end
+function str_static_caller(p: string, q: string): integer return str_totallen(p, q, "lit3") end
+
+function arr_one(n: integer): {integer} return {n} end
+function arr_two(a: integer, b: integer): {integer} return {a, b} end
+function arr_firstsum(...: {integer}): integer
+  churn300()
+  local s = 0
+  for i = 1, #... do s = s + (...[i])[1] end
+  return s
+end
+
+record P
+  x: integer
+end
+function mk_p(v: integer): P return P(v) end
+function rec_sumx(...: P): integer
+  churn300()
+  local s = 0
+  for i = 1, #... do s = s + (...[i]).x end
+  return s
+end
+function rec_callsumx(a: P, b: P, c: P): integer return rec_sumx(a, b, c) end
+
+function val_pick(which: integer, ...: value): value
+  churn300()
+  return ...[which]
+end
+
+local void_total: integer = 0
+function reset_void_total() void_total = 0 end
+function get_void_total(): integer return void_total end
+function void_str_sink(...: string)
+  for i = 1, #... do void_total = void_total + #(...[i]) end
+end
+function void_str_drive(a: string, b: string) void_str_sink(a, b, "lit3") end
+
+-- Forwarding cases 1/2/3
+function fwd_case1(...: integer): integer return int_sum(1000, ...) end
+
+local function case2_g(x: integer, y: integer, ...: integer): integer
+  const n = #...
+  local first = 0
+  if n > 0 then first = ...[1] end
+  return x * 100000 + y * 1000 + n * 10 + first
+end
+function fwd_case2(...: integer): integer return case2_g(5, ...) end
+
+local function case2_h1(a: integer, ...: integer): integer
+  if #... > 0 then return a + ...[1] end
+  return a
+end
+local function case2_h2(a: integer, b: integer, ...: integer): integer return a * 1000 + b end
+local function case2_join(p: integer, q: integer): integer return p * 1000000 + q end
+function fwd_case2_order(...: integer): integer return case2_join(case2_h1(...), case2_h2(...)) end
+
+function val_count(...: value): integer return #... end
+function fwd_i2v(which: integer, ...: integer): value return val_pick(which, ...) end
+function fwd_i2v_count(...: integer): integer return val_count(...) end
+function fwd_v2i(...: value): integer return int_sum(0, ...) end
+
+local function prefix_grow_sink(a: integer, ...: integer): integer
+  churn300()
+  local s = a
+  for i = 1, #... do s = s + ...[i] end
+  return s
+end
+function fwd_prefix_grow(...: integer): integer return prefix_grow_sink(1, 100, 200, ...) end
+
+local function prefix_multi_sink(...: string): (string, integer, string)
+  churn300()
+  return ...[1], #..., ...[2]
+end
+function fwd_prefix_multi(...: string): (string, integer, string) return prefix_multi_sink("prefix", ...) end
+function fwd_prefix_str(p: string, ...: string): integer return str_totallen(p .. "X", ...) end
+
+function rec_summer(acc: integer, head: integer, ...: integer): integer
+  if #... == 0 then return acc + head end
+  return rec_summer(acc + head, ...)
+end
+function grow_two(depth: integer, ...: integer): integer
+  if depth <= 0 then return #... end
+  return grow_two(depth - 1, 1, 1, ...)
+end
+function grow_one(depth: integer, ...: integer): integer
+  if depth <= 0 then return #... end
+  return grow_one(depth - 1, 1, ...)
+end
+function grow_chain(remaining: integer, ...: integer): integer
+  if remaining <= 0 then return #... end
+  if remaining >= 10 then
+    return grow_chain(remaining - 10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, ...)
+  end
+  return grow_chain(remaining - 1, 1, ...)
+end
+
+-- L1100..L1360: Building {...} / {e1, ..., ...} / {...[i]} arrays from varargs
+function arr_collect_int(...: integer): {integer} return {...} end
+function arr_i2f(...: integer): {float} return {...} end
+function arr_i2v(...: integer): {value} return {...} end
+function arr_prefix_i2f(...: integer): {float} return {1, ...} end
+function arr_prefix_int(...: integer): {integer} return {100, 200, ...} end
+function arr_internal_len(...: integer): integer const t: {integer} = {0, 0, ...}; return #t end
+
+local function rep_heap(ch: string, n: integer): string
+  local s = ""
+  for _ = 1, n do s = s .. ch end
+  return s
+end
+local function str_arr_totallen(...: string): integer
+  const prefix = rep_heap("p", 4)
+  const t: {string} = {prefix, ...}
+  churn300()
+  local s = 0
+  for i = 1, #t do s = s + #(t[i]) end
+  return s
+end
+function str_arr_go(): integer return str_arr_totallen(rep_heap("a", 5), rep_heap("b", 7), rep_heap("c", 3)) end
+function str_arr_empty(): integer return str_arr_totallen() end
+function str_arr_gather(...: string): {string} const p = "p" .. "fx"; return {p, ...} end
+
+record R
+  v: integer
+  s: string
+end
+function mk_r(v: integer, s: string): R return R(v, s) end
+function rec_arr_pack(...: R): {R} return {...} end
+function rec_arr_sumfields(...: R): integer
+  const t: {R} = {...}
+  churn300()
+  local s = 0
+  for i = 1, #t do s = s + t[i].v end
+  return s
+end
+function idx_first_arr(...: integer): {integer} return {...[1]} end
+function idx_prefix_arr(...: integer): {integer} return {99, ...[2]} end
+
+-- L1360..L1545: Generational GC provenance
+function gen_val_howmany(...: value): integer return #... end
+function gen_val_at(i: integer, ...: value): value return ...[i] end
+function gen_rec_checksum(...: R): integer
+  local s = 0
+  for i = 1, #... do const r = ...[i]; s = s + r.v + #(r.s) end
+  return s
+end
+local function gen_concat_sink(...: string): string
+  churn300()
+  local out = ""
+  for i = 1, #... do out = out .. ...[i] end
+  return out
+end
+function gen_concat_fwd(p: string, ...: string): string return gen_concat_sink(p .. "|", ...) end
+function gen_str_gather(...: string): {string} return {...} end
+function gen_readlen(t: {string}, i: integer): integer return #(t[i]) end
+local function gen_val_totallen(...: value): integer
+  churn300()
+  local s = 0
+  for i = 1, #... do s = s + #(...[i] as string) end
+  return s
+end
+function gen_static_val_caller(a: string, b: string): integer return gen_val_totallen(a, b, "lit3") end
+
+-- L1546..L1883: Functional coverage gaps + untyped lambda vararg inference
+function lambda_vararg_local(): integer
+  const f = function (...: integer): integer
+    local s = 0
+    for i = 1, #... do s = s + ...[i] end
+    return s
+  end
+  return f(1, 2, 3, 4)
+end
+
+local function outer_helper(...: integer): integer return ...[1] * 1000 end
+function nested_vararg_scope(...: integer): integer
+  const inner = function (...: integer): integer return ...[1] end
+  return outer_helper(...) + inner(99)
+end
+
+function map_vararg_lookup(key: string, ...: {string: integer}): integer
+  churn300()
+  local s = 0
+  for i = 1, #... do const m = ...[i]; s = s + m[key] end
+  return s
+end
+function map_vararg_howmany(...: {string: integer}): integer const t = {...}; return #t end
+function map_vararg_fwd(key: string, ...: {string: integer}): integer return map_vararg_lookup(key, ...) end
+
+record Acc
+  base: integer
+end
+function Acc:total(...: string): integer
+  churn300()
+  local s = self.base
+  for i = 1, #... do s = s + #(...[i]) end
+  return s
+end
+function Acc:add(_: string, ...: string): integer return self:total(...) end
+function Acc:sumv(...: R): integer
+  churn300()
+  local s = self.base
+  for i = 1, #... do s = s + (...[i]).v end
+  return s
+end
+function acc_viastatic(a: Acc, x: string, y: string): integer return a:total(x, y) end
+
+local idx_calls: integer = 0
+function reset_idx_calls() idx_calls = 0 end
+function get_idx_calls(): integer return idx_calls end
+local function idx_counter(): integer idx_calls = idx_calls + 1; return 2 end
+function side_effect_pick(...: integer): integer return ...[idx_counter()] end
+
+function bool_count_true(...: boolean): integer
+  const t: {boolean} = {...}
+  local c = 0
+  for i = 1, #t do if t[i] then c = c + 1 end end
+  return c
+end
+function bool_fwd(...: boolean): integer return bool_count_true(...) end
+function bool_fwd_adjust(first: boolean, ...: boolean): integer return bool_count_true(first, ...) end
+function bool_static_call(): integer return bool_count_true(true, false, true, true) end
+
+local function generic_call_str(f: function (...: value): integer, ...: string): integer return f(...) end
+function generic_fwd_str_gc(a: string, b: string): integer
+  const v: function (...: value): integer = str_totallen
+  return generic_call_str(v, a, b)
+end
+
+function val_dotslen(...: value): integer return #... end
+function val_tablelen(...: value): integer const t = {...}; return #t end
+
+function infer_vararg_local(): integer
+  const f: function (...: integer): integer = function (...)
+    local s = 0
+    for i = 1, #... do s = s + ...[i] end
+    return s
+  end
+  return f(1, 2, 3, 4)
+end
+local function apply_vararg(f: function (...: integer): integer): integer return f(10, 20, 30) end
+function infer_vararg_param(): integer
+  return apply_vararg(function (...) return #... * (...[1] + ...[2] + ...[3]) end)
+end
+local function make_vararg_fn(): function (...: integer): integer
+  return function (...)
+    local s = 0
+    for i = 1, #... do s = s + ...[i] end
+    return s
+  end
+end
+function infer_vararg_return(): integer
+  const f = make_vararg_fn()
+  return f(5, 6, 7)
+end

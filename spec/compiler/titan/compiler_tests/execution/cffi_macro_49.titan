@@ -1,0 +1,37 @@
+-- S0 ffi_macro_aggregate_spec.lua@49: compound-literal macro value code generation evaluates each macro value as C does
+foreign import "cffi_macro_1.h"
+            local function same_size(a: foreign agg_size, b: foreign agg_size): boolean
+                return a.kind == b.kind and a.value == b.value
+            end
+
+            local function same_color(a: foreign agg_color, b: foreign agg_color): boolean
+                return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a
+            end
+
+            function values(): integer
+                local n = 0
+                if same_size(ffi.AGG_PLAIN, ffi.agg_ref_plain()) then n = n + 1 end
+                if same_size(ffi.AGG_DESIGNATED, ffi.agg_ref_designated()) then n = n + 1 end
+                if same_size(ffi.AGG_OPERATORS, ffi.agg_ref_operators()) then n = n + 1 end
+                if same_color(ffi.AGG_RED, ffi.agg_ref_red()) then n = n + 1 end
+                if same_color(ffi.AGG_CAST, ffi.agg_ref_cast()) then n = n + 1 end
+                local held = ffi.agg_ref_holder()
+                if ffi.AGG_HOLDER.values[2] == held.values[2]
+                   and same_size(ffi.AGG_HOLDER.inner, held.inner) then n = n + 1 end
+                if ffi.AGG_UNION.fraction == ffi.agg_ref_union().fraction then n = n + 1 end
+                return n
+            end
+
+            function copy(): integer
+                local w = ffi.AGG_PLAIN
+                w.kind = 9
+                return w.kind as integer * 100 + ffi.AGG_PLAIN.kind as integer
+            end
+
+            function borrowed(): integer
+                return ffi.agg_kind_of(ffi.AGG_DESIGNATED) as integer
+            end
+
+            function by_value(): integer
+                return ffi.agg_sum(ffi.AGG_RED) as integer
+            end

@@ -7,8 +7,6 @@ local parser = require "titan-compiler.dts.parser"
 local lower = require "titan-compiler.dts.lower"
 local emit_titan = require "titan-compiler.dts.emit_titan"
 local emit_js = require "titan-compiler.dts.emit_js"
-local source_selection = require "titan-compiler.source_selection"
-local staticmetadata = require "titan-compiler.staticmetadata"
 
 local dts = {}
 
@@ -95,6 +93,38 @@ local function validate_rel_path(p)
     return p
 end
 
+local RESERVED_TARGET_LABELS = {
+    windows = true, darwin = true, linux = true, browser = true, native = true,
+}
+
+local function classify_target_label(basename)
+    local stem = basename:match("^(.*)%.titan$")
+    if not stem then return nil end
+    local base, label = stem:match("^(.+)%.([^.]+)$")
+    if not label or not RESERVED_TARGET_LABELS[label:lower()] then return basename end
+    if label ~= label:lower() then
+        return nil, nil, "mis-cased target label in source '" .. basename .. "'"
+    end
+    local previous_base, previous = base:match("^(.+)%.([^.]+)$")
+    if previous_base and RESERVED_TARGET_LABELS[previous:lower()] then
+        return nil, nil, "stacked target labels in source '" .. basename .. "'"
+    end
+    return base .. ".titan", label
+end
+
+local function valid_module_name(modname)
+    if type(modname) ~= "string" or modname == "" then return false end
+    local components = {}
+    for component in modname:gmatch("[^.]+") do
+        components[#components + 1] = component
+    end
+    if #components == 0 or table.concat(components, ".") ~= modname then return false end
+    for _, component in ipairs(components) do
+        if not component:match("^[A-Za-z_][A-Za-z0-9_-]*$") then return false end
+    end
+    return #components == 1 or components[#components] ~= "titan"
+end
+
 -- Derive the canonical generated `.browser.titan`, `.bindings.mjs`, and Titan
 -- module name for one relative `.d.ts` path. Shared by `titan-dts-gen`,
 -- `playground.lua`, and language-server integrations (`vscode-titan`).
@@ -111,14 +141,14 @@ function dts.output_paths_for(raw_path, opts)
     if not basename or basename == "" then
         return nil, "declaration file '" .. raw_path .. "' has empty module stem"
     end
-    local _, target_label, sel_err = source_selection.classify(basename .. ".titan")
+    local _, target_label, sel_err = classify_target_label(basename .. ".titan")
     if sel_err then
         return nil, "declaration file '" .. raw_path .. "': " .. tostring(sel_err)
     elseif target_label ~= nil then
         return nil, "declaration file '" .. raw_path .. "' cannot use reserved target suffix '." .. target_label .. "'"
     end
     local modname = (opts and opts.module_override) or (dir .. basename):gsub("/", ".")
-    if not staticmetadata.valid_module_name(modname) then
+    if not valid_module_name(modname) then
         return nil, "derived module name '" .. tostring(modname) .. "' is not a valid portable Titan module name"
     elseif modname == "titan" or modname:match("^titan%.") then
         return nil, "module name '" .. modname .. "' uses reserved stdlib prefix 'titan'"
@@ -436,8 +466,8 @@ function dts.plan_project(inputs, existing_files, options)
                     push_diag(diagnostics, diag_seen, raw_path, 1, 1,
                         "declaration file '" .. raw_path .. "' has empty module stem")
                 else
-                    -- Check target suffix via `source_selection.classify` (`W2-D8`).
-                    local _, target_label, sel_err = source_selection.classify(basename .. ".titan")
+                    -- Check reserved target-suffix collisions (`W2-D8`).
+                    local _, target_label, sel_err = classify_target_label(basename .. ".titan")
                     if sel_err then
                         push_diag(diagnostics, diag_seen, raw_path, 1, 1,
                             "declaration file '" .. raw_path .. "': " .. tostring(sel_err))
@@ -460,7 +490,7 @@ function dts.plan_project(inputs, existing_files, options)
                         end
 
                         if mod_ok then
-                            if not staticmetadata.valid_module_name(modname) then
+                            if not valid_module_name(modname) then
                                 push_diag(diagnostics, diag_seen, raw_path, 1, 1,
                                     "derived module name '" .. tostring(modname) .. "' is not a valid portable Titan module name")
                             elseif modname == "titan" or modname:match("^titan%.") then
@@ -630,7 +660,7 @@ function dts.plan_project(inputs, existing_files, options)
                     end
                     if u:match("%.titan$") then
                         local udir, ubase = u:match("^(.-)([^/]+)$")
-                        local logical = source_selection.classify(ubase) or ubase
+                        local logical = classify_target_label(ubase) or ubase
                         local uleaf = logical:gsub("%.titan$", "")
                         local ustem_ci = (udir .. uleaf):lower()
                         put_min(user_titan_stem_ci, ustem_ci, u)

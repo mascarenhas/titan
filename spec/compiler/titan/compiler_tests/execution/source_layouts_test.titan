@@ -1,0 +1,19 @@
+-- Each consumer reaches the owner's C struct only through a source import
+-- and never writes its C type.
+local calls = import "compiler_tests.execution.source_layouts_calls"
+local fields = import "compiler_tests.execution.source_layouts_fields"
+local opaque = import "compiler_tests.execution.source_layouts_opaque"
+local test = import "test"
+
+function test_by_value_calls(_: test.Context)
+  test.assert(calls.red_of(7) == 7)
+end
+
+function test_local_record_and_union_fields(_: test.Context)
+  test.assert(fields.held(5) == 5)
+  test.assert(fields.painted(6) == 6)
+end
+
+function test_opaque_pointer(_: test.Context)
+  test.assert(opaque.absent())
+end

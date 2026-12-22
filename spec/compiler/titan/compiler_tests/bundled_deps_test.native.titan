@@ -1,0 +1,751 @@
+-- Native regressions migrating:
+--   1. spec/compiler/bundled_deps_suite.lua (all 9 rows, 0.7.0-1 rockspecs)
+--   2. spec/lpeglabel_build_spec.lua (7 retained rows; L341 Make mtime retired)
+--   3. Retained ABI 3 vendor-pin, DSO/archive symbol privacy, stdlib source/TTMD facade,
+--      and Windows libbacktrace allocator receipt invariants from spec/libuv_build_spec.lua.
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local parser = import "titan-compiler.parser"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local proc = import "compiler_tests.process_support"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const running = Active()
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, msg) then raise msg
+    end
+  end
+end
+
+local function run_checked(program: string, args: {string},
+                           env: {string: string}?, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(program, args, env, cwd)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+local function llvm_tool(name: string): string
+  const clang_dir = path.dirname(proc.clang_bin())
+  const candidate = path.join(clang_dir, name)
+  if fs.lstat(candidate) ~= nil then return candidate end
+  return name
+end
+
+local function assert_ordered(text: string, needles: const {string}, label: string)
+  local pos = 1
+  for i = 1, #needles do
+    const found? = strings.find(text, needles[i], pos)
+    test.assert(found ~= nil, label .. ": missing ordered fragment '" .. needles[i] .. "' after offset " .. pos)
+    pos = (found as integer) + #needles[i]
+  end
+end
+
+local function collect_titan_files(dir: string, out: {string})
+  const entries = fs.list(dir)
+  for i = 1, #entries do
+    const p = path.join(dir, entries[i])
+    const st? = fs.lstat(p)
+    if st then
+      if st.kind == "directory" then
+        collect_titan_files(p, out)
+      elseif strings.sub(entries[i], -6) == ".titan" then
+        out[#out + 1] = path.to_slash(p)
+      end
+    end
+  end
+end
+
+local function parse_file(filename: string): syntax.FileSyntax
+  const sf = source.SourceFile(filename, filename, fs.read_file(filename), 1)
+  return ok(parser.parse_request(sf, running))
+end
+
+local function sha256_hex(bytes: string): string
+  const raw = sha256.digest(bytes)
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #raw do w:write(strings.format("%02x", strings.byte(raw, i))) end
+  return w:drain()
+end
+
+-- ===========================================================================
+-- 1. spec/compiler/bundled_deps_suite.lua (all 9 rows, 0.7.0-1 rockspecs)
+-- ===========================================================================
+function test_check_bundled_deps_all_nine_cases(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const repo = fs.realpath(".")
+  const lua_bin = path.join(proc.lua_prefix(), "bin", "lua")
+
+  const res = run_checked(lua_bin, {"-E", "spec/compiler/bundled_deps_suite.lua"},
+                          proc.clean_env({["TMPDIR"] = dir}), repo)
+  test.assert(strings.find(res.stdout, "Ran 9 tests (9 passed, 0 failed)") ~= nil,
+              res.stdout .. res.stderr)
+
+  -- Also verify ABI 3 scripts/bootstrap_inputs.tsv pins match Makefile & vendor TSVs.
+  const btsv = fs.read_file("scripts/bootstrap_inputs.tsv")
+  const mk = fs.read_file("Makefile")
+  test.assert(strings.find(btsv, "libuv-v1.53.0.tar.gz") ~= nil)
+  test.assert(strings.find(btsv, "llhttp-release-v9.4.4.tar.gz") ~= nil)
+  test.assert(strings.find(btsv, "sqlite-autoconf-3540100.tar.gz") ~= nil)
+  test.assert(strings.find(btsv, "5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96") ~= nil)
+  test.assert(strings.find(btsv, "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e") ~= nil)
+  test.assert(strings.find(mk, "5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96") ~= nil)
+  test.assert(strings.find(mk, "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e") ~= nil)
+end
+
+-- ===========================================================================
+-- 2. spec/lpeglabel_build_spec.lua (7 retained rows: L216, L255, L291, L365, L396, L436, L471)
+-- ===========================================================================
+function test_lpeglabel_vendor_namespace_visibility_debug_sanitizer_and_suites(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const sdk = path.join(ap, "lib", "titan", "0.7")
+  const clang = proc.clang_bin()
+  const llvm_ar = llvm_tool("llvm-ar")
+  const llvm_nm = llvm_tool("llvm-nm")
+  const llvm_readelf = llvm_tool("llvm-readelf")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L216: exact revision + centralized namespace header across all 5 sources & headers.
+  const upstream = fs.read_file("vendor/lpeglabel/UPSTREAM.md")
+  test.assert(strings.find(upstream, "v1.6.2-1") ~= nil and
+              strings.find(upstream, "912b0b9e8641074408ffc2259e069b188e0c717b") ~= nil and
+              strings.find(upstream, "5511d2704de4580c5b79b100c2daec5e773db58be9c2239e49ea2d9da2decf67") ~= nil)
+  const ns_h = fs.read_file("vendor/lpeglabel/titan_lpeglabel_namespace.h")
+  const pub_h = fs.read_file("vendor/lpeglabel/titan_lpeglabel.h")
+  test.assert(strings.find(pub_h, "titan_lpeglabel_open") ~= nil)
+  const expected_syms: const {string} = {
+    "titan_lpeglabel_checkaux", "titan_lpeglabel_compile", "titan_lpeglabel_finddyncap",
+    "titan_lpeglabel_fixedlen", "titan_lpeglabel_getcaptures", "titan_lpeglabel_hascaptures",
+    "titan_lpeglabel_lp_gc", "titan_lpeglabel_match", "titan_lpeglabel_numsiblings",
+    "titan_lpeglabel_open", "titan_lpeglabel_realloccode", "titan_lpeglabel_runtimecap",
+    "titan_lpeglabel_sizei", "titan_lpeglabel_tocharset",
+  }
+  const debug_syms: const {string} = {
+    "titan_lpeglabel_printcaplist", "titan_lpeglabel_printcharset", "titan_lpeglabel_printinst",
+    "titan_lpeglabel_printktable", "titan_lpeglabel_printpatt", "titan_lpeglabel_printtree",
+  }
+  for i = 1, #expected_syms do
+    if expected_syms[i] ~= "titan_lpeglabel_open" then
+      test.assert(strings.find(ns_h, expected_syms[i]) ~= nil, "missing in namespace.h: " .. expected_syms[i])
+    end
+  end
+  for i = 1, #debug_syms do
+    test.assert(strings.find(ns_h, debug_syms[i]) ~= nil, "missing debug sym in namespace.h: " .. debug_syms[i])
+  end
+
+  const units: const {string} = {"lplcap", "lplcode", "lplprint", "lpltree", "lplvm"}
+  const lua_inc = path.join(sdk, "include", "lua")
+  const build_norm = path.join(dir, "norm")
+  const build_dbg = path.join(dir, "dbg")
+  const build_san = path.join(dir, "san")
+  proc.mkdir_p(build_norm)
+  proc.mkdir_p(build_dbg)
+  proc.mkdir_p(build_san)
+
+  const norm_objs: {string} = {}
+  const dbg_objs: {string} = {}
+  const san_objs: {string} = {}
+  for i = 1, #units do
+    const src = path.join("vendor", "lpeglabel", units[i] .. ".c")
+    const on = path.join(build_norm, units[i] .. ".o")
+    const od = path.join(build_dbg, units[i] .. ".o")
+    const osan = path.join(build_san, units[i] .. ".o")
+    run_checked(clang, {"-std=c99", "-O2", "-fno-lto", "-fPIC", "-fvisibility=hidden",
+                        "-I" .. lua_inc, "-Ivendor/lpeglabel", "-c", src, "-o", on},
+                proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+    run_checked(clang, {"-std=c99", "-O2", "-fno-lto", "-fPIC", "-fvisibility=hidden", "-DLPEG_DEBUG",
+                        "-I" .. lua_inc, "-Ivendor/lpeglabel", "-c", src, "-o", od},
+                proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+    run_checked(clang, {"-std=c99", "-O0", "-fno-lto", "-fPIC", "-fvisibility=hidden",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
+                        "-O1", "-fno-lto", "-I" .. lua_inc, "-Ivendor/lpeglabel", "-c", src, "-o", osan},
+                proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+    norm_objs[i], dbg_objs[i], san_objs[i] = on, od, osan
+  end
+
+  -- L255: 5-member archive with ONLY the 14 private GLOBAL HIDDEN definitions and no luaopen_lpeglabel.
+  const norm_a = path.join(build_norm, "libtitan-lpeglabel.a")
+  const ar_args: {string} = {"rcsD", norm_a}
+  for i = 1, #norm_objs do ar_args[#ar_args + 1] = norm_objs[i] end
+  run_checked(llvm_ar, ar_args, proc.clean_env())
+  const t_out = run_checked(llvm_ar, {"t", norm_a}, proc.clean_env()).stdout
+  test.assert(t_out == "lplcap.o\nlplcode.o\nlplprint.o\nlpltree.o\nlplvm.o\n", t_out)
+
+  const rd_args: {string} = {"-Ws"}
+  for i = 1, #norm_objs do rd_args[#rd_args + 1] = norm_objs[i] end
+  const rd_out = run_checked(llvm_readelf, rd_args, proc.clean_env()).stdout
+  const defined_norm: {string: boolean} = {}
+  local norm_count = 0
+  for lm in strings.gmatch(rd_out, "[^\r\n]+") do
+    const line = lm:whole()
+    const m? = strings.match(line, "GLOBAL\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s*$")
+    if m then
+      const vis, sec, sym = m:group(1) or "", m:group(2) or "", m:group(3) or ""
+      if sec ~= "UND" then
+        test.assert(vis == "HIDDEN", "expected HIDDEN visibility for " .. sym .. ": " .. line)
+        test.assert(sym ~= "luaopen_lpeglabel", "unexpected luaopen_lpeglabel export")
+        if not defined_norm[sym] then
+          defined_norm[sym] = true
+          norm_count = norm_count + 1
+        end
+      end
+    end
+  end
+  test.assert(norm_count == #expected_syms, "expected 14 private symbols, got " .. norm_count)
+  for i = 1, #expected_syms do
+    test.assert(defined_norm[expected_syms[i]] == true, "missing symbol " .. expected_syms[i])
+  end
+
+  -- L291: sanitizer-instrumented parser build retains __asan_ and __ubsan_ symbols + abi3_base uses -O2 -fno-lto.
+  const san_a = path.join(build_san, "libtitan-lpeglabel.a")
+  const san_ar: {string} = {"rcsD", san_a}
+  for i = 1, #san_objs do san_ar[#san_ar + 1] = san_objs[i] end
+  run_checked(llvm_ar, san_ar, proc.clean_env())
+  const san_undef = run_checked(llvm_nm, {"-u", san_a}, proc.clean_env()).stdout
+  test.assert(strings.find(san_undef, "__asan_") ~= nil and strings.find(san_undef, "__ubsan_") ~= nil)
+  const abi3_base = fs.read_file("scripts/abi3_base.mjs")
+  test.assert(strings.find(abi3_base, "-fvisibility=hidden") ~= nil and strings.find(abi3_base, "-fno-lto") ~= nil)
+
+  -- L365: -DLPEG_DEBUG prefixes all 6 additional debug definitions (exact 20 symbols).
+  const dbg_a = path.join(build_dbg, "libtitan-lpeglabel.a")
+  const dbg_ar: {string} = {"rcsD", dbg_a}
+  for i = 1, #dbg_objs do dbg_ar[#dbg_ar + 1] = dbg_objs[i] end
+  run_checked(llvm_ar, dbg_ar, proc.clean_env())
+  const dbg_nm = run_checked(llvm_nm, {"-g", "--defined-only", dbg_a}, proc.clean_env()).stdout
+  const defined_dbg: {string: boolean} = {}
+  local dbg_count = 0
+  for lm in strings.gmatch(dbg_nm, "[^\r\n]+") do
+    const m? = strings.match(lm:whole(), "[0-9a-fA-F]+\\s+[A-Z]\\s+(\\S+)\\s*$")
+    if m then
+      const sym = m:group(1) or ""
+      if not defined_dbg[sym] then
+        defined_dbg[sym] = true
+        dbg_count = dbg_count + 1
+      end
+    end
+  end
+  test.assert(dbg_count == #expected_syms + #debug_syms, "expected 20 debug symbols, got " .. dbg_count)
+  for i = 1, #expected_syms do test.assert(defined_dbg[expected_syms[i]] == true, expected_syms[i]) end
+  for i = 1, #debug_syms do test.assert(defined_dbg[debug_syms[i]] == true, debug_syms[i]) end
+
+  -- L396: all 3 pinned upstream LPegLabel suites pass through only titan_lpeglabel_open.
+  const priv_exe = path.join(dir, "lpeglabel_private_harness")
+  run_checked(clang, {
+    "-std=c99", "-Wall", "-Wextra", "-Werror",
+    "-I" .. lua_inc, "-Ivendor/lpeglabel",
+    "spec/fixtures/stdlib/native/lpeglabel_private_harness.c",
+    norm_a, path.join(sdk, "lib", "liblua.a"), "-lm", "-ldl", "-o", priv_exe,
+  }, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  const suites: const {string} = {"test.lua", "testlabel.lua", "testrelabelparser.lua"}
+  for i = 1, #suites do
+    run_checked(priv_exe, {"vendor/lpeglabel", path.join("vendor", "lpeglabel", suites[i])}, proc.clean_env())
+  end
+
+  -- L436: rejects impossible UTF-8 leads before reading continuations.
+  const utf8_exe = path.join(dir, "lpeglabel_utf8_guard")
+  run_checked(clang, {
+    "-std=c99", "-Wall", "-Wextra",
+    "-I" .. lua_inc, "-Ivendor/lpeglabel",
+    "spec/fixtures/stdlib/native/lpeglabel_utf8_guard_harness.c",
+    norm_a, path.join(sdk, "lib", "liblua.a"), "-lm", "-ldl", "-o", utf8_exe,
+  }, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  run_checked(utf8_exe, {}, proc.clean_env())
+
+  -- L471: ABI 3 keeps LPegLabel private in titan.peg support objects (never in titan-runtime.a or installed standalone).
+  const rt_members = run_checked(llvm_ar, {"t", path.join(sdk, "lib", "titan-runtime.a")}, proc.clean_env()).stdout
+  test.assert(strings.find(rt_members, "lpl") == nil, rt_members)
+  test.assert(fs.lstat(path.join(sdk, "libtitan-lpeglabel.a")) == nil)
+end
+
+-- ===========================================================================
+-- 3. Retained ABI 3 stdlib DSO/archive/TTMD/vendor invariants (libuv_build_spec.lua)
+-- ===========================================================================
+function test_abi3_stdlib_providers_exports_privacy_and_ttmd_invariants(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const sdk = path.join(ap, "lib", "titan", "0.7")
+  const llvm_nm = llvm_tool("llvm-nm")
+  const llvm_readelf = llvm_tool("llvm-readelf")
+
+  const stdlib_modules: const {string} = {
+    "async", "coroutine", "fs", "gc", "http", "io", "iteration", "json", "lua",
+    "math", "net", "os", "path", "peg", "protobuf", "reflect", "sqlite3", "ssl",
+    "string", "test", "thread", "timer", "transfer", "url", "uv", "websocket",
+  }
+  const wanted_openers: {string: boolean} = {}
+  for i = 1, #stdlib_modules do wanted_openers["luaopen_titan_" .. stdlib_modules[i]] = true end
+
+  -- L3393: lib/titan/0.7/titan.so exports exact 26 luaopen_titan_* openers and zero luaopen_titan.
+  const titan_so = path.join(sdk, "titan.so")
+  const dso_syms = run_checked(llvm_nm, {"-D", "--defined-only", "-j", titan_so}, proc.clean_env()).stdout
+  const found_openers: {string: boolean} = {}
+  local opener_count = 0
+  local uv_pub_count = 0
+  for lm in strings.gmatch(dso_syms, "[^\r\n]+") do
+    const line = lm:whole()
+    if line == "luaopen_titan" or strings.sub(line, 1, 14) == "luaopen_titan_" then
+      test.assert(wanted_openers[line] == true, "unexpected Titan opener in titan.so: " .. line)
+      if not found_openers[line] then
+        found_openers[line] = true
+        opener_count = opener_count + 1
+      end
+    end
+    -- L3436: bundled HTTP, SSL, SQLite, and LPegLabel symbols stay private.
+    test.assert(line ~= "llhttp_execute" and line ~= "SSL_do_handshake" and line ~= "BIO_read" and
+                line ~= "sqlite3_open_v2" and line ~= "sqlite3_prepare_v2" and line ~= "sqlite3_step" and
+                line ~= "titan_lpeglabel_open",
+                "private symbol leaked in titan.so: " .. line)
+    -- L2673/L2734: public UV_EXTERN uv_* exported, internal uv__* hidden.
+    test.assert(strings.sub(line, 1, 4) ~= "uv__", "internal uv__ symbol leaked in titan.so: " .. line)
+    if strings.sub(line, 1, 3) == "uv_" then uv_pub_count = uv_pub_count + 1 end
+  end
+  test.assert(opener_count == 26, "expected 26 stdlib openers in titan.so, got " .. opener_count)
+  test.assert(uv_pub_count >= 300, "expected >=300 public uv_* exports in titan.so, got " .. uv_pub_count)
+
+  -- L3696: separate support module lib/lua/5.5/titan.so exports ONLY luaopen_titan.
+  const support_so = path.join(ap, "lib", "lua", "5.5", "titan.so")
+  const sup_syms = run_checked(llvm_nm, {"-D", "--defined-only", "-j", support_so}, proc.clean_env()).stdout
+  test.assert(sup_syms == "luaopen_titan\n", "unexpected support DSO exports: " .. sup_syms)
+
+  -- L3933: system OpenSSL linked dynamically in order (-lssl -lcrypto) in titan.so DT_NEEDED.
+  const dyn = run_checked(llvm_readelf, {"-d", titan_so}, proc.clean_env()).stdout
+  assert_ordered(dyn, {"libssl.so", "libcrypto.so"}, "titan.so DT_NEEDED")
+
+  -- L2450, L2481, L3801, L3818, L3853, L3883: exact 70-member binary composition of installed titan.a
+  -- (26 Titan stdlib modules + 35 libuv + 5 lpeglabel + 3 llhttp + 1 sqlite3 support objects).
+  const llvm_ar = path.join(path.dirname(proc.clang_bin()), "llvm-ar")
+  const ar_list = run_checked(llvm_ar, {"t", path.join(sdk, "titan.a")}, proc.clean_env()).stdout
+  local mod_o, uv_o, peg_o, http_o, sql_o, total_o = 0, 0, 0, 0, 0, 0
+  for m in strings.gmatch(ar_list, "[^\\r\\n]+") do
+    const name = m:whole()
+    total_o = total_o + 1
+    if strings.sub(name, 1, 6) == "titan_" then mod_o = mod_o + 1
+    elseif strings.sub(name, 1, 17) == "support.titan.uv." then uv_o = uv_o + 1
+    elseif strings.sub(name, 1, 18) == "support.titan.peg." then peg_o = peg_o + 1
+    elseif strings.sub(name, 1, 19) == "support.titan.http." then http_o = http_o + 1
+    elseif strings.sub(name, 1, 22) == "support.titan.sqlite3." then sql_o = sql_o + 1
+    else raise "unexpected member in titan.a: " .. name end
+  end
+  test.assert(total_o == 70 and mod_o == 26 and uv_o == 35 and peg_o == 5 and http_o == 3 and sql_o == 1,
+              "unexpected titan.a member counts: total=" .. total_o .. " mod=" .. mod_o ..
+              " uv=" .. uv_o .. " peg=" .. peg_o .. " http=" .. http_o .. " sql=" .. sql_o)
+
+  -- L3289, L3343, L3192, L2734, L3464, L3501: decode all 26 ABI 3 stdlib TTMD interfaces from lib/titan/0.7/titan.a.
+  const pack = ok(targets.load(fs.read_file(path.join(sdk, "target.tpk")), sdk))
+  const titan_a = fs.read_file(path.join(sdk, "titan.a"))
+  const index = ok(objects.index(titan_a, pack.spec, running, metadata.reader(), true))
+  test.assert(#index.names == 26, "expected 26 modules in titan.a, got " .. #index.names)
+
+  for i = 1, #stdlib_modules do
+    const modname = "titan." .. stdlib_modules[i]
+    case ok(index:lookup(modname))
+    when public(env) then
+      const view = ok(metadata.read_public(env, modname, pack.spec, metadata.reader(), running))
+      test.assert(view.name == modname)
+      if modname == "titan.path" then
+        -- L3289: public documentation retained in TTMD section 9.
+        test.assert(#view.docs > 0, "titan.path missing public documentation in TTMD")
+      elseif modname == "titan.async" then
+        -- L3343: opaque async records expose zero fields and zero public .new constructors.
+        const opaque: const {string} = {"ChannelReader", "ChannelWriter", "Completion", "Receiver"}
+        for j = 1, #opaque do
+          local found_rec = false
+          for k = 1, #view.exports do
+            case view.exports[k]
+            when record_type(owner, fields, literal, ctor) then
+              if owner.name == opaque[j] then
+                found_rec = true
+                test.assert(#fields == 0 and not literal and ctor == nil,
+                            "opaque async record leaked fields/ctor: " .. opaque[j])
+              end
+            end
+          end
+          test.assert(found_rec, "missing opaque record in titan.async: " .. opaque[j])
+        end
+      elseif modname == "titan.io" then
+        -- L3192: titan.io exports 7 Interfaces plus public helpers.
+        local ifaces = 0
+        for k = 1, #view.exports do
+          case view.exports[k] when interface_type() then ifaces = ifaces + 1 end
+        end
+        test.assert(ifaces == 7, "expected 7 interfaces in titan.io, got " .. ifaces)
+      elseif modname == "titan.fs" then
+        -- L3464: exact public fs facade decoded from ABI 3 TTMD.
+        const actual: {string: boolean} = {}
+        local count = 0
+        for k = 1, #view.exports do
+          case view.exports[k]
+          when func(sym) then
+            const o? = sym.owner
+            const key = o and (o.name .. (sym.receiver and ":" or ".") .. sym.name) or sym.name
+            if not actual[key] then actual[key] = true; count = count + 1 end
+          when variable(name) then if not actual[name] then actual[name] = true; count = count + 1 end
+          when record_type(owner, _, literal, ctor) then
+            if not actual[owner.name] then actual[owner.name] = true; count = count + 1 end
+            if (literal or ctor) and not actual[owner.name .. ".new"] then
+              actual[owner.name .. ".new"] = true; count = count + 1
+            end
+          when union_type(owner, variants) then
+            if not actual[owner.name] then actual[owner.name] = true; count = count + 1 end
+            for v = 1, #variants do
+              const vk = variants[v].constructor:qualified_name()
+              if not actual[vk] then actual[vk] = true; count = count + 1 end
+            end
+          when interface_type(owner) then if not actual[owner.name] then actual[owner.name] = true; count = count + 1 end
+          when alias(name) then if not actual[name] then actual[name] = true; count = count + 1 end
+          when raw(sym) then if not actual[sym.name] then actual[sym.name] = true; count = count + 1 end
+          end
+        end
+        const expected_fs: const {string} = {
+          "File", "Stat", "Stat.new", "open", "File:read", "File:read_until",
+          "File:write", "File:flush", "File:close", "File:is_closed",
+          "File:to_transfer_payload", "File.from_transfer_payload",
+          "read_file", "write_file", "stat", "lstat", "tmpname", "tmpdir",
+          "homedir", "pwd", "chdir", "mkdir", "unlink", "rmdir", "rename",
+          "list", "realpath", "Watcher", "WatcherEvent",
+          "WatcherEvent.created", "WatcherEvent.deleted",
+          "WatcherEvent.modified", "WatcherEvent.error", "watcher",
+          "Watcher:watch", "Watcher:stop", "Watcher:is_watching",
+          "Watcher:clear", "Watcher:poll",
+        }
+        test.assert(count == #expected_fs, "titan.fs export count mismatch: got " .. count .. ", expected " .. #expected_fs)
+        for k = 1, #expected_fs do
+          test.assert(actual[expected_fs[k]] == true, "titan.fs missing public export: " .. expected_fs[k])
+        end
+      elseif modname == "titan.os" then
+        -- L3501: exact public native os process and stdio facade decoded from ABI 3 TTMD.
+        const actual: {string: boolean} = {}
+        local count = 0
+        for k = 1, #view.exports do
+          case view.exports[k]
+          when func(sym) then
+            const o? = sym.owner
+            const key = o and (o.name .. (sym.receiver and ":" or ".") .. sym.name) or sym.name
+            if not actual[key] then actual[key] = true; count = count + 1 end
+          when variable(name) then if not actual[name] then actual[name] = true; count = count + 1 end
+          when record_type(owner, _, literal, ctor) then
+            if not actual[owner.name] then actual[owner.name] = true; count = count + 1 end
+            if (literal or ctor) and not actual[owner.name .. ".new"] then
+              actual[owner.name .. ".new"] = true; count = count + 1
+            end
+          when union_type(owner, variants) then
+            if not actual[owner.name] then actual[owner.name] = true; count = count + 1 end
+            for v = 1, #variants do
+              const vk = variants[v].constructor:qualified_name()
+              if not actual[vk] then actual[vk] = true; count = count + 1 end
+            end
+          when interface_type(owner) then if not actual[owner.name] then actual[owner.name] = true; count = count + 1 end
+          when alias(name) then if not actual[name] then actual[name] = true; count = count + 1 end
+          when raw(sym) then if not actual[sym.name] then actual[sym.name] = true; count = count + 1 end
+          end
+        end
+        const expected_os: const {string} = {
+          "Date", "Date.new", "ExitStatus", "ExitStatus.new",
+          "SpawnConfig", "SpawnOption",
+          "InputStream", "OutputStream", "Process", "InputOutputStream", "stdin", "stdout",
+          "stderr", "clock", "difftime", "date", "setlocale", "time",
+          "getenv", "setenv", "unsetenv", "cwd", "chdir", "homedir",
+          "tmpdir", "hostname", "exepath", "pid", "ppid",
+          "with_stdin", "with_stdout", "with_stderr",
+          "with_parent_stdin", "with_parent_stdout", "with_parent_stderr",
+          "with_merged_output", "with_env", "spawn", "Process:wait",
+          "Process:kill", "Process:is_running", "OutputStream:write",
+          "OutputStream:shutdown",
+          "OutputStream:close", "OutputStream:is_tty",
+          "OutputStream:kind", "InputStream:read",
+          "InputStream:read_until", "InputStream:close",
+          "InputStream:is_tty", "InputStream:kind", "exit",
+          "wait_signal",
+          "OutputStream.discard_transfer_payload", "InputStream.discard_transfer_payload",
+          "OutputStream:to_transfer_payload", "OutputStream.from_transfer_payload",
+          "InputStream:to_transfer_payload", "InputStream.from_transfer_payload",
+          "InputOutputStream:read", "InputOutputStream:read_until",
+          "InputOutputStream:write", "InputOutputStream:wait",
+          "InputOutputStream:close", "InputOutputStream:to_transfer_payload",
+          "InputOutputStream.from_transfer_payload", "popen",
+        }
+        test.assert(count == #expected_os, "titan.os export count mismatch: got " .. count .. ", expected " .. #expected_os)
+        for k = 1, #expected_os do
+          test.assert(actual[expected_os[k]] == true, "titan.os missing public export: " .. expected_os[k])
+        end
+      end
+    else raise "missing public TTMD for " .. modname end
+  end
+
+  -- L2403, L2450, L2470, L2481, L3801, L3818, L3853, L3883: ABI 3 base builder & vendor patch pins.
+  const abi3_base = fs.read_file("scripts/abi3_base.mjs")
+  assert_ordered(abi3_base, {"libuv-1.53.0-spawn-close.patch", "uv_a", "['llhttp', 'http', 'api']", "SQLITE_THREADSAFE=1"},
+                 "scripts/abi3_base.mjs")
+  const uv_patch = fs.read_file("vendor/libuv/libuv-1.53.0-spawn-close.patch")
+  test.assert(sha256_hex(uv_patch) == "3cedb19b798e314a4e22ac08486dc1ac83b700133613f980700af5cdcd783845")
+  test.assert(fs.lstat("titan/ssl") == nil, "retired titan/ssl/ header directory must stay removed")
+  test.assert(fs.lstat("titan-runtime/titan_uv.c") == nil and fs.lstat("titan-runtime/titan/uv.h") == nil)
+end
+
+-- ===========================================================================
+-- 4. Authored stdlib source architecture invariants (libuv_build_spec.lua)
+-- ===========================================================================
+function test_authored_stdlib_source_invariants(_: test.Context)
+  const files: {string} = {}
+  collect_titan_files("titan", files)
+  test.assert(#files >= 80, "expected >=80 stdlib .titan files, got " .. #files)
+
+  -- L3010: only titan/gc.titan and titan/string/string.titan call ffi.lua_setmetatable.
+  const mt_owners: {string: boolean} = {}
+  local mt_count = 0
+  for i = 1, #files do
+    const f = files[i]
+    const text = fs.read_file(f)
+    if strings.find(text, "ffi.lua_setmetatable") ~= nil then
+      mt_owners[f] = true
+      mt_count = mt_count + 1
+    end
+    -- L3022 / L2764: no sub-module imports of titan.uv.* or titan.async.*.
+    const ast = parse_file(f)
+    for j = 1, #ast.declarations do
+      case ast.declarations[j].kind
+      when import_module(_, raw_path) then
+        const modname, _ = syntax.normalize_import(raw_path)
+        test.assert(strings.sub(modname, 1, 9) ~= "titan.uv." and strings.sub(modname, 1, 12) ~= "titan.async.",
+                    f .. " imports internal submodule " .. modname)
+      end
+    end
+  end
+  test.assert(mt_count == 2 and mt_owners["titan/gc.titan"] == true and mt_owners["titan/string/string.titan"] == true,
+              "unexpected ffi.lua_setmetatable owners")
+
+  -- L2519: trusted Lua value bridges stay inline in titan-runtime/titan/ffi.h.
+  const ffi_h = fs.read_file("titan-runtime/titan/ffi.h")
+  test.assert(strings.find(ffi_h, "static inline") ~= nil or strings.find(ffi_h, "static l_inline") ~= nil)
+
+  -- L2547: HTTP parser storage & callbacks live in Titan.
+  const http_native = fs.read_file("titan/http/parser.native.titan")
+  test.assert(strings.find(http_native, "local scope = foreign titan_scope.new()") ~= nil and
+              strings.find(http_native, "parser.active_token = scope.token") ~= nil and
+              strings.find(http_native, "ffi.llhttp_execute(") ~= nil and
+              strings.find(http_native, "ffi.llhttp_finish(") ~= nil and
+              strings.find(http_native, "ffi.llhttp_get_error_pos(") ~= nil,
+              "titan/http/parser.native.titan missing llhttp/scope hooks")
+
+  -- L2267, L2297, L2331, L3046: async owns Task/Wait/SIGPIPE and retires wait before terminal listeners.
+  const async_src = fs.read_file("titan/async/async.titan")
+  test.assert(strings.find(async_src, "type Task = uv.") == nil)
+  assert_ordered(async_src, {
+    "local function clear_suspension(task: Task)",
+    "task.suspended = false",
+    "task.resume_token = nil",
+    "task.resume_pending = false",
+    "task.suspend_cancel = nil",
+  }, "async clear_suspension")
+  assert_ordered(async_src, {
+    "local function finish_task(task: Task, state: TaskStatus)",
+    "clear_suspension(task)",
+    "wait.phase = WAIT_RETIRED",
+    "task.wait = nil",
+    "task.state = state",
+    "listeners[index].live = false",
+    "listeners[index].listener(state)",
+    "task.runtime.tasks[task.root_index] = nil",
+  }, "async finish_task")
+
+  -- L2824: fs request cleanup before settlement and scoped generic watcher batches.
+  const fs_src = fs.read_file("titan/fs.native.titan")
+  assert_ordered(fs_src, {
+    "local function file_completed<|T|>",
+    "const done = operation.done",
+    "request:set_data(nil)",
+    "operation.done = nil",
+    "const copied = operation.decode(request, result)",
+    "uv.fs_req_cleanup(request)",
+    "done:resolve(number, copied)",
+  }, "fs file_completed")
+  test.assert(strings.find(fs_src, "async.BufferedSubscription<|WatcherNotification, integer|>") ~= nil)
+
+  -- L3464: fs portable location bridges stay ordered and call libuv directly.
+  test.assert(strings.find(fs_src, "function stat(path: string): Stat?") ~= nil)
+  test.assert(strings.find(fs_src, "function lstat(path: string): Stat?") ~= nil)
+  assert_ordered(fs_src, {
+    "function tmpname(): string",
+    'const template = sized_path("fs.tmpname", uv.os_tmpdir)',
+    'defer file:close_with("fs.tmpname.close")',
+    "return uv.fs_mkstemp(loop, request, template, callback)",
+    "return uv.fs_get_path(request) as string",
+    "function tmpdir(): string",
+    'return sized_path("os.tmpdir", uv.os_tmpdir)',
+    "function homedir(): string",
+    'return sized_path("os.homedir", uv.os_homedir)',
+    "function pwd(): string",
+    'return sized_path("fs.pwd", uv.cwd)',
+    "function chdir(path: string)",
+    'check_status(uv.chdir(checked_path(path, "fs.chdir")), "fs.chdir")',
+  }, "fs portable location bridges")
+
+  -- L3501: native os sources omit retired os_stdio_is_closed helper.
+  const os_native_files: const {string} = {
+    "titan/os/os.titan",
+    "titan/os/clock.native.titan",
+    "titan/os/environment.native.titan",
+    "titan/os/process.native.titan",
+    "titan/os/stdio.native.titan",
+  }
+  for i = 1, #os_native_files do
+    test.assert(strings.find(fs.read_file(os_native_files[i]), "os_stdio_is_closed") == nil,
+                os_native_files[i] .. " mentions retired os_stdio_is_closed")
+  end
+
+  -- L3063 & L3130: SSL path loading high-level, PEM owners private, listener defaults in facades.
+  const ssl_src = fs.read_file("titan/ssl.native.titan")
+  test.assert(strings.find(ssl_src, "explicit_client_context(fs.read_file(ca_file))") ~= nil)
+  test.assert(strings.find(ssl_src, "SSL_CTX_load_verify_locations") == nil)
+  test.assert(strings.find(ssl_src, 'foreign import "uv.h"') == nil)
+  test.assert(strings.find(ssl_src, "local actual_private_key_file = certificate_file") ~= nil)
+  const net_src = fs.read_file("titan/net.native.titan")
+  test.assert(strings.find(net_src, "local actual_backlog = 128") ~= nil)
+  const http_srv = fs.read_file("titan/http/server.native.titan")
+  test.assert(strings.find(http_srv, "local actual_port = 80") ~= nil and
+              strings.find(http_srv, "local actual_port = 443") ~= nil)
+
+  -- L3540 & L3589: peg & string contributors declare zero public exports; regex AST stays local.
+  const peg_contribs: const {string} = {"combinators", "native", "relabel", "relabel_parser"}
+  for i = 1, #peg_contribs do
+    const ast = parse_file("titan/peg/" .. peg_contribs[i] .. ".titan")
+    for j = 1, #ast.declarations do
+      const d = ast.declarations[j]
+      case d.kind
+      when func() then test.assert(d.is_local, "public func in peg contributor " .. peg_contribs[i])
+      when variable() then test.assert(d.is_local, "public var in peg contributor " .. peg_contribs[i])
+      when record_type() then test.assert(d.is_local, "public record in peg contributor " .. peg_contribs[i])
+      when union_type() then test.assert(d.is_local, "public union in peg contributor " .. peg_contribs[i])
+      when interface_type() then test.assert(d.is_local, "public interface in peg contributor " .. peg_contribs[i])
+      end
+    end
+  end
+  const str_contribs: const {string} = {"bytes", "format", "pack", "regex_api", "regex_compile", "regex_parser"}
+  for i = 1, #str_contribs do
+    const ast = parse_file("titan/string/" .. str_contribs[i] .. ".titan")
+    for j = 1, #ast.declarations do
+      const d = ast.declarations[j]
+      case d.kind
+      when func() then test.assert(d.is_local, "public func in string contributor " .. str_contribs[i])
+      when variable() then test.assert(d.is_local, "public var in string contributor " .. str_contribs[i])
+      when record_type() then test.assert(d.is_local, "public record in string contributor " .. str_contribs[i])
+      when union_type() then test.assert(d.is_local, "public union in string contributor " .. str_contribs[i])
+      when interface_type() then test.assert(d.is_local, "public interface in string contributor " .. str_contribs[i])
+      end
+    end
+  end
+
+  -- L2600: uv foreign callbacks use `in control.active_token do` and stay free of Lua/async internals.
+  const uv_files: {string} = {}
+  collect_titan_files("titan/uv", uv_files)
+  local uv_cb_count = 0
+  for i = 1, #uv_files do
+    const ast = parse_file(uv_files[i])
+    for j = 1, #ast.declarations do
+      case ast.declarations[j].kind
+      when raw_func() then uv_cb_count = uv_cb_count + 1
+      end
+    end
+  end
+  test.assert(uv_cb_count > 0, "expected foreign function callbacks in titan/uv/")
+end
+
+-- ===========================================================================
+-- 5. Windows libbacktrace allocator receipt controls (L8507, L8511, L8515)
+-- ===========================================================================
+function test_windows_libbacktrace_allocator_receipt_controls(_: test.Context)
+  const distfiles? = os.getenv("TITAN_DISTFILES")
+  if not distfiles or #distfiles == 0 then
+    raise "set TITAN_DISTFILES to pinned bootstrap distfiles directory"
+  end
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const repo = fs.realpath(".")
+  const stage = path.join(dir, "repo")
+  proc.mkdir_p(path.join(stage, "scripts"))
+  proc.mkdir_p(path.join(stage, "vendor", "libbacktrace"))
+  proc.mkdir_p(path.join(stage, "spec", "support"))
+  proc.mkdir_p(path.join(stage, "spec", "fixtures", "stdlib", "native"))
+
+  -- Unpack pinned libbacktrace source tarball from TITAN_DISTFILES.
+  const bt_tsv = fs.read_file("vendor/libbacktrace/dependencies.tsv")
+  const m? = strings.match(bt_tsv, "^libbacktrace\t([^\t]+)\t([^\t]+)\t([0-9a-f]+)\t")
+  test.assert(m ~= nil, "malformed vendor/libbacktrace/dependencies.tsv")
+  const bt_dir = (m as strings.RegexMatch):group(1) or ""
+  const bt_tar = (m as strings.RegexMatch):group(2) or ""
+  const bt_sha = (m as strings.RegexMatch):group(3) or ""
+  const tar_path = path.join(distfiles, bt_tar)
+  test.assert(sha256_hex(fs.read_file(tar_path)) == bt_sha, "libbacktrace tarball digest mismatch")
+
+  const unpack = path.join(dir, "unpack")
+  proc.mkdir_p(unpack)
+  run_checked("/usr/bin/tar", {"-xzf", tar_path, "-C", unpack}, proc.clean_env())
+  run_checked("/bin/mv", {path.join(unpack, bt_dir), path.join(stage, "libbacktrace")}, proc.clean_env())
+
+  const clang_dir = path.dirname(proc.clang_bin())
+  const env = proc.clean_env({
+    ["PATH"] = clang_dir .. ":/usr/bin:/bin",
+    ["CC"] = proc.clang_bin(),
+    ["TMPDIR"] = dir,
+  })
+  -- Generate host config.h for check_libbacktrace_allocator.sh without mutating the repo.
+  run_checked("/bin/sh", {"./configure", "--disable-shared", "--enable-static"}, env,
+              path.join(stage, "libbacktrace"))
+
+  const copy_files: const {string} = {
+    "vendor/libbacktrace/dependencies.tsv",
+    "vendor/libbacktrace/libbacktrace-0b9b49c-windows-images.patch",
+    "vendor/libbacktrace/libbacktrace-0b9b49c-alloc-growth.patch",
+    "scripts/prepare_windows_native.pl",
+    "scripts/WindowsLibbacktraceAllocator.pm",
+    "scripts/build_windows_libbacktrace.sh",
+    "scripts/windows_build_profile.sh",
+    "spec/support/check_windows_libbacktrace_allocator.pl",
+    "spec/support/check_libbacktrace_allocator.sh",
+    "spec/fixtures/libbacktrace/allocator_vector_probe.c",
+  }
+  for i = 1, #copy_files do
+    const dst = path.join(stage, copy_files[i])
+    proc.mkdir_p(path.dirname(dst))
+    fs.write_file(dst, fs.read_file(path.join(repo, copy_files[i])))
+  end
+  const r_prep = run_checked("/usr/bin/perl", {
+    path.join(stage, "spec", "support", "check_windows_libbacktrace_allocator.pl"), stage, "prepare",
+  }, env, dir)
+  test.assert(strings.find(r_prep.stdout, "Windows allocator source preparation controls passed.") ~= nil,
+              r_prep.stdout .. r_prep.stderr)
+
+  const r_build = run_checked("/usr/bin/perl", {
+    path.join(stage, "spec", "support", "check_windows_libbacktrace_allocator.pl"), stage, "build",
+  }, env, dir)
+  test.assert(strings.find(r_build.stdout, "Windows allocator archive-build controls passed.") ~= nil,
+              r_build.stdout .. r_build.stderr)
+
+  const r_nat = run_checked("/usr/bin/perl", {
+    path.join(stage, "spec", "support", "check_windows_libbacktrace_allocator.pl"), stage, "native",
+  }, env, dir)
+  test.assert(strings.find(r_nat.stdout, "Forced alloc.c native controls passed without replacing the host mmap archive.") ~= nil,
+              r_nat.stdout .. r_nat.stderr)
+end

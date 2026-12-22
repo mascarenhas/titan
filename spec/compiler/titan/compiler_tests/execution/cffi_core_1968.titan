@@ -1,0 +1,13 @@
+-- S0 c_ffi_spec.lua@1968: C FFI code generation stores C pointers in local record fields
+foreign import "cffi_core_45.h"
+
+record Handle
+    local const pointer: foreign *ffi_counter
+end
+
+function read(): integer
+    local counter: foreign ffi_counter = 42 as foreign ffi_counter
+    const pointer: foreign *ffi_counter = counter
+    const handle = Handle(pointer)
+    return ffi.ffi_counter_read(handle.pointer) as integer
+end

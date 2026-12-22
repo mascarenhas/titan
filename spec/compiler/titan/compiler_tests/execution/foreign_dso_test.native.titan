@@ -1,0 +1,247 @@
+-- POSIX native host tests for Batch 2f-B2:
+--   foreign_functions_spec.lua@175: shared provider foreign entry resolution + source-free relocation
+--   foreign_functions_spec.lua@393: llvm-nm verifies UTF-8 U+2133 linkage spelling in .o (no literal \u2133)
+--   foreign_functions_spec.lua@1318: real DSO TITAN_NAMES_KEY registry maps UTF-8 U+2133 linkage key to qualified name
+--   foreign_scope_callback_spec.lua@141: installed target-pack titan/scope.h matches repo titan-runtime/titan/scope.h
+--   foreign_scope_callback_spec.lua@149: deep 400/300/50 stack-growth nested state-scope adoption
+--   foreign_functions_spec.lua@259: copied local foreign inline bodies use declaring owner binding
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local proc = import "compiler_tests.process_support"
+local strings = import "string"
+local sup = import "compiler_tests.execution.native_exec_support"
+local scopes = import "compiler_tests.execution.foreign_scopes_mod"
+local test = import "test"
+
+local function run_ok(program: string, args: {string}, env: {string: string}?): proc.RunResult
+  const res = proc.spawn_capture(program, args, env, nil)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+function test_foreign_shared_provider_relocation(_: test.Context)
+  if sup.is_windows() then return end
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const suffix = sup.shared_suffix()
+
+  -- L175: foreign_export_provider + foreign_export_consumer built as shared DSOs, then relocated.
+  const src_p = path.join(dir, "l175_p")
+  const src_c = path.join(dir, "l175_c")
+  const out_d = path.join(dir, "l175_out")
+  const reloc = path.join(dir, "l175_reloc")
+  fs.mkdir(src_p)
+  fs.mkdir(src_c)
+  fs.mkdir(out_d)
+  fs.mkdir(reloc)
+
+  fs.write_file(path.join(src_p, "foreign_export_provider.titan"), [[
+foreign function add(left: int, right: int): int
+  return left + right
+end
+foreign function address(): function(int, int): int
+  return add
+end
+local foreign function hidden(): int return 99 end
+function ordinary(): integer return 5 end
+]])
+
+  fs.write_file(path.join(src_c, "foreign_export_consumer.titan"), [[
+local provider = import "foreign_export_provider"
+local foreign function inline_call(value: int): int
+  return provider.add { right = value, left = 2 }
+end
+foreign function raw_address(): function(int, int): int
+  return provider.add
+end
+foreign function raw_call(value: int): int
+  const callback: function(int, int): int = provider.add
+  return callback(value, inline_call(2))
+end
+function exercise(): integer
+  const callback: foreign function(int, int): int = provider.add
+  if callback ~= raw_address() then return -1 end
+  if callback ~= provider.address() then return -2 end
+  return (raw_call(33) as integer) + provider.ordinary()
+end
+]])
+
+  const _ = run_ok(sup.titanc_bin(), {"-t", src_p, "-o", out_d, "foreign_export_provider"}, nil)
+  const _ = run_ok(sup.titanc_bin(), {"-t", src_c, "--binary-root", out_d, "-o", out_d, "foreign_export_consumer"}, nil)
+
+  const check1 = sup.run_lua_with_dir(out_d, [[
+    local c = require("foreign_export_consumer")
+    assert(c.exercise() == 42, tostring(c.exercise()))
+    local p = require("foreign_export_provider")
+    assert(not pcall(function() return p.add end), "foreign add must be hidden from Lua")
+    assert(not pcall(function() return p.hidden end), "local foreign hidden must be hidden from Lua")
+  ]])
+  test.assert(check1.code == 0, "l175 direct failed: " .. check1.stdout .. check1.stderr)
+
+  -- Relocate ONLY the compiled shared libraries to a fresh source-free directory and remove build dir.
+  const prov_so = "foreign_export_provider" .. suffix
+  const cons_so = "foreign_export_consumer" .. suffix
+  fs.write_file(path.join(reloc, prov_so), fs.read_file(path.join(out_d, prov_so)))
+  fs.write_file(path.join(reloc, cons_so), fs.read_file(path.join(out_d, cons_so)))
+  proc.remove_tree(src_p)
+  proc.remove_tree(src_c)
+  proc.remove_tree(out_d)
+
+  const check2 = sup.run_lua_with_dir(reloc, [[
+    assert(require("foreign_export_consumer").exercise() == 42)
+  ]])
+  test.assert(check2.code == 0, "l175 relocated failed: " .. check2.stdout .. check2.stderr)
+
+  -- L259: declaring owner binding in copied local foreign inline bodies (with and without consumer provider import).
+  const s259_p = path.join(dir, "l259_p")
+  const s259_c = path.join(dir, "l259_c")
+  const o259 = path.join(dir, "l259_out")
+  const rel259 = path.join(dir, "l259_reloc")
+  fs.mkdir(s259_p)
+  fs.mkdir(s259_c)
+  fs.mkdir(o259)
+  fs.mkdir(rel259)
+
+  fs.write_file(path.join(s259_p, "foreign_slot_provider.titan"), [[
+foreign function add(left: int, right: int): int
+  return left + right
+end
+foreign function address(): function(int, int): int
+  return add
+end
+]])
+
+  fs.write_file(path.join(s259_c, "foreign_slot_owner.titan"), [[
+local provider = import "foreign_slot_provider"
+local foreign function copied(value: int): int
+  return provider.add(value, 2)
+end
+local foreign function imported_address(): function(int, int): int
+  return provider.add
+end
+]])
+
+  fs.write_file(path.join(s259_c, "foreign_slot_consumer.titan"), [[
+local owner = import "foreign_slot_owner.titan"
+local provider = import "foreign_slot_provider"
+function exercise(): integer
+  if owner.imported_address() ~= provider.address() then return -1 end
+  return owner.copied(40) as integer
+end
+]])
+
+  fs.write_file(path.join(s259_c, "foreign_slot_consumer_noprov.titan"), [[
+local owner = import "foreign_slot_owner.titan"
+function exercise(): integer
+  return owner.copied(40) as integer
+end
+]])
+
+  const _ = run_ok(sup.titanc_bin(), {"-t", s259_p, "-o", o259, "foreign_slot_provider"}, nil)
+  const _ = run_ok(sup.titanc_bin(), {"-t", s259_c, "--binary-root", o259, "-o", o259, "foreign_slot_consumer"}, nil)
+  const _ = run_ok(sup.titanc_bin(), {"-t", s259_c, "--binary-root", o259, "-o", o259, "foreign_slot_consumer_noprov"}, nil)
+
+  const c259_a = sup.run_lua_with_dir(o259, [[
+    assert(require("foreign_slot_consumer").exercise() == 42)
+  ]])
+  test.assert(c259_a.code == 0, "l259 direct consumer failed: " .. c259_a.stdout .. c259_a.stderr)
+  const c259_b = sup.run_lua_with_dir(o259, [[
+    assert(require("foreign_slot_consumer_noprov").exercise() == 42)
+  ]])
+  test.assert(c259_b.code == 0, "l259 direct noprov failed: " .. c259_b.stdout .. c259_b.stderr)
+
+  const fsp_so = "foreign_slot_provider" .. suffix
+  const fsc_so = "foreign_slot_consumer" .. suffix
+  const fsn_so = "foreign_slot_consumer_noprov" .. suffix
+  fs.write_file(path.join(rel259, fsp_so), fs.read_file(path.join(o259, fsp_so)))
+  fs.write_file(path.join(rel259, fsc_so), fs.read_file(path.join(o259, fsc_so)))
+  fs.write_file(path.join(rel259, fsn_so), fs.read_file(path.join(o259, fsn_so)))
+  proc.remove_tree(s259_p)
+  proc.remove_tree(s259_c)
+  proc.remove_tree(o259)
+
+  const c259_rel_a = sup.run_lua_with_dir(rel259, [[
+    assert(require("foreign_slot_consumer").exercise() == 42)
+  ]])
+  test.assert(c259_rel_a.code == 0, "l259 relocated consumer failed: " .. c259_rel_a.stdout .. c259_rel_a.stderr)
+  const c259_rel_b = sup.run_lua_with_dir(rel259, [[
+    assert(require("foreign_slot_consumer_noprov").exercise() == 42)
+  ]])
+  test.assert(c259_rel_b.code == 0, "l259 relocated noprov failed: " .. c259_rel_b.stdout .. c259_rel_b.stderr)
+end
+
+function test_foreign_ucn_object_symbols_scope_header_and_deep_nesting(_: test.Context)
+  if sup.is_windows() then return end
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L393: compiled object file contains real UTF-8 U+2133 linkage symbol and no literal \u2133.
+  const src_u = path.join(dir, "l393_src")
+  const out_u = path.join(dir, "l393_out")
+  fs.mkdir(src_u)
+  fs.mkdir(out_u)
+  fs.write_file(path.join(src_u, "ucn_obj.titan"), [[
+local foreign function accumulate(limit: int): int
+  local total = 0
+  for index = 1 as int, limit do
+    total = total + index
+  end
+  return total
+end
+
+function exercise(): integer
+  return accumulate(3) as integer
+end
+]])
+  const _ = run_ok(sup.titanc_bin(), {"-c", "-t", src_u, "-o", out_u, "ucn_obj"}, nil)
+  const nm = run_ok(sup.llvm_nm_bin(), {path.join(out_u, "ucn_obj.o")}, nil)
+  const u2133 = "\226\132\179"
+  test.assert(strings.find(nm.stdout, "ucn_obj_" .. u2133 .. "_exercise_titan", 1, true) ~= nil,
+              "missing UTF-8 U+2133 linkage symbol in ucn_obj.o:\n" .. nm.stdout)
+  test.assert(strings.find(nm.stdout, "titan_impl_75636e5f6f626a_616363756d756c617465", 1, true) ~= nil,
+              "missing local foreign body symbol in ucn_obj.o:\n" .. nm.stdout)
+  test.assert(strings.find(nm.stdout, "\\u2133", 1, true) == nil,
+              "unexpected escaped \\u2133 in ucn_obj.o:\n" .. nm.stdout)
+
+  -- L1318: compiled shared DSO registers real UTF-8 U+2133 linkage key in debug.getregistry()[TITAN_NAMES_KEY].
+  const src_t = path.join(dir, "l1318_src")
+  const out_t = path.join(dir, "l1318_out")
+  fs.mkdir(src_t)
+  fs.mkdir(out_t)
+  fs.write_file(path.join(src_t, "tracecheck.titan"), [[
+function visible(): integer
+  return 1
+end
+]])
+  const _ = run_ok(sup.titanc_bin(), {"-t", src_t, "-o", out_t, "tracecheck"}, nil)
+  const check_names = sup.run_lua_with_dir(out_t, [[
+    local m = require("tracecheck")
+    assert(m.visible() == 1)
+    local names = debug.getregistry()["a7c4e2f0-1d6b-4e3a-9c5f-8b2d7e0a4f16"]
+    assert(type(names) == "table", "missing TITAN_NAMES_KEY registry table")
+    local key = "tracecheck_\226\132\179_visible_titan"
+    assert(names[key] == "tracecheck.visible", "unexpected trace-name value: " .. tostring(names[key]))
+    assert(names["tracecheck_\\u2133_visible_titan"] == nil, "unexpected escaped \\u2133 registry key")
+  ]])
+  test.assert(check_names.code == 0, "l1318 registry check failed: " .. check_names.stdout .. check_names.stderr)
+
+  -- L141: active ABI 3 target-pack titan/scope.h matches repo titan-runtime/titan/scope.h verbatim.
+  const repo_scope = fs.read_file("titan-runtime/titan/scope.h")
+  const probe = proc.spawn_capture(sup.titanc_bin(), {"--print-root"}, nil, nil)
+  local sdk_root = ""
+  if probe.code == 0 and probe.signal_number == 0 then sdk_root = sup.trim_nl(probe.stdout) end
+  if #sdk_root == 0 then sdk_root = proc.abi3_prefix() end
+  const installed_path = path.join(sdk_root, "lib", "titan", "0.7", "include", "runtime", "titan", "scope.h")
+  test.assert(sup.file_exists(installed_path), "installed target-pack titan/scope.h not found at " .. installed_path)
+  const installed_scope = fs.read_file(installed_path)
+  test.assert(installed_scope == repo_scope, "installed titan/scope.h disagrees with titan-runtime/titan/scope.h")
+
+  -- L149: deep 400/300/50 stack growth + collection + nested/re-entrant adoption on native stack.
+  for _ = 1, 3 do
+    const got = scopes.run_nested(400, 300, 50)
+    test.assert(got == 1300 * 1000000 + 1050 * 100, "deep nested=" .. got)
+  end
+end

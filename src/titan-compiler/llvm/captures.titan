@@ -1,0 +1,128 @@
+-- A live mutable capture is always the same cell. Only the transfer callbacks
+-- project its current element and allocate a fresh destination-state cell.
+local function Image:box_capture(state: integer, out: integer, ty: types.Type, value: integer)
+  case ty
+  when foreign(ct) then
+    if abi.traced(ty) then self:box(state,out,ty,value); return end
+    case cmodel.normalized(ct)
+    when pointer() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
+    when function_type() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
+    when array() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
+    when c_bool() then self:box(state, out, types.Type.boolean(), value); return
+    when floating(kind) then
+      case kind
+      when f32() then value = self:unary(43, value)
+      when f64() then
+      when long_double() then
+        value = self:external("titan_capture_long_double", f64, {ptr,ptr}, {state,value})
+      end
+      self:box(state, out, types.Type.float(), value)
+      return
+    end
+    const slot = self:c_object(ct)
+    if slot.size == 16 then
+      const fits = self:external("titan_c_i128_fits_int", i32, {ptr, i32, i32, i32},
+                                 {value, self:int(flag(slot.signed)), self:int(64), self:int(1)})
+      Numeric(self, self.active, state, nil, false):c_guard(self:binary(ne, fits, self:int(0)), nil,
+          "type error, C scalar is outside its Titan carrier range")
+      value = self:external("titan_c_i128_low", i64, {ptr}, {value})
+    elseif slot.size < 8 then value = self:cast(slot.signed and sext or zext, value, i64)
+    elseif not slot.signed then
+      self:external("titan_capture_unsigned", void, {ptr,i64}, {state,value})
+    end
+    self:box(state, out, types.Type.integer(), value)
+  else self:box(state, out, ty, value) end
+end
+
+local function Image:capture_box(state: integer, ty: types.Type, value: integer): integer
+  const snapshot = self:snapshot()
+  self:box_capture(state, snapshot, ty, value)
+  return snapshot
+end
+
+local function Flow:captured_slot(ordinal: integer): integer
+  const closure = self.values[self.frame.ir.entry:body().parameters[3]]
+  return self.image:offset(closure, self.image:upvalue(3 + ordinal))
+end
+
+local function Flow:cell_item(home: tir.Home): integer
+  const cell = self.image:pointer(self:slot(self.slots[home]), self.image:field("TValue", "value_"))
+  return self.image:offset(cell, self.image:uv(0))
+end
+
+local function Numeric:capture_value(module: integer, address: integer, ty: types.Type, span: source.Span?,
+                                     dynamic: boolean?): integer
+  const image = self.image
+  case ty
+  when foreign(ct) then
+    if abi.traced(ty) then return image:checked(self.fn,self.state,module,ty,address,span,self.body_scope) end
+    case cmodel.normalized(ct)
+    when pointer() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
+    when function_type() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
+    when array(_, count) then
+      if not count then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address}) end
+    when c_bool() then
+      local file, line, column = image:none(), 0, 0
+      if span then
+        file = image:c_string(span.file.display_path)
+        line, column = span:line_column()
+      end
+      return image:helper(abi.Helper.checked_c_bool(),
+                          {self.state, address, image:int(flag(dynamic == true)), file, image:int(line), image:int(column)})
+    when floating() then
+      const value = image:checked(self.fn, self.state, module, types.Type.float(), address, span, self.body_scope)
+      return self:to_c(types.Type.float(), value, ct, span)
+    end
+    const number = image:checked(self.fn, self.state, module, types.Type.integer(), address, span, self.body_scope)
+    return self:to_c(types.Type.integer(), number, ct, span)
+  end
+  return image:checked(self.fn, self.state, module, ty, address, span, self.body_scope)
+end
+
+local function Flow:capture_value(address: integer, ty: types.Type, span: source.Span): integer
+  case abi.parameter(ty) when boxed() then address = self.image:copy(self.state, address) end
+  return self:numeric():capture_value(self.values[self.owner], address, ty, span)
+end
+
+local function is_managed_udata_pointer(ty: types.Type): boolean
+  case ty
+  when foreign() then return abi.parameter(ty):same(abi.Rep.collectable())
+  else return false end
+end
+
+local function Image:raw_capture_extent(ty: types.Type): CObject?
+  const opt? = self:native_option(ty)
+  if opt then return opt.extent end
+  case ty
+  when foreign(ct) then
+    if not abi.traced(ty) then return self:c_object(ct) end
+  end
+  return nil
+end
+
+local function Flow:capture(ordinal: integer, ty: types.Type, span: source.Span): integer
+  return self:capture_value(self:captured_slot(ordinal), ty, span)
+end
+
+local function Flow:closure(symbol: types.Callable, captures: const {tir.CaptureSource}): integer
+  const image = self.image
+  const entry = image.lambdas[symbol]
+  local captures_ptr = image:none()
+  if #captures > 0 then
+    const tag = image.spec.runtime_layout:structure("TValue")
+    captures_ptr = image:storage(tag.size * #captures, tag.alignment)
+    for i = 1, #captures do
+      const dest = image:offset(captures_ptr, (i - 1) * tag.size)
+      case captures[i]
+      when copy(input) then image:box_capture(self.state, dest, input.ty, self.values[input])
+      when cell(home) then
+        image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state,dest,self:slot(self.slots[home])})
+      end
+    end
+  end
+  image:helper(abi.Helper.lambda_new(), {self.state, self.values[self.owner], image:address(entry.lua), entry.key,
+               image:address(entry.native), image:address(entry.strict), image:int(#captures), captures_ptr, self.base})
+  const fn_val = image:copy(self.state, self:slot(0))
+  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  return fn_val
+end

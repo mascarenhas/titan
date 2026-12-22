@@ -109,24 +109,13 @@ local function portable_sort_names(names: {string})
   end
 end
 
--- The canonical registry retains the metatable and its declaring module.
--- Borrow their native metadata only until the immutable manifest name is copied.
+-- Only an authenticated, published nominal exposes a provider name.
 local function portable_module(name: string): string
-  const identity? = resource_nominals[name]
-  if identity == nil then raise "protobuf: " .. name .. ": no declaring module" end
-  local raw: foreign TValue = identity
-  const module = ffi.titan_codec_module(raw.value_.gc as foreign *Table)
-  if module == nil or module.len < foreign TitanModuleData.sizeof then
+  local view = foreign TitanReflectView {}
+  if ffi.titan_reflect_named(L, name, #name as foreign size_t, view) == 0 then
     raise "protobuf: " .. name .. ": no declaring module"
   end
-  const data = ffi.lmacro_getudatamem(module) as foreign const *TitanModuleData
-  if data.symbols == nil then raise "protobuf: " .. name .. ": no declaring module" end
-  const manifest = data.symbols(ffi.TITAN_TRANSFER_MANIFEST_SYMBOL)
-    as foreign const *TitanTransferModule
-  if manifest == nil or manifest.name == nil then
-    raise "protobuf: " .. name .. ": no declaring module"
-  end
-  return manifest.name as string
+  return view.arena.transfer.name as string
 end
 
 local function portable_text(descriptor: reflect.Type, path: string,

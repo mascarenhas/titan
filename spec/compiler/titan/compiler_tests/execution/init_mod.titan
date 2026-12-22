@@ -1,0 +1,15 @@
+--- Module initializer fixture migrated from spec/coder/coder_spec.lua (@2316).
+answer: integer = 0
+
+local function seed(): integer
+  return 41
+end
+
+function get(): integer
+  return answer
+end
+
+do
+  answer = seed() + 1
+  return
+end

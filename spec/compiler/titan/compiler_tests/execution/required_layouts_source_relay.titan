@@ -1,0 +1,4 @@
+-- Relays Box through a source import, inheriting the owner's headers.
+local owner = import "compiler_tests.execution.required_layouts_box.titan"
+
+function box(v: integer): owner.Box return owner.box(v) end

@@ -193,8 +193,9 @@ Each standard-library error module (`async`, `json`, `sqlite3`, `ssl`,
 `thread.Error` reuse their protected error-text renderers with a direct
 self-cycle guard so arbitrary or throwing nested `value` payloads cannot escape
 `__tostring` without duplicating tracebacks, and the native standalone entry
-formatter in `driver.lua` invokes `titan_entry_error_message` inside a
-protected `lua_pcall` (`titan_main_error_worker`, mirroring `browserentry.lua`),
+formatter in `titan-runtime/abi3_entry.c` invokes `titan_entry_error_message`
+inside a protected `lua_pcall`,
+
 falling back to `"error while reporting failure"` if a user `__tostring` raises.
 
 Both `tostring` and `convertible` are trusted standard-library-internal uses of

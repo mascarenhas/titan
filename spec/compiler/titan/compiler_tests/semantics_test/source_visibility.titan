@@ -1,0 +1,460 @@
+-- S0 source_import_local_visibility_spec.lua@22: exposes a direct source module's own local declarations
+function test_exposes_a_direct_source_module_s_own_local_declarations(_: test.Context)
+  diagnoses([[local provider = import "source_local_provider.titan"
+
+function inspect(): integer
+    local token: provider.Token = provider.Token.new(40)
+    token.count = provider.increment(token.count)
+    local count: provider.Count = token.count
+    local result: provider.Result =
+        provider.Result.ready(token)
+    case result
+    when ready(found) then
+        return found.count + count
+    when failed(message) then
+        return #message
+    end
+end
+]], [[]], {Module("source_local_provider", [[local type Count = integer
+
+local function increment(n: Count): Count
+    return n + 1
+end
+
+local record Token
+    count: Count
+end
+
+local union Result
+    ready(Token)
+    failed(string)
+end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@60: keeps locals hidden on an ordinary import resolved from source
+function test_keeps_locals_hidden_on_an_ordinary_import_resolved_from(_: test.Context)
+  diagnoses([[local provider = import "source_ordinary_provider"
+function inspect(): integer
+    return provider.hidden() + provider.visible()
+end
+]], [[test.titan:3:21: type error: member 'hidden' not found inside module 'source_ordinary_provider'
+]], {Module("source_ordinary_provider", [[local function hidden(): integer return 40 end
+function visible(): integer return 2 end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@79: keeps source authority local to each alias in either cache order
+function test_keeps_source_authority_local_to_each_alias_in_either(_: test.Context)
+  diagnoses([[local public_view = import "source_alias_order_provider"
+local source_view = import "source_alias_order_provider.titan"
+                function inspect(): integer
+        return source_view.hidden() + public_view.visible()
+            + public_view.hidden()
+    end
+]], [[test.titan:5:27: type error: member 'hidden' not found inside module 'source_alias_order_provider'
+]], {Module("source_alias_order_provider", [[local function hidden(): integer return 40 end
+function visible(): integer return 2 end
+]])})
+  diagnoses([[local source_view = import "source_alias_order_provider.titan"
+local public_view = import "source_alias_order_provider"
+                function inspect(): integer
+        return source_view.hidden() + public_view.visible()
+            + public_view.hidden()
+    end
+]], [[test.titan:5:27: type error: member 'hidden' not found inside module 'source_alias_order_provider'
+]], {Module("source_alias_order_provider", [[local function hidden(): integer return 40 end
+function visible(): integer return 2 end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@128: requires a tableloader source entry for an explicit import
+function test_requires_a_tableloader_source_entry_for_an_explicit_import(_: test.Context)
+  diagnoses([[local missing = import "source_missing_provider.titan"
+function inspect(): integer return missing.visible() end
+]], [[test.titan:1:24: type error: source module 'source_missing_provider' not found
+]], nil)
+end
+
+-- S0 source_import_local_visibility_spec.lua@141: exposes local fields, constructors, statics, methods, and variants of a direct source nominal
+function test_exposes_local_fields_constructors_statics_methods_and(_: test.Context)
+  diagnoses([[local provider = import "source_member_provider.titan"
+
+function inspect(): integer
+    local construct: function (integer, integer): provider.Box =
+        provider.Box.new
+    local make: function (integer, integer): provider.Box =
+        provider.Box.make
+    local box = construct(10, 20)
+    box.hidden = make(30, 40):secret()
+    local secret: function (): integer = box:secret
+    local choice = provider.Choice.hidden(secret())
+    case choice
+    when hidden(n) then
+        return n + box.shown
+    when shown(n) then
+        return n
+    end
+end
+]], [[]], {Module("source_member_provider", [[record Box
+    local hidden: integer
+    shown: integer
+end
+
+local function Box.make(hidden: integer,
+                        shown: integer): Box
+    return Box.new(hidden, shown)
+end
+
+local function Box:secret(): integer
+    return self.hidden
+end
+
+union Choice
+    local hidden(integer)
+    shown(integer)
+end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@187: reads and writes local module variables through a direct source import
+function test_reads_and_writes_local_module_variables_through_a_direct(_: test.Context)
+  diagnoses([[local provider = import "source_variable_provider.titan"
+
+function inspect(): integer
+    provider.secret = provider.secret + 1
+    return provider.visible()
+end
+]], [[]], {Module("source_variable_provider", [[local secret: integer = 41
+
+function visible(): integer
+    return secret
+end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@207: does not grant local nominal-member visibility transitively
+function test_does_not_grant_local_nominal_member_visibility(_: test.Context)
+  diagnoses([[local bridge = import "source_visibility_bridge.titan"
+
+function inspect(): integer
+    local secret: bridge.Borrowed = bridge.borrow()
+    return bridge.read_directly() + secret.hidden
+end
+]], [[test.titan:5:44: type error: field 'hidden' not found in record 'source_visibility_leaf.Secret'
+]], {Module("source_visibility_bridge", [[local leaf = import "source_visibility_leaf.titan"
+local type Borrowed = leaf.Secret
+
+local function borrow(): Borrowed
+    return leaf.Secret.new(42)
+end
+
+local function read_directly(): integer
+    return borrow():reveal()
+end
+]]), Module("source_visibility_direct_consumer", [[local bridge = import "source_visibility_bridge.titan"
+local leaf = import "source_visibility_leaf.titan"
+
+function inspect(): integer
+    local secret: leaf.Secret = bridge.borrow()
+    return bridge.read_directly()
+        + secret.hidden + secret:reveal()
+end
+]]), Module("source_visibility_leaf", [[record Secret
+    local hidden: integer
+end
+
+local function Secret:reveal(): integer
+    return self.hidden
+end
+]])})
+  diagnoses([[local bridge = import "source_visibility_bridge.titan"
+
+function inspect(): integer
+    local secret: bridge.Borrowed = bridge.borrow()
+    return secret:reveal()
+end
+]], [[test.titan:5:12: type error: method 'source_visibility_leaf.Secret:reveal' is local to module 'source_visibility_leaf'
+]], {Module("source_visibility_bridge", [[local leaf = import "source_visibility_leaf.titan"
+local type Borrowed = leaf.Secret
+
+local function borrow(): Borrowed
+    return leaf.Secret.new(42)
+end
+
+local function read_directly(): integer
+    return borrow():reveal()
+end
+]]), Module("source_visibility_direct_consumer", [[local bridge = import "source_visibility_bridge.titan"
+local leaf = import "source_visibility_leaf.titan"
+
+function inspect(): integer
+    local secret: leaf.Secret = bridge.borrow()
+    return bridge.read_directly()
+        + secret.hidden + secret:reveal()
+end
+]]), Module("source_visibility_leaf", [[record Secret
+    local hidden: integer
+end
+
+local function Secret:reveal(): integer
+    return self.hidden
+end
+]])})
+  diagnoses([[local bridge = import "source_visibility_bridge.titan"
+local leaf = import "source_visibility_leaf.titan"
+
+function inspect(): integer
+    local secret: leaf.Secret = bridge.borrow()
+    return bridge.read_directly()
+        + secret.hidden + secret:reveal()
+end
+]], [[]], {Module("source_visibility_bridge", [[local leaf = import "source_visibility_leaf.titan"
+local type Borrowed = leaf.Secret
+
+local function borrow(): Borrowed
+    return leaf.Secret.new(42)
+end
+
+local function read_directly(): integer
+    return borrow():reveal()
+end
+]]), Module("source_visibility_leaf", [[record Secret
+    local hidden: integer
+end
+
+local function Secret:reveal(): integer
+    return self.hidden
+end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@282: does not launder a wholly local nominal through a source facade
+function test_does_not_launder_a_wholly_local_nominal_through_a_source(_: test.Context)
+  diagnoses([[local facade = import "source_local_facade.titan"
+
+function inspect(): integer
+    return facade.make().payload
+end
+]], [[test.titan:4:12: type error: record type 'source_local_owner.Secret' is local to module 'source_local_owner'
+]], {Module("source_local_facade", [[local owner = import "source_local_owner.titan"
+local type Secret = owner.Secret
+
+local function make(): Secret
+    return owner.make()
+end
+]]), Module("source_local_owner", [[local record Secret
+    payload: integer
+end
+
+local function make(): Secret
+    return Secret.new(42)
+end
+]])})
+  diagnoses([[local facade = import "source_local_facade.titan"
+local owner = import "source_local_owner.titan"
+
+function inspect(): integer
+    return facade.make().payload + owner.make().payload
+end
+]], [[]], {Module("source_local_facade", [[local owner = import "source_local_owner.titan"
+local type Secret = owner.Secret
+
+local function make(): Secret
+    return owner.make()
+end
+]]), Module("source_local_owner", [[local record Secret
+    payload: integer
+end
+
+local function make(): Secret
+    return Secret.new(42)
+end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@329: retains the module-variable frontier for a later direct owner import
+function test_retains_the_module_variable_frontier_for_a_later_direct(_: test.Context)
+  diagnoses([[local facade = import "source_frontier_facade"
+local before: integer = facade.Box.secret()
+
+local function body_declared_before_owner_import(): integer
+    return facade.Box.secret()
+end
+
+local owner = import "source_frontier_owner.titan"
+local after: integer = facade.Box.secret()
+]], [[test.titan:2:36: type error: record function 'source_frontier_owner.Box.secret' is local to module 'source_frontier_owner'
+]], {Module("source_frontier_facade", [[local owner = import "source_frontier_owner"
+type Box = owner.Box
+]]), Module("source_frontier_owner", [[record Box
+end
+
+local function Box.secret(): integer
+    return 42
+end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@603: keeps compiled projections public-only
+function test_keeps_compiled_projections_public_only(_: test.Context)
+  diagnoses([[local provider = import "source_visibility_binary"
+function inspect(): integer
+    local box = provider.make()
+    return provider.visible() + box.shown
+end
+]], [[]], {Module("source_visibility_binary", [[local secret: integer = 9
+local function hidden(): integer return 1 end
+local type Hidden = integer
+
+record Box
+    local hidden: integer
+    shown: integer
+end
+
+local function Box:secret(): integer
+    return self.hidden
+end
+
+function visible(): integer return 2 end
+function make(): Box return Box.new(3, 4) end
+]])})
+  diagnoses([[local provider = import "source_visibility_binary"
+function inspect(): integer
+    return provider.secret
+end
+]], [[test.titan:3:21: type error: member 'secret' not found inside module 'source_visibility_binary'
+]], {Module("source_visibility_binary", [[local secret: integer = 9
+local function hidden(): integer return 1 end
+local type Hidden = integer
+
+record Box
+    local hidden: integer
+    shown: integer
+end
+
+local function Box:secret(): integer
+    return self.hidden
+end
+
+function visible(): integer return 2 end
+function make(): Box return Box.new(3, 4) end
+]])})
+  diagnoses([[local provider = import "source_visibility_binary"
+function inspect(): integer
+    return provider.hidden()
+end
+]], [[test.titan:3:21: type error: member 'hidden' not found inside module 'source_visibility_binary'
+]], {Module("source_visibility_binary", [[local secret: integer = 9
+local function hidden(): integer return 1 end
+local type Hidden = integer
+
+record Box
+    local hidden: integer
+    shown: integer
+end
+
+local function Box:secret(): integer
+    return self.hidden
+end
+
+function visible(): integer return 2 end
+function make(): Box return Box.new(3, 4) end
+]])})
+  diagnoses([[local provider = import "source_visibility_binary"
+function inspect(): integer
+    local item: provider.Hidden = 1; return item
+end
+]], [[test.titan:3:17: type error: type 'Hidden' not found inside module 'source_visibility_binary'
+test.titan:3:45: type error: variable 'item' not declared
+]], {Module("source_visibility_binary", [[local secret: integer = 9
+local function hidden(): integer return 1 end
+local type Hidden = integer
+
+record Box
+    local hidden: integer
+    shown: integer
+end
+
+local function Box:secret(): integer
+    return self.hidden
+end
+
+function visible(): integer return 2 end
+function make(): Box return Box.new(3, 4) end
+]])})
+  diagnoses([[local provider = import "source_visibility_binary"
+function inspect(): integer
+    return provider.make().hidden
+end
+]], [[test.titan:3:28: type error: field 'hidden' not found in record 'source_visibility_binary.Box'
+]], {Module("source_visibility_binary", [[local secret: integer = 9
+local function hidden(): integer return 1 end
+local type Hidden = integer
+
+record Box
+    local hidden: integer
+    shown: integer
+end
+
+local function Box:secret(): integer
+    return self.hidden
+end
+
+function visible(): integer return 2 end
+function make(): Box return Box.new(3, 4) end
+]])})
+  diagnoses([[local provider = import "source_visibility_binary"
+function inspect(): integer
+    return provider.make():secret()
+end
+]], [[test.titan:3:12: type error: method 'source_visibility_binary.Box:secret' is local to module 'source_visibility_binary'
+]], {Module("source_visibility_binary", [[local secret: integer = 9
+local function hidden(): integer return 1 end
+local type Hidden = integer
+
+record Box
+    local hidden: integer
+    shown: integer
+end
+
+local function Box:secret(): integer
+    return self.hidden
+end
+
+function visible(): integer return 2 end
+function make(): Box return Box.new(3, 4) end
+]])})
+end
+
+-- S0 source_import_local_visibility_spec.lua@368: keeps a complete source owner canonical across compiled facades
+function test_keeps_a_complete_source_owner_canonical_across_compiled(_: test.Context)
+  const providers: const {Module} = {
+    Module("source_registry_owner", [[record Box
+    local hidden: integer
+    shown: integer
+end
+
+function make(): Box
+    return Box.new(40, 2)
+end
+]]),
+    Module("source_registry_facade", [[local owner = import "source_registry_owner"
+
+function get(): owner.Box
+    return owner.make()
+end
+]]),
+  }
+  const body = [[
+function inspect(): integer
+    return owner.make().hidden + facade.get().shown
+end
+]]
+  diagnoses([[local owner = import "source_registry_owner.titan"
+local facade = import "source_registry_facade"
+]] .. body, "", providers)
+  diagnoses([[local facade = import "source_registry_facade"
+local owner = import "source_registry_owner.titan"
+]] .. body, "", providers)
+end

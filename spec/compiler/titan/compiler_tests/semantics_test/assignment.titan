@@ -1,0 +1,706 @@
+-- S0 definite_assignment_spec.lua@139: rejects untyped omitted locals including bare option suffix
+function test_rejects_untyped_omitted_locals_including_bare_option(_: test.Context)
+  diagnoses([[function bad()
+    local x
+    local y?
+end
+]], [[test.titan:2:11: type error: local variable 'x' without an initializer requires an explicit type
+test.titan:3:11: type error: local variable 'y' without an initializer requires an explicit type
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@151: accepts typed option suffix local x?: integer as nil-initialized
+function test_accepts_typed_option_suffix_local_x_integer_as_nil(_: test.Context)
+  diagnoses([[function ok(): integer?
+    local x?: integer
+    return x
+end
+]], [[]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@436: still rejects non-nil omitted module-level variables
+function test_still_rejects_non_nil_omitted_module_level_variables(_: test.Context)
+  diagnoses([[local x: integer
+]], [[test.titan:1:7: type error: module variable 'x' cannot be initialized with nil because type 'integer' does not accept nil
+]], nil)
+  diagnoses([[const c: integer
+]], [[test.titan:1:7: type error: const module variable 'c' cannot be initialized with nil because type 'integer' does not accept nil
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@447: rejects reads through ordinary expressions, direct callees, receivers, and subobjects
+function test_rejects_reads_through_ordinary_expressions_direct_callees(_: test.Context)
+  diagnoses([[function bad(): integer
+    local x: integer
+    return x
+end
+]], [[test.titan:3:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad(): integer
+    local x: integer
+    x = x + 1
+    return x
+end
+]], [[test.titan:3:9: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad(): integer
+    local f: function(): integer
+    return f()
+end
+]], [[test.titan:3:12: type error: local variable 'f' may be uninitialized when used
+]], nil)
+  diagnoses([[record Rec n: integer end
+function Rec:read(): integer return self.n end
+function bad(): integer
+    local r: Rec
+    return r:read()
+end
+]], [[test.titan:5:12: type error: local variable 'r' may be uninitialized when used
+]], nil)
+  diagnoses([[record Rec cb: function(): integer end
+function bad(): integer
+    local r: Rec
+    return r.cb()
+end
+]], [[test.titan:4:12: type error: local variable 'r' may be uninitialized when used
+]], nil)
+  diagnoses([[record Rec n: integer end
+function bad()
+    local r: Rec
+    r.n = 1
+end
+]], [[test.titan:4:5: type error: local variable 'r' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad()
+    local a: {integer}
+    a[1] = 1
+end
+]], [[test.titan:3:5: type error: local variable 'a' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad(a: {integer})
+    local i: integer
+    a[i] = 1
+end
+]], [[test.titan:3:7: type error: local variable 'i' may be uninitialized when used
+]], nil)
+  diagnoses([[record Rec n: integer end
+function bad(): Rec
+    local r: Rec
+    r, r.n = Rec(1), 2
+    return r
+end
+]], [[test.titan:4:8: type error: local variable 'r' may be uninitialized when used
+]], nil)
+  diagnoses([[local function id<|T|>(v: T): T return v end
+function bad(): integer
+    local x: integer
+    return id(x)
+end
+]], [[test.titan:4:15: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad(): integer
+    local _: integer
+    return _
+end
+]], [[test.titan:3:12: type error: local variable '_' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad(): integer
+    local flag: boolean
+    if flag then return 1 end
+    return 0
+end
+]], [[test.titan:3:8: type error: local variable 'flag' may be uninitialized when used
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@559: supports multi-return destructuring and mixed nil/uninitialized declarations
+function test_supports_multi_return_destructuring_and_mixed_nil(_: test.Context)
+  diagnoses([[local function step(rng: integer): (integer, float)
+    return rng + 1, (rng as float) * 0.5
+end
+function sample(rng: integer): (integer, float)
+    local u: float
+    rng, u = step(rng)
+    return rng, u
+end
+function mixed(): integer
+    local n: integer, p: integer?
+    if p == nil then
+        n = 10
+    else
+        n = p
+    end
+    return n
+end
+]], [[]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@581: suppresses straight-line cascades while diagnosing independent sibling branches
+function test_suppresses_straight_line_cascades_while_diagnosing(_: test.Context)
+  diagnoses([[function straight(): integer
+    local x: integer
+    local a = x
+    local b = x
+    return a + b
+end
+]], [[test.titan:3:15: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function branches(flag: boolean): integer
+    local x: integer
+    if flag then
+        return x
+    else
+        return x
+    end
+end
+]], [[test.titan:4:16: type error: local variable 'x' may be uninitialized when used
+test.titan:6:16: type error: local variable 'x' may be uninitialized when used
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@610: joins if/elseif/else branches and handles terminating branches
+function test_joins_if_elseif_else_branches_and_handles_terminating(_: test.Context)
+  diagnoses([[function ok(n: integer): integer
+    local x: integer
+    if n < 0 then
+        x = -1
+    elseif n == 0 then
+        raise "zero"
+    else
+        x = 1
+    end
+    return x
+end
+]], [[]], nil)
+  diagnoses([[function bad(flag: boolean): integer
+    local x: integer
+    if flag then
+        x = 1
+    end
+    return x
+end
+]], [[test.titan:6:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@635: checks case exhaustiveness and records _binary_closed_union when DA or reachability relies on it
+function test_checks_case_exhaustiveness_and_records_binary_closed(_: test.Context)
+  diagnoses([[union Choice
+    a()
+    b()
+end
+function assigned_all(u: Choice): integer
+    local x: integer
+    case u
+    when a() then x = 1
+    when b() then x = 2
+    end
+    return x
+end
+function assigned_else(u: Choice): integer
+    local x: integer
+    case u
+    when a() then x = 1
+    when b() then x = 2
+    else x = 3
+    end
+    return x
+end
+function falling_else(u: Choice): integer
+    local x: integer
+    case u
+    when a() then x = 1
+    when b() then x = 2
+    else local ignored = 0
+    end
+    return x
+end
+function break_reachability(u: Choice): integer
+    local x: integer
+    while true do
+        case u
+        when a() then x = 1; break
+        when b() then x = 2; break
+        end
+        break
+    end
+    return x
+end
+function ordinary_init(u: Choice): integer
+    local x = 99
+    case u
+    when a() then x = 1
+    when b() then x = 2
+    end
+    return x
+end
+function arm_local_only(u: Choice): integer
+    case u
+    when a() then
+        local t: integer
+        t = 1
+        local _ = t
+    when b() then
+        local t2: integer
+        t2 = 2
+        local _ = t2
+    end
+    return 0
+end
+function single_arm_local(u: Choice): integer
+    local consume = function(n: integer) end
+    case u
+    when a() then
+        defer consume(0)
+        local t: integer
+        t = 1
+        consume(t)
+    when b() then
+        local t: integer
+        t = 2
+        consume(t)
+    end
+    return 0
+end
+]], [[]], nil)
+  diagnoses([[union Choice a(); b() end
+function nonexhaustive(u: Choice): integer
+    local x: integer
+    case u
+    when a() then x = 1
+    end
+    return x
+end
+]], [[test.titan:7:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@742: treats while/for/for-in as zero-trip and joins while true on break edges
+function test_treats_while_for_for_in_as_zero_trip_and_joins_while_true(_: test.Context)
+  diagnoses([[function bad_while(c: boolean): integer
+    local x: integer
+    while c do x = 1 end
+    return x
+end
+]], [[test.titan:4:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad_for(n: integer): integer
+    local x: integer
+    for i = 1, n do x = i end
+    return x
+end
+]], [[test.titan:4:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad_body_order(c: boolean): integer
+    local x: integer
+    while c do
+        local y = x
+        x = y + 1
+    end
+    return 0
+end
+]], [[test.titan:4:19: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function ok_while_true(c: boolean): integer
+    local x: integer
+    while true do
+        for i = 1, 2 do
+            if i == 2 then break end
+        end
+        if c then
+            x = 1
+            break
+        else
+            x = 2
+            break
+        end
+    end
+    return x
+end
+]], [[]], nil)
+  diagnoses([[function bad_while_true(c: boolean): integer
+    local x: integer
+    while true do
+        if c then
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+]], [[test.titan:10:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@800: handles plain/defer repeat and attached-catch repeat sibling scopes
+function test_handles_plain_defer_repeat_and_attached_catch_repeat(_: test.Context)
+  diagnoses([[local function compute(): integer return 1 end
+local function cleanup() end
+function ok_repeat(): integer
+    local x: integer
+    repeat
+        x = compute()
+    until x > 0
+    return x
+end
+function ok_repeat_local_defer(): integer
+    repeat
+        defer cleanup()
+        local t: integer
+        t = compute()
+    until t > 0
+    return 1
+end
+function ok_repeat_catch(): integer
+    local x: integer
+    repeat
+        x = compute()
+    catch
+        x = 0
+    until x >= 0
+    return x
+end
+]], [[]], nil)
+  diagnoses([[local function compute(): integer return 1 end
+function bad_repeat_break(c: boolean): integer
+    local x: integer
+    repeat
+        if c then break end
+        x = compute()
+    until x > 0
+    return x
+end
+]], [[test.titan:8:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[local function compute(): integer return 1 end
+function bad_repeat_catch(): integer
+    local x: integer
+    repeat
+        x = compute()
+    catch
+    until x > 0
+    return x
+end
+]], [[test.titan:7:11: type error: local variable 'x' may be uninitialized when used
+test.titan:8:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[local function compute(): integer return 1 end
+function bad_repeat_catch_scope(): integer
+    local x: integer
+    repeat
+        local inner = compute()
+        x = inner
+    catch
+        x = 0
+    until inner > 0
+    return x
+end
+]], [[test.titan:9:11: type error: variable 'inner' not declared
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@869: marks dead repeat until conditions unreachable and retracts breaks overridden by raising defer
+function test_marks_dead_repeat_until_conditions_unreachable_and(_: test.Context)
+  diagnoses([[function dead_until_break(): integer
+    repeat
+        break
+        local n: integer
+    until n > 0
+    return 1
+end
+function dead_until_branch(c: boolean): integer
+    repeat
+        if c then break else break end
+        local n: integer
+    until n > 0
+    return 1
+end
+function overridden_break(b: boolean): integer
+    local x: integer
+    while true do
+        if b then
+            defer do raise "stop" end
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+function nested_defer_overridden_break(b: boolean): integer
+    local cleanup = function() end
+    local x: integer
+    while true do
+        if b then
+            defer do raise "outer" end
+            defer cleanup()
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+function overridden_repeat_defer_break(b: boolean): integer
+    local x: integer
+    while true do
+        if b then
+            defer do repeat raise "stop" until true end
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+function overridden_repeat_in_try(b: boolean): integer
+    local x: integer
+    while true do
+        do
+            defer do repeat raise "stop" until true end
+            if b then break end
+        catch
+            x = 2
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+function overridden_infinite(): integer
+    while true do
+        defer do raise "always" end
+        break
+    end
+end
+function repeat_dead_nested_in_try(): integer
+    do
+        repeat break until false
+    catch
+        return -1
+    end
+    return 42
+end
+]], [[]], nil)
+  diagnoses([[function conditionally_raising_defer(b: boolean, c: boolean): integer
+    local x: integer
+    while true do
+        if b then
+            defer do if c then raise "stop" end end
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+]], [[test.titan:11:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function falling_through_defer(b: boolean): integer
+    local cleanup = function() end
+    local x: integer
+    while true do
+        if b then
+            defer cleanup()
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+]], [[test.titan:12:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function prior_unassigned_break_kept(a: boolean, b: boolean): integer
+    local x: integer
+    while true do
+        if a then break end
+        if b then
+            defer do raise "stop" end
+            x = 1
+            break
+        end
+        x = 2
+        break
+    end
+    return x
+end
+]], [[test.titan:13:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function repeat_break_defer_falls_through(b: boolean): integer
+    local x: integer
+    while true do
+        if b then
+            defer do
+                repeat
+                    break
+                until false
+            end
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+]], [[test.titan:15:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function repeat_conditional_raise_defer(b: boolean, c: boolean): integer
+    local x: integer
+    while true do
+        if b then
+            defer do
+                repeat
+                    if c then raise "stop" else break end
+                until false
+            end
+            break
+        end
+        x = 1
+        break
+    end
+    return x
+end
+]], [[test.titan:15:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+end
+
+-- S0 definite_assignment_spec.lua@1043: enforces entry-state catch/defer rules and closure capture barriers
+function test_enforces_entry_state_catch_defer_rules_and_closure(_: test.Context)
+  diagnoses([[local function work(): integer return 1 end
+local function log(s: string) end
+function ok_try(): integer
+    local x: integer
+    do
+        x = work()
+    catch
+        x = 0
+    end
+    return x
+end
+function ok_defer_after_init(): string
+    local s: string
+    s = "ready"
+    defer log(s)
+    return s
+end
+function ok_assign_after_defer(): integer
+    local x: integer
+    do
+        defer log("done")
+        x = work()
+    end
+    return x
+end
+function ok_capture_after_init(): integer
+    local x: integer
+    x = 41
+    local f = function(): integer
+        x = x + 1
+        return x
+    end
+    return f()
+end
+do
+    local booted: integer
+    booted = work()
+    local _ = booted
+end
+]], [[]], nil)
+  diagnoses([[local function work(): integer return 1 end
+function bad_catch_reads_body(): integer
+    local x: integer
+    do
+        x = work()
+    catch
+        return x
+    end
+    return x
+end
+]], [[test.titan:7:16: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[local function log(s: string) end
+function bad_defer_reads_later(): string
+    local s: string
+    defer log(s)
+    s = "late"
+    return s
+end
+]], [[test.titan:4:15: type error: local variable 's' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad_defer_write_not_credited(): integer
+    local x: integer
+    do
+        defer x = 1
+    end
+    return x
+end
+]], [[test.titan:6:12: type error: local variable 'x' may be uninitialized when used
+]], nil)
+  diagnoses([[function bad_capture_read(): integer
+    local x: integer
+    local f = function(): integer return x end
+    x = 1
+    return f()
+end
+]], [[test.titan:3:15: type error: cannot capture potentially uninitialized local variable 'x' in anonymous function
+]], nil)
+  diagnoses([[function bad_capture_write(): integer
+    local x: integer
+    local f = function() x = 1 end
+    f()
+    return x
+end
+]], [[test.titan:3:15: type error: cannot capture potentially uninitialized local variable 'x' in anonymous function
+]], nil)
+  diagnoses([[function bad_capture_nested(): integer
+    local x: integer
+    local g = function(): function(): integer
+        return function(): integer return x end
+    end
+    x = 1
+    return g()()
+end
+]], [[test.titan:3:15: type error: cannot capture potentially uninitialized local variable 'x' in anonymous function
+]], nil)
+  diagnoses([[function bad_capture_immediate(): integer
+    local x: integer
+    return (function(): integer return x end)()
+end
+]], [[test.titan:3:13: type error: cannot capture potentially uninitialized local variable 'x' in anonymous function
+]], nil)
+end
+
+
+-- An unreachable `until` and the rest of its body are still checked, with
+-- reads of unassigned locals excused as on any dead path.
+function test_checks_an_unreachable_repeat_condition(_: test.Context)
+  const arithmetic = "test.titan:%d:%d: type error: left hand side of arithmetic expression is a string instead of a number\n"
+  diagnoses([[function a(): integer
+  repeat return 1 until 'a' + 1
+end
+function b(): integer
+  repeat return 1 until nope
+end
+function c(): integer
+  repeat break until 'a' + 1
+  return 1
+end
+function d(): integer
+  repeat break; local n: integer = 'bad' until n > 0
+  return 1
+end
+function e(c: boolean): integer
+  repeat if c then return 1 else return 2 end until 'a' + 1
+end
+function g(): integer
+  repeat break; local n: integer until n > 0
+  return 1
+end
+]], strings.format(arithmetic, 2, 25) .. "test.titan:5:25: type error: variable 'nope' not declared\n" ..
+    strings.format(arithmetic, 8, 22) ..
+    "test.titan:12:36: type error: types in declaration of local variable n do not match, expected integer but found string\n" ..
+    strings.format(arithmetic, 16, 53), nil)
+end

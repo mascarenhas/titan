@@ -1,0 +1,152 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.runs_fixes_mod"
+local _s = import "compiler_tests.execution.runs_fixes_scale_mod"
+
+local const MOD = "compiler_tests.execution.runs_fixes_mod"
+local const SMOD = "compiler_tests.execution.runs_fixes_scale_mod"
+
+local function run_lua(body: string)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local s = require("]] .. SMOD .. [[")
+  ]] .. body, "runs_fixes_test")
+  const _ = chunk()
+end
+
+function test_item58_named_gc_surplus_finally_and_finite_generic(_: test.Context)
+  test.assert(_m.ffi_named_gc_copyback() == 1)
+  run_lua([[
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(m.ffi_named_was_finalized() == 1)
+
+    -- named_arguments@413 (normal return, catch landing, defer landing, and eventual release)
+    assert(m.ffi_named_gc_copyback() == 1)
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(m.ffi_named_was_finalized() == 1)
+    assert(m.ffi_named_catch_gc() == 42)
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(m.ffi_named_was_finalized() == 1)
+    assert(m.ffi_named_defer_gc() == 42)
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(m.ffi_named_was_finalized() == 1)
+
+    -- flexible_returns@1023 (including excess Lua argument control)
+    local exercised = m.exercise_surplus()
+    assert(exercised == 6, "exercised=" .. tostring(exercised))
+    assert(m.return_surplus() == 6)
+    assert(m.get_surplus_hits() == 7)
+    assert(m.mapped_surplus_value() == 8)
+    assert(m.take_opt(1, nil, 99) == 8)
+
+    -- flexible_returns_finally@446
+    local a, b = m.recovered_fin()
+    assert(a == 7 and b == 8)
+    assert(select("#", m.recovered_fin()) == 2)
+    local function bad_tail() return 41, "discarded-under-finite-demand" end
+    local one = m.invalid_surplus_fin(bad_tail)
+    assert(one == 41)
+    local ok, err = pcall(function() return m.invalid_surplus_fin(bad_tail) end)
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+    local imp_one = m.implicit_tail_fin(51, "implicit-bad")
+    assert(imp_one == 51)
+    ok, err = pcall(function() return m.implicit_tail_fin(51, "implicit-bad") end)
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+    ok, err = pcall(function() local first = m.explicit_tail_fin(61, "explicit-bad"); return first end)
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+    local before = m.get_fin_count()
+    ok, err = pcall(m.failed_in_catch_fin)
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+    assert(m.get_fin_count() == before + 1)
+
+    -- flexible_returns@165 and @443 (exact finite VM demand, short, explicit nil, nil holes, nonexact surplus)
+    assert(s.generic200(function() end) == true)
+    assert(m.invoke_finite(function() return 8, 9, 10 end) == 89)
+    assert(m.invoke_finite(function() return 7 end) == 7)
+    assert(m.invoke_finite(function() end) == -1)
+    local w1, w2 = m.finite_pair(m.finite_want_probe())
+    assert(w1 == 2 and w2 == nil, tostring(w1) .. "," .. tostring(w2))
+    local sh1, sh2 = m.finite_pair(function() return 6 end)
+    assert(sh1 == 6 and sh2 == nil)
+    local en1, en2 = m.finite_pair(function() return 6, nil end)
+    assert(en1 == 6 and en2 == nil)
+    local hl1, hl2 = m.finite_pair(function() return nil, 7 end)
+    assert(hl1 == nil and hl2 == 7)
+    local ne1, ne2 = m.finite_value_pair(m.bad_surplus_producer)
+    assert(ne1 == 1 and ne2 == 2)
+  ]])
+end
+
+function test_item58_spread_nil_fill_and_variadic_optional_adjust_up(_: test.Context)
+  test.assert(_m.opt_decl_i2f(7) == 7.5 and _m.opt_decl_i2f() == -1.0)
+  run_lua([[
+    -- spread_expressions@234
+    local a, b, c = m.opt_arr_slice()
+    assert(a == 7 and b == nil and c == nil)
+    a, b, c = m.opt_vararg_slice(7)
+    assert(a == 7 and b == nil and c == nil)
+    local ok, err = pcall(m.req_arr_slice)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+    ok, err = pcall(m.strict_arr_slice)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+    ok, err = pcall(m.strict_vararg_slice, 7)
+    assert(not ok and tostring(err):find("out of range", 1, true), tostring(err))
+    ok, err = pcall(m.req_vararg_slice, 7)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+
+    -- variadic@386, @403, @416, @430, @442, @457
+    assert(math.type(m.opt_decl_i2f(7)) == "float" and m.opt_decl_i2f(7) == 7.5 and m.opt_decl_i2f() == -1.0)
+    assert(math.type(m.opt_assign_i2f(7)) == "float" and m.opt_assign_i2f(7) == 7.5 and m.opt_assign_i2f() == -1.0)
+    assert(math.type(m.opt_ret_i2f(7)) == "float" and m.opt_ret_i2f(7) == 7.0 and m.opt_ret_i2f() == nil)
+    assert(math.type(m.opt_arg_i2f(7)) == "float" and m.opt_arg_i2f(7) == 7.5 and m.opt_arg_i2f() == -1.0)
+    assert(math.type(m.opt_decl_f2i(7.0)) == "integer" and m.opt_decl_f2i(7.0) == 8 and m.opt_decl_f2i() == -1)
+    assert(math.type(m.opt_decl_i2v(65)) == "integer" and m.opt_decl_i2v(65) == 65 and m.opt_decl_i2v() == -1)
+  ]])
+end
+
+function test_item58_s0_diagnostic_parity(_: test.Context)
+  test.assert(_m.s0_required_projection(true) == 7 and _m.s0_optional_projection(false) == nil)
+  run_lua([[
+    -- contextual_value_calls@86: widened static/ctor/union closures enforce strict integer tag
+    assert(m.s0_call_wide(m.S0Callables.add, 8) == 18)
+    assert(m.s0_call_wide(m.S0Callables.identity, "generic") == "generic")
+    assert(m.s0_call_wide(m.S0Callables.identity, false) == false)
+    local receiver = m.s0_call_wide(m.S0Callables.new, 20)
+    assert(m.s0_call_method(receiver.add_to, receiver, 7) == 27)
+    assert(m.s0_call_method(receiver.echo, receiver, false) == false)
+    assert(m.s0_payload(m.s0_call_wide(m.S0Choice.item, 31)) == 31)
+    assert(m.s0_payload(m.s0_call_wide(m.S0Choice.empty)) == 0)
+    for _, fn in ipairs({m.S0Callables.add, m.S0Callables.new, m.S0Choice.item}) do
+      local ok, err = pcall(m.s0_call_wide, fn, 8.0)
+      assert(not ok and tostring(err):find("expected integer tag", 1, true), tostring(err))
+    end
+    assert(m.S0Callables.add(8.0) == 18)
+
+    -- flexible_returns_acceptance@152: adapter expected result 1
+    assert(m.s0_required_projection(true) == 7)
+    assert(m.s0_optional_projection(false) == nil)
+    local ok_p, err_p = pcall(m.s0_required_projection, false)
+    assert(not ok_p and tostring(err_p):find("adapter [callable adapter ", 1, true)
+      and tostring(err_p):find("expected result 1", 1, true), tostring(err_p))
+
+    -- flexible_returns@723: callee-attributed 201-result demand overflow (with luaL_checkstack)
+    local probe = m.s0_demand_probe()
+    local ok_201, err_201 = pcall(probe, m.nonexact, 201)
+    assert(not ok_201 and tostring(err_201):find(
+      "too many flexible results requested from Titan function nonexact (201, max 200)", 1, true),
+      tostring(err_201))
+    local ok_200, err_200 = pcall(probe, m.nonexact, 200)
+    assert(not ok_200 and tostring(err_200):find("too many flexible return values (max 200)", 1, true),
+      tostring(err_200))
+
+    -- spread_expressions@894: distinct array vs positional map spread overflow messages
+    local ok_a, err_a = pcall(m.s0_impossible_array)
+    assert(not ok_a and tostring(err_a):find("array spread is too large", 1, true), tostring(err_a))
+    local ok_m, err_m = pcall(m.s0_impossible_map, {1})
+    assert(not ok_m and tostring(err_m):find("positional map spread is too large", 1, true), tostring(err_m))
+  ]])
+end

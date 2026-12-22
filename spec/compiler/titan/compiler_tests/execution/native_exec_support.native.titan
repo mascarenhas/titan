@@ -1,0 +1,175 @@
+-- Shared native process, SDK, symbol-table, and TTMD public-metadata helpers for execution tests.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local proc = import "compiler_tests.process_support"
+local strings = import "string"
+
+function is_windows(): boolean
+  return path.separator == "\\"
+end
+
+function shared_suffix(): string
+  if is_windows() then return ".dll" end
+  return ".so"
+end
+
+function exe_suffix(): string
+  if is_windows() then return ".exe" end
+  return ""
+end
+
+function titanc_bin(): string
+  const explicit? = os.getenv("TITAN_EXEC_TITANC")
+  if explicit and #explicit > 0 then return explicit end
+  return "titanc"
+end
+
+function trim_nl(s: string): string
+  local n = #s
+  while n > 0 do
+    const b = strings.byte(s, n)
+    if b == 10 or b == 13 then n = n - 1 else break end
+  end
+  return strings.sub(s, 1, n)
+end
+
+function file_exists(p: string): boolean
+  return fs.stat(p) ~= nil
+catch
+  return false
+end
+
+function lua_bin(): string
+  const explicit? = os.getenv("TITAN_EXEC_LUA")
+  if explicit and #explicit > 0 then return explicit end
+  const probe = proc.spawn_capture(titanc_bin(), {"--print-root"}, nil, nil)
+  if probe.code == 0 and probe.signal_number == 0 then
+    const root = trim_nl(probe.stdout)
+    if #root > 0 then
+      const candidate = path.join(root, "bin", is_windows() and "lua.exe" or "lua")
+      if file_exists(candidate) then return candidate end
+    end
+  end
+  return is_windows() and "lua.exe" or "lua"
+end
+
+local function real_dir(p: string): string
+  return path.dirname(fs.realpath(p))
+catch
+  return ""
+end
+
+local function llvm_tool_bin(name: string): string
+  const exe_name = is_windows() and (name .. ".exe") or name
+  const cc = proc.clang_bin()
+  const candidate = path.join(path.dirname(cc), exe_name)
+  if file_exists(candidate) then return candidate end
+  const resolved_dir = real_dir(cc)
+  if #resolved_dir > 0 and resolved_dir ~= path.dirname(cc) then
+    const resolved = path.join(resolved_dir, exe_name)
+    if file_exists(resolved) then return resolved end
+  end
+  return exe_name
+end
+
+function llvm_nm_bin(): string
+  return llvm_tool_bin("llvm-nm")
+end
+
+function llvm_dwarfdump_bin(): string
+  return llvm_tool_bin("llvm-dwarfdump")
+end
+
+function run_lua_with_dir(mod_dir: string, script: string): proc.RunResult
+  const suffix = shared_suffix()
+  const base_cpath = os.getenv("LUA_CPATH_5_5") or os.getenv("LUA_CPATH") or ""
+  const probe = proc.spawn_capture(titanc_bin(), {"--print-root"}, nil, nil)
+  local sdk_cpath = ""
+  local sdk_titan = ""
+  if probe.code == 0 and probe.signal_number == 0 then
+    const root = trim_nl(probe.stdout)
+    if #root > 0 then
+      sdk_cpath = path.join(root, "lib", "lua", "5.5", "?" .. suffix)
+      sdk_titan = path.join(root, "lib", "titan", "0.7")
+    end
+  end
+  local cpath = path.join(mod_dir, "?" .. suffix)
+  if #sdk_cpath > 0 then cpath = cpath .. ";" .. sdk_cpath end
+  if #base_cpath > 0 then cpath = cpath .. ";" .. base_cpath end
+  cpath = cpath .. ";;"
+  local tpath = mod_dir
+  const extra_path = os.getenv("TITAN_PATH_0_7") or ""
+  if #extra_path > 0 then tpath = tpath .. ";" .. extra_path end
+  if #sdk_titan > 0 then tpath = tpath .. ";" .. sdk_titan end
+  const env: {string: string} = {
+    ["LUA_CPATH_5_5"] = cpath,
+    ["TITAN_PATH_0_7"] = tpath,
+    ["PATH"] = os.getenv("PATH") or "",
+    ["HOME"] = os.getenv("HOME") or "",
+  }
+  return proc.spawn_capture(lua_bin(), {"-e", "require('titan')\n" .. script}, env, nil)
+end
+
+function compile_dso(src_dir: string, out_dir: string, name: string, include_dir: string?): proc.RunResult
+  const args: {string} = {"-t", src_dir, "-o", out_dir}
+  if include_dir then
+    args[#args + 1] = "-I"
+    args[#args + 1] = include_dir
+  end
+  args[#args + 1] = name
+  return proc.spawn_capture(titanc_bin(), args, nil, nil)
+end
+
+local function read_varint(bytes: string, pos: integer, limit: integer): (integer, integer)
+  local value, shift, i = 0, 0, pos
+  while i <= limit and shift < 63 do
+    const b = strings.byte(bytes, i)
+    value = value | ((b & 0x7f) << shift)
+    i = i + 1
+    if (b & 0x80) == 0 then return value, i end
+    shift = shift + 7
+  end
+  raise "malformed protobuf varint in TTMD directory"
+end
+
+--- Decode the logical module name and series from the embedded public TTMD
+-- envelope (`kind == 1`, ABI 3) inside a compiled object file.
+function read_ttmd_public_module(obj_bytes: string): (string, string)
+  local search = 1
+  while search <= #obj_bytes do
+    const pos? = strings.find(obj_bytes, "TTMD", search, true)
+    if not pos then break end
+    const p = pos as integer
+    if p + 48 <= #obj_bytes then
+      const kind: integer, _: integer, abi: integer, total_len: integer, dir_len: integer =
+        strings.unpack("<BBI2I4I4", obj_bytes, p + 4)
+      if kind == 1 and abi == 3 and dir_len > 0 and total_len >= 48 + dir_len and p + 48 + dir_len - 1 <= #obj_bytes then
+        local idx = p + 48
+        const finish = idx + dir_len - 1
+        local mod_name: string? = nil
+        local series: string? = nil
+        while idx <= finish do
+          const tag, after_tag = read_varint(obj_bytes, idx, finish)
+          const field = tag >> 3
+          const wire = tag & 7
+          if wire == 2 then
+            const len, start = read_varint(obj_bytes, after_tag, finish)
+            const text = strings.sub(obj_bytes, start, start + len - 1)
+            if field == 1 then mod_name = text
+            elseif field == 2 then series = text end
+            idx = start + len
+          elseif wire == 0 then
+            const _, next_i = read_varint(obj_bytes, after_tag, finish)
+            idx = next_i
+          elseif wire == 1 then idx = after_tag + 8
+          elseif wire == 5 then idx = after_tag + 4
+          else break end
+        end
+        if mod_name and series then return mod_name, series end
+      end
+    end
+    search = p + 4
+  end
+  raise "missing public TTMD metadata envelope in object file"
+end

@@ -1,0 +1,549 @@
+-- Decay borrows the value of the owner at the projection, not the variable
+-- or field that happened to contain it. A lexical binding retains a separate
+-- home for that exact owner. Direct call arguments need only a call-lived pin.
+local function c_element(ty: cmodel.CType): cmodel.CType?
+  case cmodel.normalized(ty)
+  when array(item) then return item
+  when pointer(item) then return item
+  else return nil
+  end
+end
+
+local function compatible_pointee(a: cmodel.CType, b: cmodel.CType): boolean
+  const from = cmodel.normalized(a)
+  const to = cmodel.normalized(b)
+  const immutable, volatile = c_qualifiers(a)
+  const target_const, target_volatile = c_qualifiers(b)
+  if (immutable and not target_const) or (volatile and not target_volatile) then return false end
+  return from:same(to) or c_void(to)
+end
+
+local function borrow_target(ty: types.Type): cmodel.CType?
+  case ty:required()
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when pointer() then return raw
+    when array(_, size) then if not size then return raw end
+    end
+  end
+  return nil
+end
+
+local function temporary_owner(input: Expression): boolean
+  case input.kind
+  when read(place) then
+    -- An owner read out of a temporary value dies with it.
+    case place
+    when field(receiver) then return temporary_owner(receiver)
+    when index(receiver) then return temporary_owner(receiver)
+    end
+    return false
+  when logical(a, b) then return temporary_owner(a) or temporary_owner(b)
+  when convert(operand) then return temporary_owner(operand)
+  else return true
+  end
+end
+
+local function borrowable(owner_type: types.Type, target: cmodel.CType, explicit: boolean): boolean
+  const to = c_element(target)
+  case owner_type
+  when string() then
+    const _, immutable = cmodel.normalized(to)
+    return character_buffer(to) and (explicit or immutable)
+  when owned(storage) then
+    const item? = c_element(storage)
+    return item ~= nil and compatible_pointee(item, to)
+  when foreign(storage) then
+    case cmodel.normalized(storage) when array(item) then
+      -- An array decays to a pointer to its elements, which then converts
+      -- as any C object pointer does.
+      return compatible_pointee(item, to) or pointer_conversion(cmodel.CType.pointer(item), target, explicit)
+    end
+  end
+  return false
+end
+
+-- An owned value that nothing retains cannot lend its storage to a sink that
+-- outlives the expression.
+local function State:temporary_decay(at: source.Span, from: types.Type, to: types.Type, context: string): boolean
+  const raw? = borrow_target(to)
+  if not raw or from ~= from:required() or not borrowable(from, raw, false) then return false end
+  case from when owned() then
+    self:problem(at, "TemporaryOwner", "temporary owned C value of type '" .. from:display() ..
+                 "' cannot implicitly decay to borrowed pointer '" .. to:display() .. "' in " .. context ..
+                 " because no variable or owner retains it; store it in an 'owned' field or local, or use a " ..
+                 "synthesized record constructor for fused storage")
+    return true
+  end
+  return false
+end
+
+-- A borrowed pointer local keeps a hidden frame owner only for its own direct
+-- allocation: a struct or union `.new()`, or a `.new_array(...)`, of the
+-- pointer's element type.
+local function hidden_owner(expr: Expression?, ty: types.Type): boolean
+  if not expr then return false end
+  case expr.kind when allocate_c(payload, count, storage) then
+    case storage when owned() then
+      const target? = borrow_target(ty)
+      const item? = target and c_element(target)
+      if not item or not cmodel.normalized(item):same(cmodel.normalized(payload)) then return false end
+      case cmodel.normalized(payload) when tag(_, kind) then
+        case kind when c_enum() then else return true end
+      end
+      return count ~= nil
+    end
+  end
+  return false
+end
+
+local function State:borrow(input: Expression, target: types.Type, explicit: boolean, temporary_ok: boolean,
+                             context: string, call_scoped: boolean): Expression?
+  const raw? = borrow_target(target)
+  const owner_type = input.ty:required()
+  if not raw or owner_type:same(target:required()) or not borrowable(owner_type, raw, explicit) then return nil end
+  -- Implicit sinks do not chain conversions through an absent owned buffer,
+  -- which has no storage to lend. An absent string stays absent in an Option
+  -- sink, and any other sink requires it present, as a written cast asserts.
+  if input.ty ~= owner_type and not explicit then
+    case owner_type when owned() then return nil end
+    const optional = target ~= target:required()
+    const absence = optional and types.Absence.keep_nil() or types.Absence.require_present()
+    const plan = types.Adjustment.optional(absence, optional, types.Adjustment.borrow(raw))
+    return Expression(target, input.span, ExpressionKind.adjust(input, plan))
+  end
+  case owner_type
+  when foreign(storage) then
+    if not self:check_temporary(input, raw, call_scoped, context) then return nil end
+    const _, readonly = cmodel.normalized(c_element(raw))
+    if not readonly then
+      case cmodel.normalized(storage)
+      when array(_, count) then
+        if count ~= nil or self:flexible(input) ~= nil then self:check_c_storage(input, input.span, " in " .. context) end
+      end
+    end
+  when owned() then
+    if not temporary_ok and temporary_owner(input) and self:temporary_decay(input.span, input.ty, target, context) then
+      return nil
+    end
+  end
+  const owner? = self:adjust(input, owner_type, "borrowed buffer")
+  if not owner then return nil end
+  const view = Expression(target:required(), input.span, ExpressionKind.borrow(owner, raw))
+  if target == target:required() then return view end
+  return Expression(target, input.span, ExpressionKind.convert(view, types.Conversion.wrap(target)))
+end
+
+local function borrowed_projection(step: types.Adjustment): boolean
+  case step
+  when borrow() then return true
+  when optional(_, _, inner) then return borrowed_projection(inner)
+  else return false
+  end
+end
+
+-- An unsized C array field is fused into its record's own allocation.
+local function trailing_array(ty: types.Type): boolean
+  const raw? = as_foreign(ty)
+  if raw then case cmodel.normalized(raw) when array(_, size) then return size == nil end end
+  return false
+end
+
+local function place_owner(place: PlacePlan): types.Type?
+  local receiver: Expression?
+  case place
+  when field(base, field) then
+    if embedded_type(field.ty) or trailing_array(field.ty) then return base.ty end
+  when c_index(base) then receiver = base
+  when c_field(base) then receiver = base
+  end
+  if receiver then
+    case receiver.ty when owned() then return receiver.ty end
+    case receiver.kind when read(parent) then return place_owner(parent) end
+  end
+  return nil
+end
+
+local function anchor(expr: Expression?): Binding?
+  if not expr then return nil end
+  case expr.kind
+  when borrow(owner) then
+    case owner.ty when foreign() then return anchor(owner) end
+    return Binding("", owner.ty, true, StorageClass.stable(), owner.span)
+  when c_address(place) then
+    const ty? = place_owner(place)
+    if ty then return Binding("", ty, true, StorageClass.stable(), expr.span) end
+  when read(place) then
+    -- An embedded projection, or a C array read in place, still points into
+    -- its owner's storage; any other read is a copy.
+    local interior = false
+    case place when field() then interior = true end
+    case expr.ty when foreign(raw) then
+      case cmodel.normalized(raw) when array() then interior = true end
+    end
+    if interior then
+      const ty? = place_owner(place)
+      if ty then return Binding("", ty, true, StorageClass.stable(), expr.span) end
+    end
+  when adjust(inner, plan) then
+    if borrowed_projection(plan) then return Binding("", inner.ty, true, StorageClass.stable(), inner.span) end
+  when convert(inner, plan) then
+    -- A GC object cast to `void *` exposes its own address, so the local that
+    -- holds the pointer keeps the object alive.
+    case plan when foreign() then
+      if gc_identity(inner.ty) then return Binding("", inner.ty, true, StorageClass.stable(), inner.span) end
+    end
+    return anchor(inner)
+  end
+  return nil
+end
+
+local function integral_index(ty: types.Type): boolean
+  if ty:same(integer_type) then return true end
+  case ty when foreign(raw) then
+    case cmodel.normalized(raw)
+    when plain_char() then return true
+    when integer() then return true
+    end
+  end
+  return false
+end
+
+-- A flexible array member's length is known while its object's allocation is:
+-- an `owned *T` stores the count, and an automatic local fixes it. The object
+-- is returned only with that provenance.
+local function State:flexible(expr: Expression): (cmodel.CField?, Expression?, integer?)
+  case expr.kind when read(place) then
+    case place when c_field(object, field) then
+      if not field.is_flexible then return nil, nil, nil end
+      case object.ty when owned() then return field, object, nil end
+      case object.kind when read(root) then
+        case root when binding(binding) then
+          const count? = self.flexible_counts[binding]
+          if count then return field, object, count end
+        end
+      end
+      return field, nil, nil
+    end
+  end
+  return nil, nil, nil
+end
+
+-- An owner sink copies a C struct or union value, or a fixed C array of its
+-- element type, into fresh owned storage. An automatic local copies its
+-- flexible member with the literal count it was allocated with.
+local function State:owned_copy(expr: Expression, to: types.Type): Expression?
+  case to when owned(storage) then
+    case expr.ty when foreign(raw) then
+      const source = cmodel.normalized(raw)
+      case cmodel.normalized(storage)
+      when pointer(item) then
+        case source when tag(_, kind) then
+          case kind when c_enum() then return nil end
+          -- A scope is storage for one publication and is never copied.
+          if scope_storage(source) or not source:same(cmodel.normalized(item)) then return nil end
+          local count: integer?
+          case expr.kind when read(place) then
+            case place when binding(binding) then count = self.flexible_counts[binding] end
+          end
+          return Expression(to, expr.span, ExpressionKind.own_c(expr, count))
+        end
+      when array(item) then
+        case source when array(element, extent) then
+          if extent and cmodel.normalized(element):same(cmodel.normalized(item)) then
+            return Expression(to, expr.span, ExpressionKind.own_c(expr, extent))
+          end
+        end
+      end
+    end
+  end
+  return nil
+end
+
+-- A C variable declared as an array of unknown length.
+local function c_object(expr: Expression): boolean
+  case expr.kind when read(place) then
+    case place when c_value() then return true end
+  end
+  return false
+end
+
+local function Frame:c_index(base: Expression, key: Expression, storage: cmodel.CType, counted: boolean, write: boolean): Access?
+  const item? = c_element(storage)
+  if not item or c_void(item) or c_prototype(storage) then
+    self.state:problem(base.span, "InvalidIndex", "cannot index a value of type '" .. base.ty:display() .. "'")
+    return nil
+  end
+  const elem, immutable = cmodel.normalized(item)
+  case elem
+  when tag(_, kind, complete) then
+    case kind
+    when c_enum() then
+    else
+      if not complete then
+        self.state:problem(base.span, "IncompleteCType", "cannot index an incomplete C element type")
+        return nil
+      end
+      if not self.state:c_layout(item, base.span) then return nil end
+    end
+  end
+  if not self.raw and not self.state:c_carriers(item, base.span) then return nil end
+  if write and immutable then self.state:problem(base.span, "ConstCElement", "cannot assign to a const C element") end
+  if not integral_index(key.ty:required()) then
+    self.state:problem(key.span, "CIndexType", "C indexing requires an integer index")
+    return nil
+  end
+  const index? = self.state:adjust(key, key.ty:required(), "C index")
+  if not index then return nil end
+  local bounds = types.IndexBounds.unchecked()
+  case cmodel.normalized(storage)
+  when array(_, count) then
+    if counted then bounds = types.IndexBounds.owned()
+    elseif count then
+      bounds = types.IndexBounds.fixed(count)
+      if write then self.state:check_c_storage(base, base.span) end
+    else
+      -- A `foreign T[]` view is unchecked, but a C object of unknown length
+      -- is indexed only while its allocation supplies one.
+      const field?, object?, extent? = self.state:flexible(base)
+      if field and object then
+        bounds = types.IndexBounds.flexible(field, extent)
+        if write then self.state:check_c_storage(base, base.span) end
+      elseif field or c_object(base) then
+        self.state:problem(base.span, "UnknownCLength", "cannot index C array with unknown length in this FFI version")
+        return nil
+      end
+    end
+  end
+  return Access(PlacePlan.c_index(base, index, item, bounds), types.Type.foreign(elem), nil)
+end
+
+local function allocation_callee(expr: syntax.Expr): (syntax.TypeSyntax?, syntax.Identifier?)
+  case expr.kind
+  when member(base, id) then
+    case base.kind when c_type(ty) then return ty, id end
+  end
+  return nil, nil
+end
+
+local function literal_count(expr: syntax.Expr): integer?
+  case expr.kind
+  when literal(item) then case item when integer(n) then if n >= 0 then return n end end
+  when group(inner) then return literal_count(inner)
+  end
+  return nil
+end
+
+-- The quotient of `x` read as unsigned by a positive `d`.
+local function unsigned_quotient(x: integer, d: integer): integer
+  if x >= 0 then return x // d end
+  local q = ((x >> 1) // d) << 1
+  if not math.ult(x - q * d, d) then q = q + 1 end
+  return q
+end
+
+-- An automatic flexible object spans `offsetof(T, f) + count * sizeof(E)`
+-- bytes, which must fit the target's size_t.
+local function State:flexible_extent(payload: cmodel.CType, layout: cmodel.CRecordLayout, count: integer,
+                                     span: source.Span): boolean
+  const field = layout.fields[layout:physical_count()]
+  const item? = c_element(field.ty)
+  const size? = item and self:c_extent(item, span)
+  const facts? = self.destination.runtime_layout:scalar("size_t")
+  if not size or size == 0 or not facts then return true end
+  const most = facts.bits >= 64 and -1 or (1 << facts.bits) - 1
+  if math.ult(unsigned_quotient(most - field.bit_offset // 8, size), count) then
+    self:problem(span, "CAllocationExtent", "automatic C allocation extent for flexible-array field '" ..
+                 types.Type.foreign(payload):display() .. "." .. field.name .. "' with count " .. count ..
+                 " exceeds SIZE_MAX on the configured target")
+    return false
+  end
+  return true
+end
+
+-- A nonnegative integer literal or proven C integer constant fixes a count
+-- at compile time.
+local function constant_count(written: syntax.Expr, count: Expression?): integer?
+  const n? = literal_count(written)
+  if n or not count then return n end
+  const proof? = c_proof(count)
+  if proof and not proof.negative and proof.bits >= 0 then return proof.bits end
+  return nil
+end
+
+-- A positive constant count fixes an automatic array extent.
+local function constant_extent(written: syntax.Expr, count: Expression?): integer?
+  const n? = constant_count(written, count)
+  if n and n > 0 then return n end
+  return nil
+end
+
+local function as_foreign(ty: types.Type?): cmodel.CType?
+  if ty then case ty when foreign(raw) then return raw end end
+  return nil
+end
+
+-- Automatic C storage lives outside the Lua heap, where the collector never
+-- sees a Lua reference it holds.
+local function State:automatic(ty: types.Type, payload: cmodel.CType, count: Expression?, storage: types.CStorage,
+                               span: source.Span): Expression?
+  local kind = "automatic C array element type"
+  case storage
+  when automatic_object() then kind = "automatic C object type"
+  when automatic_fam() then kind = "automatic C object type"
+  end
+  if self:untraced(payload, span, kind, "automatic C objects") then return nil end
+  return Expression(ty, span, ExpressionKind.allocate_c(payload, count, storage))
+end
+
+local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax, operation: syntax.Identifier,
+                                 args: const {syntax.Expr}, expected: types.Type?, direct: boolean,
+                                 site: AllocationSite?, slot: integer?): Expression?
+  const payload? = self.state:c_type(annotation)
+  if not payload then return nil end
+  const array = operation.text == "new_array"
+  if not array and operation.text ~= "new" then
+    self.state:problem(operation.span, "CTypeMember", "unknown C type operation '" .. operation.text .. "'")
+    return nil
+  end
+  if c_void(payload) then
+    self.state:problem(operation.span, "CAllocation", "cannot allocate C void type in this FFI version")
+    return nil
+  end
+  const shown = types.Type.foreign(payload):display()
+  local aggregate = false
+  case cmodel.normalized(payload)
+  when tag(_, kind, complete) then
+    case kind when c_enum() then else aggregate = true end
+    if not complete then
+      self.state:problem(annotation.span, "IncompleteCType", "cannot allocate incomplete C " .. tag_kind(kind) .. " type '" ..
+                         shown .. "' in this FFI version because its definition is incomplete or not yet visible")
+      return nil
+    end
+  end
+  const layout? = aggregate and self.state:c_layout(payload, annotation.span)
+  if aggregate and not layout then return nil end
+  const flex = layout ~= nil and has_flexible_member(layout)
+  if flex and array then
+    self.state:problem(operation.span, "FlexibleCArray", "C pseudo-member '.new_array' is unavailable for struct type '" ..
+                       shown .. "' because it has a flexible array member")
+    return nil
+  end
+  const arity = (array or flex) and 1 or 0
+  if #args ~= arity then
+    self.state:problem(span, "CAllocationArity", "function '" .. shown .. "." .. operation.text .. "' called with " .. #args ..
+                       " arguments but expects " .. arity .. ".")
+    return nil
+  end
+  local count: Expression?
+  if arity == 1 and is_run(args[1]) then
+    -- A spread supplies the count as its first element.
+    const given? = self:values(args, 1, {integer_type})
+    if not given or not self.state:enough(given, 1, args) then return nil end
+    const before = #self.state.issues
+    self.state:adjust_slot(given, 1, integer_type, "C allocation count")
+    if #self.state.issues > before or not given:finish(self.state, nil, nil, true) then return nil end
+    count = given.expressions[1]
+  elseif arity == 1 then
+    count = self:expression(args[1], 1, integer_type)
+    if not count then return nil end
+  end
+  if count then
+    if not integral_index(count.ty) then
+      self.state:problem(count.span, "CCount", "C allocation count must be an integer")
+      return nil
+    end
+  end
+  const raw? = as_foreign(expected)
+  if raw and site and slot and site.fields[slot] then
+    const field = site.fields[slot]
+    local storage: types.CStorage?
+    -- `.new()` of a fixed array typedef initializes a field of that typedef.
+    local fixed = aggregate
+    case cmodel.normalized(payload) when array(_, size) then fixed = size ~= nil end
+    if not array and not flex and fixed and raw:same(payload) then
+      storage = types.CStorage.inline_field(field)
+    else
+      case cmodel.normalized(raw)
+      when array(item, size) then
+        if array and item:same(payload) then
+          if size then
+            const extent? = constant_extent(args[1], count)
+            if not extent then
+              self.state:problem(span, "CArrayExtent", "fixed nominal C array initialization requires a positive " ..
+                                 "compile-time allocation count")
+              return nil
+            elseif extent ~= size then
+              self.state:problem(span, "CArrayExtent", "fixed nominal C array has extent " .. size ..
+                                 " but '.new_array' allocates " .. extent .. " element(s)")
+              return nil
+            end
+            storage = types.CStorage.inline_field(field)
+          elseif field.is_const or site.variant then storage = types.CStorage.inline_tail(field) end
+        end
+      when pointer(item) then
+        -- A tail may add qualifiers to its own elements.
+        if (array or flex) and cmodel.normalized(item):same(cmodel.normalized(payload)) and
+           compatible_pointee(payload, item) and (field.is_const or site.variant) then
+          storage = types.CStorage.inline_tail(field)
+        end
+      end
+    end
+    if storage then
+      case storage when inline_tail() then
+        if self.state:untraced(payload, span, "fused nominal tail of type", "payload bytes") then return nil end
+      end
+      site.fused = true
+      return Expression(expected, span, ExpressionKind.allocate_c(payload, count, storage))
+    end
+  end
+  if direct and array and (not expected or raw) then
+    const extent? = constant_extent(args[1], count)
+    if raw then
+      -- A written typedef of an array isn't a direct fixed-array sink.
+      -- Never classify that typedef as a pointer view merely by peeling it.
+      case raw when array(item, size) then
+        if size then
+          if extent ~= size or not payload:same(item) then
+            self.state:problem(span, "CArrayExtent", "fixed C array allocation must match its element type and extent " .. size)
+            return nil
+          end
+          return self.state:automatic(expected, payload, count, types.CStorage.automatic_array(size), span)
+        end
+      end
+    end
+    if extent then
+      const fixed = cmodel.CType.array(payload, extent)
+      if not expected then
+        return self.state:automatic(types.Type.foreign(fixed), payload, count, types.CStorage.automatic_array(extent), span)
+      end
+      const target? = borrow_target(expected)
+      const item? = target and c_element(target)
+      if item and cmodel.normalized(item):same(cmodel.normalized(payload)) and compatible_pointee(payload, item) then
+        return self.state:automatic(expected, payload, count, types.CStorage.automatic_view(extent), span)
+      end
+    end
+  elseif direct and not array and aggregate and (not expected or (raw and raw:same(payload))) then
+    if not flex then
+      return self.state:automatic(types.Type.foreign(payload), payload, nil, types.CStorage.automatic_object(), span)
+    end
+    -- A constant count fixes the flexible member's extent; any other count
+    -- allocates an owner that stores it.
+    const n? = constant_count(args[1], count)
+    if n and layout then
+      if not self.state:flexible_extent(payload, layout, n, span) then return nil end
+      return self.state:automatic(types.Type.foreign(payload), payload, count, types.CStorage.automatic_fam(n), span)
+    end
+  end
+  case cmodel.normalized(payload) when array() then
+    self.state:problem(operation.span, "CAllocation", "cannot allocate C array typedefs as owned storage in this FFI version")
+    return nil
+  end
+  if self.raw then
+    self.state:problem(operation.span, "RawAllocation", "a foreign function cannot allocate or root a Lua-owned object; " ..
+                      "only automatic local C storage is available")
+    return nil
+  end
+  const storage = array and cmodel.CType.array(payload, nil) or cmodel.CType.pointer(payload)
+  return Expression(types.Type.owned(storage), span, ExpressionKind.allocate_c(payload, count, types.CStorage.owned()))
+end

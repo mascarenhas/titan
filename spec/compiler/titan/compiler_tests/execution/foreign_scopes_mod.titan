@@ -1,0 +1,245 @@
+-- Portable execution fixtures for spec/coder/foreign_scope_callback_spec.lua (L149, L159, L224, L275, L339).
+local coroutine = import "coroutine"
+local gc = import "gc"
+
+-- L149: adoption under stack growth, full GC, nested publication, and re-entrant outer adoption.
+local function grow(n: integer): integer
+  if n == 0 then
+    gc.collect()
+    return 0
+  end
+  const a, b, c, d = n, n * 2, n * 3, n * 4
+  return grow(n - 1) + 1 + (a + b + c + d) - 10 * n
+end
+
+local foreign function adopt_value(tok: titan_scope_token, n: int): int
+  local result: int = -1
+  in tok do
+    result = (grow(n as integer) + 1000) as foreign int
+  catch
+    result = -2
+  else
+    result = -3
+  end
+  return result
+end
+
+local foreign function adopt_nested(inner: titan_scope_token, outer: titan_scope_token, inner_depth: int): int
+  local result: int = -1
+  in inner do
+    result = adopt_value(outer, inner_depth)
+  catch
+    result = -2
+  else
+    result = -3
+  end
+  return result
+end
+
+local function publish_inside(outer: foreign titan_scope_token, inner_depth: integer): integer
+  local inner = foreign titan_scope.new()
+  in inner do
+    return adopt_nested(inner.token, outer, inner_depth as foreign int) as integer
+  end
+  return -10
+end
+
+local foreign function adopt_entry(tok: titan_scope_token, inner_depth: int): int
+  local result: int = -1
+  in tok do
+    result = publish_inside(tok, inner_depth as integer) as foreign int
+  catch
+    result = -2
+  else
+    result = -3
+  end
+  return result
+end
+
+function run_nested(outer_depth: integer, adopt_depth: integer, inner_depth: integer): integer
+  local outer = foreign titan_scope.new()
+  local first: integer = 0
+  local nested: integer = 0
+  in outer do
+    first = grow(outer_depth)
+    first = adopt_value(outer.token, adopt_depth as foreign int) as integer
+    nested = adopt_entry(outer.token, inner_depth as foreign int) as integer
+  end
+  local stale_nested = foreign titan_scope.new()
+  in stale_nested do
+    first = first + 0
+  end
+  const refused = adopt_value(stale_nested.token, 1) as integer
+  return first * 1000000 + nested * 100 + refused + 3
+end
+
+-- L159: C captures and outcome determinate across a fault.
+local function fail_now()
+  raise "fault inside the block"
+end
+
+local foreign function guarded(tok: titan_scope_token): int
+  local committed: int = 0
+  local delivered: int = 0
+  in tok do
+    committed = 1
+    fail_now()
+    delivered = 1
+  catch
+    delivered = delivered + 2
+    raise
+  else
+    return committed * 10 + delivered
+  end
+  return -1
+end
+
+local foreign function completes(tok: titan_scope_token): int
+  local steps: int = 1
+  in tok do
+    steps = steps * 10 + 2
+  catch
+    steps = -2
+  end
+  return steps * 10 + 3
+end
+
+local foreign function returns_seven(tok: titan_scope_token): int
+  in tok do
+    return 7
+  catch
+    return -2
+  else
+    return -3
+  end
+  return -1
+end
+
+function run_fault_captures(): integer
+  local s = foreign titan_scope.new()
+  local total: integer = 0
+  in s do
+    total = guarded(s.token) as integer * 10000
+      + completes(s.token) as integer * 10
+      + returns_seven(s.token) as integer
+  end
+  return total
+end
+
+-- L275: refuses a yield that would suspend a publishing coroutine, while allowing inner coroutine yield.
+function run_refuse_yield(): string
+  const tag = "scope-tag"
+  const co = coroutine.create(function (_arg: value): value
+    local s = foreign titan_scope.new()
+    local message = "no error"
+    in s do
+      do
+        coroutine.yield(1, tag)
+      catch
+        message = error as string
+      end
+    end
+    const inner = coroutine.create(function (x: value): value
+      return coroutine.yield(x, "inner-tag")
+    end, "inner-tag")
+    in s do
+      inner:resume(2, nil)
+    end
+    return message
+  end, tag)
+  return co:resume(nil, nil) as string
+end
+
+-- L339 (C3): reassigned embedded or owned scope owner stays rooted through retraction.
+local record Holder
+  const tag: integer
+  scope: foreign titan_scope
+end
+
+local record Box
+  holder: Holder
+end
+
+local foreign function probe_seven(tok: titan_scope_token): int
+  local out: int = 0
+  in tok do
+    out = 7
+  catch
+    out = -1
+  else
+    out = -2
+  end
+  return out
+end
+
+local function make_holder(tag: integer): Holder
+  return Holder { tag = tag, scope = foreign titan_scope.new() }
+end
+
+function run_reassigned_owner_c3(): integer
+  local h = make_holder(1)
+  local r1 = 0
+  local r2 = 0
+  in h.scope do
+    const tok = h.scope.token
+    h = make_holder(2)
+    gc.collect()
+    gc.collect()
+    r1 = probe_seven(tok) as integer
+  end
+  const b = Box { holder = make_holder(3) }
+  in b.holder.scope do
+    const tok2 = b.holder.scope.token
+    b.holder = make_holder(4)
+    gc.collect()
+    gc.collect()
+    r2 = probe_seven(tok2) as integer
+  end
+  return r1 * 10 + r2
+end
+
+-- L224: module-level owned *titan_scope retracts on return, raise, and break exits.
+local foreign function l224_probe(tok: titan_scope_token): int
+  in tok do
+    return 1
+  catch
+    return -2
+  else
+    return 0
+  end
+  return -1
+end
+
+local l224_scope = foreign titan_scope.new()
+
+local function l224_by_return(): integer
+  in l224_scope do
+    return l224_probe(l224_scope.token) as integer
+  end
+  return -1
+end
+
+local function l224_by_raise(): integer
+  do
+    in l224_scope do
+      raise "leave"
+    end
+  catch
+  end
+  return l224_probe(l224_scope.token) as integer
+end
+
+local function l224_by_break(): integer
+  local live: integer = 0
+  while true do
+    in l224_scope do
+      live = l224_probe(l224_scope.token) as integer
+      break
+    end
+  end
+  return live * 10 + (l224_probe(l224_scope.token) as integer)
+end
+
+function run_l224_retract_exits(): integer
+  return l224_by_return() * 1000 + l224_by_raise() * 100 + l224_by_break()
+end

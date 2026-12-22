@@ -1,0 +1,20 @@
+-- S0 c_ffi_spec.lua@1484: C FFI code generation generates address coercions for mutable C out-parameters
+foreign import "cffi_core_33.h"
+
+function write_int(): integer
+    local x: foreign ffi_int = 0 as foreign ffi_int
+    ffi.ffi_write_int(x)
+    return x as integer
+end
+
+function write_void(): integer
+    local x: foreign ffi_int = 0 as foreign ffi_int
+    ffi.ffi_write_void(x)
+    return x as integer
+end
+
+function write_value(): value
+    local raw: foreign TValue = nil
+    ffi.ffi_write_value(raw)
+    return raw
+end

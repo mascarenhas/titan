@@ -1,0 +1,36 @@
+-- Fresh callable-bearing Map ops in native initialization for map_metamethods_spec.lua@1113.
+
+local seed: integer?
+record Box
+  number: integer
+end
+function Box:read(): integer return seed end
+
+local const equal = ({ ["k"] = function (): integer return seed end } as {value: value})
+  == ({ ["k"] = function (): integer return seed end } as {value: value})
+local const unequal = ({ ["k"] = function (): integer return seed end } as {value: value})
+  ~= ({ ["k"] = function (): integer return seed end } as {value: value})
+local const boxed = ({ ["k"] = function (): integer return seed end } as {value: value})
+  == (({ ["k"] = function (): integer return seed end } as {value: value}) as value)
+local const selected_and = (true and ({ ["k"] = function (): integer return seed end } as {value: value}))
+  == ({ ["k"] = function (): integer return seed end } as {value: value})
+local const selected_or = (nil or ({ ["k"] = function (): integer return seed end } as {value: value}))
+  == ({ ["k"] = function (): integer return seed end } as {value: value})
+local const length = #({ [1] = function (): integer return seed end } as {integer: value})
+local const cast_length = #((({ [1] = function (): integer return seed end } as {integer: value}) as value) as {integer: value})
+local const selected_length = #(nil or ({ [1] = function (): integer return seed end } as {integer: value}))
+local const array_length = #{ Box(1):read }
+local const raw_equal = (({ ["k"] = function (): integer return seed end } as {value: value}) as value)
+  == (({ ["k"] = function (): integer return seed end } as {value: value}) as value)
+local const callable_view = ({ ["k"] = function (): integer return seed end } as {value: value})
+  == (((({ ["k"] = function (): integer return seed end } as {value: value}) as value) as function (): integer) as value)
+
+function run(): boolean
+  return not equal and unequal and not boxed
+    and not selected_and and not selected_or
+    and length == 1 and cast_length == 1 and selected_length == 1
+    and array_length == 1 and not raw_equal and not callable_view
+    and seed == 42
+end
+
+do seed = 42 end

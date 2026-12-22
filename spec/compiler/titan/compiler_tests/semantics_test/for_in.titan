@@ -1,0 +1,428 @@
+-- S0 for_in_spec.lua@23: accepts a one-argument iterator with omitted tuple slots
+function test_accepts_a_one_argument_iterator_with_omitted_tuple_slots(_: test.Context)
+  diagnoses([[function next_line(_: nil): string?
+    return nil
+end
+
+function run(): nil
+    for line: string in next_line do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@50: accepts state, initial control, and close values
+function test_accepts_state_initial_control_and_close_values(_: test.Context)
+  diagnoses([[function step(state: string, n: integer): (integer?, string?)
+    return nil, nil
+end
+
+function close(state: string): integer
+    return #state
+end
+
+function run(): nil
+    for n: integer, label: string? in step, "ctx", 0, close do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@69: accepts zero-parameter close functions
+function test_accepts_zero_parameter_close_functions(_: test.Context)
+  diagnoses([[function step(): integer?
+    return nil
+end
+
+function close(): nil
+    return nil
+end
+
+function run(): nil
+    for n: integer in step, nil, nil, close do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@88: accepts computed record fields in iterator and close slots
+function test_accepts_computed_record_fields_in_iterator_and_close_slots(_: test.Context)
+  diagnoses([[record H
+    iter: function (value, value): integer?
+    close: function (value): nil
+end
+function hs(): {H} return {} end
+
+function run()
+    for n: integer in
+            hs()[1].iter, nil, nil, hs()[1].close do
+    end
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@105: checks computed iterator and close eligibility exactly once
+function test_checks_computed_iterator_and_close_eligibility_exactly(_: test.Context)
+  diagnoses([[record H
+    iter: function (value, value): integer?
+    close: function (value): nil
+end
+function hs(): {H} return {} end
+function funcs(): {function (value, value): integer?} return {} end
+function step(state: value, control: value): integer?
+    return nil
+end
+            function run()
+        for n: integer in funcs()["bad"] do end
+    end
+]], [[test.titan:11:35: type error: types in array indexing do not match, expected integer but found string
+]], nil)
+  diagnoses([[record H
+    iter: function (value, value): integer?
+    close: function (value): nil
+end
+function hs(): {H} return {} end
+function funcs(): {function (value, value): integer?} return {} end
+function step(state: value, control: value): integer?
+    return nil
+end
+            function run()
+        for n: integer in hs()["bad"].iter do end
+    end
+]], [[test.titan:11:32: type error: types in array indexing do not match, expected integer but found string
+]], nil)
+  diagnoses([[record H
+    iter: function (value, value): integer?
+    close: function (value): nil
+end
+function hs(): {H} return {} end
+function funcs(): {function (value, value): integer?} return {} end
+function step(state: value, control: value): integer?
+    return nil
+end
+            function run()
+        for n: integer in step, nil, nil, hs()["bad"].close do end
+    end
+]], [[test.titan:11:48: type error: types in array indexing do not match, expected integer but found string
+]], nil)
+end
+
+-- S0 for_in_spec.lua@147: projects a flex-only iterator result for the control variable
+function test_projects_a_flex_only_iterator_result_for_the_control(_: test.Context)
+  diagnoses([[function step(): (...: integer)
+end
+
+function run(): nil
+    for n: integer in step do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@169: uses fixed results before finite flexible projections
+function test_uses_fixed_results_before_finite_flexible_projections(_: test.Context)
+  diagnoses([[function step(): (integer?, ...: string)
+    return nil
+end
+
+function run(): nil
+    for n: integer, a: string?, b: string in step do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@194: truncates surplus iterator-tuple values but retains their expressions
+function test_truncates_surplus_iterator_tuple_values_but_retains_their(_: test.Context)
+  diagnoses([[function step(): integer?
+    return nil
+end
+
+function run(): nil
+    for n: integer in step, nil, nil, nil, 99 do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@214: discards every close-call result
+function test_discards_every_close_call_result(_: test.Context)
+  diagnoses([[function step(): integer?
+    return nil
+end
+
+function close(): (integer, ...: string)
+    return 1
+end
+
+function run(): nil
+    for n: integer in step, nil, nil, close do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@238: accepts 200 projected flex results and rejects 201 once
+function test_accepts_200_projected_flex_results_and_rejects_201_once(_: test.Context)
+  diagnoses([[function step(): (...: integer)
+end
+function run(): nil
+    for n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15, n16, n17, n18, n19, n20, n21, n22, n23, n24, n25, n26, n27, n28, n29, n30, n31, n32, n33, n34, n35, n36, n37, n38, n39, n40, n41, n42, n43, n44, n45, n46, n47, n48, n49, n50, n51, n52, n53, n54, n55, n56, n57, n58, n59, n60, n61, n62, n63, n64, n65, n66, n67, n68, n69, n70, n71, n72, n73, n74, n75, n76, n77, n78, n79, n80, n81, n82, n83, n84, n85, n86, n87, n88, n89, n90, n91, n92, n93, n94, n95, n96, n97, n98, n99, n100, n101, n102, n103, n104, n105, n106, n107, n108, n109, n110, n111, n112, n113, n114, n115, n116, n117, n118, n119, n120, n121, n122, n123, n124, n125, n126, n127, n128, n129, n130, n131, n132, n133, n134, n135, n136, n137, n138, n139, n140, n141, n142, n143, n144, n145, n146, n147, n148, n149, n150, n151, n152, n153, n154, n155, n156, n157, n158, n159, n160, n161, n162, n163, n164, n165, n166, n167, n168, n169, n170, n171, n172, n173, n174, n175, n176, n177, n178, n179, n180, n181, n182, n183, n184, n185, n186, n187, n188, n189, n190, n191, n192, n193, n194, n195, n196, n197, n198, n199, n200 in step do
+    end
+    return nil
+end
+]], [[]], nil)
+  diagnoses([[function step(): (...: integer)
+end
+function run(): nil
+    for n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15, n16, n17, n18, n19, n20, n21, n22, n23, n24, n25, n26, n27, n28, n29, n30, n31, n32, n33, n34, n35, n36, n37, n38, n39, n40, n41, n42, n43, n44, n45, n46, n47, n48, n49, n50, n51, n52, n53, n54, n55, n56, n57, n58, n59, n60, n61, n62, n63, n64, n65, n66, n67, n68, n69, n70, n71, n72, n73, n74, n75, n76, n77, n78, n79, n80, n81, n82, n83, n84, n85, n86, n87, n88, n89, n90, n91, n92, n93, n94, n95, n96, n97, n98, n99, n100, n101, n102, n103, n104, n105, n106, n107, n108, n109, n110, n111, n112, n113, n114, n115, n116, n117, n118, n119, n120, n121, n122, n123, n124, n125, n126, n127, n128, n129, n130, n131, n132, n133, n134, n135, n136, n137, n138, n139, n140, n141, n142, n143, n144, n145, n146, n147, n148, n149, n150, n151, n152, n153, n154, n155, n156, n157, n158, n159, n160, n161, n162, n163, n164, n165, n166, n167, n168, n169, n170, n171, n172, n173, n174, n175, n176, n177, n178, n179, n180, n181, n182, n183, n184, n185, n186, n187, n188, n189, n190, n191, n192, n193, n194, n195, n196, n197, n198, n199, n200, n201 in step do
+    end
+    return nil
+end
+]], [[test.titan:4:1109: type error: finite flexible-result demand is 201 value(s), maximum is 200
+]], nil)
+end
+
+-- S0 for_in_spec.lua@263: coerces value iterator and close slots to synthesized function types
+function test_coerces_value_iterator_and_close_slots_to_synthesized(_: test.Context)
+  diagnoses([[function run(nextv: value, closev: value): nil
+    for n: integer, label: string in nextv, nil, nil, closev do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@284: contextualizes a value factory and preserves its optional close slot
+function test_contextualizes_a_value_factory_and_preserves_its_optional(_: test.Context)
+  diagnoses([[function run(factory: value): nil
+    for n: integer, label: string? in factory(7, "ctx") do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@311: coerces value iterators using state and initial control types
+function test_coerces_value_iterators_using_state_and_initial_control(_: test.Context)
+  diagnoses([[function run(nextv: value): nil
+    for n: integer in nextv, "ctx", 0 do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@347: accepts a trailing variadic spread in the iterator tuple
+function test_accepts_a_trailing_variadic_spread_in_the_iterator_tuple(_: test.Context)
+  diagnoses([[function step(limit: value, n: value): value
+    return nil
+end
+
+function run(...: value): nil
+    for x: value in step, ... do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@370: can project a typed close callable from a trailing spread
+function test_can_project_a_typed_close_callable_from_a_trailing_spread(_: test.Context)
+  diagnoses([[function step(_: nil, n: integer): integer?
+    return nil
+end
+
+function close(_: nil): nil
+    return nil
+end
+
+function run(...: function (nil): nil): nil
+    for x: integer in step, nil, 0, ... do
+    end
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 for_in_spec.lua@395: rejects a non-function iterator
+function test_rejects_a_non_function_iterator(_: test.Context)
+  diagnoses([[function run(): nil
+    for x in 1 do
+    end
+    return nil
+end
+]], [[test.titan:2:14: type error: generic for iterator must be a function, value, or C function pointer but found integer
+]], nil)
+end
+
+-- S0 for_in_spec.lua@407: rejects iterators with no return values
+function test_rejects_iterators_with_no_return_values(_: test.Context)
+  diagnoses([[function step(): nil
+    return nil
+end
+
+function run(): nil
+    for x in step do
+    end
+    return nil
+end
+]], [[test.titan:6:14: type error: generic for iterator control result cannot be nil-only
+]], nil)
+end
+
+-- S0 for_in_spec.lua@423: rejects non-nil-capable control results
+function test_rejects_non_nil_capable_control_results(_: test.Context)
+  diagnoses([[function step(): integer
+    return 1
+end
+
+function run(): nil
+    for x in step do
+    end
+    return nil
+end
+]], [[test.titan:6:14: type error: generic for iterator control result must be optional, value, or a nullable C pointer but found integer
+]], nil)
+end
+
+-- S0 for_in_spec.lua@439: rejects too many iterator parameters
+function test_rejects_too_many_iterator_parameters(_: test.Context)
+  diagnoses([[function step(a: nil, b: nil, c: nil): integer?
+    return nil
+end
+
+function run(): nil
+    for x in step do
+    end
+    return nil
+end
+]], [[test.titan:6:14: type error: generic for iterator expects at most 2 parameter(s) but found 3
+]], nil)
+end
+
+-- S0 for_in_spec.lua@455: rejects an omitted state that cannot accept nil
+function test_rejects_an_omitted_state_that_cannot_accept_nil(_: test.Context)
+  diagnoses([[function step(s: string): integer?
+    return nil
+end
+
+function run(): nil
+    for x in step do
+    end
+    return nil
+end
+]], [[test.titan:6:14: type error: types in generic for iterator state do not match, expected string but found nil
+]], nil)
+end
+
+-- S0 for_in_spec.lua@471: rejects mismatched visible declaration types
+function test_rejects_mismatched_visible_declaration_types(_: test.Context)
+  diagnoses([[function step(): integer?
+    return nil
+end
+
+function run(): nil
+    for x: string in step do
+    end
+    return nil
+end
+]], [[test.titan:6:9: type error: types in generic for variable x do not match, expected string but found integer
+]], nil)
+end
+
+-- S0 for_in_spec.lua@487: rejects untyped declarations for missing iterator results
+function test_rejects_untyped_declarations_for_missing_iterator_results(_: test.Context)
+  diagnoses([[function step(): integer?
+    return nil
+end
+
+function run(): nil
+    for x: integer, y in step do
+    end
+    return nil
+end
+]], [[test.titan:6:21: type error: cannot infer type of generic for variable 'y' from a missing iterator result
+]], nil)
+end
+
+-- S0 for_in_spec.lua@503: rejects invalid close values and signatures
+function test_rejects_invalid_close_values_and_signatures(_: test.Context)
+  diagnoses([[function step(): integer?
+    return nil
+end
+
+function run(): nil
+    for x in step, nil, nil, 1 do
+    end
+    return nil
+end
+]], [[test.titan:6:30: type error: generic for close value must be nil, a function, value, or C function pointer but found integer
+]], nil)
+  diagnoses([[function step(): integer?
+    return nil
+end
+
+function close(_: nil, _: nil): nil
+    return nil
+end
+
+function run(): nil
+    for x in step, nil, nil, close do
+    end
+    return nil
+end
+]], [[test.titan:10:30: type error: generic for close function must accept zero or one state argument
+]], nil)
+end
+
+-- S0 for_in_spec.lua@537: rejects assignment to generic for variables
+function test_rejects_assignment_to_generic_for_variables(_: test.Context)
+  diagnoses([[function step(): integer?
+    return nil
+end
+
+function run(): nil
+    for x in step do
+        x = 1
+    end
+    return nil
+end
+]], [[test.titan:7:9: type error: cannot assign to 'for' control variable 'x'
+]], nil)
+end
+
+-- S0 for_in_spec.lua@554: bounds synthetic iterator calls at Lua's 250-result limit
+function test_bounds_synthetic_iterator_calls_at_lua_s_250_result_limit(_: test.Context)
+  diagnoses([[function step(): (integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, ...: integer?)
+    return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
+end
+
+function run(): nil
+    for v1: integer?, v2: integer?, v3: integer?, v4: integer?, v5: integer?, v6: integer?, v7: integer?, v8: integer?, v9: integer?, v10: integer?, v11: integer?, v12: integer?, v13: integer?, v14: integer?, v15: integer?, v16: integer?, v17: integer?, v18: integer?, v19: integer?, v20: integer?, v21: integer?, v22: integer?, v23: integer?, v24: integer?, v25: integer?, v26: integer?, v27: integer?, v28: integer?, v29: integer?, v30: integer?, v31: integer?, v32: integer?, v33: integer?, v34: integer?, v35: integer?, v36: integer?, v37: integer?, v38: integer?, v39: integer?, v40: integer?, v41: integer?, v42: integer?, v43: integer?, v44: integer?, v45: integer?, v46: integer?, v47: integer?, v48: integer?, v49: integer?, v50: integer?, v51: integer?, v52: integer?, v53: integer?, v54: integer?, v55: integer?, v56: integer?, v57: integer?, v58: integer?, v59: integer?, v60: integer?, v61: integer?, v62: integer?, v63: integer?, v64: integer?, v65: integer?, v66: integer?, v67: integer?, v68: integer?, v69: integer?, v70: integer?, v71: integer?, v72: integer?, v73: integer?, v74: integer?, v75: integer?, v76: integer?, v77: integer?, v78: integer?, v79: integer?, v80: integer?, v81: integer?, v82: integer?, v83: integer?, v84: integer?, v85: integer?, v86: integer?, v87: integer?, v88: integer?, v89: integer?, v90: integer?, v91: integer?, v92: integer?, v93: integer?, v94: integer?, v95: integer?, v96: integer?, v97: integer?, v98: integer?, v99: integer?, v100: integer?, v101: integer?, v102: integer?, v103: integer?, v104: integer?, v105: integer?, v106: integer?, v107: integer?, v108: integer?, v109: integer?, v110: integer?, v111: integer?, v112: integer?, v113: integer?, v114: integer?, v115: integer?, v116: integer?, v117: integer?, v118: integer?, v119: integer?, v120: integer?, v121: integer?, v122: integer?, v123: integer?, v124: integer?, v125: integer?, v126: integer?, v127: integer?, v128: integer?, v129: integer?, v130: integer?, v131: integer?, v132: integer?, v133: integer?, v134: integer?, v135: integer?, v136: integer?, v137: integer?, v138: integer?, v139: integer?, v140: integer?, v141: integer?, v142: integer?, v143: integer?, v144: integer?, v145: integer?, v146: integer?, v147: integer?, v148: integer?, v149: integer?, v150: integer?, v151: integer?, v152: integer?, v153: integer?, v154: integer?, v155: integer?, v156: integer?, v157: integer?, v158: integer?, v159: integer?, v160: integer?, v161: integer?, v162: integer?, v163: integer?, v164: integer?, v165: integer?, v166: integer?, v167: integer?, v168: integer?, v169: integer?, v170: integer?, v171: integer?, v172: integer?, v173: integer?, v174: integer?, v175: integer?, v176: integer?, v177: integer?, v178: integer?, v179: integer?, v180: integer?, v181: integer?, v182: integer?, v183: integer?, v184: integer?, v185: integer?, v186: integer?, v187: integer?, v188: integer?, v189: integer?, v190: integer?, v191: integer?, v192: integer?, v193: integer?, v194: integer?, v195: integer?, v196: integer?, v197: integer?, v198: integer?, v199: integer?, v200: integer?, v201: integer?, v202: integer?, v203: integer?, v204: integer?, v205: integer?, v206: integer?, v207: integer?, v208: integer?, v209: integer?, v210: integer?, v211: integer?, v212: integer?, v213: integer?, v214: integer?, v215: integer?, v216: integer?, v217: integer?, v218: integer?, v219: integer?, v220: integer?, v221: integer?, v222: integer?, v223: integer?, v224: integer?, v225: integer?, v226: integer?, v227: integer?, v228: integer?, v229: integer?, v230: integer?, v231: integer?, v232: integer?, v233: integer?, v234: integer?, v235: integer?, v236: integer?, v237: integer?, v238: integer?, v239: integer?, v240: integer?, v241: integer?, v242: integer?, v243: integer?, v244: integer?, v245: integer?, v246: integer?, v247: integer?, v248: integer?, v249: integer?, v250: integer? in step do
+        break
+    end
+    return nil
+end
+]], [[]], nil)
+  diagnoses([[function step(): (integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, integer?, ...: integer?)
+    return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
+end
+
+function run(): nil
+    for v1: integer?, v2: integer?, v3: integer?, v4: integer?, v5: integer?, v6: integer?, v7: integer?, v8: integer?, v9: integer?, v10: integer?, v11: integer?, v12: integer?, v13: integer?, v14: integer?, v15: integer?, v16: integer?, v17: integer?, v18: integer?, v19: integer?, v20: integer?, v21: integer?, v22: integer?, v23: integer?, v24: integer?, v25: integer?, v26: integer?, v27: integer?, v28: integer?, v29: integer?, v30: integer?, v31: integer?, v32: integer?, v33: integer?, v34: integer?, v35: integer?, v36: integer?, v37: integer?, v38: integer?, v39: integer?, v40: integer?, v41: integer?, v42: integer?, v43: integer?, v44: integer?, v45: integer?, v46: integer?, v47: integer?, v48: integer?, v49: integer?, v50: integer?, v51: integer?, v52: integer?, v53: integer?, v54: integer?, v55: integer?, v56: integer?, v57: integer?, v58: integer?, v59: integer?, v60: integer?, v61: integer?, v62: integer?, v63: integer?, v64: integer?, v65: integer?, v66: integer?, v67: integer?, v68: integer?, v69: integer?, v70: integer?, v71: integer?, v72: integer?, v73: integer?, v74: integer?, v75: integer?, v76: integer?, v77: integer?, v78: integer?, v79: integer?, v80: integer?, v81: integer?, v82: integer?, v83: integer?, v84: integer?, v85: integer?, v86: integer?, v87: integer?, v88: integer?, v89: integer?, v90: integer?, v91: integer?, v92: integer?, v93: integer?, v94: integer?, v95: integer?, v96: integer?, v97: integer?, v98: integer?, v99: integer?, v100: integer?, v101: integer?, v102: integer?, v103: integer?, v104: integer?, v105: integer?, v106: integer?, v107: integer?, v108: integer?, v109: integer?, v110: integer?, v111: integer?, v112: integer?, v113: integer?, v114: integer?, v115: integer?, v116: integer?, v117: integer?, v118: integer?, v119: integer?, v120: integer?, v121: integer?, v122: integer?, v123: integer?, v124: integer?, v125: integer?, v126: integer?, v127: integer?, v128: integer?, v129: integer?, v130: integer?, v131: integer?, v132: integer?, v133: integer?, v134: integer?, v135: integer?, v136: integer?, v137: integer?, v138: integer?, v139: integer?, v140: integer?, v141: integer?, v142: integer?, v143: integer?, v144: integer?, v145: integer?, v146: integer?, v147: integer?, v148: integer?, v149: integer?, v150: integer?, v151: integer?, v152: integer?, v153: integer?, v154: integer?, v155: integer?, v156: integer?, v157: integer?, v158: integer?, v159: integer?, v160: integer?, v161: integer?, v162: integer?, v163: integer?, v164: integer?, v165: integer?, v166: integer?, v167: integer?, v168: integer?, v169: integer?, v170: integer?, v171: integer?, v172: integer?, v173: integer?, v174: integer?, v175: integer?, v176: integer?, v177: integer?, v178: integer?, v179: integer?, v180: integer?, v181: integer?, v182: integer?, v183: integer?, v184: integer?, v185: integer?, v186: integer?, v187: integer?, v188: integer?, v189: integer?, v190: integer?, v191: integer?, v192: integer?, v193: integer?, v194: integer?, v195: integer?, v196: integer?, v197: integer?, v198: integer?, v199: integer?, v200: integer?, v201: integer?, v202: integer?, v203: integer?, v204: integer?, v205: integer?, v206: integer?, v207: integer?, v208: integer?, v209: integer?, v210: integer?, v211: integer?, v212: integer?, v213: integer?, v214: integer?, v215: integer?, v216: integer?, v217: integer?, v218: integer?, v219: integer?, v220: integer?, v221: integer?, v222: integer?, v223: integer?, v224: integer?, v225: integer?, v226: integer?, v227: integer?, v228: integer?, v229: integer?, v230: integer?, v231: integer?, v232: integer?, v233: integer?, v234: integer?, v235: integer?, v236: integer?, v237: integer?, v238: integer?, v239: integer?, v240: integer?, v241: integer?, v242: integer?, v243: integer?, v244: integer?, v245: integer?, v246: integer?, v247: integer?, v248: integer?, v249: integer?, v250: integer?, v251: integer? in step do
+        break
+    end
+    return nil
+end
+]], [[test.titan:6:5: type error: function-value call can require 251 finite VM results, but Lua 5.5 supports at most 250; reduce the result demand or use a direct Titan call
+]], nil)
+end
+

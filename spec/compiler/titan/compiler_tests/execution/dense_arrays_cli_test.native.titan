@@ -1,0 +1,88 @@
+-- Native ABI 3 standalone CLI tests for dense_arrays_spec.lua@1437 and @1496.
+
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+
+local function drain_stream(stream: os.InputStream?): string
+  if not stream then return "" end
+  const out = strings.writer()
+  defer out:close()
+  while true do
+    const chunk? = stream:read()
+    if not chunk then break end
+    out:write(chunk)
+  end
+  return out:drain()
+end
+
+local function run_cmd(program: string, args: {string}, expect_code: integer): string
+  const proc = os.spawn(program, args, os.with_merged_output)
+  const out = drain_stream(proc.stdout)
+  const status = proc:wait()
+  test.assert(status.signal == nil and status.code == expect_code,
+    program .. " expected exit " .. expect_code .. ", got " .. status.code .. ": " .. out)
+  return out
+end
+
+local function rm_tree(dir: string)
+  const info? = fs.lstat(dir)
+  if not info then return end
+  if info.kind == "directory" then
+    const entries = fs.list(dir)
+    for i = 1, #entries do rm_tree(path.join(dir, entries[i])) end
+    fs.rmdir(dir)
+  else
+    fs.unlink(dir)
+  end
+end
+
+local function find_titanc(): string
+  const explicit? = os.getenv("TITAN_EXEC_TITANC")
+  if explicit ~= nil and #explicit > 0 then return explicit end
+  return "titanc"
+end
+
+function test_standalone_main_arguments_positive_and_string_writer_active(ctx: test.Context)
+  -- @1437 passes only positive user arguments to standalone main
+  -- @1496 keeps the standalone argument Array's string writer active
+  const tmp = fs.tmpname()
+  fs.unlink(tmp)
+  fs.mkdir(tmp)
+  ctx:cleanup(function () rm_tree(tmp) end)
+  const src_dir = path.join(tmp, "src")
+  const out_dir = path.join(tmp, "out")
+  fs.mkdir(src_dir)
+  fs.mkdir(out_dir)
+
+  fs.write_file(path.join(src_dir, "args_app.titan"), [[
+local io = import "io"
+local lua = import "lua"
+
+function main(args: {string}): integer
+  if #args ~= 2 or args[1] ~= "alpha" or args[2] ~= "beta" then
+    io.print("bad-args:" .. #args)
+    return 2
+  end
+  const check = lua.load("return function(a) return pcall(function() a[1] = 123 end) end", "=w", nil)() as function ({string}): (boolean, value)
+  const ok, err = check(args)
+  if ok then
+    io.print("writer-missing")
+    return 3
+  end
+  io.print("OK:" .. args[1] .. "," .. args[2] .. ":" .. (err as string))
+  return 0
+end
+]])
+
+  const exe_path = path.join(out_dir, "args_app")
+  run_cmd(find_titanc(), {
+    "-q", "-t", src_dir, "--exe", exe_path, "-o", out_dir, "args_app",
+  }, 0)
+
+  const out_r = run_cmd(exe_path, { "alpha", "beta" }, 0)
+  test.assert(strings.find(out_r, "OK:alpha,beta:", 1, true) ~= nil, out_r)
+  test.assert(strings.find(out_r, "expected string", 1, true) ~= nil, out_r)
+end

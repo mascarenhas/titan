@@ -1,0 +1,90 @@
+-- S0 grammar_semantics_spec.lua@10: checks assignment targets and standalone expressions semantically
+function test_checks_assignment_targets_and_standalone_expressions(_: test.Context)
+  diagnoses([[function f() 1 = 2 end
+]], [[test.titan:1:14: type error: left-hand side of assignment is not an assignable variable
+]], nil)
+  diagnoses([[function f() f() = 2 end
+]], [[test.titan:1:14: type error: left-hand side of assignment is not an assignable variable
+]], nil)
+  diagnoses([[function f() local x = 1; (x) = 2 end
+]], [[test.titan:1:27: type error: left-hand side of assignment is not an assignable variable
+]], nil)
+  diagnoses([[function f() local x = 1; x<|integer|> = 2 end
+]], [[test.titan:1:27: type error: left-hand side of assignment is not an assignable variable
+]], nil)
+  diagnoses([[function f() 1 end
+]], [[test.titan:1:14: type error: only a function call may be used as a statement
+]], nil)
+end
+
+-- S0 grammar_semantics_spec.lua@28: initializes typed mutable module variables with nil
+function test_initializes_typed_mutable_module_variables_with_nil(_: test.Context)
+  diagnoses([[local pending: integer?
+local label: string?
+do pending = 42 end
+]], [[]], nil)
+  diagnoses([[local count: integer
+]], [[test.titan:1:7: type error: module variable 'count' cannot be initialized with nil because type 'integer' does not accept nil
+]], nil)
+end
+
+-- S0 grammar_semantics_spec.lua@43: resolves M members in the module namespace despite local shadowing
+function test_resolves_m_members_in_the_module_namespace_despite_local(_: test.Context)
+  diagnoses([[local count: integer = 17
+local end: integer = 4
+function read(): integer
+    local count = 99
+    M.count = M.count + 1
+    return M.count + M.end
+end
+]], [[]], nil)
+end
+
+-- S0 grammar_semantics_spec.lua@59: permits ffi shadowing by locals and parameters
+function test_permits_ffi_shadowing_by_locals_and_parameters(_: test.Context)
+  diagnoses([[function argument(ffi: integer): integer return ffi end
+function local_binding(): integer
+    local ffi = 8
+    ffi = ffi + 1
+    return ffi
+end
+]], [[]], nil)
+end
+
+-- S0 grammar_semantics_spec.lua@71: rejects bare varargs outside a list tail in the checker
+function test_rejects_bare_varargs_outside_a_list_tail_in_the_checker(_: test.Context)
+  diagnoses([[function f(...: integer): integer local a, b = ..., 1 return b end
+]], [[test.titan:1:48: type error: '...' can only be used as the last item of an argument list, a return, an assignment, a generic for iterator tuple, or a positional array/integer-keyed map constructor
+test.titan:1:62: type error: variable 'b' not declared
+]], nil)
+end
+
+-- S0 grammar_semantics_spec.lua@80: rejects a second bare vararg marker as a collection subject
+function test_rejects_a_second_bare_vararg_marker_as_a_collection(_: test.Context)
+  diagnoses([[function bad(...: integer): (...: integer) return ...... end
+]], [[test.titan:1:51: type error: a collection spread cannot use bare '...' as its subject; use the vararg tail directly
+]], nil)
+  diagnoses([[function collection(...: {integer}): (...: integer)
+    return ......[1]
+end
+function tail(...: integer): (...: integer) return ... end
+]], [[]], nil)
+end
+
+-- S0 grammar_semantics_spec.lua@132: admits only the explicit Udata-pointer cast of the module marker
+function test_admits_only_the_explicit_udata_pointer_cast_of_the_module(_: test.Context)
+  diagnoses([[local function bad(): value return M end
+]], [[test.titan:1:36: type error: trying to access module 'M' as a first-class value
+]], nil)
+end
+
+-- S0 grammar_semantics_spec.lua@148: does not resolve a Titan owned alias as a type inside a foreign function
+function test_does_not_resolve_a_titan_owned_alias_as_a_type_inside_a(_: test.Context)
+  diagnoses([[type Buffer = owned int[]
+foreign function invalid(): void
+    local storage: Buffer = foreign int.new_array(2)
+end
+]], [[test.titan:3:20: type error: foreign type 'Buffer' is not declared
+]], nil)
+end
+

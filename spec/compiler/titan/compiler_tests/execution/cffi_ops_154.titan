@@ -1,0 +1,16 @@
+-- S0 c_ffi_operators_spec.lua@154: C FFI operator code generation increments C int and size_t fields and C array elements with literals
+foreign import "cffi_ops_1.h"
+local function bump(response: foreign *ffi_response)
+    response.fills = response.fills + 1
+    response.length = response.length + 1
+end
+function increment(): (integer, integer, integer)
+    local response = foreign ffi_response.new()
+    response.fills = 7
+    response.length = 9
+    bump(response)
+    local elements = foreign int.new_array(1)
+    elements[0] = 11
+    elements[0] = elements[0] + 1
+    return response.fills, response.length, elements[0]
+end

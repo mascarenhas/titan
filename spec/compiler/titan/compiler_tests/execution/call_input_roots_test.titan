@@ -1,0 +1,64 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.call_input_roots_mod"
+
+local const MOD = "compiler_tests.execution.call_input_roots_mod"
+
+function test_call_input_roots_across_fields_receivers_spreads_and_concat(_: test.Context)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local finalized = 0
+    local function make()
+      return setmetatable({}, { __gc = function() finalized = finalized + 1 end })
+    end
+    local function collected()
+      collectgarbage("collect")
+      return finalized
+    end
+    local cases = {
+      -- L76
+      "argument_from_field",
+      "argument_from_module_variable",
+      "argument_from_captured_local",
+      "parameter_passed_on",
+      "static_variadic_element",
+      "argument_through_conversions",
+      -- L164
+      "receiver_from_field",
+      "interface_from_field",
+      "callee_from_field",
+      -- L229
+      "positional",
+      "named",
+      "through_function_value",
+      "adjusted_list",
+      "immediate_function",
+      -- L277
+      "subject_from_field",
+      "array_elements",
+      "array_elements_to_function_value",
+      -- L323
+      "from_local",
+      "from_array_element",
+      "to_immediate_function",
+      "from_call_result",
+    }
+    local early = {}
+    for _, name in ipairs(cases) do
+      local before = collected()
+      if m[name](make, collected) ~= before then early[#early + 1] = name end
+    end
+    assert(#early == 0, "finalized while still in use: " .. table.concat(early, ", "))
+
+    -- L364: concatenation operand stays rooted across later operand replacement + GC
+    local kept = {}
+    local function filler()
+      for _ = 1, 400 do kept[#kept + 1] = string.rep("b", 100) end
+      return kept[#kept]
+    end
+    local target = m.named_record(function() return string.rep("a", 100) end)
+    local result = m.concatenated(target, function() collectgarbage("collect") end, filler)
+    assert(result == string.rep("a", 100) .. "!", "operand bytes were replaced")
+  ]], "call_input_roots_test")
+  const _ = chunk()
+end

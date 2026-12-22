@@ -1,0 +1,604 @@
+local lua = import "lua"
+
+-- Only this boundary sees the runtime's Lua lock userdata. It owns the OS
+-- handle, permanent lock-file identity, nofollow open and release-on-death.
+local record Lock
+  const handle: value
+  const identity: string
+  const filename: string
+  const methods: {string: value}
+end
+
+local function Lock:close()
+  self.methods["close"](self.handle)
+end
+
+local union AccessCheck
+  allowed()
+  denied()
+  uncertain()
+end
+
+-- Audited runtime boundary for POSIX faccessat(AT_FDCWD, path, X_OK, AT_EACCESS)
+-- and precise inode change timestamps (used for execute-only C tool identity).
+local function executable_access(filename: string): AccessCheck
+  const support: {string: value} = lua.require("titan")
+  const check: (function(string): (boolean?, string?))? = support["_executable_access"]
+  if not check then return AccessCheck.uncertain() end
+  const ok?, err? = check(filename)
+  if err ~= nil then return AccessCheck.uncertain() end
+  if ok == true then return AccessCheck.allowed() end
+  if ok == false then return AccessCheck.denied() end
+  return AccessCheck.uncertain()
+end
+
+local function stat_ctime_ns(filename: string): integer?
+  const support: {string: value} = lua.require("titan")
+  const query: (function(string, boolean): ({string: value}?, string?))? = support["_stat_precise"]
+  if not query then return nil end
+  const info?, err? = query(filename, true)
+  if not info or err ~= nil then return nil end
+  const ctime: integer? = info["ctime_ns"]
+  return ctime
+end
+
+local function stat_file_identity(filename: string): string?
+  const support: {string: value} = lua.require("titan")
+  const query: (function(string, boolean): ({string: value}?, string?))? = support["_stat_precise"]
+  if not query then return nil end
+  const info?, err? = query(filename, false)
+  if not info or err ~= nil then return nil end
+  const dev: string? = info["dev"]
+  const ino: string? = info["ino"]
+  if dev and ino then return "posix:" .. dev .. ":" .. ino end
+  return nil
+end
+
+local function open_lock(filename: string): Lock
+  const support: {string: value} = lua.require("titan")
+  const open: function(string): (value, string?) = support["_output_lock_open"]
+  const handle, reason? = open(filename)
+  if handle == nil then fail("OutputLock", reason or "cannot open output lock") end
+  const globals: {string: value} = lua.require("_G")
+  const meta: {string: value} = globals["getmetatable"](handle)
+  const methods: {string: value} = meta["__index"]
+  const identity: string = methods["identity"](handle)
+  return Lock(handle, identity, filename, methods)
+end
+
+local function Lock:acquire(cancel: diagnostic.Cancel): boolean
+  const attempt: function(value): (boolean?, string?) = self.methods["try"]
+  while true do
+    checkpoint(cancel)
+    const held?, reason? = attempt(self.handle)
+    if held == nil then fail("OutputLock", reason or "cannot acquire output lock") end
+    if held then return self.methods["linked"](self.handle, self.filename) end
+    timer.sleep(10)
+  end
+end
+
+-- At most two domains: --output and the explicit --exe parent. If a tree was
+-- replaced while waiting, drop the old identities and order the new set.
+local function acquire(domains: {string}, cancel: diagnostic.Cancel): (function(), {string: boolean})
+  while true do
+    const locks: {Lock} = {}
+    local committed = false
+    const release = function()
+      for i = #locks, 1, -1 do locks[i]:close() end
+    end
+    defer do if not committed then release() end end
+    for i = 1, #domains do
+      const lock = open_lock(path.join(domains[i], lock_name))
+      if i == 2 and locks[1].identity == lock.identity then lock:close() else locks[i] = lock end
+    end
+    if #locks == 2 and locks[2].identity < locks[1].identity then locks[1], locks[2] = locks[2], locks[1] end
+    local valid = true
+    for i = 1, #locks do if not locks[i]:acquire(cancel) then valid = false; break end end
+    if valid then
+      const ids: {string: boolean} = {}
+      for i = 1, #locks do ids[locks[i].identity] = true end
+      committed = true
+      return release, ids
+    end
+  end
+end
+
+local function worker_limit(requested: integer): integer
+  return requested
+end
+
+local function supports_native_dsym(): boolean
+  return true
+end
+
+
+local function Transaction:pack_assets(args: {string}, assets: const {target.Asset}, first: integer?, last: integer?)
+  const files = resolver.filesystem()
+  for i = first or 1, last or #assets do
+    const item = assets[i]
+    const filename = path.join(self.host.pack.root, path.from_slash(item.path))
+    checkpoint(self.cancel)
+    const bytes = take(files:read(filename, file_limit))
+    if sha256.digest(bytes) ~= item.digest then fail("PackChanged", "pack asset digest does not match: " .. filename) end
+    self:protect_path(filename)
+    self:track_linked(filename, item.digest)
+    args[#args + 1] = filename
+  end
+end
+
+local function is_word_byte(b: integer): boolean
+  return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+end
+
+local function is_binaryen_133(raw: string): boolean
+  local start = 1
+  while true do
+    const pos?, stop? = strings.find(raw, "version 133", start)
+    if not pos or not stop then return false end
+    const left_ok = (pos as integer) == 1 or not is_word_byte(strings.byte(raw, (pos as integer) - 1))
+    const right_ok = (stop as integer) == #raw or not is_word_byte(strings.byte(raw, (stop as integer) + 1))
+    if left_ok and right_ok then return true end
+    start = (pos as integer) + 1
+  end
+end
+
+local const browser_ambient_env: const {string} = {
+  "CCC_OVERRIDE_OPTIONS",
+  "CPATH",
+  "C_INCLUDE_PATH",
+  "CPLUS_INCLUDE_PATH",
+  "OBJC_INCLUDE_PATH",
+  "OBJCPLUS_INCLUDE_PATH",
+  "LIBRARY_PATH",
+  "COMPILER_PATH",
+}
+
+local function is_wasm_format(format: target.ObjectFormat): boolean
+  case format when wasm() then return true else return false end
+end
+
+local function clean_env_command(program: string, args: {string}, cancel: diagnostic.Cancel,
+                                 scrub: boolean?): (string, {string}, {os.SpawnOption})
+  if not scrub then return program, args, {} end
+  const present: {string} = {}
+  for i = 1, #browser_ambient_env do
+    const name = browser_ambient_env[i]
+    if os.getenv(name) ~= nil then present[#present + 1] = name end
+  end
+  if #present == 0 then return program, args, {} end
+  if path.separator == "/" then
+    local env_ok = false
+    do
+      const st? = fs.stat("/usr/bin/env")
+      env_ok = st ~= nil and st.kind == "file"
+    catch
+    end
+    if env_ok then
+      const selected? = resolve_posix_tool(program, cancel)
+      if selected then
+        const wrapped: {string} = {}
+        for i = 1, #present do
+          wrapped[#wrapped + 1] = "-u"
+          wrapped[#wrapped + 1] = present[i]
+        end
+        wrapped[#wrapped + 1] = selected
+        for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+        return "/usr/bin/env", wrapped, {}
+      end
+      return program, args, {}
+    end
+  end
+  const opts: {os.SpawnOption} = {}
+  for i = 1, #present do opts[#opts + 1] = os.with_env(present[i], "") end
+  return program, args, opts
+end
+
+local function spawn_tool(program: string, args: {string}, inherit: boolean,
+                          cancel: diagnostic.Cancel, scrub: boolean?): os.Process
+  const run_prog, run_args, opts = clean_env_command(program, args, cancel, scrub)
+  if inherit then
+    opts[#opts + 1] = os.with_parent_stdout
+    opts[#opts + 1] = os.with_parent_stderr
+  end
+  return os.spawn(run_prog, run_args, ...opts)
+catch
+  if not (error is async.OperationError) then raise end
+  const err: async.OperationError = error
+  raise Stop.failed({issue(diagnostic.Stage.link(), program, "ToolNotFound",
+    "cannot run '" .. program .. "': " .. err.name .. ": " .. err.message)})
+end
+
+local function check_binaryen_version(program: string, cancel: diagnostic.Cancel)
+  checkpoint(cancel)
+  const child = spawn_tool(program, {"--version"}, false, cancel, false)
+  defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  child.stdin:close()
+  const stdout, stderr = child.stdout, child.stderr
+  defer stdout:close()
+  defer stderr:close()
+  const drain_err = async.run<|nil, nil|>(function(): nil
+    for _ in stderr:read do end
+    return nil
+  end)
+  defer do
+    drain_err:cancel()
+    drain_task(drain_err)
+  end
+  const out = strings.writer()
+  defer out:close()
+  local size = 0
+  for chunk in stdout:read do
+    checkpoint(cancel)
+    size = size + #chunk
+    if size > 4096 then break end
+    out:write(chunk)
+  end
+  drain_task(drain_err)
+  const status = child:wait()
+  checkpoint(cancel)
+  if status.code ~= 0 or status.signal_number ~= 0 then
+    raise Stop.failed({issue(diagnostic.Stage.link(), program, "LinkFailed",
+      "tool failed (status " .. status.code .. ", signal " .. status.signal_number .. ")")})
+  end
+  const raw = out:drain()
+  if is_binaryen_133(raw) then return end
+  local last = #raw
+  while last > 0 do
+    const b = strings.byte(raw, last)
+    if b == 10 or b == 13 or b == 32 or b == 9 then last = last - 1 else break end
+  end
+  const found = last > 0 and strings.sub(raw, 1, last) or "(empty output)"
+  raise Stop.failed({issue(diagnostic.Stage.link(), program, "ToolVersion",
+    "browser target requires Binaryen 133 ('wasm-opt version 133'), found '" .. found .. "'")})
+end
+
+local const tool_head_limit = 256 * 1024
+local const tool_tail_limit = 768 * 1024
+local const tool_total_limit = tool_head_limit + tool_tail_limit
+
+-- Drain a child stream completely to EOF while retaining a bounded head and
+-- tail so large tool floods never drop diagnostics near EOF and never hide
+-- truncation.
+local function drain_stream(stream: os.InputStream): string
+  const head = strings.writer()
+  defer head:close()
+  local total = 0
+  local head_text = ""
+  local tail = ""
+  local truncated = false
+  for chunk in stream:read do
+    const n = #chunk
+    total = total + n
+    if not truncated then
+      if total <= tool_total_limit then
+        head:write(chunk)
+      else
+        const prior = head:drain()
+        if #prior >= tool_head_limit then
+          head_text = strings.sub(prior, 1, tool_head_limit)
+          tail = strings.sub(prior, tool_head_limit + 1) .. chunk
+        else
+          const need = tool_head_limit - #prior
+          head_text = prior .. strings.sub(chunk, 1, need)
+          tail = strings.sub(chunk, need + 1)
+        end
+        if #tail > tool_tail_limit then tail = strings.sub(tail, #tail - tool_tail_limit + 1) end
+        truncated = true
+      end
+    else
+      if n >= tool_tail_limit then
+        tail = strings.sub(chunk, n - tool_tail_limit + 1)
+      else
+        tail = tail .. chunk
+        if #tail > tool_tail_limit * 2 then tail = strings.sub(tail, #tail - tool_tail_limit + 1) end
+      end
+    end
+  end
+  if not truncated then return head:drain() end
+  if #tail > tool_tail_limit then tail = strings.sub(tail, #tail - tool_tail_limit + 1) end
+  const omitted = total - #head_text - #tail
+  if omitted <= 0 then return head_text .. tail end
+  return head_text .. "\n... [" .. omitted .. " bytes omitted] ...\n" .. tail
+end
+
+local function execute(program: string, args: {string}, cancel: diagnostic.Cancel, scrub: boolean?,
+                       progress: Progress?, workdir: string?)
+  checkpoint(cancel)
+  -- Always capture child stdout and stderr off titanc's stdout so noisy C/link
+  -- tools can never corrupt machine-readable stdout (e.g. --print-c-objects)
+  -- even in -q mode, while preserving all diagnostics on stderr.
+  local previous: string?
+  if workdir then
+    previous = os.cwd()
+    os.chdir(workdir)
+  end
+  defer do
+    if previous then os.chdir(previous) end
+  end
+  const child = spawn_tool(program, args, false, cancel, scrub)
+  if previous then
+    const restore = previous
+    previous = nil
+    os.chdir(restore)
+  end
+  child.stdin:close()
+  defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  const watcher = async.run<|nil, nil|>(function(): nil
+    while child:is_running() do
+      if cancel:cancelled() then child:kill("kill"); break end
+      timer.sleep(10)
+    end
+    return nil
+  end)
+  defer do
+    watcher:cancel()
+    drain_task(watcher)
+  end
+  const stdout, stderr = child.stdout, child.stderr
+  defer stdout:close()
+  defer stderr:close()
+  local err_text = ""
+  const read_err = async.run<|nil, nil|>(function(): nil
+    err_text = drain_stream(stderr)
+    return nil
+  end)
+  defer do
+    read_err:cancel()
+    drain_task(read_err)
+  end
+  const out_text = drain_stream(stdout)
+  case async.join(read_err)
+  when failed(err) then err:raise()
+  when cancelled() then checkpoint(cancel)
+  end
+  local captured = ""
+  if #out_text > 0 and #err_text > 0 then
+    if strings.byte(out_text, #out_text) ~= 10 then captured = out_text .. "\n" .. err_text
+    else captured = out_text .. err_text end
+  else
+    captured = #err_text > 0 and err_text or out_text
+  end
+  const status = child:wait()
+  checkpoint(cancel)
+  if status.code ~= 0 or status.signal_number ~= 0 then
+    const issues: {diagnostic.Issue} = {}
+    if #captured > 0 then
+      issues[#issues + 1] = issue(diagnostic.Stage.link(), nil, "ToolOutput", captured)
+    end
+    issues[#issues + 1] = issue(diagnostic.Stage.link(), program, "LinkFailed",
+      "tool failed (status " .. status.code .. ", signal " .. status.signal_number .. ")")
+    raise Stop.failed(issues as const {diagnostic.Issue})
+  end
+  if #captured > 0 then
+    if progress then
+      progress:write(captured)
+    else
+      if strings.byte(captured, #captured) ~= 10 then os.stderr:write(captured .. "\n")
+      else os.stderr:write(captured) end
+    end
+  end
+end
+
+local function link_flags(args: {string}, exports: const {types.LinkInput})
+  for i = 1, #exports do
+    case exports[i]
+    when library(name) then args[#args + 1] = "-l" .. name
+    when framework(name) then
+      args[#args + 1] = "-framework"
+      args[#args + 1] = name
+    end
+  end
+end
+
+local function native_link_flags(args: {string}, items: const {LinkArg})
+  for i = 1, #items do
+    case items[i]
+    when library_dir(dir) then args[#args + 1] = "-L" .. dir
+    when library(name) then args[#args + 1] = "-l" .. name
+    when flag(value) then args[#args + 1] = value
+    end
+  end
+end
+
+-- Keep ordered invocation inputs (modules, --c-source, -X payloads, launcher)
+-- in exact CLI order before provider archive rescans. ELF rescans only the
+-- selected Titan provider archives around pack.runtime[1].
+local function Transaction:program_inputs(inputs: const {string}, providers: const {string}, args: {string})
+  const pack = self.host.pack
+  append_args(args, inputs)
+  if #providers > 0 then
+    case pack.spec.object_format
+    when elf() then
+      args[#args + 1] = "-Wl,--start-group"
+      append_args(args, providers)
+      args[#args + 1] = "-Wl,--end-group"
+      args[#args + 1] = "-Wl,--start-group"
+      self:pack_assets(args, pack.runtime, 1, 1)
+      append_args(args, providers)
+      args[#args + 1] = "-Wl,--end-group"
+      self:pack_assets(args, pack.runtime, 2)
+      return
+    else append_args(args, providers) end
+  end
+  self:pack_assets(args, pack.runtime)
+end
+
+-- Capture all stripped primaries, companions and support before invoking
+-- the archiver. An index or an owner count cannot prove payload completeness.
+local function planned_members(inputs: const {string}, cancel: diagnostic.Cancel): const {backend.ObjectFile}
+  const files = resolver.filesystem()
+  const members: {backend.ObjectFile} = {}
+  local remaining = file_limit
+  for i = 1, #inputs do
+    checkpoint(cancel)
+    const bytes = take(files:read(inputs[i], remaining))
+    remaining = remaining - #bytes
+    members[i] = backend.ObjectFile(path.basename(inputs[i]), bytes)
+  end
+  return members as const {backend.ObjectFile}
+end
+
+local function dsymutil_program(host: Host, cancel: diagnostic.Cancel): string
+  const override? = os.getenv("TITAN_DSYMUTIL")
+  if override and #override > 0 then return override end
+  const selected?, canonical? = resolve_posix_tool(host.tools.clang, cancel)
+  if selected then
+    const sdir = path.dirname(selected)
+    const cand1 = path.join(sdir, "dsymutil")
+    const found1? = check_posix_candidate(cand1)
+    if found1 then return found1 end
+    if canonical then
+      const cdir = path.dirname(canonical)
+      if cdir ~= sdir then
+        const cand2 = path.join(cdir, "dsymutil")
+        const found2? = check_posix_candidate(cand2)
+        if found2 then return found2 end
+      end
+    end
+  end
+  return "dsymutil"
+end
+
+-- Run dsymutil from the staged output directory using the real leaf basename so
+-- Resources/Relocations/<arch>/<leaf>.yml never embeds a transient stage path.
+local function Transaction:run_dsymutil(staged_bin: string, staged_dsym: string,
+                                        cancel: diagnostic.Cancel, progress: Progress?)
+  const dsym = self.link_cert.dsymutil or dsymutil_program(self.host, cancel)
+  const resolved? = resolve_posix_tool(dsym, cancel)
+  const candidate = resolved or dsym
+  const exe = strings.find(candidate, "/") ~= nil and absolute(candidate) or candidate
+  const stage_dir = path.dirname(staged_bin)
+  const leaf = path.basename(staged_bin)
+  const leaf_arg = strings.byte(leaf, 1) == 45 and ("./" .. leaf) or leaf
+  execute(exe, {"-o", leaf_arg .. ".dSYM", leaf_arg}, cancel, false, progress, stage_dir)
+  const st? = fs.lstat(staged_dsym)
+  if not st or st.kind ~= "directory" then
+    fail("LinkFailed", "dsymutil did not create companion bundle: " .. staged_dsym)
+  end
+  const dwarf = path.join(staged_dsym, path.from_slash("Contents/Resources/DWARF/" .. leaf))
+  const dst? = fs.lstat(dwarf)
+  if not dst or dst.kind ~= "file" then
+    fail("LinkFailed", "dsymutil bundle missing DWARF payload: " .. dwarf)
+  end
+end
+
+local function Transaction:audit_library(output: string, planned: (const {backend.ObjectFile})?, archive: string?)
+  const files = resolver.filesystem()
+  local suffix = ".so"
+  if planned then suffix = ".a"
+  elseif not archive then suffix = ".dll" end
+  const images = {backend.ObjectFile("provider" .. suffix, take(files:read(output, file_limit)))}
+  if archive then images[2] = backend.ObjectFile("provider.a", take(files:read(archive, file_limit))) end
+  take(objects.check_provider(images as const {backend.ObjectFile}, self.host.pack.spec,
+                              metadata.reader(), self.cancel, nil, planned))
+end
+
+-- Format argv entries using LLVM's TokenizeGNUCommandLine rules (also used by
+-- llvm-ar when preceded by --rsp-quoting=posix): wrap every argument in double
+-- quotes and escape '\' and '"' so backslashes, trailing backslashes, spaces,
+-- quotes, and empty arguments survive Windows response-file parsing.
+local function format_response_file(args: const {string}): string
+  if #args == 0 then return "" end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #args do
+    const arg = args[i]
+    out:write("\"")
+    local start = 1
+    for j = 1, #arg do
+      const b = strings.byte(arg, j)
+      if b == 0 or b == 10 or b == 13 then
+        fail("LinkFailed", "response argument contains an unrepresentable control byte")
+      end
+      if b == 34 or b == 92 then
+        if j > start then out:write(strings.sub(arg, start, j - 1)) end
+        out:write(b == 34 and "\\\"" or "\\\\")
+        start = j + 1
+      end
+    end
+    if start <= #arg then out:write(strings.sub(arg, start)) end
+    out:write("\"\n")
+  end
+  return out:drain()
+end
+
+local function try_unlink_response(filename: string)
+  fs.unlink(filename)
+catch
+  if not (error is async.OperationError) then raise end
+end
+
+local function execute_response(program: string, args: {string}, rsp_path: string,
+                                prefix: (const {string})?, cancel: diagnostic.Cancel,
+                                scrub: boolean?, progress: Progress?)
+  if path.separator ~= "\\" then
+    execute(program, args, cancel, scrub, progress)
+    return
+  end
+  fs.write_file(rsp_path, format_response_file(args as const {string}))
+  defer try_unlink_response(rsp_path)
+  const argv: {string} = {}
+  if prefix then append_args(argv, prefix) end
+  argv[#argv + 1] = "@" .. rsp_path
+  execute(program, argv, cancel, scrub, progress)
+end
+
+local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel,
+                                   progress: Progress?)
+  const host, pack = self.host, self.host.pack
+  case command
+  when archive(audit) then
+    local planned: (const {backend.ObjectFile})?
+    if audit then planned = planned_members(inputs, cancel) end
+    const args = {"rcsD", output}
+    append_args(args, inputs)
+    execute_response(host.tools.archiver, args, output .. ".args.rsp", {"--rsp-quoting=posix"}, cancel, false, progress)
+    if audit then self:audit_library(output, planned, nil) end
+  when optimize(preserve_frames) then
+    check_binaryen_version(host.optimizer, cancel)
+    const args = {inputs[1], "-o", output}
+    append_args(args, optimizer_flags(pack.spec.profile, preserve_frames))
+    execute(host.optimizer, args, cancel, false, progress)
+  when program(exported, extra, providers, dsym) then
+    const args = {"-target", pack.spec.triple, "-o", output}
+    if #pack.sysroot > 0 then args[#args + 1] = "--sysroot=" .. pack.sysroot end
+    -- wasi-sdk's clang selects its matching wasm-ld; --ld-path is a native
+    -- driver flag and is ignored by the Wasm tool chain.
+    case pack.spec.object_format
+    when wasm() then
+    else if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end end
+    append_args(args, program_flags(pack.spec.object_format))
+    self:pack_assets(args, pack.startup)
+    self:program_inputs(inputs, providers, args)
+    link_flags(args, exported)
+    native_link_flags(args, extra)
+    if not is_wasm_format(pack.spec.object_format) then
+      for i = 1, #host.host_lib_dirs do args[#args + 1] = "-L" .. host.host_lib_dirs[i] end
+    end
+    append_args(args, pack.link_inputs)
+    execute_response(host.tools.clang, args, output .. ".args.rsp", nil, cancel, is_wasm_format(pack.spec.object_format), progress)
+    if dsym then self:run_dsymutil(output, dsym, cancel, progress) end
+
+  when shared(exported, extra, audit, archive, dsym) then
+    const args = {"-target", pack.spec.triple, "-shared", "-o", output}
+    if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end
+    append_args(args, inputs)
+    case pack.spec.object_format
+    when elf() then args[#args + 1] = "-Wl,--exclude-libs,ALL"
+    when macho() then args[#args + 1] = "-Wl,-undefined,dynamic_lookup"
+    when coff() then
+      const filename = path.join(path.dirname(output), "provider.def")
+      fs.write_file(filename, self:coff_exports_def())
+      args[#args + 1] = "-Wl,--exclude-all-symbols,--no-insert-timestamp"
+      args[#args + 1] = filename
+    end
+    self:pack_assets(args, pack.runtime)
+    link_flags(args, exported)
+    native_link_flags(args, extra)
+    for i = 1, #host.host_lib_dirs do args[#args + 1] = "-L" .. host.host_lib_dirs[i] end
+    append_args(args, pack.link_inputs)
+    execute_response(host.tools.clang, args, output .. ".args.rsp", nil, cancel, false, progress)
+    if audit then self:audit_library(output, nil, archive) end
+    if dsym then self:run_dsymutil(output, dsym, cancel, progress) end
+  end
+end

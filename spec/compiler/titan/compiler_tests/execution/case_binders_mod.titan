@@ -1,0 +1,69 @@
+-- Union `case` binders over embedded C parts are borrowed pointers into the
+-- payload (doc/language/ffi.md, "Embedding fixed C objects").
+foreign import "case_binders.h"
+
+local union Shape
+  empty()
+  dot(point: foreign cb_point, row: foreign cb_row)
+end
+
+local function make(): Shape
+  return Shape.dot(ffi.cb_origin, foreign cb_row.new())
+end
+
+local function x_of(shape: Shape): integer
+  case shape
+  when dot(point) then return point.x as integer
+  end
+  return -1
+end
+
+local function row_of(shape: Shape, index: integer): integer
+  case shape
+  when dot(_, row) then return row[index] as integer
+  end
+  return -1
+end
+
+-- Writing through the binders changes the union's own payload.
+function write_through(): (integer, integer)
+  const shape = make()
+  case shape
+  when dot(point, row) then
+    point.x = 5
+    row[1] = 7
+  end
+  return x_of(shape), row_of(shape, 1)
+end
+
+-- Assigning a binder rebinds the pointer and copies no payload bytes.
+function rebind(): (integer, integer)
+  const shape, other = make(), make()
+  case shape
+  when dot(point) then
+    case other
+    when dot(spare) then
+      point = spare
+      point.x = 9
+    end
+  end
+  return x_of(shape), x_of(other)
+end
+
+-- A binder observed after a caught error still points into the payload.
+function across_catch(): integer
+  const shape = make()
+  case shape
+  when dot(point) then
+    do
+      point.y = 3
+      raise "stop"
+    catch
+      point.y = point.y + 4
+    end
+  end
+  case shape
+  when dot(point) then return point.y as integer
+  end
+  return -1
+end

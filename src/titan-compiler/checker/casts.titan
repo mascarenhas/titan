@@ -1,0 +1,201 @@
+local function array_cast(a: types.Qualifier, b: types.Qualifier): types.Adjustment?
+  case a
+  when mutable() then case b when immutable() then return types.Adjustment.array_freeze() end
+  when view() then return types.Adjustment.array_check(b)
+  end
+  return nil
+end
+
+local function character_buffer(ty: cmodel.CType): boolean
+  case cmodel.normalized(ty)
+  when plain_char() then return true
+  when integer(rank) then return rank == 1
+  when void_type() then return true
+  else return false
+  end
+end
+
+local function byte_source(ty: types.Type): boolean
+  case ty
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when pointer(base) then return character_buffer(base)
+    when array(base) then return character_buffer(base)
+    end
+  when owned(raw) then
+    case cmodel.normalized(raw) when array(base) then return character_buffer(base) end
+  end
+  return false
+end
+
+local function State:written(from: types.Type, to: types.Type, span: source.Span, test_only: boolean): types.Adjustment?
+  if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+  -- A written downcast tests the original concrete identity, not structural
+  -- satisfaction. In particular, `nil is R` through I? must not force I.
+  const iface? = nominal_owner(from:required())
+  const concrete? = nominal_owner(to)
+  if iface and is_interface(iface) and concrete and not is_interface(concrete) then
+    const shape? = self:shape(concrete)
+    if not shape then return nil end
+    self:require_entry(concrete.module, shape)
+    self:require_nominal(from)
+    return types.Adjustment.unwrap(to)
+  end
+  -- Only the direct pair may wrap a concrete value as an Interface or widen
+  -- an Array to `const?`; a written cast never lifts either through an Option.
+  -- Between two Options, a `const?` view may still change its element type.
+  if from ~= from:required() or to ~= to:required() then
+    const a, b = from:required(), to:required()
+    if not a:same(b) and self:widening(a, b) then
+      if (from ~= a) ~= (to ~= b) then return nil end
+      case a when array(qualifier) then case qualifier when view() then else return nil end end
+    end
+    const source?, goal? = nominal_owner(a), nominal_owner(b)
+    if source and goal and not is_interface(source) and is_interface(goal) then return nil end
+  end
+  case from
+  when value() then
+    -- Lua's own TValue receives the value itself through the assignment bridge.
+    const raw? = as_foreign(to)
+    if not (raw and lua_tag(raw, "TValue")) and (guardable(to) or pointer_view_item(raw)) then
+      self:require_nominal(to)
+      return types.Adjustment.scalar(types.Conversion.dynamic(to))
+    end
+  when foreign(c) then
+    if from_c(c, to) then return types.Adjustment.from_foreign(to) end
+    case to
+    when foreign(dest) then
+      if (c_numeric(c) and c_numeric(dest)) or pointer_conversion(c, dest, true) then
+        return types.Adjustment.scalar(types.Conversion.foreign(dest))
+      end
+    end
+  when array(q, item) then
+    case to
+    when array(r, target) then
+      if not equal_qualifier(q, r) and self:consistent(item, target) then
+        const special? = array_cast(q, r)
+        if special then return special end
+      end
+    end
+  end
+  const target? = as_foreign(to)
+  if target and enum_carrier(target) and (from:same(integer_type) or from:same(float_type)) then
+    return types.Adjustment.scalar(types.Conversion.foreign(target))
+  end
+  const item? = pointer_item(target)
+  if item and c_void(item) and gc_identity(from) then return types.Adjustment.scalar(types.Conversion.foreign(target)) end
+  return self:assignment(from, to, span, not test_only)
+end
+
+-- Only a written cast of the current module marker can expose its userdata.
+-- The same pointer type in an argument or assignment grants no such access.
+local function Frame:cast_operand(written: syntax.Expr, target: types.Type?): Expression?
+  case written.kind
+  when name(id) then
+    if id.text == "M" and not self.raw and not self.frontier and not self:lookup(id.text) then
+      const raw? = as_foreign(target)
+      if raw and udata_pointer(raw) then return self:runtime_local(id) end
+    end
+  end
+  return self:expression(written, 1, target)
+end
+
+-- Written casts may observe a rigid parameter's erased carrier. Make that
+-- boundary explicit: retyping a scalar plan in place would lose the rigid
+-- destination on the semantic graph (notably `return v as T`).
+local function Frame:cast_input(expr: Expression, target: types.Type): Expression?
+  if expr.ty:same(target) then return expr end
+  local input = expr
+  case expr.ty
+  when parameter() then
+    const bound? = self.state:constraint(expr.ty)
+    if bound then input = apply_plan(expr, bound, types.Adjustment.view(bound))
+    else input = Expression(value_type, expr.span, ExpressionKind.convert(expr, types.Conversion.wrap(value_type))) end
+  end
+  case target
+  when parameter() then
+    const bound? = self.state:constraint(target)
+    if not bound or bound:same(input.ty) then
+      return self.state:adjust(input, value_type, "written cast")
+    end
+  end
+  return input
+end
+
+local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: syntax.TypeSyntax,
+                          test_only: boolean, count: syntax.Expr?): Expression?
+  const target? = self:cast_target(annotation)
+  const operand? = self:cast_operand(written, target)
+  if not operand or not target then return nil end
+  const expr? = self:cast_input(operand, target)
+  if not expr then return nil end
+  if target:same(string_type) and byte_source(expr.ty) then
+    local size: Expression?
+    if count then
+      const n? = self:expression(count, 1, integer_type)
+      if not n then return nil end
+      -- A C count keeps its own type: the conversion itself refuses a count
+      -- outside lua_Integer, so the test answers false instead of raising.
+      if not n.ty:byte_count() then
+        self.state:problem(count.span, "CountType", "counted string length must be an integer or C integer")
+        return nil
+      end
+      size = n
+    end
+    return Expression(test_only and boolean_type or string_type, span, ExpressionKind.c_bytes(expr, size, test_only))
+  elseif count then
+    self.state:problem(span, "CountedString", "counted string conversion requires a character or void pointer and a string target")
+    return nil
+  end
+  const before = #self.state.issues
+  if borrow_target(target) then
+    const to = borrow_target(target)
+    const source? = as_foreign(expr.ty)
+    if source and not c_element(source) then
+      const pointee? = pointer_item(to)
+      if pointee and not function_pointer(pointee) then
+        const _, immutable, volatile = cmodel.normalized(pointee)
+        local base = source
+        if c_void(pointee) then base = pointee end
+        const snapshot = cmodel.CType.pointer(cmodel.CType.qualified(base, immutable, volatile))
+        const address? = self.state:c_address(expr, snapshot, "explicit C cast", nil, true)
+        if #self.state.issues > before then return nil end
+        if address then
+          const conversion = types.Conversion.foreign(to)
+          if test_only then return Expression(boolean_type, span, ExpressionKind.type_test(address, target, types.Adjustment.scalar(conversion))) end
+          return Expression(target, span, ExpressionKind.convert(address, conversion))
+        end
+      end
+    end
+    const borrowed? = self.state:borrow(expr, target, true, true, "explicit C cast", false)
+    if borrowed then
+      if test_only then
+        const plan = types.Adjustment.scalar(types.Conversion.foreign(borrow_target(target)))
+        return Expression(boolean_type, span, ExpressionKind.type_test(expr, target, plan))
+      end
+      return Expression(target, span, borrowed.kind)
+    end
+  end
+  const plan? = self.state:written(expr.ty, target, span, test_only)
+  if not plan then
+    if #self.state.issues == before then
+      self.state:problem(span, "InvalidCast", "cannot cast '" .. operand.ty:display() .. "' to '" .. target:display() .. "'")
+    end
+    return nil
+  end
+  if test_only then return Expression(boolean_type, span, ExpressionKind.type_test(expr, target, plan)) end
+  case plan
+  when array_freeze() then
+    if self.state.linear:direct(expr) then self.state.linear.consume[plan] = true end
+  when scalar(step) then
+    -- A written C cast yields a plain C value, never a compile-time C
+    -- constant or a bit-field, even to the operand's own type.
+    case step when identity() then
+      if as_foreign(target) and (c_proof(expr) ~= nil or bit_field(expr) ~= nil) then
+        return Expression(target, span, ExpressionKind.convert(expr, step))
+      end
+    end
+  end
+  const result = apply_plan(expr, target, plan)
+  return Expression(target, span, result.kind)
+end

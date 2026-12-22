@@ -1,0 +1,116 @@
+local function raised(stmt: syntax.Stmt): (syntax.Expr?, syntax.Expr?)
+  case stmt.kind when raise_error(payload, trace) then return payload, trace else raise "missing raise statement" end
+end
+
+function test_raise_payload(_: test.Context)
+  test.assert(shape(raised(statements('raise "boom"')[1])) == "'boom'")
+  test.assert(shape(raised(statements("raise x + 1")[1])) == "+(x,1)")
+end
+
+function test_rethrow(_: test.Context)
+  const payload?, trace? = raised(statements("raise")[1])
+  test.assert(not payload and not trace)
+end
+
+function test_raise_trace(_: test.Context)
+  const payload, trace = raised(statements([[raise failure, saved .. "\n" .. more]])[1])
+  test.assert(name_of(payload) == "failure" and shape(trace) == "..(saved,..('\n',more))")
+  const _, absent? = raised(statements('raise "boom"')[1])
+  test.assert(not absent)
+end
+
+function test_missing_trace(_: test.Context)
+  reject('function f(): nil raise "boom", end', "ExpRaiseTrace")
+end
+
+function test_missing_payload(_: test.Context)
+  reject('function f(): nil raise , "trace" end', "EndFunc")
+end
+
+function test_scoped_handler(_: test.Context)
+  const block = inside(statements('do raise "x" catch print(error) end')[1])
+  const body, recovery = handler(block.statements[1])
+  test.assert(shape(raised(body.statements[1])) == "'x'" and shape(called(recovery.statements[1])) == "print(error)")
+end
+
+function test_function_handler(_: test.Context)
+  const tree = parse("function f(): nil print(1) catch print(error) end")
+  const body, recovery = handler(function_body(tree.declarations[1]).statements[1])
+  test.assert(shape(called(body.statements[1])) == "print(1)" and shape(called(recovery.statements[1])) == "print(error)")
+end
+
+function test_loop_handler(_: test.Context)
+  case statements('while true do raise "x" catch break end')[1].kind when while_loop(_, block) then
+    const body, recovery = handler(block.statements[1])
+    test.assert(shape(raised(body.statements[1])) == "'x'")
+    case recovery.statements[1].kind when break_loop() then else raise "lost handler break" end
+  else raise "missing loop" end
+end
+
+function test_finally_trailer(_: test.Context)
+  reject_statement("do print(1) finally print(2) end", "EndBlock")
+end
+
+local function cleanup_region(stmt: checker.Statement): (checker.Block, checker.Block)
+  case stmt.kind when protected(body, recovery, cleanup) then
+    test.assert(not recovery and cleanup ~= nil)
+    return body, cleanup
+  else raise "missing protected suffix" end
+end
+
+local function direct_call(stmt: checker.Statement, name: string)
+  case stmt.kind when evaluate(expr) then
+    case expr.kind when call(plan) then
+      case plan.callee when direct(fn) then test.assert(fn.name == name); return end
+    end
+  end
+  raise "missing direct call: " .. name
+end
+
+local function with_cleanup(body: string): checker.Block
+  const tree = parse("function run() " .. body .. [[ end
+local function cleanup() end
+local function first() end
+local function second() end
+local function work() end]])
+  return checked(tree).functions[1].body
+end
+
+function test_cleanup_suffix(_: test.Context)
+  const block = with_cleanup("local x = 1 defer cleanup() x = 2 return")
+  test.assert(#block.statements == 2)
+  case block.statements[1].kind when bind(names) then test.assert(names[1].name == "x") else raise "lost declaration" end
+  const body, cleanup = cleanup_region(block.statements[2])
+  test.assert(#body.statements == 2 and #cleanup.statements == 1)
+  case body.statements[1].kind when assign() then else raise "lost protected assignment" end
+  case body.statements[2].kind when return_values(items) then test.assert(#items == 0) else raise "lost protected return" end
+  direct_call(cleanup.statements[1], "cleanup")
+end
+
+function test_cleanup_nesting(_: test.Context)
+  const block = with_cleanup("defer first() defer second() work()")
+  const body, first = cleanup_region(block.statements[1])
+  const inner, second = cleanup_region(body.statements[1])
+  test.assert(#block.statements == 1 and #body.statements == 1 and #inner.statements == 1)
+  direct_call(inner.statements[1], "work")
+  direct_call(second.statements[1], "second")
+  direct_call(first.statements[1], "first")
+end
+
+function test_cleanup_block(_: test.Context)
+  const text = "defer do first() second() end work()"
+  const written = inside(deferred(statements(text)[1]).statements[1])
+  test.assert(#written.statements == 2 and shape(called(written.statements[1])) == "first()" and shape(called(written.statements[2])) == "second()")
+  const body, cleanup = cleanup_region(with_cleanup(text).statements[1])
+  direct_call(body.statements[1], "work")
+  test.assert(#cleanup.statements == 2)
+  direct_call(cleanup.statements[1], "first"); direct_call(cleanup.statements[2], "second")
+end
+
+function test_defer_defer(_: test.Context)
+  reject("function f(): nil defer defer cleanup() end", "DeferDefer")
+end
+
+function test_defer_semicolon(_: test.Context)
+  reject("function f(): nil defer ; end", "DeferStatement")
+end

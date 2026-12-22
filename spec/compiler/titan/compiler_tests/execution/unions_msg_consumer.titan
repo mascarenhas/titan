@@ -1,0 +1,10 @@
+-- Cross-module union consumer for unions_spec.lua@416.
+
+local m = import "compiler_tests.execution.unions_messages"
+local const moved = m.Message.move({ x = 1.0, y = 2.0 })
+
+function total(): float
+  case moved
+  when move(delta) then return delta.x + delta.y
+  end
+end

@@ -1,0 +1,10 @@
+-- S0 c_ffi_spec.lua@1845: C FFI code generation executes exact pointer, array, and function declarator shapes
+foreign import "cffi_core_40.h"
+
+function exact_declarators(): integer
+    return (ffi.ffi_pointer_array[1][0] as integer)
+        + (ffi.ffi_array_pointer[0][1] as integer)
+        + (ffi.ffi_callbacks[0](4) as integer)
+        + (ffi.ffi_row_factory()[0][2] as integer)
+        + (ffi.ffi_matrix_sum(ffi.ffi_matrix) as integer)
+end

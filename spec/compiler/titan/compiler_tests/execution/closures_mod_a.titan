@@ -1,0 +1,9 @@
+-- Cross-module provider A for closures_spec.lua@1116.
+
+function make(start: integer): function (integer): integer
+  local acc = start
+  return function (x: integer): integer
+    acc = acc + x
+    return acc
+  end
+end

@@ -1,0 +1,314 @@
+local function invocation(value: checker.Expression): checker.CallPlan
+  case value.kind
+  when call(plan) then return plan
+  when expand(input) then return invocation(input)
+  when adjust(input) then return invocation(input)
+  when convert(input) then return invocation(input)
+  when tail_value(input) then return invocation(input)
+  else raise "missing call: " .. value.span:text() end
+end
+
+local function init(stmt: checker.Statement): checker.Expression
+  const _, value = binding(stmt)
+  return value
+end
+
+local function return_list(fn: checker.Function): const {checker.Expression}
+  const stats = fn.body.statements
+  case stats[#stats].kind
+  when return_values(items) then return items
+  else raise "missing return in " .. fn.symbol.name end
+end
+
+local function expect_locals(body: checker.Block, expected: const {string})
+  for i = 1, #expected do expect(binding(body.statements[i]).ty, expected[i]) end
+end
+
+local function slot(plan: types.Adjustment): types.Conversion
+  case plan when scalar(step) then return step else raise "missing scalar adjustment" end
+end
+
+local function numeric_step(conversion: types.Conversion, to_float: boolean)
+  case conversion
+  when int_to_float() then test.assert(to_float)
+  when strict(target) then test.assert(not to_float and target:same(types.Type.integer()))
+  else raise "missing numeric conversion" end
+end
+
+function test_structural_inference(_: test.Context)
+  const module = program(box .. [[function unwrap<|T|>(box: Box<|T|>): T return box.item end
+function structural<|A,B,C,D|>(maybe:A?,items:{B},values:{string:C},callback:function(D):D,item:D):(A?,B,C,D)
+  return maybe,items[1],values["item"],callback(item)
+end
+function use(maybe:integer?,items:{string},values:{string:boolean}):(integer?,string,boolean,float,integer)
+  local number=unwrap(Box.new(1))
+  local a,b,c,d=structural(maybe,items,values,function(x) return x end,1.5)
+  return a,b,c,d,number
+end]])
+  const stats = find_fn(module, "use").body.statements
+  expect(binding(stats[1]).ty, "integer")
+  case stats[2].kind
+  when bind(names, values) then
+    const wanted = {"integer", "string", "boolean", "float"}
+    for i = 1, 4 do expect(names[i].ty, wanted[i]) end
+    const selected = invocation(values[1]).application
+    for i = 1, 4 do
+      expect(selected.function_args[i], wanted[i])
+      expect(selected.erased.results[i], "value")
+    end
+  else raise "missing multiple result" end
+end
+
+function test_scalar_precedence(_: test.Context)
+  const module = program([[interface Marker function marker(): integer end
+record Mark number:integer end
+function Mark:marker():integer return self.number end
+function marker():Marker return Mark.new(1) end
+function mark():Mark return Mark.new(2) end
+function same<|T|>(left:T,right:T):T return left end
+function use(v:value)
+  local value_first=same(v,42)
+  local integer_first=same(42,v)
+  local integer_numeric=same(1,2.0)
+  local float_numeric=same(1.0,2)
+  local contextual:integer=same(v,42)
+  local interface_first=same(marker(),mark())
+end]])
+  const body = find_fn(module, "use").body
+  const expected = {"value", "integer", "integer", "float", "integer", "test.Marker"}
+  expect_locals(body, expected as const {string})
+  const calls: {checker.CallPlan} = {}
+  for i = 1, #expected do
+    const plan = invocation(init(body.statements[i]))
+    calls[i] = plan
+    expect(plan.application.function_args[1], expected[i])
+    expect(plan.application.erased.results[1], "value")
+  end
+  case calls[1].actuals[2].conversion when wrap(target) then expect(target, "value") else raise "lost injection" end
+  case calls[2].actuals[2].conversion when strict(target) then expect(target, "integer") else raise "lost tag check" end
+  numeric_step(calls[3].actuals[2].conversion, false)
+  numeric_step(calls[4].actuals[2].conversion, true)
+  case calls[5].actuals[1].conversion when strict(target) then expect(target, "integer") else raise "lost result context" end
+  case calls[6].actuals[2].expr.kind when adjust(_, plan) then
+    case plan when wrapper(source_type, target) then expect(source_type, "test.Mark"); expect(target, "test.Marker")
+    else raise "lost interface conversion" end
+  else raise "missing later adjustment" end
+end
+
+function test_bound_evidence(_: test.Context)
+  const result = check([[record Box end
+function Box:convert(item:integer):integer return item end
+function float_function(item:float):float return item end
+function same<|T|>(left:T,right:T):T return left end
+function use(box:Box) local got=same(box:convert,float_function) end]])
+  test.assert(not result.checked and #result.issues == 1)
+  const problem = located(result.issues[1])
+  test.assert(strings.find(problem.message, "argument 2 of call to 'same'", 1, true) ~= nil and
+              strings.find(problem.message, "expected function (integer): integer but found function (float): float", 1, true) ~= nil,
+              problem.message)
+end
+
+function test_ordered_constraints(_: test.Context)
+  const module = program([[interface Carrier<|T|> function get(): T end
+function choose<|V,W:Carrier<|V|>|>(owner:W,item:V):V return item end
+function produce<|V,W:Carrier<|V|>|>():(W,V) return (nil as value) as W,(nil as value) as V end
+function choose_callback<|V,W:Carrier<|V|>|>(callback:function(W):W,item:V):V return item end
+record MethodBox<|T|> end
+function MethodBox:convert<|X|>(item:T):T return item end
+function argument_order<|U:Carrier<|integer|>|>(owner:U):integer return choose(owner,2.5) end
+function result_order<|U:Carrier<|integer|>|>():(U,float) return produce() end
+function lambda_order<|U:Carrier<|integer|>|>():integer
+  return choose_callback(function(item:U):U return item end,2.5)
+end
+function method_order<|U:Carrier<|integer|>|>(box:MethodBox<|U|>):integer
+  return choose_callback(box:convert,2.5)
+end]])
+  const cases = {"argument_order", "lambda_order", "method_order"}
+  for i = 1, #cases do
+    const plan = invocation(returned(find_fn(module, cases[i])))
+    numeric_step(plan.actuals[2].conversion, false)
+    expect(plan.application.erased.results[1], "value")
+  end
+  case returned(find_fn(module, "result_order")).kind when expand(input, slots) then
+    expect(invocation(input).application.function_args[1], "integer")
+    numeric_step(slot(slots[2].adjustment), true)
+  else raise "missing second return conversion" end
+end
+
+function test_expected_result_runs(_: test.Context)
+  const module = program([[union Maybe<|T|> present(T) absent() end
+function make<|T|>():T return nil as T end
+function emit<|T|>():(...:T) end
+function use():(string,Maybe<|boolean|>,...:integer) return make(),Maybe.absent(),emit() end]])
+  const fn = find_fn(module, "use")
+  const values = return_list(fn)
+  expect(values[1].ty, "string")
+  expect(values[2].ty, "test.Maybe<|boolean|>")
+  expect(invocation(values[2]).application.erased.results[1], "test.Maybe")
+  expect(fn.symbol.declared.flex, "integer")
+  case values[3].kind
+  when expand(input, _, run) then
+    const plan = invocation(input)
+    expect(plan.application.function_args[1], "integer")
+    expect(plan.application.erased.flex, "value")
+    expect(run.element.target_type, "integer")
+    case plan.results.demand when open() then else raise "lost open request" end
+  else raise "missing open adjustment" end
+end
+
+function test_contextual_lambda(_: test.Context)
+  const module = program([[function fold<|T,U|>(items:{T},callback:function(T,U):U,initial:U):U return initial end
+function apply<|T,U|>(callback:function(T):U,item:T):U return callback(item) end
+function id<|T|>(item:T):T return item end
+function rigid<|T|>():function(T):T return id end
+function use(items:{integer}):(string,integer)
+  local text=fold(items,function(item,accumulator) return accumulator end,"")
+  local number:integer=apply(id,1)
+  return text,number
+end]])
+  const body = find_fn(module, "use").body
+  expect_locals(body, {"string", "integer"})
+  const fold = invocation(init(body.statements[1]))
+  case fold.actuals[2].expr.kind when lambda(fn) then
+    expect(fn.parameters[1].ty, "integer")
+    expect(fn.parameters[2].ty, "string")
+    expect(fn.signature.results[1], "string")
+  else raise "missing contextual callback" end
+  expect(invocation(init(body.statements[2])).application.erased.results[1], "value")
+end
+
+function test_iterator_result_error(_: test.Context)
+  rejects([[function next<|K,V|>(map:{K:V},key:K?):(K?,V?) return nil,nil end
+function pairs<|K,V|>(map:{K:V}):(function({K:V},K?):(K?,V?),{K:V},nil,nil)
+  return next,map,nil,nil
+end
+function bad(scores:{string:integer}) for _,score:string in pairs(scores) do end end]],
+    "types in generic for variable score do not match, expected string but found integer?")
+end
+
+function test_distinct_rigid(_: test.Context)
+  rejects("function bad<|T,U|>(item:T):U return item end", "types in return do not match, expected U but found T")
+end
+
+function test_result_argument_conflict(_: test.Context)
+  rejects([[function id<|T|>(item:T):T return item end
+function bad():string return id(42) end]],
+          "types in argument 1 of call to 'id' do not match, expected string but found integer")
+end
+
+function test_receiver_argument_conflict(_: test.Context)
+  rejects(box .. [[function Box:replace(item:T) self.item=item end
+function bad(box:Box<|integer|>) box:replace("wrong") end]],
+          "types in argument 1 of call to method 'test.Box:replace' do not match, expected integer but found string")
+end
+
+function test_repeated_result_conflict(_: test.Context)
+  rejects([[function duplicate<|T|>(item:T):(T,T) return item,item end
+function bad():(integer,string) return duplicate(1) end]], "types in return do not match, expected string but found integer")
+end
+
+local const tasks = [[record Task<|A,B|> end
+function run<|A,B|>(callback:function():A):Task<|A,B|> return (nil as value) as Task<|A,B|> end
+]]
+
+function test_contextual_nil_callbacks(_: test.Context)
+  const module = program(tasks .. [[function missing():Task<|nil,value|> return run<|nil,value|>(function() end) end
+function bare():Task<|nil,value|> return run<|nil,value|>(function() return end) end
+function inferred():Task<|nil,value|> return run(function() end) end
+function annotated()
+  local task=run(function():nil end)
+  local _:Task<|nil,value|>=task
+end
+function no_results() end
+function pretyped()
+  local task=run(no_results)
+  local _:Task<|value,value|>=task
+end]])
+  const fns = {"missing", "bare", "inferred"}
+  for i = 1, #fns do
+    const fn = find_fn(module, fns[i])
+    expect(fn.symbol.declared.results[1], "test.Task<|nil, value|>")
+    const plan = invocation(returned(fn))
+    expect(plan.application.erased.results[1], "test.Task")
+    case plan.actuals[1].expr.kind when lambda(body) then expect(body.signature.results[1], "nil")
+    else raise "missing nil callback" end
+  end
+  expect(binding(find_fn(module, "annotated").body.statements[1]).ty, "test.Task<|nil, value|>")
+  expect(binding(find_fn(module, "pretyped").body.statements[1]).ty, "test.Task<|value, value|>")
+end
+
+function test_unconstrained_fallthrough(_: test.Context)
+  rejects(tasks .. "function bad() local _=run(function() end) end", "function can return nil but return type is not nil")
+end
+
+function test_nominal_inference(_: test.Context)
+  const module = program([[record Pair<|T,U|> first:T second:U end
+function Pair.pick<|V|>(left:T,right:U,item:V):V return item end
+function Pair:map<|V|>(callback:function(T):V):V return callback(self.first) end
+function Pair:replace<|V|>(item:V):V return item end
+function use():(boolean,string)
+  local pair=Pair.new(1,"one")
+  local picked=Pair.pick(1,"one",true)
+  local mapped:string=pair:map(function(item) return "ok" end)
+  local constructor:function(integer,string):(Pair<|integer,string|>)=Pair.new
+  local bound:function(string):string=pair:replace
+  local static:function(integer,string,boolean):boolean=Pair.pick
+  local made=constructor(2,"two")
+  if made.first==0 or bound("")=="never" or static(1,"",false) then return false,"" end
+  return picked,mapped
+end]])
+  const body = find_fn(module, "use").body
+  expect_locals(body, {"test.Pair<|integer, string|>", "boolean", "string", "function (integer, string): test.Pair<|integer, string|>",
+                       "function (string): string", "function (integer, string, boolean): boolean", "test.Pair<|integer, string|>"})
+  for i = 1, 6 do
+    const app = application(init(body.statements[i]))
+    test.assert(app.erased == app.declaration.erased)
+  end
+end
+
+function test_optional_result_evidence(_: test.Context)
+  const module = program([[union Reason<|B|> simple(string) complex(B) end
+record Task<|T,E|> end
+function Task:cancel(reason:Reason<|E|>?) end
+function make_reason<|B|>():Reason<|B|>? return nil end
+function identity<|B|>():B return (nil as value) as B end
+function use(task:Task<|string,integer|>)
+  task:cancel(Reason.simple("timed out"))
+  local reason:Reason<|integer|>=make_reason()
+  local optional:Reason<|integer|>?=identity()
+  local direct:integer?=identity()
+end]])
+  const stats = find_fn(module, "use").body.statements
+  case stats[1].kind when evaluate(call) then
+    const actual = invocation(call).actuals[1]
+    expect(invocation(actual.expr).application.owner_args[1], "integer")
+    case actual.conversion when wrap(ty) then expect(types.erase(ty, nil, nil), "test.Reason?")
+    else raise "lost optional wrapping" end
+  else raise "missing method" end
+  expect(invocation(init(stats[2])).application.function_args[1], "integer")
+  expect(invocation(init(stats[3])).application.function_args[1], "test.Reason<|integer|>?")
+  expect(invocation(init(stats[4])).application.function_args[1], "integer?")
+end
+
+function test_inferred_runs(_: test.Context)
+  const module = program([[function named<|T|>(left:T,right:T):T return left end
+function first<|T|>(...:T):T return ...[1] end
+function supply():(integer,...:integer) return 1,2,3 end
+function consume<|T|>(...:T):T return ...[1] end
+function many<|T|>(item:T):(T,...:T) return item,item end
+function use():(string,integer,integer,...:integer)
+  local text=named {right="b",left="a"}
+  local one=first(1,2,3)
+  local open=consume(supply())
+  return text,one,open,many(4)
+end]])
+  const fn = find_fn(module, "use")
+  expect_locals(fn.body, {"string", "integer", "integer"})
+  expect(fn.symbol.declared.flex, "integer")
+  case return_list(fn)[4].kind when expand(input, _, tail) then
+    const app = invocation(input).application
+    expect(app.erased.flex, "value")
+    expect(app.applied.flex, "integer")
+    expect(tail.element.target_type, "integer")
+  else raise "missing flexible run" end
+end

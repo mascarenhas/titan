@@ -1,0 +1,193 @@
+local test = import "test"
+local fs = import "fs"
+local path = import "path"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+
+local record After
+  remaining: integer?
+end
+
+function After:cancelled(): boolean
+  if self.remaining == nil then return false end
+  if self.remaining == 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then raise label(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function reject<|T|>(result: diagnostic.Result<|T|>, expected: string)
+  case result
+  when failed(issues) then test.assert(label(issues[1]) == expected, label(issues[1]))
+  else raise "expected " .. expected
+  end
+end
+
+local function project(files: resolver.Files, label: target.SourceLabel, edits: const {analysis.Overlay}): resolver.Sources
+  return ok(resolver.sources(files, {"src", "second"}, label, edits))
+end
+
+local function selected(sources: resolver.Sources, name: string): resolver.Unit
+  case ok(sources:select(name, After(nil)))
+  when selected(unit) then return unit
+  else raise "missing module " .. name
+  end
+end
+
+local function edit(name: string, bytes: string, revision: integer): analysis.Overlay
+  return analysis.Overlay.replace(source.SourceFile(name, path.normalize(name), bytes, revision))
+end
+
+function test_logical_names(_: test.Context)
+  const sources = project(resolver.memory({}), target.SourceLabel.linux(), {})
+  const bad = {"", "titan", "x.titan", "x..y", "x.", ".x", "/tmp/f", "../src/f", "c:\\f", "a.$", "x.0", "a\0b"}
+  for i = 1, #bad do reject(sources:select(bad[i], After(nil)), "ModuleName") end
+  test.assert(resolver.valid_name("titan-compiler._7") and resolver.valid_name("a.titan.m"))
+end
+
+function test_first_root_and_destination(_: test.Context)
+  const files = resolver.memory({
+    ["src/pkg/m.titan"] = "x = 1",
+    ["src/pkg/m.native.titan"] = "x = 2",
+    ["src/pkg/m.browser.titan"] = "x = 3",
+    ["second/pkg/m.linux.titan"] = "x = 4",
+    ["second/pkg/m/m.titan"] = "x = 5",
+  })
+  const linux = selected(project(files, target.SourceLabel.linux(), {}), "pkg.m")
+  const browser = selected(project(files, target.SourceLabel.browser(), {}), "pkg.m")
+  test.assert(linux.files[1].canonical_path == path.normalize("src/pkg/m.native.titan"))
+  test.assert(browser.files[1].canonical_path == path.normalize("src/pkg/m.browser.titan"))
+  test.assert(linux.output_stem == path.normalize("pkg/m") and linux.output_stem == browser.output_stem)
+  const fallback = selected(project(files, target.SourceLabel.linux(), {
+    analysis.Overlay.remove(path.normalize("src/pkg/m.native.titan")),
+    analysis.Overlay.remove(path.normalize("src/pkg/m.titan")),
+  }), "pkg.m")
+  test.assert(fallback.output_stem == path.normalize("pkg/m/m") and #fallback.files == 1)
+end
+
+function test_logical_contributor_order_and_spans(_: test.Context)
+  const files = resolver.memory({
+    ["src/pkg.titan"] = "not valid syntax",
+    ["src/pkg/pkg.titan"] = "not valid syntax",
+    ["src/pkg/pkg.linux.titan"] = "x = 1 do x = 2 end",
+    ["src/pkg/aa.titan"] = "local aa = 3",
+    ["src/pkg/a.titan"] = "not valid syntax",
+    ["src/pkg/a.native.titan"] = "\nlocal a = 4",
+    ["src/pkg/a.r.titan"] = "local ar = 5",
+    ["src/pkg/Z.titan"] = "local z = 6",
+    ["src/pkg/a.browser.titan"] = "not valid syntax",
+    ["src/pkg/junk.windows.titan"] = "not valid syntax",
+    ["src/pkg/unrelated.txt"] = "not valid syntax",
+    ["src/pkg/child/extra.titan"] = "not valid syntax",
+  })
+  const sources = project(files, target.SourceLabel.linux(), {})
+  const unit = selected(sources, "pkg")
+  const expected = {"pkg.linux.titan", "Z.titan", "a.r.titan", "a.native.titan", "aa.titan"}
+  test.assert(#unit.files == #expected)
+  for i = 1, #expected do test.assert(path.basename(unit.files[i].canonical_path) == expected[i]) end
+  const module = ok(sources:parse(unit, After(nil)))
+  test.assert(#module.declarations == 5 and module.initializer.span.file == module.files[1].file)
+  test.assert(module.declarations[4].span.file == module.files[4].file and module.declarations[4].span:line_column() == 2)
+end
+
+function test_inactive_parent_blocks_only_actual_flat_constituent(_: test.Context)
+  const sources = project(resolver.memory({
+    ["src/pkg/pkg.browser.titan"] = "",
+    ["src/pkg/part.titan"] = "",
+    ["second/pkg/part.titan"] = "",
+    ["second/pkg/other.titan"] = "",
+    ["src/pkg/nested.titan"] = "",
+    ["src/pkg/nested/nested.titan"] = "",
+  }), target.SourceLabel.linux(), {})
+  case ok(sources:select("pkg", After(nil))) when missing() then else raise "inactive main selected" end
+  reject(sources:select("pkg.part", After(nil)), "FolderConstituent")
+  test.assert(selected(sources, "pkg.other").files[1].display_path == path.normalize("second/pkg/other.titan"))
+  test.assert(selected(sources, "pkg.nested").output_stem == path.normalize("pkg/nested/nested"))
+end
+
+function test_overlay_changes_membership_not_just_bytes(_: test.Context)
+  const files = resolver.memory({["src/pkg.titan"] = "x = 9"})
+  const added = edit("src/pkg/pkg.linux.titan", "x = 1", 7)
+  const child = edit("src/pkg/part.titan", "y = 2", 3)
+  const sources = project(files, target.SourceLabel.linux(), {child, added})
+  const module = ok(sources:parse(selected(sources, "pkg"), After(nil)))
+  test.assert(#module.files == 2 and module.files[1].file.revision == 7 and module.files[2].file.revision == 3)
+  const original = project(files, target.SourceLabel.linux(), {})
+  test.assert(#selected(original, "pkg").files == 1)
+  reject(resolver.sources(files, {"src"}, target.SourceLabel.linux(), {added, analysis.Overlay.remove(added:path())}), "DuplicateOverlay")
+end
+
+function test_malformed_folder_never_falls_through(_: test.Context)
+  const files = resolver.memory({["src/m/m.titan"] = "", ["second/m.titan"] = ""})
+  const linux = target.SourceLabel.linux()
+  reject(project(files, linux, {edit("src/m/a.Windows.titan", "", 1)}):select("m", After(nil)), "MisCasedTarget")
+  reject(project(files, linux, {edit("src/m/m.native.browser.titan", "", 1)}):select("m", After(nil)), "StackedTargets")
+  const sources = project(files, linux, {edit("src/m/n.titan", "do end", 1)})
+  reject(sources:parse(selected(sources, "m"), After(nil)), "ContributorInitializer")
+end
+
+function test_cancel_during_selection_and_parse(_: test.Context)
+  const sources = project(resolver.memory({["src/f.titan"] = "x = 3"}), target.SourceLabel.linux(), {})
+  for i = 0, 3 do
+    case sources:select("f", After(i)) when cancelled() then else raise "published cancelled selection" end
+  end
+  const unit = selected(sources, "f")
+  for i = 0, 3 do
+    case sources:parse(unit, After(i)) when cancelled() then else raise "published cancelled parse" end
+  end
+  test.assert(ok(sources:parse(unit, After(nil))).declarations[1].span:text() == "x = 3")
+end
+
+function test_memory_is_a_bounded_snapshot(_: test.Context)
+  const data = {["src/a.titan"] = "x\0y", ["src/empty.titan"] = ""}
+  const files = resolver.memory(data)
+  data["src/a.titan"] = "changed"
+  test.assert(ok(files:read("src/a.titan", 3)) == "x\0y" and ok(files:read("src/empty.titan", 0)) == "")
+  reject(files:read("src/a.titan", 2), "FileSize")
+  reject(files:read("src", 10), "FileAccess")
+  reject(files:list("src/a.titan"), "FileAccess")
+end
+
+function test_filesystem_bounded_binary_reads(_: test.Context)
+  const name = fs.tmpname()
+  defer fs.unlink(name)
+  const files = resolver.filesystem()
+  test.assert(ok(files:read(name, 0)) == "")
+  const content = strings.rep("ab\0c", 65537)
+  fs.write_file(name, content)
+  reject(files:read(name, #content - 1), "FileSize")
+  test.assert(ok(files:read(name, #content)) == content)
+  case ok(files:inspect(name))
+  when file(canonical) then test.assert(canonical == fs.realpath(name))
+  else raise "regular file missed" end
+  case ok(files:inspect(path.join(name, "a"))) when missing() then else raise "file exposed a child" end
+end
+
+function test_relative_unsaved_folder_resolves_against_real_root(_: test.Context)
+  const display = path.join("resolver-unsaved", "resolver-unsaved.titan")
+  const name = path.join(fs.realpath("."), display)
+  const edited = source.SourceFile(display, name, "answer = 42", 9)
+  const sources = ok(resolver.sources(resolver.filesystem(), {"."}, target.SourceLabel.linux(),
+                                      {analysis.Overlay.replace(edited)}))
+  const unit = selected(sources, "resolver-unsaved")
+  test.assert(#unit.files == 1 and unit.files[1].display_path == display and unit.files[1].canonical_path == name)
+  test.assert(ok(sources:parse(unit, After(nil))).files[1].file == edited)
+end

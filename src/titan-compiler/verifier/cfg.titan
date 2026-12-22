@@ -1,0 +1,437 @@
+-- Keep derived facts local to this verification. Number nodes in reverse
+-- postorder so dominator intersection needs only parent links.
+local record Node
+  const block: tir.Block
+  const body: tir.Body
+  const incoming: {Arc}
+  const outgoing: {Arc}
+  order: integer
+  parent: Node?
+  cleanup: tir.Region?
+end
+
+local record Arc
+  const origin: Node
+  const dest: Node
+  const edge: tir.Edge
+  const exit: tir.ExitEdge?
+end
+
+local record Site
+  const node: Node
+  const position: integer
+  const exit: tir.ExitEdge?
+end
+
+local record Graph
+  const module: Module
+  const fn: tir.Func
+  const nodes: {tir.Block: Node}
+  const sites: {tir.Def: Site}
+  const homes: {tir.Home: boolean}
+  const regions: {tir.Region: boolean}
+  const order: {Node}
+  placements: {tir.Def: boolean}?
+  retractions: {Node: {integer: boolean}}?
+end
+
+local function Graph:proven_retraction(node: Node, position: integer): boolean
+  const slots? = self.retractions and self.retractions[node]
+  return slots ~= nil and slots[position] == true
+end
+
+-- Declared types still live in static instruction evidence. No rigid
+-- parameter or nominal application may survive on an executable value.
+local function Module:carrier_type(ty: types.Type, span: source.Span)
+  if self.erased[ty] then return end
+  case ty
+  when parameter() then raise problem(span, "Erasure", "rigid parameter remains in physical TIR")
+  when nominal(_, args) then
+    if #args ~= 0 then raise problem(span, "Erasure", "physical nominal retains type arguments") end
+  when array(_, element) then self:carrier_type(element, span)
+  when map(key, element) then self:carrier_type(key, span); self:carrier_type(element, span)
+  when option(inner) then self:carrier_type(inner, span)
+  when callable(sig) then
+    for i = 1, #sig.inputs do self:carrier_type(sig.inputs[i], span) end
+    for i = 1, #sig.results do self:carrier_type(sig.results[i], span) end
+    if sig.vararg then self:carrier_type(sig.vararg, span) end
+    if sig.flex then self:carrier_type(sig.flex, span) end
+  else return end
+  self.erased[ty] = true
+end
+
+local function Graph:define(node: Node, defs: const {tir.Def}, position: integer, exit: tir.ExitEdge?)
+  if #defs == 0 then return end
+  dense(defs, node.block.span)
+  const site = Site(node, position, exit)
+  for i = 1, #defs do
+    const def = defs[i]
+    if self.sites[def] then raise problem(def.span, "DuplicateDefinition", "SSA definition occurs more than once") end
+    if self.module.physical ~= (def.rep ~= nil) then
+      raise problem(def.span, "DefinitionPhase", "representation does not match the TIR phase")
+    end
+    if self.module.physical then self.module:carrier_type(def.ty, def.span) end
+    self.sites[def] = site
+  end
+end
+
+local function Graph:connect(node: Node)
+  const body = node.body
+  self:define(node, body.parameters, 0, nil)
+  dense(body.instructions, node.block.span)
+  for i = 1, #body.instructions do self:define(node, body.instructions[i].outputs, i, nil) end
+  body.terminator:each_edge(function(edge: tir.Edge, exit: tir.ExitEdge?)
+    const dest? = self.nodes[edge.target]
+    if not dest then raise problem(node.block.span, "ForeignBlock", "edge target is outside the function") end
+    if edge.target == self.fn.entry then raise problem(edge.target.span, "EntryEdge", "entry block has a predecessor") end
+    if exit then self:define(node, exit.produced, #body.instructions + 1, exit) end
+    const arc = Arc(node, dest, edge, exit)
+    node.outgoing[#node.outgoing + 1] = arc
+    dest.incoming[#dest.incoming + 1] = arc
+  end)
+end
+
+local function graph_for(module: Module, fn: tir.Func): Graph
+  const graph = Graph(module, fn, {}, {}, {}, {}, {})
+  dense(fn.blocks, fn.entry.span)
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]
+    if graph.nodes[block] then raise problem(block.span, "DuplicateBlock", "block listed twice") end
+    const body? = block:body()
+    if not body then raise problem(block.span, "UnsealedBlock", "block has no body") end
+    graph.nodes[block] = Node(block, body, {}, {}, 0, nil, nil)
+  end
+  if not graph.nodes[fn.entry] then raise problem(fn.entry.span, "MissingEntry", "entry is not in the block list") end
+  for i = 1, #fn.blocks do graph:connect(graph.nodes[fn.blocks[i]]) end
+  dense(fn.homes, fn.entry.span)
+  for i = 1, #fn.homes do
+    const home = fn.homes[i]
+    if graph.homes[home] then raise problem(home.span, "DuplicateHome", "storage home listed twice") end
+    if module.physical then module:carrier_type(home.ty, home.span) end
+    case home.kind
+    when external() then
+      case fn.role when adopt() then else raise problem(home.span, "AdoptCapture", "external home outside adopted helper") end
+    end
+    graph.homes[home] = true
+  end
+  dense(fn.regions, fn.entry.span)
+  for i = 1, #fn.regions do
+    const region = fn.regions[i]
+    if graph.regions[region] or (region.parent and not graph.regions[region.parent]) or
+       (region.handler and not graph.nodes[region.handler]) or (region.cleanup and not graph.nodes[region.cleanup]) or
+       (region.handler ~= nil) == (region.cleanup ~= nil) then
+      raise problem(fn.entry.span, "InvalidRegion", "invalid handler, cleanup or enclosing region")
+    end
+    const live? = region:live_homes()
+    if not live then raise problem(fn.entry.span, "UnsealedRegion", "the recovery environment is incomplete") end
+    dense(live, fn.entry.span)
+    for j = 1, #live do
+      if not graph.homes[live[j]] then raise problem(fn.entry.span, "ForeignHome", "unknown recovery home") end
+    end
+    graph.regions[region] = true
+  end
+  for i = 1, #fn.blocks do
+    const node = graph.nodes[fn.blocks[i]]
+    const scope? = node.body.scope
+    if scope and (not graph.regions[scope] or node.block == fn.entry) then
+      raise problem(node.block.span, "OutlineScope", "invalid outline for this block")
+    end
+  end
+  return graph
+end
+
+local function Graph:reverse_postorder()
+  const entry = self.nodes[self.fn.entry]
+  const stack, cursors = {entry}, {1}
+  local remaining = #self.fn.blocks
+  entry.order = -1
+  while #stack > 0 do
+    const top = #stack
+    const node, index = stack[top], cursors[top]
+    if index > #node.outgoing then
+      self.order[remaining] = node
+      node.order = remaining
+      remaining = remaining - 1
+      stack[top], cursors[top] = nil, nil
+    else
+      cursors[top] = index + 1
+      const successor = node.outgoing[index].dest
+      if successor.order == 0 then
+        successor.order = -1
+        stack[top + 1], cursors[top + 1] = successor, 1
+      end
+    end
+  end
+  if remaining ~= 0 then raise problem(entry.block.span, "UnreachableBlock", "block has no path from the entry") end
+end
+
+local function intersect(a: Node, b: Node): Node
+  while a ~= b do
+    if a.order > b.order then a = a.parent else b = b.parent end
+  end
+  return a
+end
+
+local function Graph:dominators()
+  self:reverse_postorder()
+  const order = self.order
+  order[1].parent = order[1]
+  local changed = true
+  while changed do
+    changed = false
+    for i = 2, #order do
+      const node = order[i]
+      local parent: Node?
+      for j = 1, #node.incoming do
+        const pred = node.incoming[j].origin
+        if pred.parent then parent = parent and intersect(parent, pred) or pred end
+      end
+      if node.parent ~= parent then node.parent, changed = parent, true end
+    end
+  end
+end
+
+local record Cursor
+  const graph: Graph
+  const node: Node
+  position: integer
+  exit: tir.ExitEdge?
+end
+
+local function Cursor:hidden_use(def: tir.Def, slot: integer)
+  if self.position == #self.node.body.instructions + 1 then
+    case self.node.body.terminator
+    when invoke(op) then
+      case op when native_call(_, _, args) then if args[slot] == def then return end end
+    end
+  end
+  raise problem(def.span, "HiddenUse", "native call witness used outside its hidden argument slot")
+end
+
+-- A conversion of an rvalue to const T* creates a temporary lasting through
+-- this one call. Other actuals can have their own nonlocal continuations, so
+-- the defining instruction need not share the final call's basic block.
+local function Cursor:reference_use(def: tir.Def)
+  if self.position == #self.node.body.instructions + 1 then
+    case self.node.body.terminator
+    when invoke(operation) then
+      local args: (const {tir.Def})?
+      case operation
+      when foreign(_, _, actuals) then args = actuals
+      when raw_call(_, actuals) then args = actuals
+      when direct(_, _, actuals) then args = actuals
+      when indirect(_, _, actuals) then args = actuals
+      when native_call(_, _, actuals) then args = actuals
+      end
+      if args then
+        for i = 1, #args do if args[i] == def then return end end
+      end
+    end
+  end
+  raise problem(def.span, "ReferenceEscape", "temporary C address escaped its call")
+end
+
+-- Each cleanup region compiles as its own outlined function even though its
+-- blocks share region.parent's scope. Partition reachable cleanup blocks so
+-- SSA values cannot silently cross into or out of a cleanup outline.
+local function Graph:mark_cleanups()
+  if #self.fn.regions == 0 then return end
+  const starts: {tir.Block: tir.Region} = {}
+  const dispatches: {tir.Region: const {tir.Resume}} = {}
+  const leaves: {tir.Region: {tir.Block}} = {}
+  for i = 1, #self.fn.regions do
+    const region = self.fn.regions[i]
+    if region.cleanup then starts[region.cleanup] = region end
+  end
+  for i = 1, #self.order do
+    const body = self.order[i].body
+    case body.terminator
+    when dispatch(region, arms) then dispatches[region] = arms
+    when leave(region, edge) then
+      local list? = leaves[region]
+      if not list then list = {}; leaves[region] = list end
+      list[#list + 1] = edge.target
+    end
+  end
+  for i = 1, #self.fn.regions do
+    const region = self.fn.regions[i]
+    const entry? = region.cleanup
+    if entry then
+      const start = self.nodes[entry]
+      if start.order > 0 then
+        if start.cleanup and start.cleanup ~= region then
+          raise problem(entry.span, "OutlineScope", "cleanup outline overlaps another cleanup")
+        end
+        start.cleanup = region
+        const queue: {Node} = {start}
+        const add = function(target: tir.Block)
+          const node = self.nodes[target]
+          if node.order == 0 or node.body.scope ~= region.parent or starts[target] then return end
+          if node.cleanup then
+            if node.cleanup ~= region then
+              raise problem(target.span, "OutlineScope", "cleanup outline overlaps another cleanup")
+            end
+            return
+          end
+          node.cleanup = region
+          queue[#queue + 1] = node
+        end
+        local at = 1
+        while at <= #queue do
+          const node = queue[at]
+          at = at + 1
+          case node.body.terminator
+          when dispatch() then
+          when leave() then
+          when raise_error() then
+          when invoke(op, normal, failure, abandon) then
+            case op
+            when protect(inner) then
+              if failure then add(failure.continuation.target) end
+              if inner.cleanup then
+                if abandon then add(abandon.target) end
+                const arms? = dispatches[inner]
+                if arms then
+                  for j = 1, #arms do
+                    case arms[j].action when unwind() then else add(arms[j].target.target) end
+                  end
+                end
+              else
+                const exits? = leaves[inner]
+                if exits then
+                  for j = 1, #exits do add(exits[j]) end
+                end
+              end
+            else
+              -- Non-protect failure/abandon edges target shared escape sinks,
+              -- not blocks compiled into this cleanup outline.
+              add(normal.continuation.target)
+            end
+          else
+            for j = 1, #node.outgoing do add(node.outgoing[j].dest.block) end
+          end
+        end
+      end
+    end
+  end
+end
+
+local function Cursor:use(def: tir.Def)
+  const site? = self.graph.sites[def]
+  if not site then raise problem(def.span, "UndefinedValue", "definition is outside the function") end
+  if site.node.body.scope ~= self.node.body.scope or site.node.cleanup ~= self.node.cleanup then
+    local allowed = false
+    if self.graph.module.physical and site.node.block == self.graph.fn.entry and site.position == 0 then
+      const parameters = site.node.body.parameters
+      allowed = def == parameters[1] or def == parameters[2] or def == parameters[3]
+    elseif self.graph:proven_retraction(self.node, self.position) then
+      -- Only the exact cleanup occurrence proven by Graph:publication resolves
+      -- its token from the shared activation environment rather than SSA values.
+      allowed = true
+    end
+    if not allowed then raise problem(def.span, "OutlineUse", "SSA value escaped its activation; use a shared home") end
+  end
+  if self.graph.placements and self.graph.placements[def] ~= nil then self:inline_use(def, site) end
+  if site.position > 0 and not site.exit then
+    case site.node.body.instructions[site.position].op
+    when c_reference() then self:reference_use(def)
+    end
+  end
+  if self.graph.module.physical and site.position > 0 and not site.exit then
+    case site.node.body.instructions[site.position].op
+    when module_ref() then self:hidden_use(def, 2)
+    when null_closure() then self:hidden_use(def, 3)
+    when tail_params() then self:tail_use(def, site, true)
+    when tail_results() then self:tail_use(def, site, false)
+    when result_address(ordinal) then
+      if site.node ~= self.node or self.position ~= #self.node.body.instructions + 1 then
+        raise problem(def.span, "ResultAddress", "result address escaped its call")
+      end
+      case self.node.body.terminator
+      when invoke(op) then
+        case op
+        when native_call(symbol, _, args) then
+          const slot = out_position(symbol.erased, #args, ordinal)
+          self:hidden_use(def, slot)
+          for i = 4, #args do
+            if i ~= slot and args[i] == def then raise problem(def.span, "ResultAddress", "result address was aliased") end
+          end
+        end
+      end
+    end
+  end
+  if site.exit then
+    if site.exit ~= self.exit then raise problem(def.span, "ExitScope", "result used outside its producing exit") end
+  elseif site.node == self.node then
+    if site.position >= self.position then raise problem(def.span, "UseBeforeDefinition", "value used before its definition") end
+  else
+    local owner = self.node
+    while owner.order > site.node.order do owner = owner.parent end
+    if owner ~= site.node then raise problem(def.span, "Dominance", "definition does not dominate this use") end
+  end
+end
+
+local function Cursor:edges()
+  for i = 1, #self.node.outgoing do
+    const arc = self.node.outgoing[i]
+    const args, params = arc.edge.arguments, arc.dest.body.parameters
+    self.exit = arc.exit
+    if #args ~= #params then raise problem(self.node.block.span, "EdgeArity", "wrong number of block arguments") end
+    const crosses = arc.dest.body.scope ~= self.node.body.scope or arc.dest.cleanup ~= self.node.cleanup
+    if crosses and not arc.exit and #args > 0 then
+      raise problem(self.node.block.span, "OutlineEdge", "cross-outline edge cannot pass SSA arguments")
+    end
+    dense(args, self.node.block.span)
+    for j = 1, #args do
+      const def, param = args[j], params[j]
+      self:use(def)
+      if crosses and (not arc.exit or self.graph.sites[def].exit ~= arc.exit) then
+        raise problem(def.span, "OutlineEdge", "cross-outline edge cannot pass SSA arguments")
+      end
+      if not def.ty:same(param.ty) or (self.graph.module.physical and not def.rep:same(param.rep)) then
+        raise problem(def.span, "EdgeType", "block argument does not match its parameter")
+      end
+    end
+  end
+end
+
+local function Graph:verify(cancel: diagnostic.Cancel): boolean
+  self:dominators()
+  self:entry()
+  self:mark_cleanups()
+  for i = 1, #self.order do
+    if cancel:cancelled() then return false end
+    const node = self.order[i]
+    const cursor = Cursor(self, node, 0, nil)
+    const use = cursor:use
+    const instructions = node.body.instructions
+    for j = 1, #instructions do
+      cursor.position = j
+      const inst = instructions[j]
+      const effect = tir.effects(inst.op)
+      if effect.raises or effect.suspends then raise problem(inst.span, "MissingInvoke", "nonlocal operation requires an invoke") end
+      case inst.op
+      when scope_retract() then
+        if not self:proven_retraction(node, j) then
+          raise problem(inst.span, "ScopeLifetime", "scope retraction requires a matching publication")
+        end
+      end
+      self:operation(inst.op, inst.outputs, inst.span, node.body.inline_frame)
+      inst.op:each_input(use)
+      if self.module.physical then self:check_sequence(node, inst, j) end
+    end
+    cursor.position = #instructions + 1
+    self:terminator(node)
+    node.body.terminator:each_input(use)
+    cursor.position = cursor.position + 1
+    cursor:edges()
+  end
+  if self.placements then
+    for def, consumed in iteration.pairs(self.placements) do
+      if not consumed then raise problem(def.span, "InlineOrder", "preflight has no owning allocation") end
+    end
+  end
+  if #self.fn.regions > 0 then self:recovery() end
+  self:storage()
+  return true
+end

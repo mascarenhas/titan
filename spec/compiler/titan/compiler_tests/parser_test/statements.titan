@@ -1,0 +1,312 @@
+local function called(stmt: syntax.Stmt): syntax.Expr
+  case stmt.kind when call(value) then return value else raise "not a call statement" end
+end
+
+local function inside(stmt: syntax.Stmt): syntax.Block
+  case stmt.kind when scope(body) then return body else raise "missing do block" end
+end
+
+local function assignment(stmt: syntax.Stmt): (const {syntax.Expr}, const {syntax.Expr})
+  case stmt.kind when assign(targets, values) then return targets, values else raise "expected assignment" end
+end
+
+local function case_arms(stmt: syntax.Stmt): const {syntax.CaseArm}
+  case stmt.kind when case_of(_, arms) then return arms else raise "not a case statement" end
+end
+
+local function deferred(stmt: syntax.Stmt): syntax.Block
+  case stmt.kind when deferred(cleanup) then return cleanup else raise "missing deferred statement" end
+end
+
+local function handler(stmt: syntax.Stmt): (syntax.Block, syntax.Block)
+  case stmt.kind when catch_block(body, keyword, recovery) then
+    test.assert(keyword:text() == "catch")
+    return body, recovery
+  else raise "missing catch handler" end
+end
+
+function test_state_scopes(_: test.Context)
+  const ordinary = statements([[in scope do f() end
+in self.scope do g() catch h(error) end]])
+  case ordinary[1].kind when publish(storage, body) then
+    test.assert(name_of(storage) == "scope" and #arguments(called(body.statements[1])) == 0)
+  else raise "missing publication" end
+  case ordinary[2].kind when publish(storage, body) then
+    case storage.kind when member(_, name) then test.assert(name.text == "scope") else raise "missing selected scope" end
+    const _, recovery = handler(body.statements[1])
+    test.assert(#arguments(called(recovery.statements[1])) == 1)
+  else raise "missing protected publication" end
+  const raw = parse([[local foreign function callback(user: *void)
+  local cookie = user as *cookie_t
+  local seen: int = 0
+  in cookie.owner_token[0] do
+    local x = run(1)
+    in inner do nested() end
+    seen = 1
+    defer done()
+  catch
+    report(error, traceback)
+  else
+    seen = -1
+    return
+  end
+  in cookie.token do work() catch end
+  note(seen)
+end]]).declarations[1]
+  case raw.kind when raw_func(_, _, _, block) then
+    const stats = block.statements
+    case stats[3].kind when adopt(token, body, keyword, recovery, otherwise) then
+      case token.kind when index(_, key) then test.assert(integer_value(key) == 0) else raise "missing token index" end
+      test.assert(keyword:text() == "catch" and #body.statements == 4 and #recovery.statements == 1)
+      case body.statements[2].kind when publish() then else raise "nested in did not return to Titan syntax" end
+      test.assert(#deferred(body.statements[4]).statements == 1 and #returns(otherwise.statements[2]) == 0)
+      closing(stats[3].span, 14, 3)
+    else raise "missing adoption" end
+    case stats[4].kind when adopt(_, _, _, _, otherwise) then test.assert(not otherwise) else raise "missing second adoption" end
+  else raise "missing foreign body" end
+  const loop = statements("for k in pairs(t) do end local y = t.x")
+  case loop[1].kind when iterate() then test.assert(local_decl(loop[2])[1].name.text == "y") else raise "lost iterator" end
+  reject_statement("in do end", "ExpScope")
+  reject_statement("in scope f() end", "DoScope")
+  reject_statement("in scope do f() until x", "EndScope")
+  reject_statement("in scope do f() else g() end", "PublishElse")
+  reject("local foreign function cb(token:titan_scope_token) in token do work() end end", "AdoptCatch")
+  reject("local foreign function cb(token:titan_scope_token) in token do work() catch report() else ok() catch again() end end", "ForeignCatch")
+end
+
+local function c_fields(expr: syntax.Expr): const {syntax.NamedArgument}
+  case expr.kind when c_literal(_, fields) then return fields else raise "expected foreign compound literal" end
+end
+
+function test_c_compound_literals(_: test.Context)
+  const expr = expression("foreign Point { x = 1, y = f(2); }")
+  case expr.kind when c_literal(ty, fields) then
+    test.assert(type_shape(ty) == "C:Point" and #fields == 2 and fields[1].name.text == "x" and fields[2].name.text == "y")
+    test.assert(integer_value(fields[1].expression) == 1 and integer_value(arguments(fields[2].expression)[1]) == 2)
+  else raise "missing C struct literal" end
+  test.assert(#c_fields(expression("foreign Point {}")) == 0)
+  case expression("foreign Box { end = foreign Point {x=...[1]} }.end").kind when member(base, name) then
+    const first = c_fields(base)[1]
+    const nested = c_fields(first.expression)[1]
+    test.assert(name.text == "end" and first.name.text == "end" and nested.name.text == "x")
+    case nested.expression.kind when index(receiver, key) then
+      case receiver.kind when dots() then test.assert(integer_value(key) == 1) else raise "missing variadic subject" end
+    else raise "missing variadic index" end
+  else raise "missing result member" end
+  const raw = parse("foreign function f(n:int):Point return foreign Point{x=n+1,y=foreign Inner{z=n}} end").declarations[1]
+  case raw.kind when raw_func(_, _, _, body) then
+    const fields = c_fields(returns(body.statements[1])[1])
+    test.assert(c_fields(fields[2].expression)[1].name.text == "z")
+  else raise "missing raw body" end
+  reject_expression("foreign Point { 1 }", "NameCLiteralField")
+  reject_expression("foreign Point { [1] = 2 }", "NameCLiteralField")
+  reject_expression("foreign Point { x }", "AssignCLiteralField")
+  reject_expression("foreign Point { x = }", "ExpCLiteralField")
+  reject_expression("foreign Point { x = 1", "RCurlyCLiteral")
+  reject_expression("foreign Point { x = 1 y = 2 }", "RCurlyCLiteral")
+  reject("foreign function f(): Point return foreign Point { x = 1 and 2 } end", "ForeignAnd")
+end
+
+function test_loop_and_branch_blocks(_: test.Context)
+  -- These assertions ran during the old suite's describe callbacks, outside
+  -- any individually registered case.
+  case statements("while true do end")[1].kind when while_loop(condition, body) then
+    test.assert(boolean_literal(condition) and #body.statements == 0)
+  else raise "missing while" end
+  case statements("repeat until false")[1].kind when repeat_loop(body, condition) then
+    test.assert(not boolean_literal(condition) and #body.statements == 0)
+  else raise "missing repeat" end
+  case statements("while true do break end")[1].kind when while_loop(_, body) then
+    case body.statements[1].kind when break_loop() then else raise "missing break" end
+  else raise "missing while" end
+  const stats = statements([[if 10 then end
+if 20 then else end
+if 30 then elseif 40 then end
+if 50 then elseif 60 then else end]])
+  const first = {10, 20, 30, 50}
+  for i = 1, 4 do
+    case stats[i].kind when branch(arms, other) then
+      test.assert(#arms == (i > 2 and 2 or 1) and (other ~= nil) == (i % 2 == 0))
+      test.assert(integer_value(arms[1].condition) == first[i])
+      if i > 2 then test.assert(integer_value(arms[2].condition) == first[i] + 10) end
+    else raise "missing branch" end
+  end
+end
+
+local function binding(item: syntax.CaseBinding, name: string, part: string?)
+  test.assert(item.name.text == name)
+  if part then test.assert((item.part or item.name).text == part) else test.assert(not item.part) end
+end
+
+function test_case_prefixes(_: test.Context)
+  const arms = case_arms(statements([[case message
+when item(first, second) then use(first, second)
+when item(first) then use(first)
+when item{ second; alias = end, first } then use(alias)
+when item{} then stop()
+end]])[1])
+  test.assert(#arms == 4 and not arms[1].is_named and not arms[2].is_named and arms[3].is_named and arms[4].is_named)
+  test.assert(#arms[1].bindings == 2 and #arms[2].bindings == 1 and #arms[3].bindings == 3 and #arms[4].bindings == 0)
+  binding(arms[1].bindings[1], "first"); binding(arms[1].bindings[2], "second"); binding(arms[2].bindings[1], "first")
+  binding(arms[3].bindings[1], "second", "second"); binding(arms[3].bindings[2], "alias", "end")
+  binding(arms[3].bindings[3], "first", "first")
+end
+
+function test_case_optional_separators(_: test.Context)
+  const items = case_arms(statements("case x when item{ one two alias = end; } then end")[1])[1].bindings
+  test.assert(#items == 3)
+  binding(items[1], "one", "one"); binding(items[2], "two", "two"); binding(items[3], "alias", "end")
+end
+
+function test_case_malformed_bindings(_: test.Context)
+  const patterns = {"item{end}", "item{end = first}", "item{alias = }", "item{alias", "item{one,,two}",
+                    "item(first,)", "item(first end)", "item(end)", "item"}
+  const labels = {"RCurlyCaseVariant", "RCurlyCaseVariant", "NameCasePart", "RCurlyCaseVariant", "RCurlyCaseVariant",
+                  "NameCaseBinding", "RParenVariant", "NameCaseBinding", "LParenCaseVariant"}
+  for i = 1, #patterns do reject_statement("case x when " .. patterns[i] .. " then end", labels[i]) end
+end
+
+function test_case_duplicate_parts(_: test.Context)
+  const patterns = {"one, one", "one alias = one", "a = end; b = end"}
+  for i = 1, #patterns do reject_statement("case x when item{" .. patterns[i] .. "} then end", "DuplicateCasePart") end
+  const problem = reject("function f(x: value)\n  case x when item{ first, alias = first } then end\nend", "DuplicateCasePart")
+  position(problem.span, "bad.titan", 2, 36)
+end
+
+function test_case_blocks(_: test.Context)
+  const stmt = statements([[case msg
+when quit() then stop()
+when move(delta) then apply(delta)
+else ignore()
+end]])[1]
+  case stmt.kind when case_of(subject, arms, other) then
+    test.assert(name_of(subject) == "msg" and #arms == 2 and #other.statements == 1)
+    test.assert(arms[1].name.text == "quit" and #arms[1].bindings == 0 and not arms[1].is_named)
+    test.assert(arms[2].name.text == "move" and #arms[2].bindings == 1 and not arms[2].is_named)
+    binding(arms[2].bindings[1], "delta")
+    test.assert(#arms[1].body.statements == 1 and #arms[2].body.statements == 1)
+  else raise "missing case" end
+end
+
+local function cleanup_pair(block: syntax.Block, first: string, second: string)
+  const body, recovery = handler(block.statements[1])
+  test.assert(#body.statements == 2 and #recovery.statements == 2)
+  test.assert(called(deferred(body.statements[1]).statements[1]).span:text() == first)
+  test.assert(called(deferred(recovery.statements[1]).statements[1]).span:text() == second)
+end
+
+function test_case_independent_handlers(_: test.Context)
+  const stmt = statements([[case msg
+when first() then
+  defer cleanup_body()
+  body()
+catch
+  defer cleanup_catch()
+  recover()
+when second() then
+  if ready then nested() end
+when third() then later()
+else
+  defer cleanup_else_body()
+  fallback()
+catch
+  defer cleanup_else_catch()
+  recover_else()
+end]])[1]
+  case stmt.kind when case_of(_, arms, other) then
+    test.assert(#arms == 3 and arms[1].name.text == "first" and arms[2].name.text == "second" and arms[3].name.text == "third")
+    cleanup_pair(arms[1].body, "cleanup_body()", "cleanup_catch()")
+    case arms[2].body.statements[1].kind when branch() then else raise "missing branch" end
+    test.assert(called(arms[3].body.statements[1]).span:text() == "later()")
+    cleanup_pair(other, "cleanup_else_body()", "cleanup_else_catch()")
+  else raise "missing case" end
+end
+
+function test_nested_cases(_: test.Context)
+  const loop = statements([[while running do
+  do
+    defer cleanup()
+    case outer when item() then case inner when done() then break end end
+  end
+end]])[1]
+  case loop.kind when while_loop(_, body) then
+    const nested = inside(body.statements[1]).statements
+    test.assert(#deferred(nested[1]).statements == 1)
+    const outer = case_arms(nested[2])[1]
+    const inner = case_arms(outer.body.statements[1])[1]
+    test.assert(outer.name.text == "item" and inner.name.text == "done")
+    case inner.body.statements[1].kind when break_loop() then else raise "lost nested break" end
+  else raise "missing loop" end
+end
+
+function test_deferred_case(_: test.Context)
+  const stats = statements("defer do case pending when item() then release() end end work()")
+  const cleanup = inside(deferred(stats[1]).statements[1])
+  test.assert(case_arms(cleanup.statements[1])[1].name.text == "item" and called(stats[2]).span:text() == "work()")
+end
+
+function test_do_block(_: test.Context)
+  const stats = inside(statements('do local x=10; x=11 print("Hello", "World") end')[1]).statements
+  const targets, values = assignment(stats[2])
+  test.assert(local_decl(stats[1])[1].name.text == "x" and integer_value(initial(stats[1])) == 10)
+  test.assert(name_of(targets[1]) == "x" and integer_value(values[1]) == 11 and #arguments(called(stats[3])) == 2)
+end
+
+function test_multi_local(_: test.Context)
+  const names, values = local_decl(statements("local x, y = 10, 20")[1])
+  test.assert(#names == 2 and #values == 2 and names[1].name.text == "x" and names[2].name.text == "y")
+  test.assert(integer_value(values[1]) == 10 and integer_value(values[2]) == 20)
+end
+
+function test_incomplete_local(_: test.Context)
+  reject_statement("local = 10", "DeclLocal")
+  reject_statement("local x, = 10, 20", "DeclParList")
+  reject_statement("local x =", "ExpLocal")
+  reject_statement("local x, y = 10,", "ExpExpList")
+end
+
+function test_numeric_loop(_: test.Context)
+  case statements("for i=1,2,3 do x=i end")[1].kind when numeric_for(index, first, last, step, body) then
+    test.assert(index.name.text == "i" and not index.annotation)
+    test.assert(integer_value(first) == 1 and integer_value(last) == 2 and integer_value(step) == 3)
+    const targets, values = assignment(body.statements[1])
+    test.assert(name_of(targets[1]) == "x" and name_of(values[1]) == "i")
+  else raise "missing numeric loop" end
+end
+
+function test_generic_loop(_: test.Context)
+  case statements("for x in iter do y=x end")[1].kind when iterate(names, inputs, body) then
+    test.assert(names[1].name.text == "x" and not names[1].annotation and name_of(inputs[1]) == "iter")
+    const targets, values = assignment(body.statements[1])
+    test.assert(name_of(targets[1]) == "y" and name_of(values[1]) == "x")
+  else raise "missing iterator" end
+end
+
+function test_typed_generic_loop(_: test.Context)
+  case statements("for k:integer,v:string in next,ctx,init do use(k,v) end")[1].kind when iterate(names, inputs, body) then
+    test.assert(#names == 2 and names[1].name.text == "k" and names[2].name.text == "v")
+    test.assert(type_shape(names[1].annotation) == "integer" and type_shape(names[2].annotation) == "string")
+    test.assert(#inputs == 3 and name_of(inputs[1]) == "next" and name_of(inputs[2]) == "ctx" and name_of(inputs[3]) == "init")
+    test.assert(#arguments(called(body.statements[1])) == 2)
+  else raise "missing typed iterator" end
+end
+
+function test_return_forms(_: test.Context)
+  const texts = {"return", "return;", "return x", "return x;", "return x,y", "return x,y;"}
+  const names = {"x", "y"}
+  for i = 1, #texts do
+    const items = returns(statements(texts[i])[1])
+    test.assert(#items == (i - 1) // 2)
+    for j = 1, #items do test.assert(name_of(items[j]) == names[j]) end
+  end
+  const body = statements("local x = 1 return")
+  test.assert(integer_value(initial(body[1])) == 1 and #returns(body[2]) == 0)
+end
+
+function test_return_final(_: test.Context)
+  reject_statement("return 10\nreturn 11", "EndFunc")
+end
+
+function test_extra_return_semicolon(_: test.Context)
+  reject_statement("return;;", "EndFunc")
+end

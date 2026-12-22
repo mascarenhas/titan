@@ -1,0 +1,265 @@
+local test = import "test"
+local strings = import "string"
+local c = import "titan-compiler.cmodel"
+local target = import "titan-compiler.target"
+
+local function origin(root: string, scope: string): c.Origin
+  return c.Origin(root, "node.h", c.Namespace.tag(), scope, "Node")
+end
+
+function test_c_alias_qualifiers(_: test.Context)
+  const scalar = c.CType.integer(3, 32, true)
+  const alias = c.CType.typedef(c.Origin("sdk", "t.h", c.Namespace.ordinary(), "file", "Index"),
+                               c.CType.qualified(scalar, true, false))
+  const nested = c.CType.pointer(c.CType.qualified(alias, false, true))
+  const merged = c.CType.pointer(c.CType.qualified(c.CType.integer(3, 32, true), true, true))
+  test.assert(nested:same(merged) and merged:same(nested))
+  test.assert(not nested:same(c.CType.qualified(c.CType.pointer(scalar), true, true)))
+  test.assert(not nested:same(c.CType.pointer(alias)))
+  test.assert(not scalar:same(c.CType.integer(4, 32, true)))
+  test.assert(not scalar:same(c.CType.integer(3, 32, false)))
+  test.assert(not c.CType.c_bool():same(c.CType.integer(1, 8, false)))
+  test.assert(not c.CType.array(alias, 3):same(c.CType.array(alias, nil)))
+end
+
+function test_raw_symbol_separation(_: test.Context)
+  const entry = c.raw_entry("a.b", "get")
+  const body = c.raw_body("a.b", "get", "a.b")
+  const copy = c.raw_body("a.b", "get", "consumer")
+  test.assert(entry ~= body and entry ~= copy and body ~= copy)
+  test.assert(entry ~= c.raw_entry("a_b", "get") and entry ~= c.raw_entry("a-b", "get"))
+  test.assert(body ~= c.raw_entry("a.b", "get_impl"))
+  test.assert(copy ~= c.raw_body("a.b", "get", "second"))
+  test.assert(copy ~= c.raw_body("a.b", "get", "consumer_copy"))
+  test.assert(c.bridge_name("a.b", 1) ~= c.bridge_name("a.b", 2))
+end
+
+function test_c_tag_completion(_: test.Context)
+  const forward = c.CType.tag(origin("a", "file"), c.TagKind.c_struct(), false)
+  const complete = c.CType.tag(origin("a", "file"), c.TagKind.c_struct(), true)
+  test.assert(forward:same(complete) and c.CType.pointer(complete):same(c.CType.pointer(forward)))
+  test.assert(not forward:same(c.CType.tag(origin("b", "file"), c.TagKind.c_struct(), true)))
+  test.assert(not forward:same(c.CType.tag(origin("a", "parameter"), c.TagKind.c_struct(), true)))
+  test.assert(not forward:same(c.CType.tag(origin("a", "file"), c.TagKind.c_union(), true)))
+end
+
+local function callback(name: string, variadic: boolean, convention: c.CallConv,
+                        attributes: const {string}): c.CType
+  const proto = c.Prototype({c.CType.floating(c.FloatKind.f32())}, {name}, c.CType.void_type(),
+                            variadic, convention, attributes)
+  return c.CType.pointer(c.CType.function_type(proto))
+end
+
+local function pair(left: c.CType, right: c.CType): c.CType
+  const proto = c.Prototype({left, right}, {"a", "b"}, c.CType.void_type(), false, c.CallConv.c(), {})
+  return c.CType.pointer(c.CType.function_type(proto))
+end
+
+function test_shared_c_prototype_graph(_: test.Context)
+  local left, right = c.CType.integer(3, 32, true), c.CType.integer(3, 32, true)
+  local different = c.CType.integer(3, 32, false)
+  for _ = 1, 24 do
+    different = pair(right, different)
+    left, right = pair(left, left), pair(right, right)
+  end
+  test.assert(left:same(right))
+  test.assert(not left:same(different) and not different:same(left))
+end
+
+function test_c_prototype_identity(_: test.Context)
+  const a = callback("first", false, c.CallConv.c(), {"regparm(1)"})
+  test.assert(a:same(callback("other", false, c.CallConv.c(), {"regparm(1)"})))
+  test.assert(not a:same(callback("first", true, c.CallConv.c(), {"regparm(1)"})))
+  test.assert(not a:same(callback("first", false, c.CallConv.stdcall(), {"regparm(1)"})))
+  test.assert(not a:same(callback("first", false, c.CallConv.c(), {"regparm(2)"})))
+
+  -- C11 6.2.7 CType:compatible preserves calling convention & ABI attributes while
+  -- ignoring top-level parameter qualifiers and matching unknown/known array extents.
+  const cint = c.CType.integer(3, 32, true)
+  const qcint = c.CType.qualified(cint, true, false)
+  const fn_c = c.CType.pointer(c.CType.function_type(c.Prototype({cint}, {"x"}, cint, false, c.CallConv.c(), {})))
+  const fn_cq = c.CType.pointer(c.CType.function_type(c.Prototype({qcint}, {"y"}, cint, false, c.CallConv.c(), {})))
+  const fn_win = c.CType.pointer(c.CType.function_type(c.Prototype({cint}, {"x"}, cint, false, c.CallConv.win64(), {})))
+  const fn_r1 = c.CType.pointer(c.CType.function_type(c.Prototype({cint}, {"x"}, cint, false, c.CallConv.c(), {"regparm(1)"})))
+  const fn_r2 = c.CType.pointer(c.CType.function_type(c.Prototype({cint}, {"x"}, cint, false, c.CallConv.c(), {"regparm(2)"})))
+  test.assert(fn_c:compatible(fn_cq) and fn_cq:compatible(fn_c))
+  test.assert(not fn_c:compatible(fn_win) and not fn_win:compatible(fn_c))
+  test.assert(not fn_r1:compatible(fn_r2) and not fn_r2:compatible(fn_r1))
+  test.assert(not fn_c:compatible(fn_r1))
+end
+
+function test_unit_origin_role_keys(_: test.Context)
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const abi_a, abi_b = strings.rep("K", 32), strings.rep("M", 32)
+  const spec_a = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, abi_a)
+  const spec_b = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, abi_b)
+  const pack_a = target.TargetPack(spec_a, "/pack", "", {"/pack/inc"}, {}, {}, {}, {}, {}, strings.rep("P", 32))
+  const pack_b = target.TargetPack(spec_b, "/pack", "", {"/pack/inc"}, {}, {}, {}, {}, {}, strings.rep("Q", 32))
+  const tools_1 = target.Toolchain("cc", "q", "", "", "", "/res", "1", {"/usr/include"})
+  const tools_2 = target.Toolchain("cc", "q", "", "", "", "/res", "1", {"/opt/include"})
+  const headers: const {c.Header} = {c.Header("/work/pkg/sub/m.titan", "local.h", true)}
+  const key_1, key_2 = strings.rep("A", 32), strings.rep("B", 32)
+  const env_1 = c.Environment("pkg.sub", headers, {}, {"/extra/inc"}, key_1)
+  const env_2 = c.Environment("pkg.sub", headers, {}, {"/other/inc"}, key_2)
+  const u1 = env_1:unit(pack_a, tools_1)
+  const u2 = env_2:unit(pack_a, tools_1)
+  const u_alt_sys = env_1:unit(pack_a, tools_2)
+  const u_alt_abi = env_1:unit(pack_b, tools_1)
+  -- Order: include:1, pack:1, resource:1, system:1, source:1, source:1:parent:1
+  test.assert(#u1.roles == 6 and #u2.roles == 6)
+  test.assert(u1.roles[1] == key_1 .. "include:1" and u2.roles[1] == key_2 .. "include:1")
+  test.assert(u1.roles[2] == abi_a .. "pack:1" and u2.roles[2] == abi_a .. "pack:1")
+  test.assert(u1.roles[3] == abi_a .. "resource:1" and u2.roles[3] == abi_a .. "resource:1")
+  test.assert(strings.sub(u1.roles[4], 33) == "system:1" and u1.roles[4] == u2.roles[4])
+  test.assert(strings.sub(u1.roles[4], 1, 32) ~= key_1 and strings.sub(u1.roles[4], 1, 32) ~= abi_a)
+  test.assert(u1.roles[4] ~= u_alt_sys.roles[4] and u1.roles[4] ~= u_alt_abi.roles[4])
+  test.assert(u_alt_abi.roles[2] == abi_b .. "pack:1" and u_alt_abi.roles[3] == abi_b .. "resource:1")
+  test.assert(u1.roles[5] == key_1 .. "source:1" and u2.roles[5] == key_2 .. "source:1")
+  test.assert(u1.roles[6] == key_1 .. "source:1:parent:1" and u2.roles[6] == key_2 .. "source:1:parent:1")
+end
+
+-- Item 45 #6 (cdeclarator_spec.lua L487-L650): shield typedef and tag bases
+-- with __typeof__(...) whenever the inner declarator starts with '('.
+function test_typeof_shielding_for_macro_shadowed_declarators(_: test.Context)
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const abi_k = strings.rep("K", 32)
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, abi_k)
+  const pack = target.TargetPack(spec, "/pack", "", {}, {}, {}, {}, {}, {}, strings.rep("P", 32))
+  const tools = target.Toolchain("cc", "q", "", "", "", "/res", "1")
+  const i32 = c.CType.integer(3, 32, true)
+  const f64 = c.CType.floating(c.FloatKind.f64())
+  const box_tag = c.CType.tag(c.Origin("m", "h.h", c.Namespace.tag(), "file", "cui_box"), c.TagKind.c_struct(), true)
+  const box = c.CType.typedef(c.Origin("m", "h.h", c.Namespace.ordinary(), "file", "cui_box"), box_tag)
+  const st_t = c.CType.tag(c.Origin("m", "h.h", c.Namespace.tag(), "file", "stat"), c.TagKind.c_struct(), true)
+  const un_t = c.CType.tag(c.Origin("m", "h.h", c.Namespace.tag(), "file", "cell"), c.TagKind.c_union(), true)
+  const en_t = c.CType.tag(c.Origin("m", "h.h", c.Namespace.tag(), "file", "color"), c.TagKind.c_enum(), true)
+  const cb = function(ret: c.CType, ins: const {c.CType}): c.CType
+    const names: {string} = {}
+    for i = 1, #ins do names[i] = "" end
+    return c.CType.pointer(c.CType.function_type(c.Prototype(ins, names as const {string}, ret, false, c.CallConv.c(), {})))
+  end
+  const maker = cb(box, {i32, i32})
+  const const_maker = c.CType.qualified(maker, true, false)
+  const makers4 = c.CType.array(maker, 4)
+  const q_ret = cb(c.CType.qualified(box, true, false), {})
+  const rows = c.CType.pointer(c.CType.array(box, 2))
+  const cv_rows = c.CType.pointer(c.CType.array(c.CType.qualified(box, true, true), 2))
+  const grid = c.CType.array(rows, 3)
+  const inner_cb = cb(box, {i32})
+  const factory = cb(inner_cb, {})
+  const relay = cb(box, {inner_cb})
+  const consume = c.CType.function_type(c.Prototype({inner_cb, box}, {"", ""}, c.CType.void_type(), false, c.CallConv.c(), {}))
+  const unnamed_fn_param = c.CType.function_type(c.Prototype(
+    {c.CType.function_type(c.Prototype({i32}, {""}, box, false, c.CallConv.c(), {}))},
+    {""}, c.CType.void_type(), false, c.CallConv.c(), {}))
+  const kw_cb = cb(c.CType.integer(4, 64, false), {})
+  const dbl_cb = cb(f64, {})
+  const void_cb = cb(c.CType.void_type(), {})
+  const vptr_cb = cb(c.CType.pointer(c.CType.void_type()), {})
+  const box_ptr_cb = cb(c.CType.pointer(box), {c.CType.pointer(st_t), box})
+  const hdrs: const {c.Header} = {
+    c.Header("/u.titan", "T_MAKER", false, c.TypeDef("T_MAKER", maker, "u")),
+    c.Header("/u.titan", "T_CMAKER", false, c.TypeDef("T_CMAKER", const_maker, "u")),
+    c.Header("/u.titan", "T_MAKERS4", false, c.TypeDef("T_MAKERS4", makers4, "u")),
+    c.Header("/u.titan", "T_ST_CB", false, c.TypeDef("T_ST_CB", cb(st_t, {}), "u")),
+    c.Header("/u.titan", "T_UN_CB", false, c.TypeDef("T_UN_CB", cb(un_t, {}), "u")),
+    c.Header("/u.titan", "T_EN_CB", false, c.TypeDef("T_EN_CB", cb(en_t, {}), "u")),
+    c.Header("/u.titan", "T_ST_ROWS", false, c.TypeDef("T_ST_ROWS", c.CType.pointer(c.CType.array(st_t, 2)), "u")),
+    c.Header("/u.titan", "T_QRET", false, c.TypeDef("T_QRET", q_ret, "u")),
+    c.Header("/u.titan", "T_CVROWS", false, c.TypeDef("T_CVROWS", cv_rows, "u")),
+    c.Header("/u.titan", "T_ROWS", false, c.TypeDef("T_ROWS", rows, "u")),
+    c.Header("/u.titan", "T_GRID", false, c.TypeDef("T_GRID", grid, "u")),
+    c.Header("/u.titan", "T_FACT", false, c.TypeDef("T_FACT", factory, "u")),
+    c.Header("/u.titan", "T_RELAY", false, c.TypeDef("T_RELAY", relay, "u")),
+    c.Header("/u.titan", "T_CONS", false, c.TypeDef("T_CONS", consume, "u")),
+    c.Header("/u.titan", "T_UFN", false, c.TypeDef("T_UFN", unnamed_fn_param, "u")),
+    c.Header("/u.titan", "T_KW", false, c.TypeDef("T_KW", kw_cb, "u")),
+    c.Header("/u.titan", "T_DBL", false, c.TypeDef("T_DBL", dbl_cb, "u")),
+    c.Header("/u.titan", "T_VOID", false, c.TypeDef("T_VOID", void_cb, "u")),
+    c.Header("/u.titan", "T_VPTR", false, c.TypeDef("T_VPTR", vptr_cb, "u")),
+    c.Header("/u.titan", "T_PLAIN", false, c.TypeDef("T_PLAIN", box, "u")),
+    c.Header("/u.titan", "T_PTR", false, c.TypeDef("T_PTR", c.CType.pointer(box), "u")),
+    c.Header("/u.titan", "T_ARR", false, c.TypeDef("T_ARR", c.CType.array(box, 2), "u")),
+    c.Header("/u.titan", "T_BPTRCB", false, c.TypeDef("T_BPTRCB", box_ptr_cb, "u")),
+  }
+  const src = c.Environment("u", hdrs, {}, {}, strings.rep("E", 32)):unit(pack, tools).source
+  test.assert(strings.find(src, "typedef __typeof__(cui_box) (*T_MAKER)(int , int );") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(cui_box) (*const T_CMAKER)(int , int );") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(cui_box) (*T_MAKERS4[4])(int , int );") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(struct stat) (*T_ST_CB)(void);") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(union cell) (*T_UN_CB)(void);") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(enum color) (*T_EN_CB)(void);") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(struct stat) (*T_ST_ROWS)[2];") ~= nil, src)
+  test.assert(strings.find(src, "typedef const __typeof__(cui_box) (*T_QRET)(void);") ~= nil, src)
+  test.assert(strings.find(src, "typedef const volatile __typeof__(cui_box) (*T_CVROWS)[2];") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(cui_box) (*T_ROWS)[2];") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(cui_box) (*T_GRID[3])[2];") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(cui_box) (*(*T_FACT)(void))(int );") ~= nil, src)
+  test.assert(strings.find(src, "typedef __typeof__(cui_box) (*T_RELAY)(__typeof__(cui_box) (*)(int ));") ~= nil, src)
+  test.assert(strings.find(src, "typedef void T_CONS(__typeof__(cui_box) (*)(int ), cui_box );") ~= nil, src)
+  test.assert(strings.find(src, "typedef void T_UFN(__typeof__(cui_box) (int ));") ~= nil, src)
+  -- Keyword/builtin bases and non-parenthesized declarators stay unwrapped
+  test.assert(strings.find(src, "typedef unsigned long (*T_KW)(void);") ~= nil, src)
+  test.assert(strings.find(src, "typedef double (*T_DBL)(void);") ~= nil, src)
+  test.assert(strings.find(src, "typedef void (*T_VOID)(void);") ~= nil, src)
+  test.assert(strings.find(src, "typedef void *(*T_VPTR)(void);") ~= nil, src)
+  test.assert(strings.find(src, "typedef cui_box T_PLAIN;") ~= nil, src)
+  test.assert(strings.find(src, "typedef cui_box *T_PTR;") ~= nil, src)
+  test.assert(strings.find(src, "typedef cui_box T_ARR[2];") ~= nil, src)
+  test.assert(strings.find(src, "typedef cui_box *(*T_BPTRCB)(struct stat *, cui_box );") ~= nil, src)
+end
+
+function test_find_layout_typedef_alignment_and_tag_isolation(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const f4 = c.CField("x", int, 0, nil, 4, false)
+  const f1 = c.CField("x", int, 0, nil, 1, false)
+  const orig = function(name: string, ns: c.Namespace, root: string?): c.Origin
+    return c.Origin(root or (strings.rep("e", 32) .. "include:1"), "align.h", ns, "file", name)
+  end
+  const tag_o = orig("ProbeNode", c.Namespace.tag())
+  const tag_t = c.CType.tag(tag_o, c.TagKind.c_struct(), true)
+  const norm_o = orig("Normal", c.Namespace.ordinary())
+  const norm_t = c.CType.typedef(norm_o, tag_t)
+  const over_o = orig("Over", c.Namespace.ordinary())
+  const over_t = c.CType.typedef(over_o, tag_t)
+  const small_o = orig("Small", c.Namespace.ordinary())
+  const small_t = c.CType.typedef(small_o, tag_t)
+  const small2_o = orig("Small2", c.Namespace.ordinary())
+  const small2_t = c.CType.typedef(small2_o, small_t)
+  const titan_o = orig("MySmall", c.Namespace.ordinary(), "module:app")
+  const titan_t = c.CType.typedef(titan_o, small_t)
+
+  const l_tag = c.CRecordLayout(4, 4, {f4})
+  const l_norm = c.CRecordLayout(4, 4, {f4})
+  const l_over = c.CRecordLayout(4, 32, {f4})
+  const l_small = c.CRecordLayout(4, 1, {f1})
+
+  const d_tag = c.Declaration(tag_o, tag_t, l_tag, nil)
+  const d_norm = c.Declaration(norm_o, norm_t, l_norm, nil)
+  const d_over = c.Declaration(over_o, over_t, l_over, nil)
+  const d_small = c.Declaration(small_o, small_t, l_small, nil)
+
+  -- Order-independent resolution when authoritative bare tag is present alongside custom aliases.
+  const orders: const {const {c.Declaration}} = {{d_over, d_norm, d_small, d_tag}, {d_small, d_norm, d_over, d_tag}}
+  for i = 1, #orders do
+    const list = orders[i]
+    test.assert(c.find_layout(list, tag_t) == l_tag)
+    test.assert(c.find_layout(list, norm_t) == l_norm)
+    test.assert(c.find_layout(list, over_t) == l_over)
+    test.assert(c.find_layout(list, small_t) == l_small)
+    test.assert(c.find_layout(list, small2_t) == l_small)
+    test.assert(c.find_layout(list, titan_t) == l_small)
+  end
+
+  -- Without a bare tag, never pick an over-aligned or disagreeing typedef by list order.
+  test.assert(c.find_layout({d_over, d_norm}, tag_t) == nil)
+  test.assert(c.find_layout({d_norm, d_over}, tag_t) == nil)
+  test.assert(c.find_layout({d_over}, tag_t) == nil)
+  test.assert(c.find_layout({d_small, d_norm}, tag_t) == nil)
+  test.assert(c.find_layout({d_norm, d_small}, tag_t) == nil)
+  -- Unambiguous natural typedef alone still serves as fallback (e.g. anonymous typedefs).
+  test.assert(c.find_layout({d_norm}, tag_t) == l_norm)
+end

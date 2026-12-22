@@ -1,0 +1,616 @@
+-- Compile and certify external --c-source files under <output>/.native/.
+-- Every invocation preprocesses with -MD (and -MP on POSIX paths containing
+-- literal backslashes) so header edits, shadowing headers, macro changes,
+-- and compiler swaps invalidate cached objects without scanning -I trees.
+
+local const native_cert_magic = "TNC\1"
+local const native_cert_bytes = 72
+
+local function try_read(files: resolver.Files, filename: string, limit: integer): string?
+  case files:inspect(filename)
+  when cancelled() then raise Stop.cancelled()
+  when ok(entry) then
+    case entry
+    when file(real) then
+      case files:read(real, limit)
+      when cancelled() then raise Stop.cancelled()
+      when ok(data) then return data
+      end
+    end
+  end
+  return nil
+end
+
+local function is_drive_letter(b: integer): boolean
+  return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+end
+
+-- Native -MD/-MF output is data, not a Make program. Preserve prerequisite
+-- order while decoding GCC/Clang escaping. With exact_main (POSIX -MP),
+-- phony rules name included headers without trusting Clang's slash-folded TU.
+local function parse_depfile(text: string, filename: string, exact_main: string?): const {string}
+  const bad = function(message: string)
+    raise Stop.failed({issue(diagnostic.Stage.link(), filename, "Depfile", message)})
+  end
+  if strings.find(text, "\0") ~= nil then bad("depfile must be a NUL-free string") end
+  const phony = exact_main ~= nil
+  const result: {string} = {}
+  if exact_main then result[1] = exact_main end
+  const seen: {string: boolean} = {}
+  const observed: {string: integer} = {}
+  const token_buf = strings.writer()
+  defer token_buf:close()
+  local in_token = false
+  local token_len = 0
+  local token_first = 0
+  local prerequisites = false
+  local targets = 0
+  local rules = 0
+  local remaining = 0
+  local target_name = ""
+  local has_input = false
+  local duplicate: string?
+
+  const push_byte = function(s: string, b: integer)
+    if token_len == 0 then token_first = b end
+    token_buf:write(s)
+    token_len = token_len + 1
+    in_token = true
+  end
+
+  const flush = function()
+    if not in_token then return end
+    const name = token_buf:drain()
+    in_token, token_len, token_first = false, 0, 0
+    if prerequisites then
+      if phony then
+        has_input = true
+        if rules == 0 then
+          observed[name] = (observed[name] or 0) + 1
+          remaining = remaining + 1
+        end
+      elseif not seen[name] then
+        seen[name] = true
+        result[#result + 1] = name
+      end
+    else
+      targets = targets + 1
+      target_name = name
+    end
+  end
+
+  const finish = function()
+    flush()
+    if targets ~= 0 and not prerequisites then bad("depfile rule has no target separator") end
+    if prerequisites then
+      if phony and rules > 0 then
+        if targets ~= 1 or has_input then bad("invalid phony dependency rule") end
+        const count = observed[target_name] or 0
+        if count == 0 then bad("phony dependency is absent from the primary rule: " .. target_name) end
+        observed[target_name] = count - 1
+        remaining = remaining - 1
+        if seen[target_name] then
+          if not duplicate then duplicate = target_name end
+        else
+          seen[target_name] = true
+          result[#result + 1] = target_name
+        end
+      end
+      rules = rules + 1
+    end
+    prerequisites, targets, has_input = false, 0, false
+  end
+
+  const n = #text
+  local i = 1
+  while i <= n do
+    const b = strings.byte(text, i)
+    const nb = i < n and strings.byte(text, i + 1) or 0
+    if b == 92 then
+      if nb == 10 then
+        flush()
+        i = i + 2
+      elseif nb == 13 and i + 2 <= n and strings.byte(text, i + 2) == 10 then
+        flush()
+        i = i + 3
+      elseif nb == 32 or nb == 9 or nb == 35 or nb == 58 or nb == 92 then
+        push_byte(strings.sub(text, i + 1, i + 1), nb)
+        i = i + 2
+      elseif i == n then
+        bad("depfile ends in an escape")
+      else
+        push_byte("\\", 92)
+        i = i + 1
+      end
+    elseif b == 36 then
+      if nb ~= 36 then bad("depfile contains a Make variable") end
+      push_byte("$", 36)
+      i = i + 2
+    elseif b == 35 then
+      while i <= n and strings.byte(text, i) ~= 10 do i = i + 1 end
+    elseif b == 10 or b == 13 then
+      finish()
+      if b == 13 and nb == 10 then i = i + 2 else i = i + 1 end
+    elseif b == 32 or b == 9 then
+      flush()
+      i = i + 1
+    elseif b == 58 then
+      const drive = token_len == 1 and is_drive_letter(token_first) and (nb == 47 or nb == 92)
+      if drive then
+        push_byte(":", 58)
+      elseif not prerequisites then
+        flush()
+        if targets == 0 then bad("depfile rule has no target") end
+        prerequisites = true
+      else
+        bad("depfile contains an unescaped prerequisite colon")
+      end
+      i = i + 1
+    else
+      push_byte(strings.sub(text, i, i), b)
+      i = i + 1
+    end
+  end
+  finish()
+  if rules == 0 then bad("depfile contains no rules") end
+  if phony and remaining ~= 1 then bad("incomplete phony dependency inventory") end
+  if duplicate then
+    if exact_main then
+      for spelling, left in iteration.pairs(observed) do
+        if left == 1 and strings.find(spelling, "\\") ~= nil then return result as const {string} end
+      end
+    end
+    bad("ambiguous dependency spelling: " .. duplicate)
+  end
+  if #result == 0 then bad("empty C dependency file") end
+  return result as const {string}
+end
+
+local function render_depfile(rule_target: string, inputs: const {string}): string
+  const out = strings.writer()
+  defer out:close()
+  out:write(rule_target .. ":")
+  for i = 1, #inputs do
+    const name = inputs[i]
+    if strings.find(name, "\r") ~= nil or strings.find(name, "\n") ~= nil or strings.find(name, "\0") ~= nil then
+      fail("Depfile", "dependency path cannot be written to a depfile")
+    end
+    out:write(" ")
+    for j = 1, #name do
+      const b = strings.byte(name, j)
+      if b == 36 then out:write("$$")
+      elseif b == 92 or b == 32 or b == 9 or b == 35 or b == 58 then out:write("\\" .. strings.sub(name, j, j))
+      else out:write(strings.sub(name, j, j)) end
+    end
+  end
+  out:write("\n")
+  return out:drain()
+end
+
+local record ResolvedTool
+  const program: string
+  const selected: string
+  const canonical: string
+  const physical_digest: string
+  const identity: string
+end
+
+local function signed64(hash: sha256.Context, n: integer)
+  write(hash, strings.pack("<i8", n))
+end
+
+local function posix_join(dir: string, name: string): string
+  if #dir == 0 then return "./" .. name end
+  if strings.sub(dir, -1) == "/" then return dir .. name end
+  return dir .. "/" .. name
+end
+
+local function posix_selected(candidate: string): string
+  if strings.sub(candidate, 1, 1) == "/" then return candidate end
+  return posix_join(fs.pwd(), candidate)
+end
+
+-- Check one POSIX candidate without skipping past uncertain I/O or eligibility
+-- failures. Returns (selected, canonical, stat, stop).
+local function check_posix_candidate(candidate: string): (string?, string?, fs.Stat?, boolean)
+  local info: fs.Stat?
+  do
+    info = fs.stat(candidate)
+  catch
+    if error is async.OperationError and (error as async.OperationError).name == "ENOTDIR" then
+      return nil, nil, nil, false
+    end
+    return nil, nil, nil, true
+  end
+  if not info or info.kind ~= "file" then return nil, nil, nil, false end
+  case executable_access(candidate)
+  when allowed() then
+    local canonical = ""
+    do
+      canonical = fs.realpath(candidate)
+    catch
+      return nil, nil, nil, true
+    end
+    return posix_selected(candidate), canonical, info, true
+  when denied() then return nil, nil, nil, false
+  when uncertain() then return nil, nil, nil, true
+  end
+end
+
+-- Resolve the effective executable spelling and physical identity without
+-- guessing on unset PATH, non-POSIX hosts, or uncertain eligibility.
+local function resolve_posix_tool(program: string, cancel: diagnostic.Cancel): (string?, string?, fs.Stat?)
+  if #program == 0 or strings.find(program, "\0") ~= nil or path.separator ~= "/" then
+    return nil, nil, nil
+  end
+  if strings.find(program, "/") ~= nil then
+    checkpoint(cancel)
+    const selected?, canonical?, info? = check_posix_candidate(program)
+    return selected, canonical, info
+  end
+  const search? = os.getenv("PATH")
+  if search == nil then return nil, nil, nil end
+  local start = 1
+  while true do
+    checkpoint(cancel)
+    const colon? = strings.find(search, ":", start, true)
+    const dir = colon and strings.sub(search, start, colon - 1) or strings.sub(search, start)
+    const candidate = posix_join(dir, program)
+    const selected?, canonical?, info?, stop = check_posix_candidate(candidate)
+    if selected and canonical and info then return selected, canonical, info end
+    if stop then return nil, nil, nil end
+    if not colon then break end
+    start = colon + 1
+  end
+  return nil, nil, nil
+end
+
+local function probe_tool_version(program: string, cancel: diagnostic.Cancel, scrub: boolean?): string?
+  checkpoint(cancel)
+  const run_prog, run_args, opts = clean_env_command(program, {"--version"}, cancel, scrub)
+  const child = os.spawn(run_prog, run_args, ...opts)
+  defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  child.stdin:close()
+  const stdout, stderr = child.stdout, child.stderr
+  defer stdout:close()
+  defer stderr:close()
+  const drain_err = async.run<|nil, nil|>(function(): nil
+    for _ in stderr:read do end
+    return nil
+  end)
+  defer do
+    drain_err:cancel()
+    drain_task(drain_err)
+  end
+  const out = strings.writer()
+  defer out:close()
+  local size = 0
+  for chunk in stdout:read do
+    if cancel:cancelled() then return nil end
+    size = size + #chunk
+    if size > 4096 then
+      if child:is_running() then child:kill("kill") end
+      return nil
+    end
+    out:write(chunk)
+  end
+  drain_task(drain_err)
+  const status = child:wait()
+  if status.code ~= 0 or status.signal_number ~= 0 then return nil end
+  return out:drain()
+catch
+  if not (error is async.OperationError) then raise end
+  return nil
+end
+
+local function tool_physical_digest(files: resolver.Files, selected: string, canonical: string,
+                                    info: fs.Stat): string
+  const hash = sha256.Context()
+  token(hash, "titan.native.c.tool.phys.1")
+  token(hash, selected)
+  token(hash, canonical)
+  signed64(hash, info.device)
+  signed64(hash, info.inode)
+  signed64(hash, info.size)
+  signed64(hash, info.mode)
+  signed64(hash, info.modified_seconds)
+  signed64(hash, info.modified_nanoseconds)
+  const ctime? = stat_ctime_ns(canonical)
+  if ctime then
+    token(hash, "c")
+    signed64(hash, ctime)
+  else token(hash, "n") end
+  const bytes? = try_read(files, canonical, file_limit)
+  if bytes then
+    token(hash, "b")
+    token(hash, sha256.digest(bytes))
+  else token(hash, "x") end
+  return hash:finish()
+end
+
+local function check_c_tool(files: resolver.Files, tool: ResolvedTool, cancel: diagnostic.Cancel)
+  const selected?, canonical?, info? = resolve_posix_tool(tool.program, cancel)
+  if not selected or not canonical or not info or
+     selected ~= tool.selected or canonical ~= tool.canonical or
+     tool_physical_digest(files, selected, canonical, info) ~= tool.physical_digest then
+    fail("ChangedInput", "C compiler tool changed during build: " .. tool.selected)
+  end
+end
+
+local function resolve_tool(files: resolver.Files, program: string, cancel: diagnostic.Cancel,
+                            scrub: boolean?): ResolvedTool?
+  const selected?, canonical?, info? = resolve_posix_tool(program, cancel)
+  if not selected or not canonical or not info then return nil end
+  const physical_digest = tool_physical_digest(files, selected, canonical, info)
+  const version? = probe_tool_version(selected, cancel, scrub)
+  if not version then return nil end
+  const hash = sha256.Context()
+  token(hash, "titan.native.c.tool.2")
+  token(hash, physical_digest)
+  token(hash, version)
+  return ResolvedTool(program, selected, canonical, physical_digest, hash:finish())
+end
+
+local function c_compile_args(pack: target.TargetPack, chain: target.Toolchain,
+                              config: checker.ForeignConfig?): const {string}
+  const spec = pack.spec
+  const args = {"-target", spec.triple}
+  if #pack.sysroot > 0 then args[#args + 1] = "--sysroot=" .. pack.sysroot end
+  if #chain.resource_dir > 0 then
+    args[#args + 1] = "-nostdinc"
+    args[#args + 1] = "-resource-dir"
+    args[#args + 1] = chain.resource_dir
+  end
+  if spec.cpu ~= "generic" then
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = "-target-cpu"
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = spec.cpu
+  end
+  for i = 1, #spec.features do
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = "-target-feature"
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = spec.features[i]
+  end
+  case spec.profile
+  when validation() then args[#args + 1] = "-O0"; args[#args + 1] = "-g"; args[#args + 1] = "-fdebug-compilation-dir=."
+  when production() then args[#args + 1] = "-O2"
+  end
+  case spec.object_format
+  when elf() then args[#args + 1] = "-fPIC"
+  when macho() then args[#args + 1] = "-fPIC"
+  when wasm() then
+    args[#args + 1] = "-mexception-handling"
+    args[#args + 1] = "-mllvm"
+    args[#args + 1] = "-wasm-enable-sjlj"
+    args[#args + 1] = "-mllvm"
+    args[#args + 1] = "-wasm-use-legacy-eh=false"
+  end
+  for i = 1, #pack.defines do args[#args + 1] = "-D" .. pack.defines[i] end
+  if config then
+    for i = 1, #config.defines do args[#args + 1] = "-D" .. config.defines[i] end
+    for i = 1, #config.include_roots do args[#args + 1] = "-I" .. config.include_roots[i] end
+  end
+  local first_system = #pack.includes + 1
+  for i = 1, #pack.includes do
+    const dir = pack.includes[i]
+    if #pack.sysroot > 0 and strings.sub(dir, 1, #pack.sysroot) == pack.sysroot then
+      const sep = strings.sub(dir, #pack.sysroot + 1, #pack.sysroot + 1)
+      if sep == "/" or sep == "\\" then first_system = i; break end
+    end
+    args[#args + 1] = "-isystem"; args[#args + 1] = dir
+  end
+  if #chain.resource_dir > 0 then
+    args[#args + 1] = "-isystem"; args[#args + 1] = path.join(chain.resource_dir, "include")
+  end
+  for i = first_system, #pack.includes do
+    args[#args + 1] = "-isystem"; args[#args + 1] = pack.includes[i]
+  end
+  if #pack.sysroot == 0 and chain.system_includes then
+    case spec.source_label
+    when browser() then
+    else
+      for i = 1, #chain.system_includes do
+        args[#args + 1] = "-isystem"; args[#args + 1] = chain.system_includes[i]
+      end
+    end
+  end
+  return args as const {string}
+end
+
+local function Transaction:compile_c_one(files: resolver.Files, native_dir: string, source_arg: string,
+                                         canonical: string, prefix: const {string}, tool: ResolvedTool?,
+                                         incremental: boolean, omit_records: boolean,
+                                         cancel: diagnostic.Cancel, progress: Progress?): CompiledC
+  checkpoint(cancel)
+  const host, pack = self.host, self.host.pack
+  const clang = tool and tool.selected or host.tools.clang
+  const stem_hash = sha256.Context()
+  token(stem_hash, "titan.native.c.path.1")
+  token(stem_hash, canonical)
+  const stem = path.join(native_dir, hex(stem_hash:finish()))
+  const final_obj, final_cert, final_dep = stem .. ".o", stem .. ".cert", stem .. ".d"
+  const tmp = self:scratch(self.root)
+  const pre_i, pre_d = path.join(tmp, "out.i"), path.join(tmp, "out.d")
+
+  const authored = take(files:read(canonical, file_limit))
+  const authored_digest = sha256.digest(authored)
+
+  local exact_main: string?
+  if path.separator == "/" and strings.find(source_arg, "\\") ~= nil then exact_main = source_arg end
+
+  const pre_args: {string} = {}
+  append_args(pre_args, prefix)
+  pre_args[#pre_args + 1] = "-E"
+  pre_args[#pre_args + 1] = "-P"
+  pre_args[#pre_args + 1] = "-MD"
+  if exact_main then pre_args[#pre_args + 1] = "-MP" end
+  pre_args[#pre_args + 1] = "-MF"
+  pre_args[#pre_args + 1] = pre_d
+  pre_args[#pre_args + 1] = "-MT"
+  pre_args[#pre_args + 1] = "titan-native"
+  pre_args[#pre_args + 1] = source_arg
+  pre_args[#pre_args + 1] = "-o"
+  pre_args[#pre_args + 1] = pre_i
+  const scrub = is_wasm_format(pack.spec.object_format)
+  execute(clang, pre_args, cancel, scrub, progress)
+
+  const dep_bytes = take(files:read(pre_d, file_limit))
+  const pre_bytes = take(files:read(pre_i, file_limit))
+  const raw_deps = parse_depfile(dep_bytes, source_arg, exact_main)
+  const seen_spelling: {string: boolean} = {[source_arg] = true}
+  const digest_by_real: {string: string} = {[canonical] = authored_digest}
+  const deps: {DepDigest} = {DepDigest(source_arg, canonical, authored_digest)}
+  for i = 1, #raw_deps do
+    checkpoint(cancel)
+    const spelling = raw_deps[i]
+    if not seen_spelling[spelling] then
+      seen_spelling[spelling] = true
+      case take(files:inspect(spelling))
+      when file(dep_path) then
+        local dep_digest = digest_by_real[dep_path] or ""
+        if #dep_digest == 0 then
+          dep_digest = sha256.digest(take(files:read(dep_path, file_limit)))
+          digest_by_real[dep_path] = dep_digest
+        end
+        deps[#deps + 1] = DepDigest(spelling, dep_path, dep_digest)
+      else raise Stop.failed({issue(diagnostic.Stage.link(), spelling, "Depfile", "missing C dependency: " .. spelling)}) end
+    end
+  end
+
+  -- Protect every source and preprocessed header against all staged outputs
+  -- and register them for final pre-publish revalidation (hits and misses).
+  for i = 1, #deps do
+    self:protect_path(deps[i].resolved)
+    self:track_c_dep(deps[i])
+  end
+
+  const dep_output = exact_main and render_depfile("titan-native", raw_deps) or dep_bytes
+  const cacheable = tool ~= nil
+  local input_digest = ""
+  if tool then
+    const input_hash = sha256.Context()
+    token(input_hash, "titan.native.c.input.3")
+    token(input_hash, pack.build_key)
+    token(input_hash, tool.identity)
+    strings_key(input_hash, prefix)
+    token(input_hash, canonical)
+    token(input_hash, authored_digest)
+    token(input_hash, sha256.digest(pre_bytes))
+    count(input_hash, #deps)
+    for i = 1, #deps do
+      token(input_hash, deps[i].spelling)
+      token(input_hash, deps[i].resolved)
+      token(input_hash, deps[i].digest)
+    end
+    input_digest = input_hash:finish()
+  end
+
+  if incremental and cacheable then
+    const cert_data? = try_read(files, final_cert, native_cert_bytes)
+    if cert_data and #cert_data == native_cert_bytes and strings.sub(cert_data, 1, 4) == native_cert_magic and
+       strings.sub(cert_data, 5, 36) == input_digest then
+      const expected_obj = strings.sub(cert_data, 37, 68)
+      const obj_data? = try_read(files, final_obj, file_limit)
+      const disk_dep? = try_read(files, final_dep, file_limit)
+      if obj_data and disk_dep and disk_dep == dep_output and sha256.digest(obj_data) == expected_obj then
+        const obj_check: {backend.ObjectFile} = {backend.ObjectFile(path.basename(final_obj), obj_data)}
+        case objects.check_provider(obj_check as const {backend.ObjectFile}, pack.spec,
+                                    metadata.reader(), cancel, objects.ProviderPolicy.support())
+        when cancelled() then raise Stop.cancelled()
+        when ok() then
+          self:claim_existing(final_obj)
+          self:claim_existing(final_cert)
+          self:claim_existing(final_dep)
+          self:track_linked(final_obj, expected_obj)
+          if progress then progress:source_up_to_date() end
+          return CompiledC(final_obj, final_obj, expected_obj, true)
+        end
+      end
+    end
+  end
+
+  -- Stage with the final <sha256>.o basename so cold and warm archives match.
+  const staged = path.join(tmp, path.basename(final_obj))
+  const cc_args: {string} = {}
+  append_args(cc_args, prefix)
+  cc_args[#cc_args + 1] = "-c"
+  cc_args[#cc_args + 1] = source_arg
+  cc_args[#cc_args + 1] = "-o"
+  cc_args[#cc_args + 1] = staged
+  if progress then progress:source_begin(source_arg) end
+  local source_ok = false
+  defer do
+    if progress and not source_ok then progress:source_failed(source_arg) end
+  end
+  execute(clang, cc_args, cancel, scrub, progress)
+
+  -- Re-check the selected C tool, source, and every preprocessed header (both
+  -- symlink resolution and file bytes) immediately as well as before final publish.
+  if tool then
+    checkpoint(cancel)
+    check_c_tool(files, tool, cancel)
+  end
+  for i = 1, #deps do
+    checkpoint(cancel)
+    check_c_dep(files, deps[i])
+  end
+
+  const obj_bytes = take(files:read(staged, file_limit))
+  const obj_check: {backend.ObjectFile} = {backend.ObjectFile(path.basename(final_obj), obj_bytes)}
+  take(objects.check_provider(obj_check as const {backend.ObjectFile}, pack.spec, metadata.reader(), cancel,
+                              objects.ProviderPolicy.support()))
+  const obj_digest = sha256.digest(obj_bytes)
+
+  fs.write_file(self:reserve(final_obj), obj_bytes)
+  if cacheable and not omit_records then
+    fs.write_file(self:reserve(final_cert), native_cert_magic .. input_digest .. obj_digest .. "\0\0\0\0")
+  end
+  fs.write_file(self:reserve(final_dep), dep_output)
+  self:track_linked(staged, obj_digest)
+  source_ok = true
+  if progress then progress:source_done(source_arg) end
+  return CompiledC(final_obj, staged, obj_digest, false)
+end
+
+function Transaction:compile_c(sources: const {string}, config: checker.ForeignConfig?,
+                               incremental: boolean, omit_records: boolean,
+                               cancel: diagnostic.Cancel, progress: Progress?): diagnostic.Result<|const {CompiledC}|>
+  return guarded<|const {CompiledC}|>(diagnostic.Stage.link(), self.root, function(): const {CompiledC}
+    if #sources == 0 then return {} end
+    const files = resolver.filesystem()
+    const native_dir = path.join(self.root, ".native")
+    const prefix = c_compile_args(self.host.pack, self.host.tools, config)
+    const tool? = resolve_tool(files, self.host.tools.clang, cancel,
+                               is_wasm_format(self.host.pack.spec.object_format))
+
+    if tool then
+      self.c_tool_checks[#self.c_tool_checks + 1] = function(fs_files: resolver.Files, tok: diagnostic.Cancel)
+        check_c_tool(fs_files, tool, tok)
+      end
+      self:protect_path(tool.canonical)
+    end
+    const by_canonical: {string: CompiledC} = {}
+    const results: {CompiledC} = {}
+    for i = 1, #sources do
+      checkpoint(cancel)
+      const named = sources[i]
+      if #named == 0 or strings.find(named, "\0") ~= nil then
+        fail("NativeInputs", "--c-source path must be a non-empty NUL-free string")
+      end
+      case take(files:inspect(named))
+      when file(canonical) then
+        const existing? = by_canonical[canonical]
+        if existing then results[i] = existing
+        else
+          const built = self:compile_c_one(files, native_dir, named, canonical, prefix, tool,
+                                           incremental, omit_records, cancel, progress)
+          by_canonical[canonical] = built
+          results[i] = built
+        end
+      else fail("NativeInputs", "expected an existing regular file for --c-source: " .. named) end
+    end
+    return results as const {CompiledC}
+  end)
+end

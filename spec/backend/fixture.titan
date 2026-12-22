@@ -1,0 +1,1224 @@
+record Cell
+  text: string
+  count: integer
+end
+
+record Maybe
+  n: integer?
+  s: string?
+end
+
+record Secret
+  local token: string
+  text: string
+  count: integer
+end
+
+function hidden(text: string, n: integer): Secret
+  return Secret("private", text, n)
+end
+
+function append(c: Cell, n: integer): integer
+  c.text = c.text .. ":" .. n .. ":" .. 3.0
+  c.count = c.count + n
+  return #c.text
+end
+
+function label(c: Cell): string return c.text end
+
+function lookup(m: {string: integer}, key: string): integer
+  return m[key]
+end
+
+function update(m: {string: integer}, key: string, n: integer): integer
+  m[key] = n
+  return m[key]
+end
+
+function literal(key: string, n: integer): integer
+  local m: {string: integer} = { [key] = n, ["other"] = 77 }
+  return m[key]
+end
+
+function count(s: string): integer
+  local c: Cell = { text = "hello" .. s, count = 1 }
+  return #c.text + c.count
+end
+
+function adjust(x: integer): integer
+  local y: integer
+  if x < 0 then
+    y = x + 7
+  else
+    y = x - 7
+  end
+  return y
+end
+
+function negative(x: integer): boolean
+  return x < 0
+end
+
+function real(x: integer): float
+  return x
+end
+
+function caught(x: integer): integer
+  do
+    x = x + 1
+    if x < 5 then raise x end
+  catch
+    x = x + 2
+  end
+  return x
+end
+
+function protected_load(m: {string: integer}, key: string): integer
+  do
+    return m[key]
+  catch
+    return 0 - 1
+  end
+end
+
+function raised_again(s: string): integer
+  do
+    raise s, "previous.trace"
+  catch
+    raise
+  end
+end
+
+function observe_trace(s: string): string
+  do
+    raised_again(s)
+    return "no error"
+  catch
+    return traceback
+  end
+end
+
+function pair(n: integer): (integer, string)
+  return n, "pair:" .. n
+end
+
+function record_exit(c: Cell, name: string)
+  c.text = c.text .. name
+end
+
+function ordered(c: Cell): (integer, string)
+  defer record_exit(c, "outer")
+  local label = "inner"
+  defer do record_exit(c, label) end
+  c.count = c.count + 1
+  return pair(c.count)
+end
+
+function replacing(c: Cell): integer
+  defer record_exit(c, "after")
+  defer raise "replacement"
+  return 42
+end
+
+function early(c: Cell, fail: boolean): integer
+  defer record_exit(c, "done")
+  do
+    if fail then raise nil end
+    return 19
+  catch
+    return 23
+  end
+end
+
+function resumed(c: Cell)
+  do
+    defer record_exit(c, "cleanup")
+    c.text = c.text .. "body"
+  end
+  c.text = c.text .. "after"
+end
+
+function rescue(c: Cell): string
+  do
+    defer record_exit(c, "left")
+    raise "abort", "pinned.trace"
+  catch
+    return traceback
+  end
+end
+
+function guarded_map(c: Cell, input: {string: integer}): integer
+  do
+    defer do c.count = c.count + 1 end
+    defer do c.count = c.count + 1 end
+    return input["missing"]
+  catch
+    c.count = c.count + 40
+    c.text = error
+    return c.count
+  end
+end
+
+union Token
+  local hidden(integer)
+  lit(integer)
+  local marker()
+  label(text: string, n: integer)
+  empty()
+end
+
+union Other
+  lit(integer)
+end
+
+function Token:score(k: integer): integer
+  case self
+  when lit(n) then return n + k
+  when label(text, n) then return #text + n + k
+  when empty() then return k
+  when marker() then return 100
+  when hidden(n) then return n
+  end
+end
+
+function Token.make(n: integer): Token return Token.hidden(n) end
+
+function reorder(n: integer, text: string): integer
+  local t = Token.label { n=n, text=text }
+  local x: integer
+  case t
+  when empty() then x = 3
+  when lit(v) then x = v
+  when label{a=n, name=text} then x = a + #name
+  else x = 9 end
+  return x
+end
+
+record Offset
+  local delta: integer
+end
+
+function Offset.new(seed: integer): Offset return {delta=seed + 1} end
+function Offset:add(n: integer): integer return self.delta + n end
+function Offset.fixed(): Offset return Offset(41) end
+
+function measure(n: integer): integer
+  return Offset{seed=n}:add{n=5}
+end
+
+function Offset:tune(n: integer)
+  self.delta = self.delta + n
+end
+
+function captured(n: integer): integer
+  local object = Offset(n)
+  local action = object:add
+  object:tune(2)
+  return action(3)
+end
+
+function exported(n: integer): function(integer): integer
+  local object = Offset(n)
+  return object:add
+end
+
+local function as_type<|T|>(v: value): T return v end
+local function partly<|T|>(v: value): (integer,T) return 43, v end
+function discarded_projection(): integer
+  as_type<|integer|>("discarded")
+  const number = partly<|integer|>("suffix")
+  return number
+end
+function required_projection(): integer return as_type<|integer|>("needed") end
+
+local callback_slot: function(integer): integer = nil as value
+function take_callback(item: value): function(integer): integer
+  callback_slot = item
+  return callback_slot
+end
+function is_callback(item: value): boolean return item is function(integer): integer end
+function pass_callback(action: function(integer): integer): value return action end
+
+function call_action(action: function(integer): integer, n: integer): integer
+  return action(n)
+end
+
+record Crate<|T|>
+  item: T
+end
+
+function Crate:get(): T return self.item end
+function identity<|T|>(item: T): T return item end
+
+union MaybeValue<|T|>
+  some(item: T)
+  none()
+end
+
+function generic_int(n: integer): integer
+  return identity<|integer|>(Crate(n):get())
+end
+
+function generic_text(text: string): string
+  local c = Crate<|string|>(text)
+  return c.item
+end
+
+function generic_item(v: MaybeValue<|integer|>): integer
+  case v
+  when some(item) then return item
+  when none() then return 0
+  end
+end
+
+function generic_guard(v: Crate<|integer|>): integer
+  do return v:get() catch return 97 end
+end
+
+interface Read<|T|>
+  function get(): T
+end
+
+function unwrap<|T,C:Read<|T|>|>(input:C): T
+  return input:get()
+end
+
+function constrained(n: integer): integer
+  return unwrap(Crate(n))
+end
+
+interface View
+  n: float
+  function read(i: integer): integer
+  label: string
+  function exact(): string
+end
+
+record Row
+  const label: string
+  const n: integer
+end
+
+function Row:exact(): string return self.label end
+function Row:read(key: value): value return key end
+
+interface Routing
+  function route<|T|>(x:T, y:integer?): T
+end
+function Row:route<|U|>(key:U): U return key end
+function routing(r: Row): Routing return r end
+function route(v: Routing, x: integer): integer return v:route(x,nil) end
+local record ZBound<|T: View|>
+  item: T
+end
+
+local function choose_row<|T: View|>(item: T): T return item end
+
+function bound_field(row: Row): Row
+  const box = ZBound<|Row|>(row)
+  return choose_row<|Row|>(box.item)
+end
+
+function view(r: Row): View return r end
+function call_view(v: View): integer return v:read{ i=3 } end
+function read_view(v: View): float return v.n end
+function is_view(v: value): boolean return v is View end
+function bound_view(v: View): integer
+  local fn = v:read
+  return fn(17)
+end
+function ignore(action: function(integer): (integer, string))
+  action(7)
+end
+function first(action: function(integer): (integer, string)): integer
+  return (action(7))
+end
+function deferred<|T|>(c: Cell, x: T): T
+  defer record_exit(c, "erased")
+  return x
+end
+function keep(c: Cell, text: string): string return deferred(c, text) end
+
+function apply_identity(n: integer): integer
+  local action: function(integer): integer = identity
+  return action(n)
+end
+
+function apply_loose(n: integer): integer
+  local action = identity
+  return action(n)
+end
+
+function as_int(): function(integer): integer
+  local action: function(integer): integer = identity
+  return action
+end
+
+-- The witness is selected on applied types; its source storage and target
+-- wrapper may independently box or unbox each side of that conversion.
+record WitnessBox<|T|> const x: T end
+function WitnessBox:get(): T return self.x end
+record WitnessLeaf const k: integer end
+function WitnessLeaf:get(): integer return self.k end
+record WitnessHolder const x: WitnessLeaf end
+record WitnessInt const x: integer end
+record WitnessMaybe const x: integer? end
+interface Inner function get(): integer end
+interface Outer x: Inner end
+interface GenericOuter<|T|> x: T end
+interface ConcreteNumber x: float end
+interface OptionalNumber x: float? end
+interface GenericOption<|T|> x: T? end
+
+function from_erased(b: WitnessBox<|WitnessLeaf|>): Outer return b end
+function to_erased(b: WitnessHolder): GenericOuter<|Inner|> return b end
+function numeric_box(b: WitnessBox<|integer|>): ConcreteNumber return b end
+function optional_box(b: WitnessBox<|integer?|>): OptionalNumber return b end
+function numeric_both(b: WitnessBox<|integer|>): GenericOuter<|float|> return b end
+function numeric_to(b: WitnessInt): GenericOuter<|float|> return b end
+function option_to(b: WitnessInt): GenericOption<|float|> return b end
+function option_both(b: WitnessMaybe): GenericOption<|float|> return b end
+
+record WitnessDynamic const x: value end
+function WitnessDynamic:get(): value return self.x end
+function checked_result(d: WitnessDynamic): Read<|integer|> return d end
+function accept_optional(v: View?): View? return v end
+function view_optional(v: value): View?
+  local w: View? = v
+  return w
+end
+function take_optional(v: value): (function(integer): integer)?
+  local action: (function(integer): integer)? = v
+  return action
+end
+function closure_result(maker: function(integer): function(integer): integer): integer
+  local g = maker(11)
+  return g(3)
+end
+function optional_result(f: function(): integer?): integer? return f() end
+function optional_bool(f: function(): boolean?): boolean? return f() end
+function bind_box(b: WitnessBox<|integer|>): integer
+  local g = b:get
+  return g()
+end
+function bind_read(v: Read<|integer|>): integer
+  local g = v:get
+  return g()
+end
+function typed_value(x:value): integer return x end
+interface FunctionView x: function(integer): integer end
+interface FunctionMaker function make(): function(integer): integer end
+function WitnessHolder:make(): function(value): integer return typed_value end
+function field_relay(b: WitnessBox<|function(value): integer|>): FunctionView return b end
+function method_relay(h: WitnessHolder): FunctionMaker return h end
+
+function many(first:integer,...:integer):(integer,...:integer)
+  return first+1,...
+end
+
+function tail_passthrough(...:string):(...:string)
+  defer do end
+  return ...
+end
+
+function take3(...:integer):(integer,integer?,integer?)
+  local a:integer, b:integer?, c:integer? = ...
+  return a,b,c
+end
+
+function last_arg(...:integer):integer return ...[#...] end
+function head(...:string):string? return (...) end
+function tally(...:integer):integer return #... end
+function select_from(xs:{integer}, from:integer, last:integer):integer
+  return tally(11,...xs[from,last])
+end
+function append_words(words:{integer:string}):{string}
+  return {"first",...words[1,3]}
+end
+function append_raw(...:value):{value} return {...} end
+function more(...:integer):(integer,integer,...:float) return many(7,...) end
+function finite(): (integer,integer?,integer?) return many(12,22,33,44) end
+function relay_tail(callback:function(...:integer):(...:integer),...:integer):(...:integer)
+  return callback(...)
+end
+function finite_tail(callback:function(...:integer):(...:integer)):integer?
+  local n:integer? = relay_tail(callback,3,4)
+  return n
+end
+function echo_tail(...:value):(...:value)
+  return ...
+end
+
+local type Capture = function(value, ...: value): (...: value)
+local function second_input(first: value, second: value): value
+  if first ~= "x" then raise "lost first argument" end
+  return second
+end
+local function split_inputs(first: value, second: value, third: value, ...: value): (...: value)
+  return third, second, first, ...
+end
+function relay_fixed(...: value): (...: value)
+  const callback: Capture = second_input
+  return callback("x", ...)
+end
+function relay_split(...: value): (...: value)
+  const callback: Capture = split_inputs
+  return callback("a", ...)
+end
+
+local function sliced(first: value, second: value, ...: value): integer
+  if first ~= 5 then return -1 end
+  if second == nil then return #... end
+  if #... ~= 1 then return -2 end
+  return (second as integer) * 10 + (...[1] as integer)
+end
+function adapter_slice(): function(value, ...: value): integer return sliced end
+
+local function accepts_nil(other: nil): boolean return other == nil end
+function scalar_fill(...: value): boolean
+  const read: function(...: value): boolean = accepts_nil
+  return read(...)
+end
+
+function echo<|T|>(...: T): (...: T) return ... end
+
+local function project_arity<|T|>(f: function(T): T, first: T): T
+  const adapted: function(T, integer): (T, string?) = f
+  const x, y? = adapted(first, 7)
+  if y ~= nil then raise "unexpected extra result" end
+  return x
+end
+
+function generic_arity(): integer
+  return project_arity<|integer|>(function(n: integer): integer return n + 1 end, 41)
+end
+
+function instantiate_tail(): (integer?, integer?)
+  const f: function(...: integer): (...: integer) = echo
+  return f(7, 11)
+end
+local record TailBox<|T|>
+  const fn: function(...: T): (...: T)
+end
+local function apply_tail<|T|>(f: function(...: T): (...: T), x: T): T?
+  return (f(x))
+end
+function generic_tail(): integer?
+  const fn: function(...: integer): (...: integer) = echo
+  const box = TailBox<|integer|>(fn)
+  return apply_tail<|integer|>(box.fn, 29)
+end
+
+function plain_f2i(x: float): integer return x end
+function flex_float(x: float): (...: integer) return x end
+function flex_spread_float(xs: {float}): (...: integer) return ...xs end
+function flex_c(x: foreign int): (...: integer) return x end
+function floats(a: float, b: float): {float} return {a, b} end
+function typed_tail():function(...:integer):(...:integer)
+  return echo_tail
+end
+function call_typed(): (integer?,integer?)
+  local fn:function(...:integer):(...:integer)=echo_tail
+  return fn(7,11)
+end
+function projected_tail():integer
+  local fn:function(...:integer):(integer,integer?)=echo_tail
+  local a:integer,b:integer?=fn(35)
+  if b then return b end
+  return a
+end
+
+function sum_tail(x:integer,...:integer):(integer,...:integer)
+  return many(x,...)
+end
+function inline_tail(...:string):(...:string)
+  return (function(...:string):(...:string) return ... end)(...)
+end
+function guard_tail(item:value):(...:integer) return 1,item end
+function discard_tail(item:value):integer
+  local n:integer = guard_tail(item)
+  return n
+end
+
+function siblings(seed:integer, stride:integer): (function():integer, function():integer)
+  local current = seed
+  const step = function():integer current = current + stride return current end
+  return step, function():integer return current end
+end
+
+function counter(seed:integer):function(integer):integer
+  return function(n:integer):integer seed=seed+n return seed end
+end
+
+function nested_lambda(seed:integer):function(integer):function():integer
+  const make = function(n:integer):function():integer return function():integer return seed+n end end
+  seed=7
+  return make
+end
+
+function by_iteration():{function():integer}
+  local callbacks:{function():integer}={}
+  for i=1,3 do callbacks[i]=function() return i end end
+  return callbacks
+end
+
+function generic_capture<|T|>(item:T):function():T
+  return function() return item end
+end
+
+function inline_cleanup(seed:integer):integer
+  defer seed=seed+20
+  local x=(function(n:integer):string defer seed=seed+n return "ok" end)(3)
+  return seed+#x
+end
+
+function text_state(text:string):function(string):string
+  return function(more:string):string text=text..more return text end
+end
+
+function read_borrow(text: string, gc: function()): integer
+  local p: foreign const *unsigned char = text
+  text = "changed"
+  gc()
+  return p[0] as integer
+end
+
+function owned_buffer(n: integer): owned unsigned char[]
+  local bytes: owned unsigned char[] = foreign unsigned char.new_array(n)
+  if n > 0 then bytes[0] = 65 end
+  if n > 2 then bytes[2] = 66 end
+  return bytes
+end
+
+function contents(bytes: owned unsigned char[]): string return bytes as string end
+function byte_count(bytes: owned unsigned char[]): integer return #bytes end
+
+function slice(bytes: owned unsigned char[], n: integer): string
+  local p: foreign *unsigned char = bytes
+  return p as string(n)
+end
+
+function null_slice(n: integer): string
+  local p: foreign *char = nil
+  return p as string(n)
+end
+
+function null_bytes(n: integer): boolean
+  local p: foreign *char = nil
+  return p is string(n)
+end
+
+function pointer_tests(): boolean
+  local p: foreign *int = nil
+  if p ~= nil or not (p == nil) or not (nil == p) then return false end
+  local a = foreign int.new_array(1)
+  p = a
+  return p ~= nil and not (nil == p) and not (p == nil)
+end
+
+function borrow_tests(s: string, b: owned unsigned char[]): boolean
+  local p: foreign *char = nil
+  return s is foreign const *char and b is foreign *unsigned char and p is foreign *char
+end
+
+function fits_int(n: integer): boolean return n is foreign int end
+function fits_real(n: float): boolean return n is foreign float end
+function fits_c(n: foreign double): boolean return n is foreign int end
+function from_c(n: foreign int): boolean return n is integer end
+
+function read_null(): integer
+  local p: foreign *char = nil
+  return p[0] as integer
+end
+
+function fixed_index(pos: integer): integer
+  local fixed = foreign int.new_array(4)
+  fixed[1] = 41
+  return fixed[pos] as integer + #fixed
+end
+
+function checked_index(bytes: owned unsigned char[], pos: integer): integer return bytes[pos] as integer end
+
+function checked_store(bytes: owned unsigned char[], pos: integer, rhs: function(): integer)
+  bytes[pos] = rhs()
+end
+
+function hidden_view(n: integer, gc: function()): integer
+  local p: foreign *int = foreign int.new_array(n)
+  p[0] = 33
+  gc()
+  local q: foreign *int = foreign int.new_array(8)
+  q[7] = 5
+  return p[0] as integer + q[7] as integer
+end
+
+function terminated(text: string): string
+  local original: foreign const *char = text
+  return original as string
+end
+
+const initial: integer = 13
+current: integer = 0
+message = "fresh"
+
+function state(): integer return current end
+function set_current(n: integer) current = n end
+
+interface Counter
+  function read(i: integer): integer
+end
+Counter = 71
+
+function cast_back(input: View?): Row return input as Row end
+function matches(input: View?): boolean return input is Row end
+function wrong_owner(input: View?): boolean return input is Other end
+
+function count_numeric(first: integer, last: integer, step: integer): integer
+  local count = 0
+  for i = first, last, step do
+    count = count + 1
+    if count >= 8 then break end
+  end
+  return count
+end
+
+function float_loop(first: float, last: float, step: float): float
+  local sum = 0.0
+  for i = first, last, step do sum = sum + i end
+  return sum
+end
+
+function spin(n: integer): integer
+  local x = 0
+  while x < n do x = x + 1 end
+  repeat
+    x = x - 1
+    defer x = x - 2
+  until x <= 4
+  return x
+end
+
+function pending(c: Cell): integer
+  while true do
+    defer c.text = c.text .. "!"
+    c.count = c.count + 1
+    if c.count > 6 then break end
+  end
+  return c.count
+end
+
+function divide(x:integer, y:integer):(integer, integer)
+  return x // y, x % y
+end
+
+function bits(x:integer, n:integer):(integer, integer, integer, integer)
+  return x << n, x >> n, (x & n) | (x ~ n), ~x
+end
+
+function mixed(x:integer,y:float):(boolean,boolean,boolean,boolean,boolean,boolean)
+  return x==y, x~=y, x<y, x<=y, x>y, x>=y
+end
+
+function numeric(x:float,y:float):(float,float,float,float,float,float)
+  return (-x+y)*y, x/y, x%y, x//y, x^y, -(x-y)
+end
+
+function cmp(a:string,b:string):(boolean,boolean,boolean)
+  return a == b, a < b, a >= b
+end
+
+function map_equal(m: {integer:integer}, v:value):boolean return m == v end
+function dynamic_equal(m:value,v:value):boolean return m == v end
+function border(m:{integer:integer}):integer return #m end
+
+function make(n: integer): {integer} return {n, n+1, n+2} end
+function read(a:{integer}, i:integer):integer return a[i] or 0 end
+function write(a:{integer}, i:integer, n:integer?):integer
+  a[i] = n
+  return #a
+end
+function frozen(a:{integer}):const {integer} return a as const {integer} end
+function view_size(a:const? {integer}):integer return #a end
+function is_mutable(a:const? {integer}):boolean return a is {integer} end
+function is_const(a:const? {integer}):boolean return a is const {integer} end
+function probe_mut(x: value): boolean return x is {integer} end
+function mut_is_const(x: {integer}): boolean return x is const {integer} end
+function int_is_float(x: integer): boolean return x is float end
+function opt_is_int(x: float?): boolean return x is integer? end
+function is_int(x: value): boolean return x is integer end
+function is_opt_int(x: value): boolean return x is integer? end
+function is_float(x: value): boolean return x is float end
+function is_bool(x: value): boolean return x is boolean end
+function as_int_opt(x: value): integer? return x as integer? end
+function as_float(x: value): float return x as float end
+function as_bool(x: value): boolean return x as boolean end
+function as_bool_opt(x: value): boolean? return x as boolean? end
+function array_as_value(a:{integer}):value return a end
+function contaminate(a:{value}) a[1] = "wrong" end
+function nested(a:{integer}):{{integer}} return {a} end
+
+record ZWire
+  inner: Cell
+  items: {integer}
+  ok: boolean
+end
+local record ZLocal
+  local const secret: integer
+  const open: string
+end
+local record ZVisible
+  const open: integer
+end
+local union ZCase
+  local hidden(integer)
+  visible(integer)
+end
+record ZEmpty end
+function zero_values(): {integer} return {} end
+function one_value(n: integer): {integer} return {n} end
+function three_values(): {value} return {17, "ok", 99} end
+
+local record ZGapNode
+  const id: integer
+  const prev: ZGapNode?
+end
+
+local function fresh_cell(n: integer): Cell? return Cell("n", n) end
+local function fresh_int(n: integer): integer? return n end
+local function fresh_gap(n: integer, prev: ZGapNode?): ZGapNode?
+  if n == 2 then return nil end
+  return ZGapNode(n, prev)
+end
+
+function shift_node(): integer
+  local a: Cell?, b: Cell?, c: Cell?
+  for i = 1, 6 do
+    const next? = fresh_cell(i)
+    if next then a, b, c = next, a, b end
+  end
+  if not a or not b or not c then return 88 end
+  return a.count * 20 + b.count * 2 + c.count
+end
+
+function shift_opt_int(): integer
+  local a: integer?, b: integer?, c: integer?
+  for i = 1, 6 do
+    const next? = fresh_int(i)
+    if next then a, b, c = next, a, b end
+  end
+  if not a or not b or not c then return 88 end
+  return a * 20 + b * 2 + c
+end
+
+function swap_opt(steps: integer): integer
+  local a: Cell?, b: Cell? = fresh_cell(3), fresh_cell(7)
+  local x: integer?, y: integer? = fresh_int(11), fresh_int(19)
+  for _ = 1, steps do
+    a, b = b, a
+    x, y = y, x
+  end
+  if not a or not b or not x or not y then return 0 end
+  return a.count * 1000 + b.count * 100 + x * 10 + y
+end
+
+function gap_cursor(): integer
+  local cursor: ZGapNode?
+  const seen: {ZGapNode} = {}
+  for i = 1, 6 do
+    const next? = i > 0 and fresh_gap(i, cursor)
+    if next then cursor, seen[i] = next, next end
+  end
+  const first?, third?, sixth? = seen[1], seen[3], seen[6]
+  if not first or not third or not sixth then return 1 end
+  if third.prev ~= first then return 2 end
+  if sixth.prev ~= seen[5] then return 3 end
+  return 37
+end
+
+function nested_shift(): integer
+  local outer: Cell? = fresh_cell(10)
+  for i = 1, 3 do
+    local inner: Cell? = fresh_cell(i)
+    for j = 1, 2 do
+      const next? = fresh_cell(i * 10 + j)
+      if next then inner = next end
+    end
+    if inner and outer then outer = fresh_cell(outer.count + inner.count) end
+  end
+  return outer and outer.count or 0
+end
+
+interface ZGetter<|T|>
+  function get(): T
+end
+
+record ZIntGetter
+  const item: integer
+end
+
+function ZIntGetter:get(): integer return self.item end
+
+record ZConstrained<|T: ZGetter<|integer|>|>
+  item: T
+end
+
+record ZOptConstrained<|T: ZGetter<|integer|>|>
+  item: T?
+end
+
+function constrained_box_sum(): integer
+  const first: ZIntGetter = {item = 41}
+  const box: ZConstrained<|ZIntGetter|> = {item = first}
+  local sum = box.item:get()
+  box.item = ZIntGetter(58)
+  sum = sum + box.item:get()
+  const opt: ZOptConstrained<|ZIntGetter|> = {item = nil}
+  if opt.item then sum = sum + 1000 end
+  opt.item = ZIntGetter(7)
+  const present? = opt.item
+  if present then sum = sum + present:get() end
+  return sum
+end
+
+interface ZRecConstraint<|T: ZRecConstraint<|ZRecMarker|>|>
+  function score(): integer
+  function self_ref(): T
+end
+
+record ZRecMarker
+  const value: integer
+end
+
+function ZRecMarker:score(): integer return self.value end
+function ZRecMarker:self_ref(): ZRecMarker return self end
+
+function recursive_constraint_sum(): integer
+  const iface: ZRecConstraint<|ZRecMarker|> = ZRecMarker(21)
+  return iface:score() + iface:self_ref():score()
+end
+
+function immediate_gc_probe(watch: function(Cell), collect: function()): Cell
+  const kept = (function (): Cell
+    const temp = Cell("dead", 1)
+    watch(temp)
+    return Cell("kept", 2)
+  end)()
+  collect()
+  return kept
+end
+
+function replaced_local_gc(watch: function(Cell), collect: function()): Cell
+  local keep: Cell?
+  do
+    const first = Cell("first", 1)
+    watch(first)
+    keep = first
+  end
+  do keep = Cell("second", 2) end
+  collect()
+  return keep as Cell
+end
+
+function defer_repeat_until(): integer
+  local n = 0
+  repeat
+    defer n = n + 10
+    local done = true
+    n = n + 1
+  until done
+  return n
+end
+
+function trace_method_and_lambda(): (string, string)
+  const bad_lambda = function(): integer
+    raise "lambda-boom"
+  end
+  local lam_tb = ""
+  do
+    const _ = bad_lambda()
+  catch
+    lam_tb = traceback
+  end
+  local meth_tb = ""
+  do
+    const _ = ZRecMarker(1):fail_trace()
+  catch
+    meth_tb = traceback
+  end
+  return lam_tb, meth_tb
+end
+
+function ZRecMarker:fail_trace(): integer
+  raise "method-boom"
+end
+
+interface ZAdapterIface
+  function adapt(input: value): integer
+end
+
+record ZAdapterBox
+  const item: integer
+end
+
+function ZAdapterBox:adapt(input: integer): integer
+  return self.item + input
+end
+
+function trace_adapters(): (string, string)
+  const actual = function(): value return {} end
+  local call_tb = ""
+  do
+    const adjusted: function(): integer = actual
+    const _ = adjusted()
+  catch
+    call_tb = traceback
+  end
+  local iface_tb = ""
+  do
+    const iface: ZAdapterIface = ZAdapterBox(1)
+    const _ = iface:adapt(1.5)
+  catch
+    iface_tb = traceback
+  end
+  return call_tb, iface_tb
+end
+
+function var_count(...: value): integer
+  return #...
+end
+
+function var_direct(...: value): integer
+  const g: function(...: value): integer = var_count
+  const gi: function(...: integer): integer = g
+  return gi(...)
+end
+
+function var_erased(...: value): integer
+  const g: function(...: value): integer = var_count
+  const v: value = g
+  const gi: function(...: integer): integer = v
+  return gi(...)
+end
+
+function var_erased_sliced(...: value): integer
+  const g: function(...: value): integer = var_count
+  const v: value = g
+  const gi: function(...: integer): integer = v
+  return gi(...[1, 3])
+end
+
+function var_erased_lower(...: value): integer
+  const g: function(...: value): integer = var_count
+  const v: value = g
+  const gi: function(...: integer): integer = v
+  return gi(...[2,])
+end
+
+function var_erased_upper(...: value): integer
+  const g: function(...: value): integer = var_count
+  const v: value = g
+  const gi: function(...: integer): integer = v
+  return gi(...[,2])
+end
+
+function var_consume(first: value, ...: value): integer
+  return 1 + #...
+end
+
+function open_suffix_gc_probe(make: function(string): value, check: function(): boolean): boolean
+  const count = var_consume((function(): (...: value)
+    return make("prefix"), make("middle"), make("last")
+  end)())
+  return count == 3 and check()
+end
+
+function loop_defer_gc_probe(make: function(string): value, poll: function(), check: function(): boolean): boolean
+  for j = 1, 4 do
+    const count = var_count((function(...: value): (...: value)
+      defer poll()
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if count ~= 2 or not check() then return false end
+  end
+  return true
+end
+
+function nested_defer_gc_probe(make: function(string): value, poll: function(), check: function(): boolean): boolean
+  for j = 1, 4 do
+    const count = var_count((function(...: value): (...: value)
+      defer do
+        const x = var_count((function(...: value): (...: value)
+          defer poll()
+          return ...
+        end)(make("x"), make("y")))
+        if x ~= 2 then raise "inner count" end
+        do defer poll(); raise "recovered" catch poll() end
+      end
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if count ~= 2 or not check() then return false end
+  end
+  return true
+end
+
+local function gen_many<|T|>(item: T): (T, ...: T) return item, item end
+function gen_open_ints(): (integer, ...: integer) return gen_many(41) end
+
+local function gen_raw<|T|>(item: T): (...: T?) return item end
+local function gen_unforced<|T|>(item: T): (...: T) return item end
+local function gen_count<|T|>(...: T): integer return #... end
+function gen_polluted(): {value} return {"wrong element"} end
+function gen_from_value_array(item: value): integer
+  return gen_count<|{integer}|>(gen_raw<|{integer}|>(item))
+end
+function gen_raw_flow(item: value): integer
+  return gen_count<|{integer}|>(gen_unforced<|{integer}|>(item))
+end
+function gen_raw_int(item: value): integer
+  return gen_count<|integer|>(gen_raw<|integer|>(item))
+end
+local function gen_opt_int_src(present: boolean): (...: integer?)
+  if present then return 7 end
+  return nil
+end
+function gen_opt_int(present: boolean): integer
+  return gen_count<|integer|>(gen_opt_int_src(present))
+end
+function gen_try_many(): integer
+  do
+    const a, b = gen_many(41)
+    return a + (b or 0) + gen_count<|integer|>()
+  catch
+    return -1
+  end
+end
+
+local function gen_opt<|T|>(present: boolean, a: T, b: T): (...: {T}?)
+  if not present then return {a}, nil end
+  return {a}, {b}
+end
+local function gen_sum_arr(...: {integer}): integer return ...[1][1] + ...[2][1] end
+function gen_via_args(present: boolean): integer return gen_sum_arr(gen_opt<|integer|>(present, 20, 22)) end
+function gen_via_ctor(): {{integer}} return {gen_opt<|integer|>(true, 20, 22)} end
+
+local function gen_skip<|T|>(_: T): integer return 11 end
+local function gen_both<|T|>(_: T, _: T): integer return 12 end
+local function gen_direct<|T|>(first: T, ...: T): integer return #... + 21 end
+local function gen_any(v: value): (...: value) return v, v end
+local function gen_pair(v: value): (value, value) return v, v end
+local function gen_odd(v: value): (value, ...: value) return v, v end
+local function gen_empty(): (...: value) return end
+local function gen_typed_fl<|T|>(v: T): (...: T) return v, v end
+function gen_finite_pair(v: value): integer return gen_both<|integer|>(gen_pair(v)) end
+function gen_finite_flex(v: value): integer return gen_both<|integer|>(gen_any(v)) end
+function gen_finite_dots(...: value): integer return gen_skip<|integer|>(...) end
+function gen_finite_box(v: value): integer local a: {value} = {v}; return gen_skip<|integer|>(...a) end
+function gen_finite_mix(v: value): integer return gen_direct<|integer|>(gen_odd(v)) end
+function gen_finite_mixed(v: value): integer return gen_direct<|integer|>(gen_any(v)) end
+function gen_finite_empty(): integer return gen_both<|integer|>(gen_empty()) end
+function gen_finite_cast(v: value): integer return gen_skip<|integer|>((gen_any(v)) as integer) end
+function gen_finite_exact(v: value): integer return gen_skip<|integer|>(gen_typed_fl<|integer|>(v)) end
+
+local i58_hits: integer = 0
+local function i58_zero(): () i58_hits = i58_hits + 1 end
+function i58_void_literals(): integer
+  i58_hits = 0
+  const xs: {integer} = { 1, i58_zero() }
+  const ys: {integer} = { i58_zero() }
+  const mp: {integer: integer} = { 1, i58_zero() }
+  if #xs ~= 1 or xs[1] ~= 1 or #ys ~= 0 or mp[1] ~= 1 or mp[2] ~= nil then return -1 end
+  return i58_hits
+end
+
+function i58_defer_surplus(f: function (): (integer, ...: integer)): (...: integer)
+  defer i58_zero()
+  return f()
+end
+
+function i58_finite_short(f: function (): (...: integer)): integer
+  const a?: integer, b?: integer = f()
+  if not a then return b and (100 + (b as integer)) or -1 end
+  if not b then return a as integer end
+  return (a as integer) * 10 + (b as integer)
+end
+
+function i58_bad_surplus(): (...: integer)
+  const bad: value = "invalid-surplus"
+  return 1, 2, bad
+end
+
+function i58_finite_values(f: function (): (...: value)): (value, value)
+  const a?: value, b?: value = f()
+  return a, b
+end
+
+function i58_opt_slice(...: integer): (integer?, integer?, integer?) return ...[1, 3] end
+function i58_opt_neg(...: integer): (integer?, integer?, integer?, integer?) return ...[-1, 2] end
+function i58_req_slice(...: integer): integer
+  const a: integer, b: integer = ...[1, 3]
+  return a + b
+end
+function i58_strict_slice(...: integer): {integer} return {...[1, 3]} end
+function i58_opt_decl_q(...: integer): float
+  const x?: float = ...
+  if x then return x + 0.5 else return -1.0 end
+end
+
+function i58_impossible_array(): {integer}
+  const items: {integer} = {1}
+  return {...items[-9223372036854775808, 9223372036854775807]}
+end
+function i58_impossible_map(items: {integer: integer}): {integer: integer}
+  return {...items[-9223372036854775808, 9223372036854775807]}
+end
+local function i58_proj_source(present: boolean): (...: integer)
+  if present then return 7, 8 end
+  return
+end
+function i58_required_adapter(present: boolean): integer
+  const f: function (boolean): integer = i58_proj_source
+  return f(present)
+end
+function i58_strict_add(n: integer): integer return n + 10 end
+function i58_call_wide(fn: function (...: value): (...: value), ...: value): (...: value) return fn(...) end
+
+maybe_slot: integer? = 1
+
+record ZBoundTrace
+  const msg: string
+end
+
+function ZBoundTrace:fail()
+  raise self.msg
+end
+
+function bound_trace_run(): string
+  const rec = ZBoundTrace("bound-boom")
+  const m = rec:fail
+  do
+    m()
+  catch
+    return traceback
+  end
+  return ""
+end
+
+function accept_unguardable(...: {foreign *void}): integer
+  return #...
+end
+
+function passthrough_unguardable(f: function (): (...: {foreign *void})): (...: {foreign *void})
+  return f()
+end
+
+function empty_int_array(): {integer}
+  return {}
+end
+
+function main(args: {string}): integer
+  return 63
+end
+
+do current = initial + 2 end

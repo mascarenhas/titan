@@ -1,0 +1,453 @@
+-- Portable ABI 3 execution module for spec/coder/interfaces_spec.lua.
+
+-- @175 type-only interface has no Lua module member
+interface TypeOnly
+  function noop()
+end
+
+-- @224 exact wrappers, dispatch, unwrap, optional, containers, spread, witness discovery
+interface Getter
+  function get(): integer
+end
+
+interface Adder
+  function add(x: integer): integer
+end
+
+interface Scorer
+  function score(): integer
+end
+
+record Box
+  item: integer
+end
+
+record Other
+  item: integer
+end
+
+record Holder
+  getter: Getter
+end
+
+union Choice
+  number(integer)
+  empty()
+end
+
+function Box:get(): integer return self.item end
+function Box:add(x: integer): integer return self.item + x end
+function Other:get(): integer return self.item end
+function Choice:score(): integer
+  case self
+  when number(n) then return n
+  else return 0
+  end
+end
+
+function make_getter(n: integer): Getter return Box(n) end
+function make_other(n: integer): Getter return Other(n) end
+function maybe_getter(n: integer, present: boolean): Getter?
+  if present then return Box(n) end
+  return nil
+end
+function is_getter(v: value): boolean return v is Getter end
+function as_getter(v: value): Getter return v as Getter end
+function call_getter(g: Getter): integer return g:get() end
+function bind_getter(g: Getter): function (): integer return g:get end
+function call_adjusted(g: Getter): integer
+  const f: function (): value = g:get
+  return f() as integer
+end
+function box_is_getter(b: Box): boolean return b is Getter end
+function wraps_box(g: Getter): boolean return g is Box end
+function unwrap_box(g: Getter): Box return g as Box end
+function optional_wraps_box(g: Getter?): boolean return g is Box end
+function optional_unwrap_box(g: Getter?): Box return g as Box end
+
+function make_adder(n: integer): Adder return Box(n) end
+function named_add(a: Adder): integer return a:add{ x = 2 } end
+function bind_adder(a: Adder): function (integer): integer return a:add end
+function strict_adjusted_add(a: Adder, v: value): integer
+  const add: function (value): integer = a:add
+  return add(v)
+end
+
+function make_score(n: integer): Scorer return Choice.number(n) end
+function call_score(s: Scorer): integer return s:score() end
+function unwrap_choice(s: Scorer): Choice return s as Choice end
+
+function maybe_box(n: integer, present: boolean): Box?
+  if present then return Box(n) end
+  return nil
+end
+function map_box(b: Box?): Getter? return b end
+function force_box(b: Box?): Getter return b end
+function force_float(n: integer?): float return n end
+function make_holder(n: integer): Holder return Holder(Box(n)) end
+function make_getter_array(n: integer): {Getter}
+  const getters: {Getter} = { Box(n) }
+  getters[2] = Other(n + 1)
+  return getters
+end
+function make_getter_map(n: integer): {string: Getter}
+  return { ["getter"] = Box(n) }
+end
+function accept_getter(getter: Getter): integer return getter:get() end
+function named_sink(n: integer): integer return accept_getter{ getter = Box(n) } end
+function boxes(n: integer): (...: Box) return Box(n), Box(n + 1) end
+function collect_boxes(n: integer): {Getter} return { boxes(n) } end
+
+-- @508 boxed field accessors for records and Interfaces
+interface ArrayView
+  maybe: {integer}?
+  numbers: {integer}
+end
+
+record ArrayBox
+  local hidden: integer
+  const numbers: {integer}
+  const maybe: {integer}?
+end
+
+function make_array_view(): (ArrayBox, ArrayView)
+  const numbers: {integer} = { 41, 42 }
+  const box = ArrayBox(7, numbers, numbers)
+  const view: ArrayView = box
+  return box, view
+end
+
+-- @580 shallow const-field snapshots in Interface order
+record SnapPayload
+  number: integer
+end
+
+interface SnapView
+  label: string
+  total: float
+  payload: SnapPayload
+  function get(): integer
+end
+
+record SnapSource
+  const total: integer
+  const payload: SnapPayload
+  const label: string
+end
+
+function SnapSource:get(): integer return self.total end
+
+function make_snap(): (SnapSource, SnapView)
+  const src = SnapSource(42, SnapPayload(7), "answer")
+  const view: SnapView = src
+  return src, view
+end
+
+function read_snap(view: SnapView): (string, float, integer)
+  return view.label, view.total, view.payload.number
+end
+
+-- @641 nested Interface and callable field snapshots
+interface Leaf
+  amount: float
+end
+
+interface Bundle
+  leaf: Leaf
+  apply: function (integer): value
+end
+
+record LeafRecord
+  const amount: integer
+end
+
+record BundleRecord
+  const apply: function (value): integer
+  const leaf: LeafRecord
+end
+
+function plus_one_val(input: value): integer return (input as integer) + 1 end
+function bare_bundle(): BundleRecord return BundleRecord(plus_one_val, LeafRecord(41)) end
+function make_bundle(): Bundle return bare_bundle() end
+function as_bundle(input: value): Bundle return input as Bundle end
+
+-- @694 generic Interface field carriers
+interface GenView<|T|>
+  item: T
+end
+
+record GenBox<|T|>
+  const item: T
+end
+
+function gen_int_view(): GenView<|integer|> return GenBox<|integer|>(42) end
+function gen_str_view(): GenView<|string|> return GenBox<|string|>("forty-two") end
+function gen_int_item(v: GenView<|integer|>): integer return v.item end
+function gen_str_item(v: GenView<|string|>): string return v.item end
+
+-- @729 dynamic Interface witness discovery (records + unions + relocating witness)
+interface DynProducer
+  function produce(): Getter
+end
+
+record Unwitnessed
+  item: integer
+end
+
+function Unwitnessed:get(): integer return self.item end
+
+record ValueProducer
+  item: value
+end
+
+function ValueProducer:produce(): value return self.item end
+
+function make_dyn_producer(item: value): DynProducer return ValueProducer(item) end
+function bare_box(item: integer): value return Box(item) end
+function bare_unwitnessed(item: integer): value return Unwitnessed(item) end
+function bare_choice(item: integer): value return Choice.number(item) end
+function is_scorer(v: value): boolean return v is Scorer end
+function as_scorer(v: value): Scorer return v as Scorer end
+function call_scorer(s: Scorer): integer return s:score() end
+function read_getter_from_val(v: value): Getter return v as Getter end
+function dyn_result_getter(f: function (): value): Getter return f() as Getter end
+function dyn_result_getters(f: function (): (...: value)): {Getter}
+  const out: {Getter} = {}
+  const vals: {value} = { f() }
+  for i = 1, #vals do out[i] = vals[i] as Getter end
+  return out
+end
+function fixed_entry_witness(first: Getter, mark: string, second: Getter): integer
+  return first:get() * 100 + #mark * 10 + second:get()
+end
+function variadic_entry_witness(first: Getter, mark: string, ...: Getter): integer
+  local total = first:get() * 100000 + #mark * 10000 + #...
+  for i = 1, #... do total = total + ...[i]:get() end
+  return total
+end
+
+-- @1113 every frozen callable-shape adapter action
+interface Matrix
+  function exact(x: integer): integer
+  function ignore(x: integer, extra: string)
+  function fill(x: integer)
+  function tailfill(x: integer, ...: value)
+  function gather(x: integer, y: integer)
+  function passthrough_args(...: value)
+  function discardtail(x: integer, ...: string)
+  function hide()
+  function flex_optional(): integer?
+  function flex_required(): integer
+  function collect(): (integer, ...: integer)
+  function stop()
+  function passthrough(): (...: value)
+  function empty(): (...: integer)
+  function budgeted(): (...: integer)
+end
+
+record MatrixImpl
+  full: boolean
+end
+
+function MatrixImpl:exact(x: integer): integer return x end
+function MatrixImpl:ignore(_: integer) end
+function MatrixImpl:fill(_: integer, _: integer?) end
+function MatrixImpl:tailfill(_: integer, _: integer?) end
+function MatrixImpl:gather(_: integer, ...: integer) end
+function MatrixImpl:passthrough_args(...: integer) end
+function MatrixImpl:discardtail(_: integer) end
+function MatrixImpl:hide(): integer return 99 end
+function MatrixImpl:flex_optional(): (...: integer)
+  if self.full then return 11 end
+end
+function MatrixImpl:flex_required(): (...: integer)
+  if self.full then return 12 end
+end
+function MatrixImpl:collect(): (integer, integer) return 13, 14 end
+function MatrixImpl:stop(): (...: integer) return 15, 16 end
+function MatrixImpl:passthrough(): (...: integer) return 17, 18 end
+function MatrixImpl:empty() end
+local function boxed_bad_tail(): (...: value) return 1.5 end
+function MatrixImpl:budgeted(): (integer, ...: integer)
+  const f: function (): (...: value) = boxed_bad_tail
+  return 19, f()
+end
+
+function wrap_matrix(full: boolean): Matrix return MatrixImpl(full) end
+function implements_matrix(v: MatrixImpl): boolean return v is Matrix end
+function direct_matrix(matrix: Matrix): integer
+  matrix:ignore(1, "discarded")
+  matrix:fill(2)
+  matrix:tailfill(3)
+  matrix:tailfill(4, 5)
+  matrix:gather(6, 7)
+  matrix:passthrough_args(8, 9)
+  matrix:discardtail(10, "a", "b")
+  matrix:hide()
+  matrix:stop()
+  matrix:empty()
+  const optional: integer? = matrix:flex_optional()
+  const head: integer, tail: integer? = matrix:collect()
+  const p1: value?, p2: value? = matrix:passthrough()
+  const budgeted: integer = matrix:budgeted()
+  return (optional as integer) + head + (tail as integer) +
+    ((p1 as integer) + (p2 as integer)) + budgeted
+end
+
+-- @1273 gradual, delayed-container, callable, and Array views
+interface Views
+  function bridge(
+    item: Getter,
+    number: value,
+    array: {integer},
+    map: {string: integer},
+    callback: function (integer): integer
+  ): (value, integer, {value}, {value: value}, function (integer, integer): integer)
+  function box(array: {integer})
+  function box_optional(array: {integer}?)
+end
+
+record ViewsImpl
+  seen: integer
+end
+
+local function one_arg(x: integer): integer return x end
+local function plus_one_int(x: integer): integer return x + 1 end
+
+function ViewsImpl:bridge(
+  _: value,
+  number: integer,
+  _: {value},
+  _: {value: value},
+  callback: function (integer, integer): integer
+): (integer, value, {integer}, {string: integer}, function (integer): integer)
+  const called = callback(3, 999)
+  const boxed_number: value = number
+  return number + called, boxed_number, { number }, { ["x"] = 7 }, one_arg
+end
+function ViewsImpl:box(array: value) self.seen = (array as {integer})[1] end
+function ViewsImpl:box_optional(array: value)
+  if array ~= nil then self.seen = (array as {integer})[1] else self.seen = 0 end
+end
+
+function make_views(): Views return ViewsImpl(0) end
+function make_int_array(n: integer): {integer} return { n } end
+function views_seen(v: Views): integer return (v as ViewsImpl).seen end
+function direct_views(): integer
+  const views = make_views()
+  const item = make_getter(1)
+  const boxed: value, checked: integer, arr: {value}, mp: {value: value},
+    cb: function (integer, integer): integer = views:bridge(item, 40, { 2 }, { ["x"] = 3 }, plus_one_int)
+  views:box({ 21 })
+  views:box_optional(nil)
+  views:box_optional({ 22 })
+  return (boxed as integer) + checked + (arr[1] as integer) + (mp["x"] as integer) +
+    cb(5, 999) + views_seen(views)
+end
+
+-- @1416 open Array runs across allocating adapter conversions
+interface Runs
+  function consume(...: {integer})
+  function produce(): (...: value)
+end
+
+record RunsImpl
+end
+
+function RunsImpl:consume(...: value) end
+function RunsImpl:produce(): (...: {integer})
+  const first: {integer} = { 1 }
+  const second: {integer} = { 2 }
+  const third: {integer} = { 3 }
+  return first, second, third
+end
+
+function make_runs(): Runs return RunsImpl() end
+function direct_runs(runs: Runs) runs:consume({ 10 }, { 20 }, { 30 }) end
+
+-- @1525 freshly allocated Interfaces in an open input run
+local function consume_views(...: Getter): integer
+  local junk: {integer} = {}
+  for k = 1, 300 do junk = { k, k + 1 } end
+  local total = #junk - #junk
+  for i = 1, #... do
+    const view: Getter = ...[i]
+    total = total + view:get()
+  end
+  return total
+end
+
+local function produce_boxes(): (...: Box) return Box(10), Box(20), Box(30) end
+function open_interfaces(): integer return consume_views(produce_boxes()) end
+
+-- @1607 adapter identity lookup preserves live Interface argument
+interface Protector
+  function protect(keep: Getter, dynamic: value): value
+end
+
+record ProtectorImpl
+end
+
+function ProtectorImpl:protect(keep: value, _: Getter): value return keep end
+function make_protector(): Protector return ProtectorImpl() end
+function direct_protect(n: integer): integer
+  const protector = make_protector()
+  const dynamic: value = make_getter(n + 100)
+  const kept: value = protector:protect(make_getter(n), dynamic)
+  return (kept as Getter):get()
+end
+
+-- @1790 adjusted implementation test without wrapper allocation
+interface DynamicIface
+  function apply(input: value): value
+end
+
+record DynamicImpl
+end
+
+function DynamicImpl:apply(input: integer): integer return input end
+function implements_dynamic(v: DynamicImpl): boolean return v is DynamicIface end
+function run_implements_dynamic(): boolean return implements_dynamic(DynamicImpl()) end
+
+-- @1866 eager module-init Interface wrapper + fast tag preservation (DEPTH_PROBE)
+interface Callback
+  function call(p: function (): integer): integer
+end
+
+record Caller
+  tag: integer
+end
+
+function Caller:call(p: function (): integer): integer return p() + self.tag end
+
+local const eager_callback: Callback = Caller(0)
+local const eager_caller: Caller = Caller(0)
+
+function run_record_fast(p: function (): integer): integer return eager_caller:call(p) end
+function run_interface_fast(p: function (): integer): integer return eager_callback:call(p) end
+function run_lambda_fast(p: function (): integer): integer
+  const cb: function (function (): integer): integer = function (f: function (): integer): integer return f() end
+  return cb(p)
+end
+function run_slow_probe(g: function (function (): integer): integer, p: function (): integer): integer
+  return g(p)
+end
+
+-- @2184 multi-state independent pair payload initialization
+interface StateGetter
+  item: integer
+  function get(): integer
+  function adapt(x: value): value
+end
+
+state_offset: integer = 1
+
+record StateBox
+  const item: integer
+end
+
+function StateBox:get(): integer return self.item end
+function StateBox:adapt(x: integer): integer return self.item + x + state_offset end
+function make_state_getter(item: integer): StateGetter return StateBox(item) end
+function bind_state_getter(g: StateGetter): function (): integer return g:get end
+function bind_state_adjust(g: StateGetter): function (value): value return g:adapt end

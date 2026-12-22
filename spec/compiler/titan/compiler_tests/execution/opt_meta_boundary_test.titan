@@ -1,0 +1,37 @@
+-- Portable ABI 3 execution test for spec/coder/optional_metadata_spec.lua@82 (both variadic & flexible rows).
+local lua = import "lua"
+local test = import "test"
+local m = import "compiler_tests.execution.opt_meta_boundary_mod"
+
+local const MOD = "compiler_tests.execution.opt_meta_boundary_mod"
+
+function test_optional_metadata_unguardable_variadic_and_flexible_boundaries(_: test.Context)
+  -- Positive control: direct Titan-to-Titan calls with {foreign *void} vararg and flexible returns succeed.
+  test.assert(m.direct_titan_ok() == 0, "direct Titan calls must succeed")
+
+  -- Negative controls: Lua-boundary dynamic coercion for checked-none variadic input and flexible result
+  -- must raise unavailable boundary errors instead of accepting an unguardable {foreign *void} carrier.
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    assert(m.accept() == 0, "zero-arg variadic call must succeed")
+    local titan_arr = m.empty_int_array()
+    for _, sample in ipairs({ {}, titan_arr }) do
+      local ok_v, err_v = pcall(m.accept, sample)
+      assert(not ok_v, "Lua variadic call to unguardable {foreign *void} must fail")
+      assert(tostring(err_v):find("dynamic coercion to { foreign *void } is unavailable", 1, true),
+             "unexpected variadic error: " .. tostring(err_v))
+    end
+
+    local ok_f0, err_f0 = pcall(m.passthrough, function() end)
+    assert(not ok_f0, "Lua callback for unguardable flexible return type must fail")
+    assert(tostring(err_f0):find("dynamic coercion to", 1, true) and tostring(err_f0):find("is unavailable", 1, true),
+           "unexpected flexible(0) error: " .. tostring(err_f0))
+    for _, sample in ipairs({ {}, titan_arr }) do
+      local ok_f, err_f = pcall(m.passthrough, function() return sample end)
+      assert(not ok_f, "Lua flexible-return callback to unguardable {foreign *void} must fail")
+      assert(tostring(err_f):find("dynamic coercion to", 1, true) and tostring(err_f):find("is unavailable", 1, true),
+             "unexpected flexible error: " .. tostring(err_f))
+    end
+  ]], "opt_meta_boundary_test")
+  const _ = chunk()
+end

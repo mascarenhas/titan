@@ -1,0 +1,38 @@
+-- S0 c_ffi_owned_types_spec.lua@527: source-written owned C type code generation covers stable GC identities and a C function pointer cast to void
+foreign import "cffi_owned_8.h"
+
+function identities(): integer
+    const values: {integer} = {17}
+    const by_name: {string: integer} = {
+        ["answer"] = 19
+    }
+    const answer = 23
+    const callback = function(): integer
+        return answer
+    end
+    local score = 0
+    if ffi.ffi_same_identity(
+        values as foreign ffi_void_pointer,
+        values as foreign ffi_void_pointer) ~= 0 then
+        score = score + 1
+    end
+    if ffi.ffi_same_identity(
+        by_name as foreign ffi_void_pointer,
+        by_name as foreign ffi_void_pointer) ~= 0 then
+        score = score + 2
+    end
+    if ffi.ffi_same_identity(
+        callback as foreign ffi_void_pointer,
+        callback as foreign ffi_void_pointer) ~= 0 then
+        score = score + 4
+    end
+    return score + values[1]
+        + by_name["answer"] + callback()
+end
+
+function roundtrip_c_function_pointer(): integer
+    const pointer =
+        ffi.ffi_get_callback() as foreign ffi_void_pointer
+    const callback = pointer as foreign ffi_callback_pointer
+    return callback(41) as integer
+end

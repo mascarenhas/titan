@@ -1,0 +1,7 @@
+-- W2 and later stages link the ordinary compiler provider only.
+local cli = import "titanc"
+local transport = import "titanc_transport"
+
+function main(args: {string}): integer
+  return transport.run(args, cli.run)
+end

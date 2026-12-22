@@ -1,0 +1,9 @@
+foreign import "src_vis_retained_base.h"
+foreign import "src_vis_retained_alias.h"
+
+foreign type Retained = SrcVisRetainedAlias
+
+-- titan-lint: allow(unused-local-binding)
+local function get(): foreign *Retained
+  return ffi.src_vis_retained_get()
+end

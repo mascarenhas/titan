@@ -1,0 +1,37 @@
+-- Portable ABI 3 execution tests for spec/coder/foreign_const_return_spec.lua (all 6 rows: L228/L251/L262 at -O0/-O2).
+local strings = import "string"
+local test = import "test"
+local fcr = import "compiler_tests.execution.foreign_const_ret_mod"
+
+function test_unassignable_const_return_cleanup_and_adoption(_: test.Context)
+  -- L228: plain, inner cleanup raise, outer cleanup raise, loop return, catch return.
+  const cases: {string: string} = {
+    ["plain"] = "io|42",
+    ["inner"] = "bo|inner cleanup",
+    ["outer"] = "i|outer cleanup",
+    ["loop"] = "lll|31",
+    ["caught"] = "dc|77",
+  }
+  const order: const {string} = {"plain", "inner", "outer", "loop", "caught"}
+  for i = 1, #order do
+    const which = order[i]
+    const expected = cases[which] as string
+    const got = fcr.run_cleanup(which)
+    const sep_want = strings.find(expected, "|", 1, true) as integer
+    const sep_got = strings.find(got, "|", 1, true) as integer
+    const want_trace = strings.sub(expected, 1, sep_want - 1)
+    const want_rest = strings.sub(expected, sep_want + 1)
+    const got_trace = strings.sub(got, 1, sep_got - 1)
+    const got_rest = strings.sub(got, sep_got + 1)
+    test.assert(got_trace == want_trace and strings.find(got_rest, want_rest, 1, true) ~= nil,
+                which .. ": " .. got)
+  end
+
+  -- L251: adopted bodies returning unassignable C struct (do, catch, across defer, stale else).
+  const adopted = fcr.run_adopted()
+  test.assert(adopted == "bd|12,34,56,88", adopted)
+
+  -- L262: immediate lambdas, value calls, plural unassignable results, and adjusted adapters.
+  const callables = fcr.run_callables_and_plural()
+  test.assert(callables == "isppp|29,35,10,41,62,73,84,3,11,22,8,31,52", callables)
+end

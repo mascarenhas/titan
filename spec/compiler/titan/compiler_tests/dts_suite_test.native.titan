@@ -1,0 +1,110 @@
+-- Native ABI 3 driver for standalone decoupled titan-dts-gen & titan-compiler/dts/*.lua suites.
+-- Ports all 22 rows of spec/dts_parser_spec.lua and all 30 rows of spec/dts_bindgen_spec.lua
+-- (zero Busted, zero legacy Lua compiler; exercises real ABI 3 titanc + titan-browser-run on Node & Chromium).
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+
+local function repo_root(): string
+  const explicit? = os.getenv("TEST_REPO")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  return fs.realpath(".")
+end
+
+local function dts_env(work: string, sdk: string): {string: string}
+  const luap = proc.lua_prefix()
+  const cc = proc.clang_bin()
+  const node = proc.node_bin()
+  local search = path.dirname(cc) .. ":" .. path.dirname(node) .. ":" ..
+    path.join(luap, "bin") .. ":/usr/bin:/bin"
+  const extra: {string: string} = {
+    ["TEST_REPO"] = repo_root(),
+    ["TITAN_ABI3_PREFIX"] = sdk,
+    ["TITAN_LUA_PREFIX"] = luap,
+    ["TITAN_ROOT"] = sdk,
+    ["TITAN_CLANG"] = cc,
+    ["TITAN_NODE"] = node,
+    ["TMPDIR"] = work,
+    ["TERM"] = "dumb",
+  }
+  const chrome? = os.getenv("TITAN_CHROME")
+  if chrome and #chrome > 0 then extra["TITAN_CHROME"] = chrome end
+  const wasi? = os.getenv("WASI_SDK_PATH")
+  if wasi and #wasi > 0 then extra["WASI_SDK_PATH"] = wasi end
+  const wopt? = os.getenv("WASM_OPT")
+  if wopt and #wopt > 0 then
+    extra["WASM_OPT"] = wopt
+    search = path.dirname(wopt) .. ":" .. search
+  end
+  const res_dir? = os.getenv("TITAN_CLANG_RESOURCES")
+  if res_dir and #res_dir > 0 then extra["TITAN_CLANG_RESOURCES"] = res_dir end
+  const lld? = os.getenv("TITAN_LLD") or os.getenv("TITAN_LD_LLD")
+  if lld and #lld > 0 then
+    extra["TITAN_LLD"] = lld
+    search = path.dirname(lld) .. ":" .. search
+  end
+  const ar? = os.getenv("TITAN_AR") or os.getenv("TITAN_LLVM_AR")
+  if ar and #ar > 0 then
+    extra["TITAN_AR"] = ar
+    search = path.dirname(ar) .. ":" .. search
+  end
+  extra["PATH"] = search
+  return proc.clean_env(extra)
+end
+
+local function run_dts_suite(suite_file: string, filter: string, expected_ran: integer)
+  const sdk = proc.abi3_prefix()
+  const luap = proc.lua_prefix()
+  const repo = repo_root()
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+
+  const lua_bin = path.join(luap, "bin", "lua")
+  const lua_path = repo .. "/?.lua;" .. repo .. "/?/init.lua;" ..
+    luap .. "/share/lua/5.5/?.lua;" .. luap .. "/share/lua/5.5/?/init.lua"
+  const lua_cpath = luap .. "/lib/lua/5.5/?.so"
+  const runner = path.join(work, "run_dts.lua")
+  fs.write_file(runner,
+    "package.path = " .. strings.format("%q", lua_path) .. "\n" ..
+    "package.cpath = " .. strings.format("%q", lua_cpath) .. "\n" ..
+    "local H = dofile(" .. strings.format("%q", path.join(repo, "spec", "compiler", "dts", "harness.lua")) .. ")\n" ..
+    "local suite = dofile(" .. strings.format("%q", path.join(repo, "spec", "compiler", "dts", suite_file)) .. ")\n" ..
+    "H.run_suite(function(env) suite(H, env) end, " .. strings.format("%q", filter) .. ")\n")
+
+  const res = proc.spawn_capture(lua_bin, {"-E", runner}, dts_env(work, sdk), repo)
+  test.assert(res.code == 0 and res.signal_number == 0,
+    suite_file .. " (" .. filter .. ") failed (code=" .. res.code .. ", sig=" .. res.signal_number ..
+    "):\nstdout:\n" .. res.stdout .. "\nstderr:\n" .. res.stderr)
+  const marker = "SUITE_OK ran=" .. expected_ran
+  test.assert(strings.find(res.stdout, marker) ~= nil,
+    "expected '" .. marker .. "' in stdout:\n" .. res.stdout)
+end
+
+-- Ports all 22 rows of spec/dts_parser_spec.lua
+function test_dts_parser_syntax_fidelity_scaling_and_edge_cases(_: test.Context)
+  run_dts_suite("parser_suite.lua", "", 22)
+end
+
+-- Ports spec/dts_bindgen_spec.lua groups 1-4 (19 rows: naming, annotations, arity/budgets, cross-file)
+function test_dts_bindgen_naming_annotations_budgets_and_cross_file(_: test.Context)
+  run_dts_suite("bindgen_suite.lua", "dts naming,", 4)
+  run_dts_suite("bindgen_suite.lua", "dts companion annotations", 2)
+  run_dts_suite("bindgen_suite.lua", "dts arity, nullability,", 6)
+  run_dts_suite("bindgen_suite.lua", "dts cross-file resolution,", 7)
+end
+
+-- Ports spec/dts_bindgen_spec.lua groups 5-7 (4 rows: Node JS invariants, ABI 3 lint gate, CLI, import-map)
+function test_dts_bindgen_node_invariants_abi3_lint_cli_and_import_map(_: test.Context)
+  run_dts_suite("bindgen_suite.lua", "dts generated .bindings.mjs Node JS runtime", 1)
+  run_dts_suite("bindgen_suite.lua", "dts generated Titan lint gate", 1)
+  run_dts_suite("bindgen_suite.lua", "titan-dts-gen CLI publication,", 2)
+end
+
+-- Ports spec/dts_bindgen_spec.lua groups 8-9 (7 rows: live Node + Chromium WF1..WF4 + DOM_LIVE, provenance, matrices)
+function test_dts_bindgen_live_workflows_provenance_and_full_matrices(_: test.Context)
+  run_dts_suite("bindgen_suite.lua", "dts real browser execution", 3)
+  run_dts_suite("bindgen_suite.lua", "dts planner, lowering diagnostics,", 4)
+end

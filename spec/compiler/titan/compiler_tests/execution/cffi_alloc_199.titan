@@ -1,0 +1,78 @@
+-- S0 c_ffi_allocation_constructors_spec.lua@199: constructor-selected C allocation code generation keeps automatic pointer-view slots live through captured and deferred use
+foreign import "stdlib.h"
+foreign type RawSlot = *void
+
+local foreign function release_slot(slot: *(*void)): int
+    local raw = slot[0]
+    slot[0] = nil
+    if raw == nil then return 0 end
+    ffi.free(raw)
+    return 1
+end
+
+function plain(): integer
+    const slot: foreign *RawSlot = foreign RawSlot.new_array(1)
+    const empty: foreign *RawSlot = foreign RawSlot.new_array(1)
+    if slot[0] ~= nil or empty[0] ~= nil then
+        raise "plain pointer slots were not zero-initialized"
+    end
+    slot[0] = empty as foreign *void
+    if slot[0] ~= empty as foreign *void or empty[0] ~= nil then
+        raise "distinct automatic pointer slots shared backing"
+    end
+    slot[0] = nil
+    return 1
+end
+
+function ordinary(): integer
+    local released = 0
+    local observed = 0
+    do
+        const slot: foreign *RawSlot = foreign RawSlot.new_array(1)
+        const empty: foreign *RawSlot = foreign RawSlot.new_array(1)
+        defer do
+            released = released + (release_slot(slot) as integer)
+            released = released + (release_slot(empty) as integer)
+        end
+        if slot[0] ~= nil or empty[0] ~= nil then
+            raise "automatic pointer slots were not zero-initialized"
+        end
+        slot[0] = ffi.malloc(foreign int.sizeof as foreign size_t)
+        if slot[0] == nil then raise "could not allocate slot payload" end
+        const payload = slot[0] as foreign *int
+        payload[0] = 41
+        observed = payload[0] as integer
+    end
+    return observed + released
+end
+
+function captured(fail: boolean): integer
+    local released = 0
+    local observed = 0
+    do
+        const slot: foreign *RawSlot = foreign RawSlot.new_array(1)
+        const empty: foreign *RawSlot = foreign RawSlot.new_array(1)
+        defer do
+            released = released + (release_slot(slot) as integer)
+            released = released + (release_slot(empty) as integer)
+        end
+        const action = function ()
+            if slot[0] ~= nil or empty[0] ~= nil then
+                raise "captured pointer slots were not zero-initialized"
+            end
+            slot[0] = ffi.malloc(foreign int.sizeof as foreign size_t)
+            if slot[0] == nil then raise "could not allocate slot payload" end
+            const payload = slot[0] as foreign *int
+            payload[0] = 43
+            observed = payload[0] as integer
+            if fail then raise "expected pointer-slot unwind" end
+        end
+        action()
+    catch
+        if not fail or error ~= "expected pointer-slot unwind" then
+            -- titan-lint: allow(catch-reraise-resets-trace): the 0.6 case re-raises the caught value
+            raise error
+        end
+    end
+    return observed + released
+end

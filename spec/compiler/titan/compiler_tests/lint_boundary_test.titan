@@ -1,0 +1,354 @@
+-- Dual-host linter analysis-boundary regressions for spec/linter_spec.lua:
+-- Covers L1784 (never lints partial tree + multi-root folder module),
+-- L1827 (fresh analysis without cache pollution across edits/trees),
+-- L1866 (native session isolated across passing/failing browser lints),
+-- L1904 (validate options/directives before analysis with zero file reads),
+-- and L1997 (constant-time '_' rename interval check across deep vs shallow nesting).
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local timer = import "timer"
+local analysis = import "titan-compiler.analysis"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local driver = import "titan-compiler.driver"
+local lint = import "titan-compiler.lint"
+local resolver = import "titan-compiler.resolver"
+local syntax = import "titan-compiler.syntax"
+local targets = import "titan-compiler.target"
+
+local record Cancel
+  const stopped: boolean
+end
+function Cancel:cancelled(): boolean return self.stopped end
+local const running = Cancel(false)
+
+local record CountingFiles
+  const inner: resolver.Files
+  reads: integer
+end
+function CountingFiles:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  self.reads = self.reads + 1
+  return self.inner:inspect(filename)
+end
+function CountingFiles:read(filename: string, limit: integer): diagnostic.Result<|string|>
+  self.reads = self.reads + 1
+  return self.inner:read(filename, limit)
+end
+function CountingFiles:list(directory: string): diagnostic.Result<|const {string}|>
+  self.reads = self.reads + 1
+  return self.inner:list(directory)
+end
+
+local function ok<|T|>(r: diagnostic.Result<|T|>): T
+  case r
+  when ok(v) then return v
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(p) then raise p:format()
+    when external(_, code, msg) then raise code .. ": " .. msg
+    end
+  end
+end
+
+local function linux_spec(): targets.TargetSpec
+  const rt = targets.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return targets.TargetSpec(targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", targets.ObjectFormat.elf(), 64, 64, true, 3, targets.Profile.validation(),
+      rt, strings.rep("l", 32))
+end
+
+local function browser_spec(): targets.TargetSpec
+  const rt = targets.RuntimeLayout("5.5.1", "wasi", "browser", "wasm32", "wasm", "static", {}, {})
+  return targets.TargetSpec(targets.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {},
+      "e-p:32:32", targets.ObjectFormat.wasm(), 32, 32, true, 3, targets.Profile.validation(),
+      rt, strings.rep("b", 32))
+end
+
+local function format_issues(issues: const {diagnostic.Issue}): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #issues do
+    if i > 1 then w:write("\n") end
+    case issues[i].reason
+    when located(p) then w:write(p:format())
+    when external(_, code, msg) then w:write(code .. ": " .. msg)
+    end
+  end
+  return w:drain()
+end
+
+local function lint_files(files: resolver.Files, roots: const {string}, spec: targets.TargetSpec,
+                          directives: const {lint.Directive}): diagnostic.Result<|lint.Report|>
+  local config: lint.Config
+  case lint.configure(directives)
+  when ok(c) then config = c
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+  const sess = ok(driver.open(driver.Config({"src"}, {}, nil, nil, nil), files, spec))
+  defer sess:close()
+  const an = ok(sess:analyze(analysis.Request(roots, {}), running))
+  if #an.issues > 0 then return diagnostic.Result.failed(an.issues) end
+  const units: {lint.Unit} = {}
+  for i = 1, #roots do
+    const name = roots[i]
+    const checked = ok(an:checked(name))
+    const slash = (strings.gsub(name, "\\.", function(_: string): string return "/" end))
+    const paths: {string} = {}
+    const flat_path = path.normalize("src/" .. slash .. ".titan")
+    const flat? = an:syntax(flat_path)
+    if flat then paths[#paths + 1] = flat_path
+    else
+      const dir = path.normalize("src/" .. slash)
+      const names = ok(files:list(dir))
+      for j = 1, #names do
+        const full = path.join(dir, names[j])
+        if an:syntax(full) ~= nil then paths[#paths + 1] = full end
+      end
+    end
+    const trees: {syntax.FileSyntax} = {}
+    for j = 1, #paths do trees[j] = an:syntax(paths[j]) as syntax.FileSyntax end
+    const mod = ok(checker.assemble(name, trees as const {syntax.FileSyntax}))
+    units[#units + 1] = lint.Unit(mod, checker.Check(checked, {}, {}))
+  end
+  return lint.check(units as const {lint.Unit}, config, running)
+end
+
+-- L1784 + L1904: never lints a partial tree, handles folder modules, and rejects bad directives before I/O.
+function test_lint_partial_tree_folder_roots_and_prevalidation(_: test.Context)
+  const spec = linux_spec()
+  const all: const {lint.Directive} = {lint.Directive.enable("all")}
+  const files: {string: string} = {
+    ["src/good.titan"] = "function f(): integer\n  local unused = 1\n  return 2\nend\n",
+    ["src/typed.titan"] = "function f(): integer\n  return \"no\"\nend\n",
+    ["src/broken.titan"] = "function f(\n",
+    ["src/pkg/pkg.titan"] = "function main_part(): integer\n  return 1\nend\n",
+    ["src/pkg/extra.titan"] = "function extra_part(): integer\n  local unused = 1\n  return 2\nend\n",
+  }
+
+  -- L1904: invalid directive rejects before touching any file
+  const counter = CountingFiles(resolver.memory(files), 0)
+  case lint_files(counter, {"good"}, spec, {lint.Directive.enable("bogus")})
+  when failed(issues) then
+    test.assert(strings.find(format_issues(issues), "unknown lint rule 'bogus'", 1, true) ~= nil)
+  else raise "accepted bogus lint rule" end
+  test.assert(counter.reads == 0, "directive validation must run before file I/O")
+
+  -- L1784: partial-tree errors refuse cleanly without producing lint output
+  const bad_roots: const {const {string}} = {
+    {"good", "typed"},
+    {"broken"},
+    {"missing"},
+    {"titan.json"},
+    {"pkg.extra"},
+  }
+  const needles = {"expected integer", "syntax error", "missing", "titan.json", "belongs to folder module 'pkg'"}
+  for i = 1, #bad_roots do
+    case lint_files(resolver.memory(files), bad_roots[i], spec, all)
+    when failed(issues) then
+      const msg = format_issues(issues)
+      test.assert(strings.find(msg, needles[i], 1, true) ~= nil, "case " .. i .. ": " .. msg)
+    else raise "expected refusal for partial tree case " .. i end
+  end
+
+  -- Valid multi-root including folder contributor reports both unused bindings cleanly
+  const report = ok(lint_files(resolver.memory(files), {"good", "pkg"}, spec, all))
+  test.assert(report.warning_count == 2 and #report.issues == 2, report:human())
+  test.assert(strings.find(report:human(), "good.titan:2:", 1, true) ~= nil)
+  test.assert(strings.find(report:human(), "extra.titan:2:", 1, true) ~= nil)
+end
+
+-- L1827 + L1866: fresh analysis across edits/trees and native session isolation across browser lints.
+function test_lint_fresh_analysis_and_cross_target_isolation(_: test.Context)
+  const native_spec, web_spec = linux_spec(), browser_spec()
+  const all: const {lint.Directive} = {lint.Directive.enable("all")}
+
+  -- L1827: edits reflect immediately across calls without stale cache contamination
+  const tree_a: {string: string} = {
+    ["src/fresh.titan"] = "function f(): integer\n  local unused = 1\n  return 2\nend\n",
+  }
+  const tree_b: {string: string} = {
+    ["src/fresh.titan"] = "function g(): integer\n  return 1\nend\n",
+  }
+  const r1 = ok(lint_files(resolver.memory(tree_a), {"fresh"}, native_spec, all))
+  const r2 = ok(lint_files(resolver.memory(tree_a), {"fresh"}, native_spec, all))
+  test.assert(#r1.issues == 1 and r1:human() == r2:human())
+
+  tree_a["src/fresh.titan"] = "function f(\n"
+  case lint_files(resolver.memory(tree_a), {"fresh"}, native_spec, all)
+  when failed(issues) then test.assert(strings.find(format_issues(issues), "syntax error", 1, true) ~= nil)
+  else raise "expected syntax error on broken fresh.titan" end
+
+  tree_a["src/fresh.titan"] = "function f(): integer\n  local unused = 1\n  local again = 2\n  return 2\nend\n"
+  const r3 = ok(lint_files(resolver.memory(tree_a), {"fresh"}, native_spec, all))
+  test.assert(#r3.issues == 2, r3:human())
+  const r4 = ok(lint_files(resolver.memory(tree_b), {"fresh"}, native_spec, all))
+  test.assert(#r4.issues == 0, r4:human())
+
+  -- L1866: live native session with native-only module stays intact across passing & failing browser lints
+  const native_files: {string: string} = {
+    ["src/net_only.linux.titan"] = "function port(): integer return 80 end\n",
+  }
+  const nsess = ok(driver.open(driver.Config({"src"}, {}, nil, nil, nil), resolver.memory(native_files), native_spec))
+  defer nsess:close()
+  const nan = ok(nsess:analyze(analysis.Request({"net_only"}, {}), running))
+  test.assert(#nan.issues == 0)
+  const net_before = ok(nan:checked("net_only"))
+
+  const web_files: {string: string} = {
+    ["src/page.titan"] = "function f(): integer return 1 end\n",
+    ["src/broken.titan"] = "function f(): integer return \"no\" end\n",
+  }
+  test.assert(#ok(lint_files(resolver.memory(web_files), {"page"}, web_spec, all)).issues == 0)
+  case lint_files(resolver.memory(web_files), {"broken"}, web_spec, all)
+  when failed(issues) then test.assert(#issues > 0)
+  else raise "expected browser type failure" end
+
+  -- Original native generation remains intact, while a browser session rejects native-only module
+  test.assert(ok(nan:checked("net_only")) == net_before)
+  const bsess = ok(driver.open(driver.Config({"src"}, {}, nil, nil, nil), resolver.memory(native_files), web_spec))
+  defer bsess:close()
+  const ban = ok(bsess:analyze(analysis.Request({"net_only"}, {}), running))
+  test.assert(#ban.issues > 0, "browser session must reject linux-only net_only")
+end
+
+-- L1997: constant-time '_' rename interval check across deep vs shallow nesting.
+function test_lint_underscore_rename_interval_is_constant_time(_: test.Context)
+  const nested = function(depth: integer, per_level: integer, use_inside: boolean): string
+    const w = strings.writer()
+    defer w:close()
+    w:write("function deep(): integer\n  local _ = 0\n")
+    local count = 0
+    for _ = 1, depth do
+      w:write("do\n")
+      for _ = 1, per_level do
+        count = count + 1
+        w:write("local unused" .. count .. " = " .. count .. "\n")
+      end
+    end
+    w:write(use_inside and "_ = _ + 1\n" or "local x = 1\n")
+    for _ = 1, depth do w:write("end\n") end
+    w:write("  return _\nend\n")
+    return w:drain()
+  end
+
+  const spec = linux_spec()
+  const cfg = ok(lint.configure({lint.Directive.enable("unused-local-binding")}))
+  const names: const {string} = {"hidden", "deep", "shallow", "small"}
+  const srcs: {string: string} = {
+    ["src/hidden.titan"] = nested(32, 32, true),
+    ["src/deep.titan"] = nested(32, 32, false),
+    ["src/shallow.titan"] = nested(4, 256, false),
+    ["src/small.titan"] = nested(4, 32, false),
+  }
+  const sess = ok(driver.open(driver.Config({"src"}, {}, nil, nil, nil), resolver.memory(srcs), spec))
+  defer sess:close()
+  const an = ok(sess:analyze(analysis.Request(names, {}), running))
+  test.assert(#an.issues == 0, format_issues(an.issues))
+
+  const units: {string: lint.Unit} = {}
+  for i = 1, #names do
+    const name = names[i]
+    const tree = an:syntax(path.normalize("src/" .. name .. ".titan")) as syntax.FileSyntax
+    const mod = ok(checker.assemble(name, {tree}))
+    const chk = ok(an:checked(name))
+    units[name] = lint.Unit(mod, checker.Check(chk, {}, {}))
+  end
+
+  test.assert(#ok(lint.check({units["hidden"]}, cfg, running)).issues == 0)
+  test.assert(#ok(lint.check({units["deep"]}, cfg, running)).issues == 1025)
+  test.assert(#ok(lint.check({units["shallow"]}, cfg, running)).issues == 1025)
+  test.assert(#ok(lint.check({units["small"]}, cfg, running)).issues == 129)
+
+  const cost = function(name: string): float
+    const list: const {lint.Unit} = {units[name]}
+    local best = 1e18
+    for _ = 1, 3 do
+      const t0 = timer.monotonic_ns()
+      for _ = 1, 10 do const _ = ok(lint.check(list, cfg, running)) end
+      const dt = (timer.monotonic_ns() - t0) as float
+      if dt < best then best = dt end
+    end
+    return best > 1000.0 and best or 1000.0
+  end
+  const _ = cost("small")
+  const depth_ratio = cost("deep") / cost("shallow")
+  test.assert(depth_ratio < 3.0, "depth cost ratio " .. depth_ratio)
+  const size_ratio = cost("shallow") / cost("small")
+  test.assert(size_ratio < 24.0, "size cost ratio " .. size_ratio)
+end
+
+-- L1306 + L1316: verify production lint.rules() catalog matches the complete covered fixture rule set
+-- (fails automatically if a new rule is added without a fixture) and compare lint.Report warning_count,
+-- hint_count, and denied_count against actual emitted findings on a mixed warning+hint module.
+function test_lint_catalog_rules_and_report_counts(_: test.Context)
+  const catalog = lint.rules()
+  const covered: {string: boolean} = {
+    ["unused-local-binding"] = true, ["unused-lambda-param"] = true,
+    ["prefer-record-call-shorthand"] = true, ["c-number-condition"] = true,
+    ["unmatched-public-test-signature"] = true, ["union-identity-equality"] = true,
+    ["stdlib-import-spelling"] = true, ["prefer-const-local-field"] = true,
+    ["prefer-const-local"] = true, ["boolean-option-silent-truthiness-local"] = true,
+    ["tautological-boolean-test"] = true, ["falsy-ternary-branch"] = true,
+    ["ephemeral-interface-map-key"] = true, ["catch-reraise-resets-trace"] = true,
+    ["extra-do-block-around-try"] = true, ["duplicate-record-literal-field"] = true,
+    ["dso-imported-record-literal"] = true, ["dso-closed-union-case"] = true,
+    ["gc-finalizable-non-collectable-arg"] = true, ["gc-finalizable-captures-target"] = true,
+    ["race-any-unmanaged-losers"] = true, ["header-dependent-public-c-export"] = true,
+  }
+  const seen: {string: boolean} = {}
+  for i = 1, #catalog do
+    const id = catalog[i].id
+    test.assert(covered[id] == true, "production lint rule missing fixture coverage: " .. id)
+    test.assert(not seen[id], "duplicate rule in lint.rules(): " .. id)
+    seen[id] = true
+  end
+  test.assert(#catalog == 22)
+
+  const spec = linux_spec()
+  const mixed: {string: string} = {
+    ["src/mixed.titan"] = [==[function f(flag: boolean): integer
+  local unused = 1
+  local mut = 2
+  const chosen = flag and false or true
+  return chosen and mut or 0
+end
+]==],
+  }
+  const r_all = ok(lint_files(resolver.memory(mixed), {"mixed"}, spec, {lint.Directive.enable("all")}))
+  local warns, hints = 0, 0
+  for i = 1, #r_all.issues do
+    case r_all.issues[i].severity
+    when warning() then warns = warns + 1
+    when hint() then hints = hints + 1
+    else raise "unexpected error severity when nothing denied" end
+  end
+  test.assert(warns == 1 and hints == 2, r_all:human())
+  test.assert(r_all.warning_count == warns and r_all.hint_count == hints and r_all.denied_count == 0)
+
+  const r_deny = ok(lint_files(resolver.memory(mixed), {"mixed"}, spec, {
+    lint.Directive.enable("all"),
+    lint.Directive.deny("prefer-const-local"),
+  }))
+  local d_warns, d_hints = 0, 0
+  for i = 1, #r_deny.issues do
+    case r_deny.issues[i].severity
+    when warning() then d_warns = d_warns + 1
+    when hint() then d_hints = d_hints + 1
+    else raise "denied lint finding must retain its rule severity" end
+  end
+  test.assert(d_warns == 1 and d_hints == 2, r_deny:human())
+  test.assert(r_deny.warning_count == d_warns and r_deny.hint_count == d_hints and r_deny.denied_count == 1)
+  const denied_json = r_deny:json()
+  local true_count, pos = 0, 1
+  while true do
+    const found? = strings.find(denied_json, '"denied":true', pos, true)
+    if not found then break end
+    true_count = true_count + 1
+    pos = (found as integer) + 13
+  end
+  test.assert(true_count == r_deny.denied_count, denied_json)
+  test.assert(strings.find(r_all:json(), '"denied":true', 1, true) == nil)
+end

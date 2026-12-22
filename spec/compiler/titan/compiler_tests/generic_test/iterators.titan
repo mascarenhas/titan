@@ -1,0 +1,101 @@
+function test_slot_order(_: test.Context)
+  const module = program([[function same<|T|>(left:T,right:T):T return left end
+function named<|T|>(left:T,right:T):T return left end
+function value_integer(v:value):(value,integer) return v,1 end
+function integer_value(v:value):(integer,value) return 1,v end
+function pair<|T|>():(T,T) return (nil as value) as T,(nil as value) as T end
+function results():(integer,float) return pair() end
+function use(v:value)
+  local named_float=named {right=1.0,left=2}
+  local named_integer=named {right=1,left=2.0}
+  local result_value=same(value_integer(v))
+  local result_integer=same(integer_value(v))
+end]])
+  const body = find_fn(module, "use").body
+  expect_locals(body, {"float", "integer", "value", "integer"})
+  for i = 1, 4 do
+    const plan = invocation(init(body.statements[i]))
+    if i <= 2 then
+      for j = 1, 2 do
+        case plan.slots[j] when take(actual, position) then test.assert(actual == 3 - j and position == 1)
+        else raise "expected reversed written order" end
+      end
+      numeric_step(plan.actuals[2].conversion, i == 1)
+    else
+      test.assert(#plan.actuals == 1)
+      case plan.slots[2] when take(actual, position) then test.assert(actual == 1 and position == 2)
+      else raise "lost second projection" end
+      case plan.actuals[1].expr.kind when expand(_, projections) then
+        case slot(projections[2].adjustment)
+        when wrap(target) then test.assert(i == 3); expect(target, "value")
+        when strict(target) then test.assert(i == 4); expect(target, "integer")
+        else raise "lost second adjustment" end
+      else raise "lost trailing producer" end
+    end
+    expect(plan.application.erased.results[1], "value")
+  end
+  case returned(find_fn(module, "results")).kind when expand(_, projections) then
+    numeric_step(slot(projections[2].adjustment), true)
+  else raise "missing expected-result coercion" end
+end
+
+local function loop(fn: checker.Function): checker.IteratorPlan
+  const body = fn.body.statements
+  case body[#body].kind when iterate(plan) then return plan else raise "missing iterator in " .. fn.symbol.name end
+end
+
+local const step = [[function step<|T|>(state:{T},control:integer):(integer?,T?) return nil,nil end
+]]
+
+function test_generic_iterator_carriers(_: test.Context)
+  const module = program(step .. [[function copy<|T|>(items:{T}) for index,item in step,items,0 do end end
+function next<|T|>(state:T,control:T):T? return nil end
+function close<|T|>(state:T?) end
+function use<|T|>(state:T)
+  local finish:function(T?):()=close
+  for item in next,state,state,finish do end
+end]])
+  const copy = find_fn(module, "copy")
+  const item = loop(copy).bindings[2]
+  expect(item.source_type, "T?")
+  expect(item.binding.ty, "T")
+  expect(types.erase(item.source_type, nil, copy.symbol.scheme), "value")
+  expect(types.erase(item.binding.ty, nil, copy.symbol.scheme), "value")
+  const use = find_fn(module, "use")
+  const plan = loop(use)
+  test.assert(plan.close ~= nil and plan.next_control ~= nil)
+  for i = 1, 2 do
+    expect(types.erase(plan.signature.inputs[i], nil, use.symbol.scheme), "value")
+  end
+  expect(types.erase(plan.close.signature.inputs[1], nil, use.symbol.scheme), "value")
+  expect(types.erase(plan.signature.results[1], nil, use.symbol.scheme), "value")
+end
+
+function test_generic_iterator_evidence(_: test.Context)
+  const module = program(step .. [[function close<|T|>(state:T) end
+function use(items:{string}) for index:integer,item:string? in step,items,0,close do end end
+record Box<|T|> item:T end
+function make_box<|U|>():Box<|U|> return Box<|U|>.new((nil as value) as U) end
+function step_box<|T|>(state:Box<|T|>,control:integer):(integer?,Box<|T|>?) return nil,nil end
+function nested() for index:integer,item:Box<|integer|>? in step_box,make_box(),0 do end end
+function supply():({string},integer) return {"item"},0 end
+function multi() for index:integer,item:string? in step,supply() do end end
+function step_dots<|T|>(state:T,control:T):T? return nil end
+function dots(...:integer) for item in step_dots,... do end end]])
+  const use = loop(find_fn(module, "use"))
+  expect(use.signature.results[2], "string?")
+  expect(use.bindings[2].source_type, "string?")
+  expect(use.close.signature.inputs[1], "{ string }")
+  test.assert(use.state ~= nil and use.initial ~= nil and use.next_control ~= nil)
+  expect(application(use.values[1]).function_args[1], "string")
+  expect(application(use.values[4]).function_args[1], "{ string }")
+  const nested = loop(find_fn(module, "nested"))
+  expect(nested.bindings[2].source_type, "test.Box<|integer|>?")
+  expect(nested.slots[2], "test.Box<|integer|>")
+  const multi = loop(find_fn(module, "multi"))
+  expect(multi.slots[3], "integer")
+  expect(multi.signature.results[2], "string?")
+  const dots = loop(find_fn(module, "dots"))
+  expect(dots.signature.results[1], "integer?")
+  expect(dots.bindings[1].binding.ty, "integer")
+end

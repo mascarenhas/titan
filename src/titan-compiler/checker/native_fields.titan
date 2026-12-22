@@ -1,0 +1,82 @@
+local function literal_name(expr: syntax.Expr): string?
+  case expr.kind when literal(item) then case item when string(text) then return text end end
+  return nil
+end
+
+-- Embedded C objects project borrowed addresses. A real pointer field is
+-- loaded by value; it does not point into its containing Titan record.
+local function embedded_type(ty: types.Type): cmodel.CType?
+  case ty
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when tag(_, kind) then
+      case kind when c_enum() then return nil end
+      if not lua_tag(raw, "TValue") then return raw end
+    when array(elem, size) then if size then return elem end
+    end
+  end
+  return nil
+end
+
+local function State:record_storage(ty: types.Type, at: source.Span): cmodel.CType?
+  const embedded? = embedded_type(ty)
+  if embedded then return cmodel.CType.pointer(embedded) end
+  case ty
+  when integer() then return self:runtime_type("lua_Integer", at)
+  when float() then return self:runtime_type("lua_Number", at)
+  when nil_type() then return self:c_builtin("int", at)
+  when boolean() then return self:c_builtin("int", at)
+  when foreign(raw) then if not udata_pointer(raw) then return raw end
+  when option(base) then
+    if base:same(integer_type) or base:same(float_type) or base:same(boolean_type) or
+       (as_foreign(base) ~= nil and not udata_pointer(as_foreign(base)) and not lua_tag(as_foreign(base), "TValue")) then
+      self:problem(at, "NativeOptional", "private record-field intrinsic cannot read optional native storage")
+      return nil
+    end
+  end
+  return self:runtime_type("TValue", at)
+end
+
+local function Frame:record_field(span: source.Span, args: const {syntax.Expr}, named: boolean): Expression?
+  if not self.state.c or not self.state.c.trusted then
+    self.state:problem(span, "RecordFieldImport", "private record-field intrinsic requires a direct foreign import of 'titan/ffi.h'")
+    return nil
+  end
+  if not self.raw then
+    self.state:problem(span, "RecordFieldContext", "private record-field intrinsic is only available inside a foreign function")
+    return nil
+  end
+  if named or #args ~= 3 then
+    self.state:problem(span, "RecordFieldArguments", "private record-field intrinsic requires an owner and literal record and field names")
+    return nil
+  end
+  const record_name?, field_name? = literal_name(args[2]), literal_name(args[3])
+  if not record_name or not field_name then
+    self.state:problem(span, "RecordFieldNames", "private record-field intrinsic requires literal record and field names")
+    return nil
+  end
+  const object? = self:expression(args[1], 1)
+  if not object then return nil end
+  const ty? = as_foreign(object.ty)
+  if not ty or not udata_pointer(ty) then
+    self.state:problem(args[1].span, "RecordFieldOwner", "private record-field intrinsic owner must have foreign type '*Udata'")
+    return nil
+  end
+  const owner? = self.state.nominals[record_name]
+  const item? = owner and self.state:shape(owner)
+  if item then
+    case item when record_type(_, fields) then
+      const field? = find_field(fields, field_name)
+      if not field then
+        self.state:problem(args[3].span, "MissingField", "record '" .. record_name .. "' has no field '" .. field_name .. "'")
+        return nil
+      end
+      const result? = self.state:record_storage(field.ty, span)
+      if not result then return nil end
+      self.raw.needs_owner = true
+      return Expression(types.Type.foreign(result), span, ExpressionKind.record_field(object, owner, field))
+    end
+  end
+  self.state:problem(args[2].span, "RecordFieldDeclaration", "private record-field intrinsic requires a record declared in this module: '" .. record_name .. "'")
+  return nil
+end

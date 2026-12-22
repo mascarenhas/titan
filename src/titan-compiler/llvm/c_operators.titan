@@ -1,0 +1,187 @@
+-- Inputs are the checker's promoted operands. The raw C operators, unlike
+-- Titan integer operators, have C's domain and truncation preconditions.
+local function c_pointee(ty: types.Type): cmodel.CType?
+  case cmodel.normalized(c_type_of(ty))
+  when pointer(item) then return item
+  when array(item) then return item
+  else return nil end
+end
+
+local function Flow:c_pointer_arithmetic(op: tir.Arithmetic, a: tir.Def, b: tir.Def, item: cmodel.CType): integer
+  const image, left, right = self.image, self.values[a], self.values[b]
+  const stride = image:c_object(item).size
+  if c_pointee(b.ty) then
+    const diff = image:binary(sub, image:cast(70,left,image.size_type), image:cast(70,right,image.size_type))
+    if stride == 1 then return diff end
+    return image:binary(63,diff,image:size(stride))
+  end
+  local distance = self:integer_operand(b,false)
+  if image.size_type == i32 then distance = image:cast(trunc,distance,i32) end
+  case op when sub() then distance = image:binary(sub,image:size(0),distance) end
+  if stride ~= 1 then distance = image:binary(37,distance,image:size(stride)) end
+  return image:binary(gep,left,distance)
+end
+
+local function c_floating(op: tir.Arithmetic): (integer, string)
+  case op
+  when add() then return 0, "add"
+  when sub() then return 1, "sub"
+  when mul() then return 2, "mul"
+  when div() then return 3, "div"
+  else raise Failure("LLVMStorage", "invalid C floating operator") end
+end
+
+local function Flow:c_binary(op: tir.Arithmetic, a: tir.Def, b: tir.Def): integer
+  const first?, second? = c_pointee(a.ty), c_pointee(b.ty)
+  if first then return self:c_pointer_arithmetic(op,a,b,first) end
+  if second then return self:c_pointer_arithmetic(op,b,a,second) end
+  const image, x = self.image, self.values[a]
+  local y = self.values[b]
+  const ct = c_type_of(a.ty)
+  const object = image:c_object(ct)
+  case cmodel.normalized(ct)
+  when floating(f) then
+    const delta, operator = c_floating(op)
+    case f
+    when f32() then return image:binary(71+delta,x,y)
+    when f64() then return image:binary(49+delta,x,y)
+    when long_double() then
+      const out = image:storage(object.size,object.align)
+      image:external("titan_long_double_" .. operator,void,{ptr,ptr,ptr},{out,x,y})
+      return out
+    end
+  end
+  if object.size == 16 then
+    local code = -1
+    case op
+    when add() then code = 0
+    when sub() then code = 1
+    when mul() then code = 2
+    when div() then code = 3
+    when mod() then code = 4
+    when bit_and() then code = 5
+    when bit_or() then code = 6
+    when bit_xor() then code = 7
+    when shl() then code = 8
+    when shr() then code = 9
+    else raise located(a.span, "invalid C integer operator") end
+    const b_object = image:c_object(c_type_of(b.ty))
+    if b_object.size ~= 16 then
+      const right = image:carrier(b.rep)
+      local wide = y
+      if right ~= i64 then wide = image:cast(b_object.signed and sext or zext, y, i64) end
+      const promoted = image:storage(16, 16)
+      image:external("titan_c_int_to_i128", void, {ptr, i64, i32}, {promoted, wide, image:int(flag(b_object.signed))})
+      y = promoted
+    end
+    const out = image:storage(16, 16)
+    image:external("titan_c_i128_binary", void, {ptr, ptr, ptr, i32, i32},
+                   {out, x, y, image:int(code), image:int(flag(object.signed))})
+    return out
+  end
+  case op
+  when add() then return image:binary(add,x,y)
+  when sub() then return image:binary(sub,x,y)
+  when mul() then return image:binary(37,x,y)
+  when div() then return image:binary(object.signed and 63 or 64,x,y)
+  when mod() then return image:binary(object.signed and 65 or 66,x,y)
+  when bit_and() then return image:binary(54,x,y)
+  when bit_or() then return image:binary(55,x,y)
+  when bit_xor() then return image:binary(56,x,y)
+  when shl() then
+  when shr() then
+  else raise located(a.span, "invalid C integer operator") end
+  const left = image:carrier(a.rep)
+  const b_object = image:c_object(c_type_of(b.ty))
+  local right = image:carrier(b.rep)
+  if b_object.size == 16 then y, right = image:external("titan_c_i128_low", i64, {ptr}, {y}), i64 end
+  if left ~= right then y = image:cast(left == i64 and zext or trunc, y, left) end
+  case op when shl() then return image:binary(67, x, y) end
+  return image:binary(object.signed and 68 or 69, x, y)
+end
+
+local function Image:c_int(ty: integer, n: integer): integer
+  if ty == i64 then return self:integer(n) end
+  return self:int(n)
+end
+
+local function Flow:c_unary(kind: tir.Unary, input: tir.Def): integer
+  const image, operand = self.image, self.values[input]
+  const ct = c_type_of(input.ty)
+  case cmodel.normalized(ct)
+  when floating(f) then
+    case f
+    when f32() then return image:unary(75,operand)
+    when f64() then return image:unary(53,operand)
+    when long_double() then
+      const layout = image:c_object(ct)
+      const out = image:storage(layout.size, layout.align)
+      image:external("titan_long_double_neg",void,{ptr,ptr},{out,operand})
+      return out
+    end
+  end
+  const object = image:c_object(ct)
+  if object.size == 16 then
+    const out = image:storage(16, 16)
+    local op_kind = 0
+    case kind when bit_not() then op_kind = 1 end
+    image:external("titan_c_i128_unary", void, {ptr, ptr, i32}, {out, operand, image:int(op_kind)})
+    return out
+  end
+  const rep = image:carrier(input.rep)
+  case kind when bit_not() then return image:binary(56,operand,image:c_int(rep,-1)) end
+  return image:binary(sub,image:c_int(rep,0),operand)
+end
+
+local function Flow:c_compare(op: tir.Predicate, left: tir.Def, right: tir.Def): integer
+  if not c_pointee(left.ty) then return self:compare(op,left,right,types.Comparison.foreign()) end
+  const relation, swap, invert = predicate(op)
+  const image = self.image
+  local a, b = self.values[left], self.values[right]
+  if swap then a, b = b, a end
+  if relation == 0 then return image:cast(zext,image:binary(invert and ne or eq,a,b),i32) end
+  const x, y = image:cast(70,a,image.size_type), image:cast(70,b,image.size_type)
+  return image:cast(zext,image:integer_compare(relation,x,y,true),i32)
+end
+
+-- C loops use the control variable's original width at every increment.
+-- In particular, zero chooses the ascending comparison; raw code cannot
+-- raise a Titan step error or inspect a state.
+local function Image:c_for_test(ct: cmodel.CType, cursor: integer, limit: integer, step: integer): integer
+  const slot = self:c_object(ct)
+  case cmodel.normalized(ct)
+  when floating(format) then
+    case format
+    when f32() then cursor, limit, step = self:unary(43,cursor), self:unary(43,limit), self:unary(43,step)
+    when long_double() then return self:external("titan_long_double_for", i32, {ptr,ptr,ptr}, {cursor,limit,step})
+    end
+    return self:external("titan_raw_float_for", i32, {f64,f64,f64}, {cursor,limit,step})
+  end
+  if slot.size == 16 then
+    return self:external("titan_c_i128_for", i32, {ptr, ptr, ptr, i32}, {cursor, limit, step, self:int(flag(slot.signed))})
+  end
+  const ascending = self:integer_compare(2,cursor,limit,not slot.signed)
+  if not slot.signed then return self:cast(zext,ascending,i32) end
+  const negative = self:binary(slt,step,self:c_int(slot.memory,0))
+  const descending = self:integer_compare(2,limit,cursor,false)
+  const flip = self:binary(54,negative,self:binary(56,ascending,descending))
+  return self:cast(zext,self:binary(56,ascending,flip),i32)
+end
+
+local function Flow:c_truth(input: tir.Def): integer
+  const image, value = self.image, self.values[input]
+  if c_pointee(input.ty) then return image:cast(zext,image:binary(ne,value,image:none()),i32) end
+  const ct = c_type_of(input.ty)
+  case cmodel.normalized(ct)
+  when floating(kind) then
+    local number = value
+    case kind
+    when f32() then number = image:unary(43,value)
+    when long_double() then return image:external("titan_long_double_truth",i32,{ptr},{value})
+    end
+    return image:cast(zext,image:binary(59,number,image:constant(f64,strings.pack("<d",0.0))),i32)
+  when integer(_, bits) then
+    if bits == 128 then return image:external("titan_c_i128_truth", i32, {ptr}, {value}) end
+  end
+  return image:cast(zext,image:binary(ne,value,image:c_int(image:carrier(input.rep),0)),i32)
+end

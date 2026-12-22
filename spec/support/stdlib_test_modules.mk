@@ -22,7 +22,7 @@ TITAN_STDLIB_BROWSER_TEST_ROOTS := \
 # beyond the portable subset, and native helper modules that test-root
 # discovery never names. With the discovered native owners and the portable
 # browser owners they cover every source under spec/stdlib/titan
-# (`scripts/check_browser_stdlib.lua lint-roots`).
+# (`scripts/check_browser_gate.lua lint-roots`).
 TITAN_STDLIB_BROWSER_ONLY_TEST_ROOTS := async.browser_tests browser.portable_tests \
 	browser.primitives_tests browser.public_state_tests browser.tests http.browser_tests os.browser_tests thread.tests websocket.browser_tests
 TITAN_STDLIB_BROWSER_HELPER_ROOTS := async.browser_child browser.early_close browser.independent \

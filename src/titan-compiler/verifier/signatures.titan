@@ -1,0 +1,250 @@
+local const boolean_type = types.Type.boolean()
+local const integer_type = types.Type.integer()
+local const float_type = types.Type.float()
+local const string_type = types.Type.string()
+local const value_type = types.Type.value()
+local const nil_type = types.Type.nil_type()
+local const flag_rep = abi.Rep.i1()
+local const bool_rep = abi.Rep.i32()
+local const offset_rep = abi.Rep.stack_offset()
+local const address_rep = abi.Rep.stack_address()
+local const pointer_rep = abi.Rep.pointer()
+local const opaque_pointer = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.void_type()))
+local const collectable_rep = abi.Rep.collectable()
+
+local function expect(def: tir.Def, ty: types.Type)
+  if not def.ty:same(ty) then
+    raise problem(def.span, "ValueType", "expected " .. ty:display() .. ", found " .. def.ty:display())
+  end
+end
+
+local function carrier(def: tir.Def, rep: abi.Rep)
+  if not def.rep or not def.rep:same(rep) then
+    raise problem(def.span, "Representation", "incorrect physical representation")
+  end
+end
+
+local function arguments(values: const {tir.Def}, expected: const {types.Type}, span: source.Span)
+  if #values ~= #expected then raise problem(span, "Arity", "value count does not match signature") end
+  dense(values, span)
+  for i = 1, #values do expect(values[i], expected[i]) end
+end
+
+local function carriers(values: const {tir.Def}, expected: const {abi.Rep}, span: source.Span)
+  if #values ~= #expected then raise problem(span, "AbiArity", "physical argument count does not match signature") end
+  dense(values, span)
+  for i = 1, #values do carrier(values[i], expected[i]) end
+end
+
+local function physical_result(values: const {tir.Def}, expected: abi.Rep?, span: source.Span)
+  const count = expected and 1 or 0
+  if #values ~= count then raise problem(span, "AbiResult", "physical return does not match signature") end
+  if expected then carrier(values[1], expected) end
+end
+
+-- Fixed tuples stay typed in the graph. The ABI determines which members
+-- transfer through a fresh caller-owned out pointer.
+local function fixed_results(shape: types.Signature, signature: abi.Signature): integer
+  -- The first physical result may need a destination too (boxed TValue,
+  -- large scalar or C aggregate). A void function has no destinations.
+  if #shape.results > 0 and not signature.result then return 1 end
+  return 2
+end
+
+local function result_tuple(values: const {tir.Def}, shape: types.Signature, span: source.Span)
+  arguments(values, shape.results, span)
+  for i = 1, #values do carrier(values[i], abi.parameter(shape.results[i])) end
+end
+
+local function Graph:entry()
+  const fn = self.fn
+  const span, symbol = fn.entry.span, fn.symbol
+  const params = self.nodes[fn.entry].body.parameters
+  const sig = self.module.physical and symbol.erased or symbol.declared
+  local start = 1
+  case fn.role
+  when adopt(_, captures) then
+    self:adopt_entry(captures, params, span)
+    return
+  when raw(raw) then
+    self:raw_entry(raw, params, span)
+    return
+  end
+  if self.module.physical then
+    case fn.role
+    when body() then
+    when lambda() then
+    when initializer() then
+    else raise problem(span, "EntryRole", "no physical ABI for this entry role")
+    end
+    const expected = abi.signature(symbol, self.module.ir.target)
+    if not fn.signature or not fn.signature:same(expected) then
+      raise problem(span, "AbiSignature", "entry does not implement the erased ABI")
+    end
+    carriers(params, expected.parameters, span)
+    const first = fixed_results(sig, expected)
+    for i = first, #sig.results do expect(params[out_position(sig, #params, i)], opaque_pointer) end
+    if sig.vararg then descriptor_pair(params, 4 + (symbol.receiver and 1 or 0) + #sig.inputs, span) end
+    if sig.flex then descriptor_pair(params, #params - 1, span) end
+    case params[1].ty
+    when foreign(ct) then
+      case ct
+      when pointer(base) then
+        case base when void_type() then else raise problem(span, "StatePointer", "expected an opaque Lua state pointer") end
+      else raise problem(span, "StatePointer", "expected an opaque Lua state pointer")
+      end
+    else raise problem(span, "StatePointer", "expected an opaque Lua state pointer")
+    end
+    expect(params[2], value_type)
+    expect(params[3], value_type)
+    start = 4
+  else
+    if fn.signature then raise problem(span, "EntryPhase", "semantic function has a physical signature") end
+    if #params ~= #sig.inputs + (symbol.receiver and 1 or 0) then
+      raise problem(span, "EntryArity", "entry parameters do not match the function declaration")
+    end
+  end
+  if symbol.receiver then
+    const receiver = self.module.physical and types.erase(symbol.receiver, nil, nil) or symbol.receiver
+    expect(params[start], receiver)
+    start = start + 1
+  end
+  for i = 1, #sig.inputs do expect(params[start + i - 1], sig.inputs[i]) end
+end
+
+local function Graph:error_exit(exit: tir.ExitEdge, span: source.Span)
+  const defs = exit.produced
+  if #defs ~= 2 then raise problem(span, "ErrorExit", "error exit must produce an error and a trace") end
+  expect(defs[1], value_type)
+  expect(defs[2], string_type)
+  if self.module.physical then
+    carrier(defs[1], abi.parameter(value_type))
+    carrier(defs[2], abi.parameter(string_type))
+  end
+end
+
+local function Graph:terminator(node: Node)
+  const span = node.block.span
+  case node.body.terminator
+  when jump() then
+  when leave(region, edge) then
+    self:region(region, span)
+    if node.body.scope ~= region or self.nodes[edge.target].body.scope ~= region.parent or #edge.arguments ~= 0 then
+      raise problem(span, "OutlineExit", "normal outline exit must transfer to its parent without SSA values")
+    end
+  when dispatch(region, arms) then
+    self:region(region, span)
+    if not region.cleanup or region.parent ~= node.body.scope or #arms == 0 then
+      raise problem(span, "CleanupDispatch", "invalid cleanup dispatch")
+    end
+    dense(arms, span)
+  when select_variant(subject, choices, otherwise) then self:selection(subject, choices, otherwise, span)
+  when branch(condition) then
+    expect(condition, boolean_type)
+    if self.module.physical and (not condition.rep or not condition.rep:same(flag_rep)) then carrier(condition, bool_rep) end
+  when invoke(op, normal, failure, abandon, origin) then
+    const effect = tir.effects(op)
+    if effect.raises ~= (failure ~= nil) then raise problem(origin, "ErrorEdge", "error exit disagrees with operation effects") end
+    if effect.suspends ~= (abandon ~= nil) then raise problem(origin, "AbandonEdge", "abandonment exit disagrees with operation effects") end
+    if not effect.raises and not effect.suspends then raise problem(origin, "PureInvoke", "operation has no nonlocal exit") end
+    self:operation(op, normal.produced, origin, node.body.inline_frame)
+    case op
+    when inline_storage() then self:placement_result(normal, origin)
+    when scope_publish(place) then self:publication(node, place, normal, origin)
+    when protect(region, entry) then
+      if region.parent ~= node.body.scope or normal.continuation.target ~= entry or
+         self.nodes[entry].body.scope ~= region or #normal.continuation.arguments ~= 0 or
+         (region.handler and failure.continuation.target ~= region.handler) then
+        raise problem(origin, "OutlineEntry", "protected body, handler or enclosing activation differs from its region")
+      end
+    end
+    if failure then self:error_exit(failure, origin) end
+    if abandon then
+      for i = 1, #self.fn.regions do
+        if self.fn.regions[i].handler == abandon.target then
+          raise problem(origin, "AbandonHandler", "abandonment cannot enter a catch")
+        end
+      end
+    end
+  when adopt(token, helper, captures, done, result, refused, at) then
+    self:adopt(token, helper, captures, done, result, refused, at)
+  when adopt_done() then
+    case self.fn.role when adopt() then else raise problem(span, "AdoptExit", "outside an adopted helper") end
+    if node.body.scope ~= nil or node.body.inline_frame ~= nil or node.body.root_frame ~= nil then
+      raise problem(span, "AdoptExit", "adopted exit bypassed a boundary")
+    end
+  when ret(results) then
+    if node.body.inline_frame or node.body.root_frame then
+      raise problem(span, "InlineExit", "inline return escaped the enclosing function")
+    end
+    dense(results, span)
+    const shape = self.fn.symbol.erased
+    if shape.flex then
+      const code = node.body.instructions
+      if #code == 0 then raise problem(span, "FlexCount", "return did not publish its flexible result count") end
+      case code[#code].op
+      when flex_finish() then
+      else raise problem(span, "FlexCount", "return did not publish its flexible result count") end
+    end
+    if self.module.physical then
+      result_tuple(results, shape, span)
+    else arguments(results, self.fn.symbol.declared.results, span) end
+  when raise_error(_, mode, exit, origin) then
+    case mode
+    when capture() then
+    when rethrow(trace) then expect(trace, string_type)
+    when pin(trace) then expect(trace, string_type)
+    end
+    if exit then self:error_exit(exit, origin)
+    elseif node.body.scope then raise problem(origin, "ErrorEdge", "raise bypasses an enclosing boundary") end
+  when propagate(payload, trace) then expect(payload, value_type); expect(trace, string_type)
+  when unwind() then
+  when unreachable() then
+  end
+end
+
+-- Metadata can reconstruct the same callable as a different object. Compare
+-- against the declaration/requirement, not the callee's in-memory identity.
+local function Module:check_callable(symbol: types.Callable, span: source.Span)
+  const known? = self.calls[symbol_key(symbol)]
+  if not known or not same_callable(known, symbol) then
+    raise problem(span, "UnknownCallee", "no matching declaration or import requirement for " .. symbol_key(symbol))
+  end
+end
+
+local function Module:check_method(receiver: tir.Def, symbol: types.Callable, span: source.Span)
+  self:check_callable(symbol, span)
+  const owner? = symbol.owner
+  if not owner or not symbol.receiver then raise problem(span, "Receiver", "expected an instance method") end
+  const key = qualify(owner.module, owner.name)
+  if not self.records[key] and not self.unions[key] then raise problem(span, "MissingShape", "missing method owner " .. key) end
+  case receiver.ty
+  when nominal(id) then
+    if id:same(owner) then
+      if self.physical then expect(receiver, types.Type.nominal(owner, {})) end
+      return
+    end
+  end
+  raise problem(span, "Receiver", "method owner differs from its receiver")
+end
+
+local function Graph:call(symbol: types.Callable, receiver: tir.Def?, args: const {tir.Def},
+                          results: const {tir.Def}, span: source.Span, application: types.Application?,
+                          output: tir.Flex?)
+  if (receiver == nil) ~= (symbol.receiver == nil) then raise problem(span, "Receiver", "wrong receiver for direct call") end
+  if receiver then self.module:check_method(receiver, symbol, span) else self.module:check_callable(symbol, span) end
+  local signature = symbol.declared
+  local expected? = symbol.receiver
+  if application then
+    signature, expected = self.module:application(application, symbol, span)
+  end
+  if receiver then expect(receiver, expected) end
+  arguments(args, signature.inputs, span)
+  -- A visible tail can only follow the entire fixed prefix. Discarded
+  -- fixed slots remain part of the physical ABI, not the applied tuple.
+  if #results > #signature.results or (output and output.want ~= 0 and #results < #signature.results) then
+    raise problem(span, "ResultDemand", "invalid direct result prefix")
+  end
+  dense(results, span)
+  for i = 1, #results do expect(results[i], signature.results[i]) end
+end

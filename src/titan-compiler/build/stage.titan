@@ -1,0 +1,658 @@
+-- Staging files live on the same filesystem as their final paths. Backups
+-- remain private until every rename succeeds, including the final provider.
+local function raw_join(base: string, tail: string): string
+  if #base == 0 then return tail end
+  if #tail == 0 then return base end
+  const last = strings.sub(base, -1)
+  if last == "/" or last == path.separator then return base .. tail end
+  return base .. path.separator .. tail
+end
+
+local function raw_parent(p: string): string
+  local end_idx = #p
+  while end_idx > 1 do
+    const ch = strings.sub(p, end_idx, end_idx)
+    if ch == "/" or ch == path.separator then end_idx = end_idx - 1 else break end
+  end
+  const dir, _ = path.split(strings.sub(p, 1, end_idx))
+  if #dir == 0 then return "." end
+  local d = #dir
+  while d > 1 do
+    const ch = strings.sub(dir, d, d)
+    if ch == "/" or ch == path.separator then d = d - 1 else break end
+  end
+  return strings.sub(dir, 1, d)
+end
+
+local function absolute(filename: string): string
+  if path.is_absolute(filename) then return filename end
+  return raw_join(fs.pwd(), filename)
+end
+
+local function try_realpath(p: string): string?
+  return fs.realpath(p)
+catch
+  if not (error is async.OperationError) then raise end
+  return nil
+end
+
+local function canonical_output(filename: string): string
+  const full = absolute(filename)
+  const real? = try_realpath(full)
+  if real then return real end
+  const parts: {string} = {}
+  local current = full
+  while true do
+    const parent = raw_parent(current)
+    if parent == current then return path.normalize(full) end
+    parts[#parts + 1] = path.basename(current)
+    current = parent
+    const base? = try_realpath(current)
+    if base then
+      local resolved = base
+      for i = #parts, 1, -1 do resolved = path.join(resolved, parts[i]) end
+      return resolved
+    end
+  end
+end
+
+local record DepDigest
+  const spelling: string
+  const resolved: string
+  const digest: string
+end
+
+local record LinkedFile
+  const path: string
+  const digest: string
+  const is_dir: boolean
+end
+
+local record LinkOutput
+  const path: string
+  const executable: boolean
+  const is_dir: boolean
+end
+
+local function path_contains(parent: string, child: string): boolean
+  if #parent == 0 or #parent >= #child then return false end
+  if strings.sub(child, 1, #parent) ~= parent then return false end
+  const last = strings.sub(parent, -1)
+  if last == "/" or last == path.separator then return true end
+  const sep = strings.sub(child, #parent + 1, #parent + 1)
+  return sep == "/" or sep == path.separator
+end
+
+local function paths_overlap(a: string, b: string): boolean
+  return a == b or path_contains(a, b) or path_contains(b, a)
+end
+
+local record LinkCertState
+  target_id: string?
+  cert_key: string?
+  dsymutil: string?
+  reused: boolean
+end
+
+local function LinkCertState:reset(target: string?, key: string?, hit: boolean)
+  self.target_id = target
+  self.cert_key = key
+  self.dsymutil = nil
+  self.reused = hit
+end
+
+local function directory(name: string, created: {string}?)
+  const info? = fs.stat(name)
+  if info then
+    if info.kind ~= "directory" then fail("NotDirectory", "expected output directory: " .. name) end
+    return
+  end
+  const parent = raw_parent(name)
+  if parent ~= name then directory(parent, created) end
+  fs.mkdir(name)
+  if created then created[#created + 1] = name end
+catch
+  if not (error is async.OperationError) then raise end
+  if (error as async.OperationError).name ~= "EEXIST" then raise end
+  const current? = fs.stat(name)
+  if not current or current.kind ~= "directory" then raise end
+end
+
+local function existing_ancestor(name: string): string
+  local current = name
+  while true do
+    const info? = fs.stat(current)
+    if info then
+      if info.kind ~= "directory" then fail("NotDirectory", "expected output directory: " .. name) end
+      return current
+    end
+    const parent = raw_parent(current)
+    if parent == current then fail("NotDirectory", "expected output directory: " .. name) end
+    current = parent
+  end
+catch
+  if not (error is async.OperationError) then raise end
+  if (error as async.OperationError).name == "ENOTDIR" then
+    fail("NotDirectory", "expected output directory: " .. name)
+  end
+  raise
+end
+
+local function guarded<|T|>(phase: diagnostic.Stage, filename: string?, action: function(): T): diagnostic.Result<|T|>
+  return diagnostic.Result.ok(action())
+catch
+  if error is Stop then
+    case error as Stop
+    when failed(issues) then return diagnostic.Result.failed(issues)
+    when cancelled() then return diagnostic.Result.cancelled()
+    end
+  end
+  if not (error is async.OperationError) then raise end
+  const err: async.OperationError = error
+  return diagnostic.Result.failed({issue(phase, filename, "BuildIO", err.operation .. ": " .. err.name .. ": " .. err.message)})
+end
+
+local record Host
+  const pack: target.TargetPack
+  const tools: target.Toolchain
+  const optimizer: string
+  const browser_sdk: string
+  const host_lib_dirs: const {string}
+  closed: boolean
+end
+
+--- Native tools are resolved by the host. For a compiler image, no tool
+-- path crosses the host boundary; the installed binding pins its own tools.
+function tools(pack: target.TargetPack, chain: target.Toolchain, optimizer: string, browser_sdk: string,
+               host_lib_dirs: (const {string})?): Tools
+  return Host(pack, chain, optimizer, browser_sdk, host_lib_dirs or {}, false)
+end
+
+function Host:close()
+  self.closed = true
+end
+
+local record Pending
+  const staged: string?
+  const final: string
+  const backup: string
+  const is_dir: boolean
+  saved: boolean
+  installed: boolean
+end
+
+local record Transaction
+  const host: Host
+  const root: string
+  const cancel: diagnostic.Cancel
+  const release: function()
+  const lock_ids: {string: boolean}
+  const temporary: {string}
+  const created_dirs: {string}
+  const pending: {Pending}
+  const outputs: {string}
+  const taken: {string: boolean}
+  const taken_list: {string}
+  const taken_dirs: {string}
+  const protected: {string: boolean}
+  const protected_list: {string}
+  const c_deps: {DepDigest}
+  const c_dep_seen: {string: boolean}
+  const c_tool_checks: {function(resolver.Files, diagnostic.Cancel)}
+  const link_tool_checks: {function(resolver.Files, diagnostic.Cancel)}
+  const linked_files: {LinkedFile}
+  const linked_seen: {string: boolean}
+  const link_outputs: {LinkOutput}
+  const link_cert: LinkCertState
+  const parts: {string: const {string}}
+  const providers: {types.InterfaceSnapshot}
+  coverage_dir: string?
+  published: boolean
+  closed: boolean
+end
+
+local const lock_name = ".titan-build.lock"
+local const marker_name = ".titan-target"
+
+local function marker_owner(bytes: string): string?
+  if bytes == "linux\n" then return "linux" end
+  if bytes == "darwin\n" then return "darwin" end
+  if bytes == "windows\n" then return "windows" end
+  if bytes == "browser\n" then return "browser" end
+  return nil
+end
+
+local function target_marker(root: string, label: target.SourceLabel, create: boolean)
+  const filename = path.join(root, marker_name)
+  const marker? = fs.lstat(filename)
+  const wanted = strings.sub(label:suffixes(false)[1], 2)
+  if marker then
+    if marker.kind ~= "file" or marker.size > 16 then
+      fail("OutputTarget", "cannot read target marker '" .. filename .. "': invalid target marker")
+    end
+    local bytes = ""
+    do
+      bytes = fs.read_file(filename)
+    catch
+      if not (error is async.OperationError) then raise end
+      const err: async.OperationError = error
+      fail("OutputTarget", "cannot read target marker '" .. filename .. "': " .. err.name .. ": " .. err.message)
+    end
+    const actual? = marker_owner(bytes)
+    if not actual then
+      fail("OutputTarget", "cannot read target marker '" .. filename .. "': invalid target marker")
+    end
+    if actual ~= wanted then
+      fail("OutputTarget", "output root '" .. root .. "' belongs to target '" .. actual ..
+                           "', not '" .. wanted .. "'; use a separate --output directory")
+    end
+  elseif create and wanted == "browser" then
+    const names = fs.list(root)
+    for i = 1, #names do
+      if names[i] ~= lock_name then fail("OutputTarget", "nonempty browser output directory has no target marker: " .. root) end
+    end
+    do
+      fs.write_file(filename, "browser\n")
+    catch
+      if not (error is async.OperationError) then raise end
+      const err: async.OperationError = error
+      fail("OutputTarget", "cannot write target marker '" .. filename .. "': " .. err.name .. ": " .. err.message)
+    end
+  end
+end
+
+function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel): diagnostic.Result<|Stage|>
+  return guarded<|Stage|>(diagnostic.Stage.publish(), output, function(): Stage
+    if self.closed then fail("ToolsClosed", "build tool service is closed") end
+    checkpoint(cancel)
+    const root_raw = absolute(output)
+    directory(root_raw)
+    const root = try_realpath(root_raw) or path.normalize(root_raw)
+    const domains = {root}
+    case product
+    when program(filename) then
+      const other_raw = raw_parent(absolute(filename))
+      directory(other_raw)
+      const other = try_realpath(other_raw) or path.normalize(other_raw)
+      if other ~= root then domains[2] = other end
+    end
+    const release, lock_ids = acquire(domains, cancel)
+    local committed = false
+    defer do if not committed then release() end end
+    case product
+    when program(filename) then
+      const target_id? = stat_file_identity(absolute(filename))
+      if target_id and lock_ids[target_id] then
+        fail("OutputCollision", "executable path overlaps the active build lock: " .. filename)
+      end
+    end
+    for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
+    checkpoint(cancel)
+    const tx = Transaction(self, root, cancel, release, lock_ids, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                           LinkCertState(nil, nil, nil, false), {}, {}, nil, false, false)
+    committed = true
+    return tx
+  end)
+end
+
+local function Transaction:scratch(parent: string): string
+  directory(parent)
+  const real_parent = try_realpath(parent) or path.normalize(parent)
+  -- mkdir is exclusive. No file is opened by a guessed temporary name, even
+  -- when an interrupted prior process left its own staging area behind.
+  const probe = fs.tmpname()
+  defer fs.unlink(probe)
+  const dir = path.join(real_parent, ".titan-stage-" .. path.basename(probe))
+  fs.mkdir(dir)
+  self.temporary[#self.temporary + 1] = dir
+  return dir
+end
+
+local function check_c_dep(files: resolver.Files, entry: DepDigest)
+  case files:inspect(entry.spelling)
+  when cancelled() then raise Stop.cancelled()
+  when ok(found) then
+    case found
+    when file(real) then
+      if real ~= entry.resolved or sha256.digest(take(files:read(real, file_limit))) ~= entry.digest then
+        fail("ChangedInput", "C source input changed during build: " .. entry.spelling)
+      end
+    else fail("ChangedInput", "C source input changed during build: " .. entry.spelling) end
+  else fail("ChangedInput", "C source input changed during build: " .. entry.spelling) end
+end
+
+local function Transaction:check_dir_overlap(canon: string)
+  if canon == self.root or path_contains(canon, self.root) then
+    fail("OutputCollision", "output directory overlaps build output root: " .. canon)
+  end
+  for i = 1, #self.protected_list do
+    if paths_overlap(canon, self.protected_list[i]) then
+      fail("OutputCollision", "output directory overlaps a protected input: " .. canon)
+    end
+  end
+  for i = 1, #self.taken_list do
+    if paths_overlap(canon, self.taken_list[i]) then
+      fail("OutputCollision", "conflicting output path: " .. canon)
+    end
+  end
+end
+
+local function Transaction:protect_path(filename: string)
+  const canon = canonical_output(filename)
+  if self.protected[canon] then return end
+  if self.taken[canon] then
+    fail("OutputCollision", "output path overlaps a protected input: " .. canon)
+  end
+  for i = 1, #self.taken_dirs do
+    if paths_overlap(self.taken_dirs[i], canon) then
+      fail("OutputCollision", "output directory overlaps a protected input: " .. canon)
+    end
+  end
+  self.protected[canon] = true
+  self.protected_list[#self.protected_list + 1] = canon
+end
+
+function Transaction:protect(filename: string): diagnostic.Result<|boolean|>
+  return guarded<|boolean|>(diagnostic.Stage.resolve(), filename, function(): boolean
+    self:protect_path(filename)
+    return true
+  end)
+end
+
+local function Transaction:claim_existing(final: string, is_dir: boolean?)
+  const canon = canonical_output(final)
+  if is_dir == true then
+    self:check_dir_overlap(canon)
+  else
+    if self.protected[canon] then
+      fail("OutputCollision", "output path overlaps a protected input: " .. final)
+    end
+    for i = 1, #self.taken_dirs do
+      if paths_overlap(self.taken_dirs[i], canon) then
+        fail("OutputCollision", "conflicting output path: " .. final)
+      end
+    end
+    if self.taken[canon] then
+      fail("OutputCollision", "conflicting output path: " .. final)
+    end
+  end
+  self.taken[canon] = true
+  self.taken_list[#self.taken_list + 1] = canon
+  if is_dir == true then self.taken_dirs[#self.taken_dirs + 1] = canon end
+end
+
+local function Transaction:track_c_dep(dep: DepDigest)
+  const key = dep.spelling .. "\0" .. dep.resolved
+  if self.c_dep_seen[key] then return end
+  self.c_dep_seen[key] = true
+  self.c_deps[#self.c_deps + 1] = dep
+end
+
+local function Transaction:track_linked(filename: string, digest: string, is_dir: boolean?)
+  const dir_flag = is_dir == true
+  const key = filename .. "\0" .. (dir_flag and "d" or "f") .. "\0" .. digest
+  if self.linked_seen[key] then return end
+  self.linked_seen[key] = true
+  self.linked_files[#self.linked_files + 1] = LinkedFile(filename, digest, dir_flag)
+end
+
+local function check_linked_file(files: resolver.Files, item: LinkedFile, cancel: diagnostic.Cancel)
+  if item.is_dir then
+    const digest? = digest_directory(files, item.path, cancel)
+    if not digest or digest ~= item.digest then
+      fail("ChangedInput", "linked output directory changed during build: " .. item.path)
+    end
+    return
+  end
+  case take(files:inspect(item.path))
+  when file(real) then
+    const data = take(files:read(real, file_limit))
+    if sha256.digest(data) ~= item.digest then
+      fail("ChangedInput", "linked input changed during build: " .. item.path)
+    end
+  else fail("ChangedInput", "linked input disappeared during build: " .. item.path) end
+end
+
+-- MinGW Clang appends `.exe` to extensionless `-o` paths even with `-shared`.
+-- Preserve `.dll` / `.exe` suffixes on physical staged outputs so COFF links
+-- write the exact path the transaction expects to rename.
+local function staged_name(leaf: string): string
+  if #leaf >= 4 then
+    const tail = strings.lower(strings.sub(leaf, -4))
+    if tail == ".dll" or tail == ".exe" then return "new" .. tail end
+  end
+  return "new"
+end
+
+local function Transaction:plan_target(final: string, is_dir: boolean?): (string, string)
+  const raw = absolute(final)
+  const parent_raw = raw_parent(raw)
+  const leaf = path.basename(raw)
+  const canon = canonical_output(raw)
+  const id? = stat_file_identity(raw)
+  if leaf == lock_name or leaf == marker_name or (id and self.lock_ids[id]) then
+    fail("OutputCollision", "conflicting output path: " .. raw)
+  end
+  if is_dir == true then
+    self:check_dir_overlap(canon)
+  else
+    if self.protected[canon] then
+      fail("OutputCollision", "output path overlaps a protected input: " .. raw)
+    end
+    for i = 1, #self.taken_dirs do
+      if paths_overlap(self.taken_dirs[i], canon) then
+        fail("OutputCollision", "conflicting output path: " .. raw)
+      end
+    end
+    if self.taken[canon] then
+      fail("OutputCollision", "conflicting output path: " .. raw)
+    end
+  end
+  self.taken[canon] = true
+  self.taken_list[#self.taken_list + 1] = canon
+  if is_dir == true then self.taken_dirs[#self.taken_dirs + 1] = canon end
+  const dir = self:scratch(existing_ancestor(parent_raw))
+  return dir, path.join(canonical_output(parent_raw), leaf)
+end
+
+local function Transaction:reserve(final: string): string
+  const dir, destination = self:plan_target(final, false)
+  const staged = path.join(dir, staged_name(path.basename(destination)))
+  self.pending[#self.pending + 1] = Pending(staged, destination, path.join(dir, "old"), false, false, false)
+  self.outputs[#self.outputs + 1] = destination
+  return staged
+end
+
+-- Stage a Mach-O binary under its real leaf basename inside a private `new/`
+-- subdirectory alongside `<leaf>.dSYM` so dsymutil records `<leaf>` instead of
+-- a transient `.titan-stage-*` name and backups at `old` never collide.
+-- Companion moves first so the binary rename remains the commit point.
+local function Transaction:reserve_macho(final: string): (string, string)
+  const dir, destination = self:plan_target(final, false)
+  const dsym_dir, dsym_dest = self:plan_target(final .. ".dSYM", true)
+  const leaf = path.basename(destination)
+  const stage_sub = path.join(dir, "new")
+  fs.mkdir(stage_sub)
+  const staged_bin = path.join(stage_sub, leaf)
+  const staged_dsym = path.join(stage_sub, leaf .. ".dSYM")
+  self.pending[#self.pending + 1] = Pending(staged_dsym, dsym_dest, path.join(dsym_dir, "old"), true, false, false)
+  self.pending[#self.pending + 1] = Pending(staged_bin, destination, path.join(dir, "old"), false, false, false)
+  self.outputs[#self.outputs + 1] = destination
+  return staged_bin, staged_dsym
+end
+
+local function Transaction:retire(final: string)
+  const dir, destination = self:plan_target(final, false)
+  self.pending[#self.pending + 1] = Pending(nil, destination, path.join(dir, "old"), false, false, false)
+end
+
+local function remove_tree(dir: string)
+  const files = fs.list(dir)
+  for i = 1, #files do
+    const name = path.join(dir, files[i])
+    const stat? = fs.lstat(name)
+    if stat then
+      if stat.kind == "directory" then remove_tree(name) else fs.unlink(name) end
+    end
+  end
+  fs.rmdir(dir)
+end
+
+local function try_rmdir(dir: string)
+  fs.rmdir(dir)
+catch
+  if not (error is async.OperationError) then raise end
+  const name = (error as async.OperationError).name
+  if name ~= "ENOENT" and name ~= "ENOTEMPTY" then raise end
+end
+
+local function Transaction:rollback()
+  for i = #self.pending, 1, -1 do
+    const item = self.pending[i]
+    if item.installed then
+      if item.is_dir then remove_tree(item.final) else fs.unlink(item.final) end
+      item.installed = false
+    end
+    if item.saved then fs.rename(item.backup, item.final); item.saved = false end
+  end
+  for i = #self.created_dirs, 1, -1 do
+    try_rmdir(self.created_dirs[i])
+  end
+end
+
+function Transaction:close()
+  if self.closed then return end
+  self.closed = true
+  defer self.release()
+  if not self.published then self:rollback() end
+  for i = #self.temporary, 1, -1 do remove_tree(self.temporary[i]) end
+end
+
+function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return guarded<|const {string}|>(diagnostic.Stage.publish(), self.root, function(): const {string}
+    if self.closed or self.published then fail("BuildClosed", "stage is no longer open") end
+    if #self.c_deps > 0 or #self.c_tool_checks > 0 or #self.link_tool_checks > 0 or #self.linked_files > 0 then
+      const files = resolver.filesystem()
+      for i = 1, #self.c_tool_checks do
+        checkpoint(cancel)
+        self.c_tool_checks[i](files, cancel)
+      end
+      for i = 1, #self.link_tool_checks do
+        checkpoint(cancel)
+        self.link_tool_checks[i](files, cancel)
+      end
+      for i = 1, #self.c_deps do
+        checkpoint(cancel)
+        check_c_dep(files, self.c_deps[i])
+      end
+      for i = 1, #self.linked_files do
+        checkpoint(cancel)
+        check_linked_file(files, self.linked_files[i], cancel)
+      end
+    end
+    for i = 1, #self.pending do
+      const item = self.pending[i]
+      const canon = canonical_output(item.final)
+      if item.is_dir then
+        if canon == self.root or path_contains(canon, self.root) then
+          fail("OutputCollision", "output directory overlaps build output root: " .. item.final)
+        end
+        for p = 1, #self.protected_list do
+          if paths_overlap(canon, self.protected_list[p]) then
+            fail("OutputCollision", "output directory overlaps a protected input: " .. item.final)
+          end
+        end
+      elseif self.protected[canon] then
+        fail("OutputCollision", "output path overlaps a protected input: " .. item.final)
+      end
+    end
+    const target_id? = self.link_cert.target_id
+    const cert_key? = self.link_cert.cert_key
+    const write_cert = not self.link_cert.reused and target_id ~= nil and cert_key ~= nil and #self.link_outputs > 0
+    if target_id then
+      self:guard_link_cert(target_id, not self.link_cert.reused)
+    end
+    if write_cert then prepare_link_cert_dir(self.root) end
+    for i = 1, #self.pending do
+      checkpoint(cancel)
+      const item = self.pending[i]
+      const old? = fs.lstat(item.final)
+      if old then
+        if item.is_dir then
+          if old.kind ~= "directory" then fail("OutputKind", "cannot replace non-directory output: " .. item.final) end
+        else
+          if old.kind ~= "file" then fail("OutputKind", "cannot replace non-regular output: " .. item.final) end
+        end
+        fs.rename(item.final, item.backup)
+        item.saved = true
+      end
+      const staged? = item.staged
+      if staged then
+        directory(raw_parent(item.final), self.created_dirs)
+        fs.rename(staged, item.final)
+        item.installed = true
+      end
+    end
+    if write_cert and target_id and cert_key then
+      write_link_cert(self.root, target_id, cert_key, self.link_outputs, cancel)
+    elseif not self.link_cert.reused and target_id then
+      remove_link_cert(self.root, target_id, cancel)
+    else
+      checkpoint(cancel)
+    end
+    if self.coverage_dir then directory(self.coverage_dir) end
+    self.published = true
+    return self.outputs as const {string}
+  end)
+end
+
+function Transaction:object(view: types.InterfaceSnapshot, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
+  return guarded<|string|>(diagnostic.Stage.publish(), files.primary.name, function(): string
+    checkpoint(self.cancel)
+    const final = path.join(self.root, files.primary.name)
+    const folder = path.dirname(final)
+    if not reused then
+      for i = 1, #files.companions do
+        const file = files.companions[i]
+        fs.write_file(self:reserve(path.join(folder, path.from_slash(file.name))), file.bytes)
+      end
+      if files.ir_text then fs.write_file(self:reserve(strings.sub(final, 1, -3) .. ".ll"), files.ir_text) end
+      fs.write_file(self:reserve(final), files.primary.bytes)
+    else
+      for i = 1, #files.companions do
+        self:claim_existing(path.join(folder, path.from_slash(files.companions[i].name)))
+      end
+      self:claim_existing(final)
+    end
+    if not link_files then return final end
+    const dir, stem = self:scratch(self.root), mangle(view.name)
+    const primary = path.join(dir, stem .. ".o")
+    fs.write_file(primary, link_files.primary.bytes)
+    self:track_linked(primary, sha256.digest(link_files.primary.bytes))
+    case self.host.pack.spec.object_format
+    when coff() then self.providers[#self.providers + 1] = view
+    end
+    if #link_files.companions > 0 then
+      const companions: {string} = {}
+      for i = 1, #link_files.companions do
+        companions[i] = path.join(dir, stem .. ".part" .. i .. ".o")
+        fs.write_file(companions[i], link_files.companions[i].bytes)
+        self:track_linked(companions[i], sha256.digest(link_files.companions[i].bytes))
+      end
+      self.parts[primary] = companions as const {string}
+    end
+    return primary
+  end)
+end
+
+function Transaction:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return guarded<|string|>(diagnostic.Stage.link(), file.name, function(): string
+    checkpoint(self.cancel)
+    local name = path.basename(file.name)
+    if #name == 0 then name = "launcher.o" end
+    const temporary = path.join(self:scratch(self.root), name)
+    fs.write_file(temporary, file.bytes)
+    self:track_linked(temporary, sha256.digest(file.bytes))
+    return temporary
+  end)
+end

@@ -1,0 +1,101 @@
+function test_ordered_descriptor(_: test.Context)
+  const module = program("interface Stream function close() function write(data: string, ...: integer): (integer, ...: value) end")
+  const fields, methods = interface_entry(module, "Stream")
+  test.assert(#fields == 0 and #methods == 2 and methods[1].name == "close" and methods[2].name == "write")
+  const write = methods[2]
+  test.assert(#write.names == 1 and write.names[1] == "data" and shown(write.receiver) == "test.Stream")
+  test.assert(shown(write.declared.vararg) == "integer" and shown(write.declared.flex) == "value")
+  -- An Interface is a type only: no value export shares its name.
+  const exports = module:declared_interface().exports
+  test.assert(#exports == 1)
+end
+
+function test_member_slots(_: test.Context)
+  const fields, methods = interface_entry(program([[interface Entry<|T|>
+  first: T
+  function reset()
+  optional: T?
+  function show(): string
+end]]), "Entry")
+  test.assert(#fields == 2 and #methods == 2 and methods[1].name == "reset" and methods[2].name == "show")
+  test.assert(fields[1].name == "first" and fields[1].logical_index == 0 and fields[1].is_const)
+  test.assert(fields[2].name == "optional" and fields[2].logical_index == 1 and fields[2].is_const)
+  case fields[1].ty when parameter() then else raise "first does not carry the binder" end
+  case fields[2].ty when option(inner) then
+    case inner when parameter() then else raise "optional does not carry the binder" end
+  else raise "optional is not an Option" end
+end
+
+function test_field_writes_and_collisions(_: test.Context)
+  rejects_with("interface View item: integer end function mutate(view: View) view.item = 2 end",
+               "type error: cannot assign to const field 'item'")
+  rejects_with("interface Duplicate item: integer function item(): integer end",
+               "type error: member 'item' in interface 'Duplicate' is declared as both a field and a method")
+end
+
+function test_type_only_names(_: test.Context)
+  const module = program("interface Item function get(): integer end Item = 41 function read(item: Item): integer return Item end")
+  const exports = module:declared_interface().exports
+  local variable, interface_type = false, false
+  for i = 1, #exports do
+    case exports[i]
+    when variable(name, ty) then variable = variable or (name == "Item" and ty:display() == "integer")
+    when interface_type(owner) then interface_type = interface_type or owner.name == "Item"
+    end
+  end
+  test.assert(variable and interface_type)
+  case returned(module, "read").kind when read(place) then
+    case place when global(owner, name) then test.assert(owner == "test" and name == "Item")
+    else raise "the module variable was not read" end
+  else raise "the module variable was not read" end
+  rejects_with("interface Reader function read(): string end function bad(): value return Reader end",
+               "type error: interface 'Reader' is a type and has no runtime value")
+end
+
+function test_imported_interfaces(_: test.Context)
+  const api = public(program("interface Reader label: string function read(): string end", "api"))
+  const module = program([[local api = import "api"
+function accept(reader: api.Reader): api.Reader return reader end
+function label(reader: api.Reader): string return reader.label end]], "consumer", {api})
+  test.assert(find_fn(module, "accept").symbol.declared.inputs[1]:display() == "api.Reader")
+  const _, field = field_read(returned(module, "label"))
+  test.assert(field.name == "label" and field.logical_index == 0 and field.ty:display() == "string")
+  rejects_with("local api = import 'api' function bad(): value return api.Reader end",
+               "type error: interface 'Reader' is a type and has no runtime value", "consumer", {api})
+end
+
+function test_forward_references(_: test.Context)
+  const module = program([[type ReaderAlias = Reader
+interface Reader function pair(other: Writer): Writer end
+interface Writer function pair(other: Reader): ReaderAlias end
+function identity(reader: ReaderAlias): Reader return reader end]])
+  const _, reader = interface_entry(module, "Reader")
+  const _, writer = interface_entry(module, "Writer")
+  test.assert(reader[1].declared.inputs[1]:display() == "test.Writer" and reader[1].declared.results[1]:display() == "test.Writer")
+  test.assert(writer[1].declared.inputs[1]:display() == "test.Reader" and writer[1].declared.results[1]:display() == "test.Reader")
+  const identity = find_fn(module, "identity").symbol.declared
+  test.assert(identity.inputs[1]:same(identity.results[1]))
+end
+
+function test_undeclared_field(_: test.Context)
+  rejects_with("interface Item function get(): integer end function invalid(item: Item): integer return item.data end",
+               "type error: field 'data' not found in interface 'test.Item'")
+end
+
+function test_type_namespace(_: test.Context)
+  const get = " function get() end "
+  rejects_with("type Same = integer interface Same" .. get,
+               "type error: interface 'Same' conflicts with type alias declared at test.titan:1:1")
+  rejects_with("interface Same" .. get .. "type Same = integer",
+               "type error: type alias 'Same' conflicts with interface declared at test.titan:1:1")
+  rejects_with("interface Same" .. get .. "record Same end",
+               "type error: interface 'Same' conflicts with record declared at test.titan:1:35")
+  rejects_with("union Same one() end interface Same" .. get,
+               "type error: interface 'Same' conflicts with union declared at test.titan:1:1")
+  const duplicate = check("interface Duplicate function get(input: integer, input: string) function get() end")
+  test.assert(#duplicate.issues == 2)
+  test.assert(located(duplicate.issues[1]).message == "type error: duplicate parameter 'input' in declaration of function 'get'")
+  test.assert(located(duplicate.issues[2]).message == "type error: redeclaration of method 'get' in interface 'Duplicate'")
+  rejects_with("local record Hidden end interface Public function use(hidden: Hidden) end",
+               "type error: cannot export local record type 'test.Hidden' from Titan module 'test'")
+end

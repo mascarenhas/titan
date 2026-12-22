@@ -1,0 +1,204 @@
+-- Native compiler I/O migration regressions for spec/compiler_io_spec.lua (Batch 5B):
+-- Covers L469 (binary NUL files, FileSize/FileAccess, inspect/list/read),
+-- L595 (streaming SHA-256 digest & error propagation), and L651/L696 (symlinks,
+-- directory symlinks, canonical target lookup, and dangling symlink refusal).
+local async = import "async"
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata.titan"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+
+local function label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p.label
+  when external(_, code) then return code
+  end
+end
+
+local function ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when failed(issues) then raise label(issues[1])
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function reject<|T|>(res: diagnostic.Result<|T|>, code: string)
+  case res
+  when failed(issues) then test.assert(#issues > 0 and label(issues[1]) == code, label(issues[1]))
+  else raise "expected " .. code end
+end
+
+local function make_symlink(target: string, link: string)
+  const child = os.spawn("ln", {"-s", target, link})
+  child.stdin:close()
+  const st = child:wait()
+  test.assert(st.code == 0 and st.signal_number == 0, "ln -s failed")
+end
+
+function test_filesystem_binary_symlinks_dangling_and_streaming_sha256(_: test.Context)
+  const probe = fs.tmpname()
+  fs.unlink(probe)
+  const root = probe .. "-cio"
+  fs.mkdir(root)
+  const files = resolver.filesystem()
+
+  const sub = path.join(root, "sub")
+  const bin = path.join(root, "bin.dat")
+  const file_link = path.join(root, "file_link")
+  const dir_link = path.join(root, "dir_link")
+  const dangling = path.join(root, "dangling")
+  const missing = path.join(root, "no_such_file")
+
+  defer do
+    do fs.unlink(dangling) catch end
+    do fs.unlink(file_link) catch end
+    do fs.unlink(dir_link) catch end
+    do fs.unlink(bin) catch end
+    do fs.rmdir(sub) catch end
+    do fs.rmdir(root) catch end
+  end
+
+  fs.mkdir(sub)
+
+  -- L469: binary NUL preservation, bounded reads, FileSize & FileAccess normalization
+  const payload = "head\0middle\1\255" .. strings.rep("abc\0", 8192) .. "tail"
+  fs.write_file(bin, payload)
+  test.assert(ok(files:read(bin, #payload)) == payload, "binary NUL bytes must survive read")
+  reject(files:read(bin, #payload - 1), "FileSize")
+  reject(files:read(sub, 16), "FileAccess")
+  reject(files:list(bin), "FileAccess")
+  case ok(files:inspect(missing)) when missing() then else raise "missing path must classify as missing" end
+
+  -- L595: streaming SHA-256 across chunks matches one-shot digest and preserves read errors
+  const ctx = sha256.Context()
+  const step = 4096
+  local off = 1
+  while off <= #payload do
+    local stop = off + step - 1
+    if stop > #payload then stop = #payload end
+    ctx:write(payload, off, stop)
+    off = stop + 1
+  end
+  test.assert(ctx:finish() == sha256.digest(payload), "chunked SHA-256 must match one-shot digest")
+  reject(files:read(missing, 64), "FileAccess")
+
+  -- L651 + L696: symlinks resolve canonically via inspect(); dangling symlinks are missing on inspect()
+  -- while lstat() preserves symlink kind and realpath() rejects dangling targets!
+  make_symlink(bin, file_link)
+  make_symlink(sub, dir_link)
+  make_symlink(path.join(root, "nonexistent_target"), dangling)
+
+  const real_bin = fs.realpath(bin)
+  const real_sub = fs.realpath(sub)
+  case ok(files:inspect(file_link))
+  when file(canon) then test.assert(canon == real_bin, "file symlink must resolve canonically")
+  else raise "file symlink did not resolve as file" end
+  case ok(files:inspect(dir_link))
+  when directory(canon) then test.assert(canon == real_sub, "dir symlink must resolve canonically")
+  else raise "dir symlink did not resolve as directory" end
+
+  const dl? = fs.lstat(dangling)
+  test.assert(dl ~= nil and (dl as fs.Stat).kind == "symlink", "lstat must report dangling symlink")
+  reject(files:inspect(dangling), "FileAccess")
+  local real_failed = false
+  do
+    const _ = fs.realpath(dangling)
+  catch
+    if error is async.OperationError then real_failed = true else raise end
+  end
+  test.assert(real_failed, "realpath must reject dangling symlink")
+
+  -- util_spec L6/L15/L24: missing-file error names path, write & exact binary NUL/0x1a/CRLF round-trip
+  const missing_err_path = path.join(root, "does_not_exist.titan")
+  case files:read(missing_err_path, 64)
+  when failed(issues) then
+    case issues[1].reason
+    when external(loc, code) then
+      test.assert(code == "FileAccess" and loc ~= nil and strings.find(loc as string, "does_not_exist.titan", 1, true) ~= nil)
+    else raise "expected external FileAccess naming missing file" end
+  else raise "missing file must fail" end
+  const raw_path = path.join(root, "exact_bytes.dat")
+  defer do fs.unlink(raw_path) catch end
+  const exact = "line\n\0\26\r\nend"
+  fs.write_file(raw_path, exact)
+  test.assert(fs.read_file(raw_path) == exact, "fs.read_file must preserve exact binary bytes")
+  test.assert(ok(files:read(raw_path, #exact)) == exact, "Files:read must preserve exact binary bytes")
+
+  -- jobserver_spec L885: absorb an open file from offset 0 and from position 7 through a fixed chunk buffer
+  const stream_path = path.join(root, "stream_sha.dat")
+  defer do fs.unlink(stream_path) catch end
+  const stream_bytes = strings.rep("titan\0\255", 30000) .. "tail"
+  fs.write_file(stream_path, stream_bytes)
+  const expected_digest = sha256.digest(stream_bytes)
+
+  const f1 = fs.open(stream_path, "rb")
+  defer f1:close()
+  const h1 = sha256.Context()
+  local total1 = 0
+  while true do
+    const chunk? = f1:read(4096)
+    if not chunk then break end
+    h1:write(chunk, 1, #chunk)
+    total1 = total1 + #chunk
+  end
+  test.assert(total1 == #stream_bytes and h1:finish() == expected_digest, "stream absorb from 0")
+  test.assert(f1:read(4096) == nil, "EOF after full absorb")
+
+  const f2 = fs.open(stream_path, "rb")
+  defer f2:close()
+  const prefix? = f2:read(7)
+  test.assert(prefix ~= nil and #(prefix as string) == 7 and (prefix as string) == strings.sub(stream_bytes, 1, 7))
+  const pstr = prefix as string
+  const h2 = sha256.Context()
+  h2:write(pstr, 1, #pstr)
+  local rem = 0
+  while true do
+    const chunk? = f2:read(4096)
+    if not chunk then break end
+    h2:write(chunk, 1, #chunk)
+    rem = rem + #chunk
+  end
+  test.assert(rem == #stream_bytes - 7 and h2:finish() == expected_digest, "stream absorb from offset 7")
+end
+
+-- util_spec.lua L39: production metadata.byte_less stays unsigned-byte ordered under live os.setlocale
+-- even when LC_COLLATE (e.g. en_US.UTF-8) makes generic Lua/Titan '<' put "é" before "z".
+function test_metadata_byte_less_independent_of_lc_collate(_: test.Context)
+  const previous = os.setlocale(nil, "collate")
+  defer do const _ = os.setlocale(previous, "collate") end
+  const locales = {"C", "C.UTF-8", "en_US.UTF-8"}
+  local tested = 0
+  local saw_non_byte_locale = false
+  for i = 1, #locales do
+    const selected? = os.setlocale(locales[i], "collate")
+    if selected then
+      tested = tested + 1
+      const vals = {"\195\169", "z", "aa", "a", "A"}
+      for j = 2, #vals do
+        const cur = vals[j]
+        local k = j - 1
+        while k >= 1 and metadata.byte_less(cur, vals[k]) do
+          vals[k + 1] = vals[k]
+          k = k - 1
+        end
+        vals[k + 1] = cur
+      end
+      test.assert(vals[1] == "A" and vals[2] == "a" and vals[3] == "aa" and vals[4] == "z" and vals[5] == "\195\169")
+      test.assert(metadata.byte_less("a", "aa") and not metadata.byte_less("aa", "a"))
+      test.assert(not metadata.byte_less("same", "same"))
+      test.assert(metadata.byte_less("z", "\195\169"))
+      if locales[i] == "en_US.UTF-8" then
+        test.assert(not ("z" < "\195\169"), "en_US.UTF-8 collate should distinguish generic '<' from byte_less")
+        saw_non_byte_locale = true
+      end
+    end
+  end
+  test.assert(tested >= 1, "at least one collation locale must be available")
+  test.assert(saw_non_byte_locale or os.setlocale("en_US.UTF-8", "collate") == nil)
+end

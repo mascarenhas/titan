@@ -1,0 +1,307 @@
+-- Public prefixes, private producer layouts and imported prefixes have
+-- different visibility. Check physical evidence against the destination once
+-- per accessed owner. Never let an imported offset choose a storage class.
+local function lookup_layout(layouts: const {types.Layout}, id: types.Owner): types.Layout?
+  for i = 1, #layouts do if id:same(layouts[i].owner) then return layouts[i] end end
+  return nil
+end
+
+local function Module:layout(id: types.Owner, span: source.Span): types.Layout
+  const key = qualify(id.module, id.name)
+  const known? = self.layouts[key]
+  if known then return known end
+  const fields? = self.records[key]
+  if not fields then raise problem(span, "RecordShape", "missing record fields for " .. key) end
+  local chosen: types.Layout?, prefix: (const {types.Field})?
+  if id.module == self.ir.name then
+    chosen = lookup_layout(self.ir.local_layouts, id)
+    if chosen then
+      for i = 1, #self.ir.declared.exports do
+        case self.ir.declared.exports[i]
+        when record_type(owner, public_fields) then
+          if id:same(owner) then prefix = public_fields; break end
+        end
+      end
+    else chosen = lookup_layout(self.ir.declared.layouts, id) end
+  else
+    chosen = lookup_layout(self.ir.imported_layouts, id)
+    prefix = self.prefixes[key]
+  end
+  if not chosen then raise problem(span, "MissingLayout", "no physical layout for " .. key) end
+  const scheme? = self.schemes[key]
+  if prefix then prefix = abi.storage_fields(prefix, scheme) end
+  const expected = abi.layout(id, abi.storage_fields(fields, scheme), self.ir.target, prefix, self.ir.c_declarations)
+  if not abi.same_layout(expected, chosen) then raise problem(span, "InvalidLayout", "wrong physical layout for " .. key) end
+  if prefix and id.module == self.ir.name then
+    const public? = lookup_layout(self.ir.declared.layouts, id)
+    if not public or not abi.same_layout(abi.layout(id, prefix, self.ir.target, nil, self.ir.c_declarations), public) then
+      raise problem(span, "InvalidLayout", "missing or incompatible public prefix for " .. key)
+    end
+  end
+  self.layouts[key] = chosen
+  return chosen
+catch
+  if not (error is abi.LayoutError) then raise end
+  raise problem(span, "InvalidLayout", (error as abi.LayoutError).message)
+end
+
+local function Module:storage(owner: tir.Def, field: types.Field, span: source.Span): types.Storage
+  case owner.ty
+  when nominal(id) then
+    const layout = self:layout(id, span)
+    const fields = self.records[qualify(id.module, id.name)]
+    for i = 1, #fields do
+      if fields[i].logical_index == field.logical_index then return layout.fields[i] end
+    end
+  end
+  raise problem(span, "MissingLayout", "no physical access plan for " .. field.name)
+end
+
+local function Graph:check_sequence(node: Node, inst: tir.Inst, index: integer)
+  const code = node.body.instructions
+  case inst.op
+  when result_address(ordinal) then
+    case node.body.terminator
+    when invoke(op) then
+      case op
+      when native_call(symbol, signature, args) then
+        const count = #symbol.erased.results
+        if ordinal >= fixed_results(symbol.erased, signature) and ordinal <= count and
+           index == #code - count + ordinal - (symbol.erased.flex and 1 or 0) and
+           args[out_position(symbol.erased, #args, ordinal)] == inst.outputs[1] then return end
+      end
+    end
+    raise problem(inst.span, "ResultAddress", "result slots must immediately precede their native call")
+  when runtime(helper) then
+    case helper
+    when unwind() then
+      if index == #code then case node.body.terminator when unreachable() then return end end
+      raise problem(inst.span, "UnwindReturn", "titan_unwind cannot return to its caller")
+    end
+  when field_write(owner, field, input) then
+    carrier(owner, collectable_rep)
+    carrier(input, abi.parameter(input.ty))
+    case self.module:storage(owner, field, inst.span)
+    when traced() then
+      const next_inst? = code[index + 1]
+      if next_inst then
+        case next_inst.op
+        when barrier(container, stored, kind) then
+          case kind when backward() then if container == owner and stored == input then return end end
+        end
+      end
+      raise problem(inst.span, "MissingBarrier", "traced userdata store requires its backward barrier")
+    when native() then
+      -- The operation already matched the erased field type. An ordinary
+      -- scalar option travels boxed but stores only its flag and payload.
+      if abi.traced(input.ty) then raise problem(inst.span, "UntracedField", "traced value stored in native payload") end
+    end
+  end
+end
+
+local function Graph:action(action: tir.Action, span: source.Span, frame: tir.InlineFrame?)
+  case action
+  when fallthrough() then
+  when break_loop() then
+  when return_saved(values, tail) then
+    const fn = self.fn.symbol
+    const sig = frame and frame.signature or (self.module.physical and fn.erased or fn.declared)
+    if (tail == nil) ~= (sig.flex == nil) then raise problem(span, "SavedReturn", "wrong flexible result backing") end
+    if tail then self:flex_home(tail, frame, span) end
+    const results = sig.results
+    if #values ~= #results then raise problem(span, "SavedReturn", "wrong count of saved results") end
+    dense(values, span)
+    for i = 1, #values do
+      const home = values[i]
+      self:home(home, false)
+      if not home.ty:same(results[i]) then raise problem(home.span, "SavedReturn", "wrong saved result type") end
+    end
+  when propagate(payload, trace) then
+    self:home(payload, true); self:home(trace, true)
+    if not payload.ty:same(value_type) or not trace.ty:same(string_type) then
+      raise problem(span, "SavedError", "saved error and trace must be value and string")
+    end
+  when unwind() then
+  end
+end
+
+local record Outline
+  const failure: tir.Block
+  const abandon: tir.Block
+end
+
+local function nested_in(child: tir.Region?, ancestor: tir.Region?): boolean
+  while child and child ~= ancestor do child = child.parent end
+  return child == ancestor
+end
+
+-- A cleanup may replace every saved action by raising. Only a normal path
+-- needs a dispatch. Inspect the normal successors, not an invoke's unwind.
+local function Graph:replaces_all(cleanup: tir.Block): boolean
+  const pending, seen = {cleanup}, {[cleanup] = true}
+  local i = 1
+  const add = function(edge: tir.Edge)
+    if not seen[edge.target] then pending[#pending + 1] = edge.target; seen[edge.target] = true end
+  end
+  local raised = false
+  while i <= #pending do
+    const current = self.nodes[pending[i]]
+    i = i + 1
+    case current.body.terminator
+    when jump(edge) then add(edge)
+    when branch(_, yes, no) then add(yes); add(no)
+    when select_variant(_, choices, otherwise) then
+      for j = 1, #choices do add(choices[j].target) end
+      add(otherwise)
+    when unreachable() then
+    when invoke(op, normal, failure) then
+      add(normal.continuation)
+      case op when protect(region) then if region.handler then add(failure.continuation) end end
+    when leave(_, edge) then add(edge)
+    when raise_error() then raised = true
+    else return false end
+  end
+  return raised
+end
+
+local function Graph:check_outlines(outlines: {tir.Region: Outline})
+  for i = 1, #self.order do
+    const node = self.order[i]
+    const scope? = node.body.scope
+    local boundary: Outline?
+    if scope then boundary = outlines[scope] end
+    const ordinary = function(edge: tir.Edge)
+      if self.nodes[edge.target].body.scope ~= scope then
+        raise problem(node.block.span, "OutlineEdge", "ordinary edge leaves its activation")
+      end
+    end
+    case node.body.terminator
+    when jump(edge) then
+      if not boundary or edge.target ~= boundary.abandon then ordinary(edge) end
+    when branch(_, yes, no) then ordinary(yes); ordinary(no)
+    when select_variant(_, choices, otherwise) then
+      for j = 1, #choices do ordinary(choices[j].target) end
+      ordinary(otherwise)
+    when invoke(op, normal, failure, abandon, span) then
+      case op
+      when protect() then
+      else
+        ordinary(normal.continuation)
+        if boundary and ((failure and failure.continuation.target ~= boundary.failure) or
+                         (abandon and abandon.target ~= boundary.abandon)) then
+          raise problem(span, "OutlineLanding", "nonlocal edge bypasses the current protection boundary")
+        end
+      end
+    when raise_error(_, _, exit, span) then
+      if boundary and exit.continuation.target ~= boundary.failure then
+        raise problem(span, "OutlineLanding", "raise bypasses the current protection boundary")
+      end
+    when ret() then
+      local region? = scope
+      while region do
+        if region.cleanup then raise problem(node.block.span, "MissingAction", "return bypasses a pending cleanup") end
+        region = region.parent
+      end
+    when dispatch(_, arms) then for j = 1, #arms do ordinary(arms[j].target) end
+    end
+  end
+end
+
+local function Graph:recovery()
+  const outlines: {tir.Region: Outline} = {}
+  const resumed: {tir.Region: Node} = {}
+  const saved: {tir.Region: {Node: tir.Action}} = {}
+  for i = 1, #self.order do
+    const node = self.order[i]
+    const code = node.body.instructions
+    case node.body.terminator
+    when invoke(op, _, failure, abandon, span) then
+      case op
+      when protect(region) then
+        const landing, unwind = failure.continuation.target, abandon.target
+        if outlines[region] or self.nodes[landing].body.scope ~= region.parent or
+           not nested_in(region.parent, self.nodes[unwind].body.scope) then
+          raise problem(span, "OutlineEntry", "invalid protected body or landing scope")
+        end
+        outlines[region] = Outline(landing, unwind)
+      end
+    end
+    for j = 1, #code do
+      const inst = code[j]
+      case inst.op
+      when save_exit(region, action) then
+        self:action(action, inst.span, node.body.inline_frame)
+        if not saved[region] then saved[region] = {} end
+        if (node.body.scope ~= region and node.body.scope ~= region.parent) or saved[region][node] or
+           #node.outgoing ~= 1 or node.outgoing[1].dest.block ~= region.cleanup then
+          raise problem(inst.span, "SavedAction", "action must enter its own cleanup exactly once")
+        end
+        saved[region][node] = action
+      when resume_exit(region) then
+        if resumed[region] then raise problem(inst.span, "DoubleCleanup", "cleanup has a second dispatch") end
+        if not region.cleanup then raise problem(inst.span, "MissingCleanup", "no enclosing cleanup to resume") end
+        const cleanup = self.nodes[region.cleanup]
+        local current = node
+        while current.order > cleanup.order do current = current.parent end
+        if current ~= cleanup then raise problem(inst.span, "CleanupScope", "dispatch bypasses its cleanup") end
+        resumed[region] = node
+      end
+    end
+    case node.body.terminator
+    when dispatch(region) then
+      if resumed[region] ~= node then raise problem(node.block.span, "MissingDispatch", "dispatch without a matching resume") end
+    end
+  end
+  for i = 1, #self.fn.regions do
+    const region = self.fn.regions[i]
+    const outline? = outlines[region]
+    const cleanup? = region.cleanup
+    if cleanup then
+      const incoming = self.nodes[cleanup].incoming
+      const pending: {tir.Action: boolean} = {}
+      for j = 1, #incoming do
+        const origin = incoming[j].origin
+        if not saved[region] or not saved[region][origin] then
+          raise problem(cleanup.span, "MissingAction", "cleanup reached without a saved action")
+        end
+        const action = saved[region][origin]
+        pending[action] = true
+        if outline then
+          case action
+          when unwind() then
+            if origin.block ~= outline.abandon then raise problem(cleanup.span, "AbandonAction", "invalid unwind source") end
+          when propagate() then
+            if origin.block ~= outline.failure then raise problem(cleanup.span, "SavedError", "invalid error source") end
+          else
+            if origin.block == outline.abandon then raise problem(cleanup.span, "AbandonAction", "abandonment must save unwind") end
+          end
+        end
+      end
+      if outline then
+        const from_error? = saved[region][self.nodes[outline.failure]]
+        const from_unwind? = saved[region][self.nodes[outline.abandon]]
+        if not from_error or not from_unwind then
+          raise problem(cleanup.span, "MissingAction", "a nonlocal exit bypasses cleanup")
+        end
+        case from_error when propagate() then else raise problem(cleanup.span, "SavedError", "landing did not save the error") end
+      end
+      const dispatch? = resumed[region]
+      if dispatch then
+        case dispatch.body.terminator
+        when dispatch(owner, arms) then
+          if owner ~= region then raise problem(cleanup.span, "MissingDispatch", "dispatch for a different cleanup") end
+          for j = 1, #arms do
+            const action = arms[j].action
+            if not pending[action] then raise problem(cleanup.span, "UnexpectedAction", "unsaved or duplicate dispatch arm") end
+            pending[action] = nil
+          end
+          for _ in iteration.pairs(pending) do raise problem(cleanup.span, "MissingDispatch", "saved action has no dispatch arm") end
+        else raise problem(cleanup.span, "MissingDispatch", "resume does not dispatch the saved action") end
+      elseif not self:replaces_all(cleanup) then
+        raise problem(cleanup.span, "MissingDispatch", "cleanup has no dispatch")
+      end
+    end
+    if not outline then raise problem(self.fn.entry.span, "MissingProtection", "region has no protected entry") end
+  end
+  self:check_outlines(outlines)
+end

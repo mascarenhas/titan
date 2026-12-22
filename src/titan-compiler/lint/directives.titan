@@ -1,0 +1,138 @@
+local const marker = strings.compile_regex([[^\s*titan-lint(?:\s*:|\s+allow\s*\()]])
+local const start_directive = strings.compile_regex([[^\s*titan-lint\s*:\s*]])
+local const directive_verb = strings.compile_regex([[^[a-zA-Z_][a-zA-Z0-9_-]*]])
+local const rule_text = strings.compile_regex([[^\s*(.*\S)\s*$]])
+local const word = strings.compile_regex([[^[A-Za-z_][A-Za-z_0-9]*]])
+local const closers: {string:boolean} = { ["end"]=true, ["else"]=true, ["elseif"]=true,
+                                         ["until"]=true, ["catch"]=true, ["when"]=true }
+
+local function nonblank(s: string): string
+  const part? = rule_text:match(s)
+  if part then return part:group(1) end
+  return ""
+end
+
+local function parse_directive(text: string): ((const {string})?, string?)
+  const prefix? = start_directive:match(text)
+  if not prefix then return nil, "expected ':' after 'titan-lint'" end
+  const rest = strings.sub(text, prefix:span().last + 1)
+  const verb? = directive_verb:match(rest)
+  if not verb then return nil, "expected 'allow(<rule-id>, ...)' after 'titan-lint:'" end
+  if verb:whole() ~= "allow" then return nil, "unknown directive '" .. verb:whole() .. "' (expected 'allow')" end
+  const after = nonblank(strings.sub(rest, verb:span().last + 1))
+  if strings.sub(after, 1, 1) ~= "(" then return nil, "expected '(' after 'allow'" end
+  const close? = strings.find(after, ")")
+  if not close then return nil, "unclosed '(' in 'allow(...)'" end
+  const inside = strings.sub(after, 2, close - 1)
+  if nonblank(inside) == "" then return nil, "empty 'allow()': name each rule it allows" end
+  const list: {string}, seen: {string:boolean} = {}, {}
+  for item in strings.split(inside, ",") do
+    const name = nonblank(item)
+    if name == "" then return nil, "empty rule ID in 'allow(...)'" end
+    if name == "all" or name == "warnings" or name == "hints" then
+      return nil, "'allow(" .. name .. ")' is not supported: name each rule it allows"
+    end
+    if not by_id[name] then return nil, "unknown lint rule '" .. name .. "'" end
+    if seen[name] then return nil, "duplicate lint rule '" .. name .. "'" end
+    seen[name] = true
+    list[#list + 1] = name
+  end
+  const extra = nonblank(strings.sub(after, close + 1))
+  if extra ~= "" then
+    local separator = strings.sub(extra, 1, 1)
+    if separator ~= ":" then separator = strings.sub(extra, 1, 2) end
+    if separator ~= ":" and separator ~= "--" then return nil, "unexpected text after 'allow(...)' (write ': <reason>')" end
+    if nonblank(strings.sub(extra, #separator + 1)) == "" then return nil, "expected a reason after '" .. separator .. "'" end
+  end
+  return list as const {string}, nil
+end
+
+local function malformed(problems: {Finding}, at: source.Span, text: string)
+  const line, column = at:line_column()
+  problems[#problems + 1] = Finding(at, line, column, "InvalidLintDirective", "invalid titan-lint directive: " .. text,
+                                    diagnostic.Severity.error(), false)
+end
+
+local function subsequent(tree: syntax.FileSyntax, i: integer, first: integer): integer
+  while tree.comments[i] and tree.comments[i].span.first == first do
+    first = tree.comments[i].next_token
+    i = i + 1
+  end
+  return first
+end
+
+local function closing(tree: syntax.FileSyntax, pos: integer, next_index: integer): string?
+  const bytes = tree.file.bytes
+  const token? = word:match(strings.sub(bytes, pos, pos + 6))
+  if not token then return nil end
+  const name = token:whole()
+  if not closers[name] then return nil end
+  for i = 1, #tree.declarations do
+    case tree.declarations[i].kind when union_type(_, variants) then
+      for j = 1, #variants do if variants[j].name.span.first == pos then return nil end end
+    end
+  end
+  local at = pos + #name
+  while at <= #bytes do
+    const byte = strings.byte(bytes, at)
+    if byte ~= 32 and not (byte >= 9 and byte <= 13) then break end
+    at = at + 1
+  end
+  while tree.comments[next_index] and tree.comments[next_index].span.first < at do next_index = next_index + 1 end
+  at = subsequent(tree, next_index, at)
+  const ch = strings.sub(bytes, at, at)
+  if (ch == "=" or ch == ":") and strings.sub(bytes, at + 1, at + 1) ~= ch then return nil end
+  return name
+end
+
+local function scan_directives(tree: syntax.FileSyntax, exceptions: Exceptions, problems: {Finding})
+  const source_file, comments = tree.file, tree.comments
+  const lines: {integer: {string:integer}} = {}
+  exceptions[source_file] = lines
+  if not strings.find(source_file.bytes, "titan-lint") then return end
+  local docs = false
+  for i = 1, #comments do
+    const comment = comments[i]
+    if comment.is_long then docs = false
+    elseif comment.starts_block then docs = true
+    else
+      if docs then
+        const previous = comments[i - 1]
+        const gap = strings.sub(source_file.bytes, previous.span.limit, comment.span.first - 1)
+        docs = previous.next_token == comment.span.first and not strings.find(gap, "\n") and not strings.find(gap, "\r")
+      end
+      const text = comment.body:text()
+      if marker:match(text) then
+        const span = comment.span
+        const ids?, message? = parse_directive(text)
+        if docs then malformed(problems, span, "it is inside a '---' documentation comment; place it above the documentation")
+        elseif message then malformed(problems, span, message)
+        else
+          const line = span:line_column()
+          local target = line
+          if not comment.follows_code then
+            const next = subsequent(tree, i + 1, comment.next_token)
+            const closer? = closing(tree, next, i + 1)
+            if next > #source_file.bytes or closer then
+              const suffix = closer and " before '" .. closer .. "'" or ""
+              malformed(problems, span, "no declaration or statement follows it" .. suffix)
+              target = 0
+            else target = source_file:line_column(next) end
+          end
+          if target > 0 then
+            if not lines[target] then lines[target] = {} end
+            const allowed = lines[target]
+            for j = 1, #ids do
+              const id = ids[j]
+              const earlier_line? = allowed[id]
+              if earlier_line then
+                malformed(problems, span, "lint rule '" .. id .. "' is already allowed for line " .. target ..
+                          " by the directive on line " .. earlier_line)
+              else allowed[id] = line end
+            end
+          end
+        end
+      end
+    end
+  end
+end

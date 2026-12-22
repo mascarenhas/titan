@@ -1,0 +1,10 @@
+-- S0 c_ffi_spec.lua@285: C FFI code generation executes comparisons against direct libuv-shaped UV_E enumerators
+foreign import "cffi_core_5.h"
+
+function errors_match(): boolean
+    const status = ffi.ffi_uv_eio()
+    return (status as integer) == (ffi.UV_EIO as integer)
+        and (status as integer) ~= (ffi.UV_EOF as integer)
+        and (status as integer)
+            ~= (ffi.UV_ECANCELED as integer)
+end

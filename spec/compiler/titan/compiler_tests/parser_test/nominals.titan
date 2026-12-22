@@ -1,0 +1,359 @@
+local function fields_of(decl: syntax.Decl, expected: string): const {syntax.Field}
+  case decl.kind when record_type(name, fields) then
+    test.assert(name.text == expected)
+    return fields
+  else raise "missing record " .. expected end
+end
+
+local function field(item: syntax.Field, name: string, ty: string, hidden: boolean?, fixed: boolean?)
+  test.assert(item.name.text == name and type_shape(item.annotation) == ty)
+  test.assert(item.is_local == (hidden == true) and item.is_const == (fixed == true))
+end
+
+function test_record_forms(_: test.Context)
+  const decls = parse([[record Point x: float y: float end
+record List p: {Point} next: List end
+local record Box local hidden: integer visible: integer end
+record Owners handle: (owned *Handle)? local bytes: (owned Byte[])? end
+record Snapshot
+  const id: integer
+  local const hidden: string
+  const next: Snapshot?
+  local const payload: value?
+end]]).declarations
+  const point = fields_of(decls[1], "Point")
+  field(point[1], "x", "float"); field(point[2], "y", "float")
+  const list = fields_of(decls[2], "List")
+  field(list[1], "p", "array(@Point)"); field(list[2], "next", "@List")
+  const box = fields_of(decls[3], "Box")
+  test.assert(decls[3].is_local)
+  field(box[1], "hidden", "integer", true); field(box[2], "visible", "integer")
+  const owners = fields_of(decls[4], "Owners")
+  field(owners[1], "handle", "?(owned(ptr(C:Handle)))")
+  field(owners[2], "bytes", "?(owned(carray(C:Byte)))", true)
+  const snapshot = fields_of(decls[5], "Snapshot")
+  field(snapshot[1], "id", "integer", false, true); field(snapshot[2], "hidden", "string", true, true)
+  field(snapshot[3], "next", "?(@Snapshot)", false, true); field(snapshot[4], "payload", "?(value)", true, true)
+end
+
+local function variants_of(decl: syntax.Decl, expected: string): const {syntax.Variant}
+  case decl.kind when union_type(name, variants) then
+    test.assert(name.text == expected)
+    return variants
+  else raise "missing union " .. expected end
+end
+
+-- Synthesis runs after parsing. Its order, visibility, storage reads and
+-- source sites must match the same written declaration, not just its name.
+local function constructors(tree: syntax.FileSyntax, name: string): checker.CheckedModule
+  const decl = tree.declarations[1]
+  const written = variants_of(decl, name)
+  const module = checked(tree)
+  test.assert(#module.functions == #written)
+  for i = 1, #written do
+    const variant, ctor = written[i], module.functions[i]
+    test.assert(ctor.span == variant.span and ctor.symbol:qualified_name() == name .. "." .. variant.name.text)
+    test.assert(not ctor.symbol.scheme and #ctor.parameters == #variant.parts)
+    case result_of(ctor).kind when construct_variant(owner, arm, values) then
+      test.assert(owner.name == name and arm.constructor == ctor.symbol and arm.name == variant.name.text)
+      test.assert(#values == #variant.parts and #arm.parts == #values)
+      for j = 1, #values do
+        const part, param = variant.parts[j], ctor.parameters[j]
+        const label = part.name and part.name.text or "value"
+        test.assert(param.name == label and arm.parts[j].name == label and ctor.symbol.names[j] == label)
+        test.assert(param.span == (part.name and part.name.span or part.annotation.span))
+        test.assert(param.ty == arm.parts[j].ty and param.ty == ctor.symbol.declared.inputs[j])
+        case values[j].kind when read(place) then
+          case place when binding(input) then test.assert(input == param) else raise "not a parameter" end
+        else raise "missing forwarding read" end
+      end
+    else raise "missing synthesized arm construction" end
+  end
+  return module
+end
+
+function test_positional_variants(_: test.Context)
+  const tree = parse("union Message quit(); move(Message) local nil_payload(nil); end")
+  const variants = variants_of(tree.declarations[1], "Message")
+  test.assert(not tree.declarations[1].is_local and #variants == 3)
+  test.assert(variants[1].name.text == "quit" and #variants[1].parts == 0)
+  test.assert(variants[2].name.text == "move" and type_shape(variants[2].parts[1].annotation) == "@Message")
+  test.assert(variants[3].is_local and variants[3].name.text == "nil_payload" and type_shape(variants[3].parts[1].annotation) == "nil")
+  const module = constructors(tree, "Message")
+  case module:declared_interface().exports[1] when union_type(_, members, count) then
+    test.assert(#members == 2 and count == 3 and members[1].constructor == module.functions[1].symbol)
+    test.assert(members[2].constructor == module.functions[2].symbol and members[2].parts[1].name == "value")
+  else raise "missing public union" end
+end
+
+function test_named_variants(_: test.Context)
+  const tree = parse([[union Packet<|T|>
+  data(item: T, end: integer, optional: string?)
+  empty()
+end]])
+  const variants = variants_of(tree.declarations[1], "Packet")
+  const parts = variants[1].parts
+  test.assert(#parts == 3 and #variants[2].parts == 0)
+  test.assert(parts[1].name.text == "item" and type_shape(parts[1].annotation) == "@T")
+  test.assert(parts[2].name.text == "end" and type_shape(parts[2].annotation) == "integer")
+  test.assert(parts[3].name.text == "optional" and type_shape(parts[3].annotation) == "?(string)")
+  constructors(tree, "Packet")
+end
+
+function test_variant_disambiguation(_: test.Context)
+  const text = [[union Alternatives
+    named(nil: nil, function: function(integer): (integer), local: string)
+    scalar(integer)
+    nil_value(nil)
+    nominal(Item)
+    qualified(module.Item)
+    array({integer})
+    map({string: integer})
+    grouped((integer))
+    callable(function(integer, string): (integer, string))
+    c_pointer(foreign *int)
+    owned_pointer(owned *int)
+    optional(string?)
+    local()
+    end()
+    local local()
+end]]
+  const variants = variants_of(parse(text).declarations[1], "Alternatives")
+  const parts = variants[1].parts
+  test.assert(#variants == 15 and parts[1].name.text == "nil" and parts[2].name.text == "function" and parts[3].name.text == "local")
+  const kinds = {"integer", "nil", "@Item", "@module.Item", "array(integer)", "map(string,integer)", "integer",
+                 "fn(integer,string)->(integer,string)", "ptr(C:int)", "owned(ptr(C:int))", "?(string)"}
+  for i = 2, 12 do
+    const single = variants[i].parts
+    test.assert(#single == 1 and not single[1].name and type_shape(single[1].annotation) == kinds[i - 1])
+  end
+  test.assert(variants[13].name.text == "local" and variants[14].name.text == "end" and variants[15].is_local)
+end
+
+function test_variant_punctuation(_: test.Context)
+  const forms = {"item", "item(a:)", "item(a: integer,)", "item(a: integer, b string)", "item(a: integer, b:)",
+                 "item(a: integer", "item(integer", "item(integer, string)", "item(a: integer; b: string)",
+                 "item(...: integer)", "item(a: integer, ...: string)"}
+  const labels = {"LParenVariant", "TypeUnionVariant", "NameVariantPayload", "ColonVariantPayload", "TypeUnionVariant",
+                  "RParenVariant", "RParenVariantPayload", "RParenVariantPayload", "RParenVariant", "TypeUnionVariant", "NameVariantPayload"}
+  for i = 1, #forms do reject("union U " .. forms[i] .. " end", labels[i]) end
+end
+
+function test_private_union_constructors(_: test.Context)
+  const tree = parse("local union Hidden empty() payload(integer) end")
+  test.assert(tree.declarations[1].is_local)
+  const module = constructors(tree, "Hidden")
+  test.assert(#module:declared_interface().exports == 0 and #module.functions == 2)
+  case module:source_view() when source(_, entries) then
+    case entries[1] when union_type(_, variants) then
+      test.assert(variants[1].constructor == module.functions[1].symbol and variants[2].constructor == module.functions[2].symbol)
+    else raise "missing private union" end
+  else raise "missing private view" end
+end
+
+function test_union_placement(_: test.Context)
+  reject("function f(): nil union Nested item end end")
+  reject("case item_value when item() then end")
+end
+
+local function members_of(decl: syntax.Decl, expected: string): const {syntax.InterfaceMember}
+  case decl.kind when interface_type(name, members) then
+    test.assert(name.text == expected)
+    return members
+  else raise "missing interface " .. expected end
+end
+
+local function method(item: syntax.InterfaceMember, expected: string): (syntax.SignatureSyntax, source.Span)
+  case item when method(name, signature, keyword) then
+    test.assert(name.text == expected and keyword:text() == "function")
+    return signature, keyword
+  else raise "missing method " .. expected end
+end
+
+local function interface_field(item: syntax.InterfaceMember, expected: string, ty: string)
+  case item when field(name, annotation) then
+    test.assert(name.text == expected and type_shape(annotation) == ty)
+  else raise "missing field " .. expected end
+end
+
+function test_method_signatures(_: test.Context)
+  const ping = members_of(parse("interface Ping function ping() end").declarations[1], "Ping")
+  const empty = method(ping[1], "ping")
+  test.assert(#empty.parameters == 0 and not empty.results and not empty.vararg)
+  const reader = parse([[interface Reader
+function read(): string?
+function flush()
+function read_until(delimiter: string, chop: boolean?): (string, integer)
+function scan(prefix: string, ...: integer): (boolean, ...: value)
+end]], "(parser_spec)").declarations[1]
+  const members = members_of(reader, "Reader")
+  test.assert(#members == 4)
+  const read, keyword = method(members[1], "read")
+  test.assert(#read.parameters == 0 and not read.results.tail and type_list(read.results.fixed) == "?(string)")
+  const flush = method(members[2], "flush")
+  test.assert(#flush.parameters == 0 and not flush.results)
+  const until_method = method(members[3], "read_until")
+  const args = until_method.parameters
+  test.assert(#args == 2 and args[1].name.text == "delimiter" and args[2].name.text == "chop")
+  test.assert(type_shape(args[1].annotation) == "string" and type_shape(args[2].annotation) == "?(boolean)")
+  test.assert(not until_method.results.tail and type_list(until_method.results.fixed) == "string,integer")
+  const scan = method(members[4], "scan")
+  test.assert(#scan.parameters == 1 and scan.parameters[1].name.text == "prefix" and type_shape(scan.parameters[1].annotation) == "string")
+  test.assert(type_shape(scan.vararg.annotation) == "integer" and type_list(scan.results.fixed, scan.results.tail) == "boolean,...value")
+  position(reader.span, "(parser_spec)", 1, 1)
+  position(keyword, "(parser_spec)", 2, 1)
+  position(read.results.fixed[1].span, "(parser_spec)", 2, 18)
+  position(args[1].name.span, "(parser_spec)", 4, 21)
+  position(scan.vararg.span, "(parser_spec)", 5, 31)
+end
+
+function test_duplicate_methods(_: test.Context)
+  const text = "interface Duplicate function same() function same(item: integer): nil end"
+  const members = members_of(parse(text).declarations[1], "Duplicate")
+  test.assert(#members == 2 and #method(members[1], "same").parameters == 0 and #method(members[2], "same").parameters == 1)
+end
+
+function test_interface_member_order(_: test.Context)
+  const tree = parse([[interface Snapshot
+  id: integer
+  function render(prefix: string): string
+  label: string?
+end
+interface Position x: float y: float end]])
+  const snapshot = members_of(tree.declarations[1], "Snapshot")
+  interface_field(snapshot[1], "id", "integer")
+  method(snapshot[2], "render")
+  interface_field(snapshot[3], "label", "?(string)")
+  const pos = members_of(tree.declarations[2], "Position")
+  test.assert(#pos == 2)
+  interface_field(pos[1], "x", "float"); interface_field(pos[2], "y", "float")
+  const exports = checked(tree):declared_interface().exports
+  for i = 1, 2 do
+    case exports[i] when interface_type(_, fields, methods) then
+      test.assert(#fields == 2 and fields[1].is_const and fields[2].is_const and #methods == 2 - i)
+    else raise "missing interface field projections" end
+  end
+end
+
+function test_wide_interface(_: test.Context)
+  const out = strings.writer()
+  defer out:close()
+  out:write("interface Many\n")
+  for i = 1, 140 do out:write("function method_" .. i .. "()\n") end
+  const methods = members_of(parse(out:drain() .. "end").declarations[1], "Many")
+  test.assert(#methods == 140)
+  for i = 1, 140 do method(methods[i], "method_" .. i) end
+end
+
+function test_interface_punctuation(_: test.Context)
+  reject("local interface I end", "LocalInterface")
+  reject("interface I function f() end end", "fail")
+  reject("interface I local x: integer end", "EndInterface")
+  test.assert(#members_of(parse("interface Empty end").declarations[1], "Empty") == 0)
+  const fields = members_of(parse("interface I function: integer end: string end").declarations[1], "I")
+  interface_field(fields[1], "function", "integer"); interface_field(fields[2], "end", "string")
+end
+
+local function binder(item: syntax.TypeParameter, name: string, constraint: string?)
+  test.assert(item.name.text == name)
+  if constraint then test.assert(type_shape(item.constraint) == constraint) else test.assert(not item.constraint) end
+end
+
+local function constructor_binders(fn: checker.Function, name: string, count: integer)
+  test.assert(fn.symbol:qualified_name() == name and not fn.symbol.scheme)
+  case fn.symbol.declared.results[1] when nominal(owner, args) then
+    test.assert(owner == fn.symbol.owner and #args == count)
+    for i = 1, #args do
+      case args[i] when parameter(identity, ordinal) then
+        test.assert(identity.owner == owner and ordinal == i - 1)
+      else raise "generated result lost owner parameter" end
+    end
+  else raise "generated result lost owner type" end
+end
+
+function test_binder_scopes(_: test.Context)
+  const decls = parse([[record Pair<|T, U: api.Show<|T|>|> first: T second: U end
+union Result<|T, E|> ok(T) error(E) end
+interface Stack<|E|> function push<|R: Stack<|E|>|>(item: E): R end
+function id<|T|>(x: T): T return x end
+function Pair:map<|V|>(f: function (T): (V)): Pair<|V, U|> return nil end
+function Pair.make<|V|>(item: V): Pair<|V, V|> return nil end]]).declarations
+  test.assert(#decls == 6)
+  case decls[1].kind when record_type(name, fields, params) then
+    test.assert(name.text == "Pair" and #params == 2)
+    binder(params[1], "T"); binder(params[2], "U", "@api.Show<@T>")
+    field(fields[1], "first", "@T"); field(fields[2], "second", "@U")
+  else raise "missing generic record" end
+  case decls[2].kind when union_type(name, _, params) then
+    test.assert(name.text == "Result" and #params == 2)
+    binder(params[1], "T"); binder(params[2], "E")
+  else raise "missing generic union" end
+  case decls[3].kind when interface_type(name, methods, params) then
+    test.assert(name.text == "Stack" and #params == 1)
+    binder(params[1], "E"); binder(method(methods[1], "push").type_parameters[1], "R", "@Stack<@E>")
+  else raise "missing generic interface" end
+  case decls[4].kind when func(name, _, _, _, params) then
+    test.assert(name.text == "id"); binder(params[1], "T")
+  else raise "missing generic function" end
+  case decls[5].kind when method(owner, _, name, sig) then
+    test.assert(owner.text == "Pair" and name.text == "map"); binder(sig.type_parameters[1], "V")
+  else raise "missing generic method" end
+  case decls[6].kind when static(owner, _, name, sig) then
+    test.assert(owner.text == "Pair" and name.text == "make"); binder(sig.type_parameters[1], "V")
+  else raise "missing generic static" end
+  const generated = checked(parse([[record Pair<|T,U|> first:T second:U end
+union Result<|T,E|> ok(T) error(E) end]])).functions
+  test.assert(#generated == 3)
+  constructor_binders(generated[1], "Pair.new", 2)
+  constructor_binders(generated[2], "Result.ok", 2)
+  constructor_binders(generated[3], "Result.error", 2)
+end
+
+function test_empty_binders(_: test.Context)
+  const text = [[record Plain item: integer end
+union Maybe none() end
+interface Ping function ping() end
+function plain(): nil end
+function Plain:method(): nil end
+function Plain.static(): nil end]]
+  const decls = parse(text).declarations
+  test.assert(#decls == 6)
+  case decls[1].kind when record_type(_, _, binders) then test.assert(#binders == 0) else raise "missing record" end
+  case decls[2].kind when union_type(_, _, binders) then test.assert(#binders == 0) else raise "missing union" end
+  case decls[3].kind when interface_type(_, methods, binders) then
+    test.assert(#binders == 0 and #method(methods[1], "ping").type_parameters == 0)
+  else raise "missing interface" end
+  case decls[4].kind when func(_, _, _, _, binders) then test.assert(#binders == 0) else raise "missing function" end
+  case decls[5].kind when method(_, _, _, sig) then test.assert(#sig.type_parameters == 0) else raise "missing method" end
+  case decls[6].kind when static(_, _, _, sig) then test.assert(#sig.type_parameters == 0) else raise "missing static" end
+  const generated = checked(parse("record Plain item: integer end union Maybe none() end")).functions
+  constructor_binders(generated[1], "Plain.new", 0); constructor_binders(generated[2], "Maybe.none", 0)
+end
+
+function test_alias_visibility(_: test.Context)
+  const decls = parse("type Count = integer local type Errors = { uv.Error }").declarations
+  test.assert(not decls[1].is_local and decls[2].is_local)
+  case decls[1].kind when alias(name, ty) then test.assert(name.text == "Count" and type_shape(ty) == "integer") else raise "missing alias" end
+  case decls[2].kind when alias(name, ty) then test.assert(name.text == "Errors" and type_shape(ty) == "array(@uv.Error)") else raise "missing alias" end
+end
+
+function test_optional_field_separator(_: test.Context)
+  const forms = {"x: float y: float", "x: float; y: float", "x: float y: float;", "x: float; y: float;"}
+  for i = 1, #forms do
+    const fields = fields_of(parse("record Point " .. forms[i] .. " end").declarations[1], "Point")
+    test.assert(#fields == 2 and fields[1].name.text == "x" and fields[2].name.text == "y")
+  end
+  test.assert(#fields_of(parse("record A end").declarations[1], "A") == 0)
+end
+
+function test_record_literals(_: test.Context)
+  expect_shape("{ x = 1.1, y = 2.2 }", "{x=1.1,y=2.2}")
+  expect_shape("{ p = {}, next = nil }", "{p={},next=nil}")
+  expect_shape("Point.new(1.1, 2.2)", "Point.new(1.1,2.2)")
+  expect_shape("List.new({}, nil)", "List.new({},nil)")
+end
+
+function test_record_field_suffixes(_: test.Context)
+  expect_shape(" p.x ", "p.x")
+  expect_shape(" a.b[1].c ", "a.b[1].c")
+end

@@ -1,0 +1,49 @@
+-- Capture comment positions only after a successful parse. Mask the ordinary
+-- string terminals, including escapes and long brackets, so neither docs nor
+-- linter directives can be invented by comment-like text inside a string.
+local function comment_token(file: source.SourceFile, first: integer, wide: boolean, limit: integer,
+                             next_token: integer): syntax.Comment
+  const bytes = file.bytes
+  local front, back = first + 2, limit
+  local starts = false
+  if wide then
+    front = front + 1
+    while strings.byte(bytes, front) == 61 do front = front + 1 end
+    front = front + 1
+    back = back - (front - first - 2)
+    starts = strings.sub(bytes, front, front + 1) == "--"
+    if starts then front = front + 2 end
+  else
+    while back > front and (strings.byte(bytes, back - 1) == 10 or strings.byte(bytes, back - 1) == 13) do back = back - 1 end
+    while front < back and strings.byte(bytes, front) == 45 do front = front + 1 end
+    starts = front > first + 2
+    if front < back and strings.byte(bytes, front) == 32 then front = front + 1 end
+  end
+  local pos = first - 1
+  while pos > 0 do
+    const b = strings.byte(bytes, pos)
+    if b ~= 32 and b ~= 9 and b ~= 11 and b ~= 12 and b ~= 13 then break end
+    pos = pos - 1
+  end
+  const trailing = pos > 0 and strings.byte(bytes, pos) ~= 10
+  return syntax.Comment(source.Span(file, first, limit), source.Span(file, front, back), wide, starts, trailing, next_token)
+end
+
+local function compile_comments(quoted: peg.Pattern, long_string: peg.Pattern, space: peg.Pattern): peg.Pattern
+  const wide = peg.select_capture(long_string, 0)
+  return peg.compile([=[
+    scan <- (({} -> fresh) (comment / %string / (!%special .)+ / .)*) ~> append !.
+    comment <- (%file {} '--' (%wide %yes / (!%nl .)* %nl? %no) {} %space* {}) -> observe
+  ]=], {
+    peg.define("file", peg.argument(1)), peg.define("yes", peg.constant(true)), peg.define("no", peg.constant(false)),
+    peg.define("wide", wide), peg.define("string", peg.choice(peg.select_capture(quoted, 0), wide)),
+    peg.define("special", peg.set("\"'[-")), peg.define("space", space),
+    peg.define_value("fresh", fresh), peg.define_value("append", append), peg.define_value("observe", comment_token),
+  })
+end
+
+local function comments(file: source.SourceFile): const {syntax.Comment}
+  if not strings.find(file.bytes, "--") then return {} end
+  const result = comment_scanner:match(file.bytes, 1, file) as {syntax.Comment}
+  return result as const {syntax.Comment}
+end

@@ -1,0 +1,168 @@
+local function raw_int(): cmodel.CType
+  return cmodel.CType.integer(3, 32, true)
+end
+
+function test_call_temporary_is_not_an_addressable_binding(_: test.Context)
+  const span = location()
+  const source_type = types.Type.foreign(raw_int())
+  const pointer = cmodel.CType.pointer(cmodel.CType.qualified(raw_int(), true, false))
+  const arg = tir.Def(source_type, nil, span)
+  const out = tir.Def(types.Type.foreign(pointer), nil, span)
+  const block = tir.Block(span)
+  const instruction = tir.Inst({out}, tir.Op.c_reference(arg, pointer), span)
+  block:seal(tir.Body({arg}, {instruction}, tir.Term.ret({out})))
+  rejected(semantic(scalar_symbol({source_type}, {out.ty}), {block}), "ReferenceEscape")
+  const bogus = tir.Block(span)
+  const writable = cmodel.CType.pointer(raw_int())
+  const pointer_value = tir.Def(types.Type.foreign(writable), nil, span)
+  bogus:seal(tir.Body({arg}, {tir.Inst({pointer_value}, tir.Op.c_reference(arg, writable), span)},
+                        tir.Term.ret({pointer_value})))
+  rejected(semantic(scalar_symbol({arg.ty}, {pointer_value.ty}), {bogus}), "CReference")
+end
+
+function test_adoption_is_not_an_ordinary_return_or_hidden_state(_: test.Context)
+  const span = location()
+  const entry = tir.Block(span)
+  entry:seal(tir.Body({}, {}, tir.Term.adopt_done()))
+  rejected(semantic(scalar_symbol({}, {}), {entry}), "AdoptExit")
+  const home = tir.Home(types.Type.foreign(raw_int()), tir.HomeKind.external(1), span)
+  const fn = tir.Func(scalar_symbol({}, {}), tir.Role.body(), nil, entry, {entry}, {home}, {})
+  rejected(verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil)), "AdoptCapture")
+  const impostor = cmodel.Origin(strings.rep("a", 32) .. "source:1", "lobject.h", cmodel.Namespace.tag(), "file", "Udata")
+  const declared = cmodel.CType.tag(impostor, cmodel.TagKind.c_struct(), true)
+  const pointer = tir.Def(types.Type.foreign(cmodel.CType.pointer(declared)), nil, span)
+  const forged = tir.Block(span)
+  forged:seal(tir.Body({}, {tir.Inst({pointer}, tir.Op.module_self(), span)}, tir.Term.ret({pointer})))
+  rejected(semantic(scalar_symbol({}, {pointer.ty}), {forged}), "LuaModule")
+end
+
+local function forged_scope(root: string, cleanup: boolean): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const scope = cmodel.Origin(root, "titan/scope.h", cmodel.Namespace.tag(), "file", "titan_scope")
+  const token = cmodel.Origin(root, "titan/scope.h", cmodel.Namespace.tag(), "file", "titan_scope_token")
+  const storage = types.Type.foreign(cmodel.CType.tag(scope, cmodel.TagKind.c_struct(), true, cmodel.Builtin.scope_storage()))
+  const item = types.Type.foreign(cmodel.CType.tag(token, cmodel.TagKind.c_struct(), true, cmodel.Builtin.scope_token()))
+  const home = tir.Home(storage, tir.HomeKind.stable_local(), span)
+  const slot, entry = tir.ScopePlace.local_storage(home), tir.Block(span)
+  const value = tir.Def(item, nil, span)
+  const error_edge, ok_edge = tir.Block(span), tir.Block(span)
+  const e, trace = tir.Def(value_type,nil,span), tir.Def(string_type,nil,span)
+  const failure = result_edge(error_edge, {tir.Def(value_type,nil,span),tir.Def(string_type,nil,span)})
+  error_edge:seal(tir.Body({e,trace}, {}, tir.Term.propagate(e, trace)))
+  const code: {tir.Inst} = {}
+  if cleanup then code[1] = tir.Inst({}, tir.Op.scope_retract(slot, value), span) end
+  ok_edge:seal(tir.Body({value},code as const {tir.Inst},tir.Term.ret({})))
+  entry:seal(tir.Body({}, {}, tir.Term.invoke(tir.Op.scope_publish(slot),
+                        result_edge(ok_edge,{tir.Def(item,nil,span)}),failure,nil,span)))
+  const fn = tir.Func(scalar_symbol({}, {}),tir.Role.body(),nil,entry,{entry,ok_edge,error_edge},{home},{})
+  return verifier.semantic(graph(fn,tir.Phase.semantic()),After(nil))
+end
+
+function test_scope_publication_authenticates_pack_and_all_exits(_: test.Context)
+  rejected(forged_scope(strings.rep("a",32) .. "source:1", false), "PublishStorage")
+  rejected(forged_scope(strings.rep("a",32) .. "pack:01", false), "PublishStorage")
+  rejected(forged_scope(strings.rep("x",32) .. "pack:1", true), "PublishStorage")
+  -- Even a valid token followed by an unconditional fallthrough retraction
+  -- needs a genuine cleanup edge to cover errors and nonlocal exits.
+  rejected(forged_scope(strings.rep("a",32) .. "pack:1", true), "ScopeLifetime")
+
+  -- A scope_retract inside a cleanup without a matching scope_publish must be
+  -- rejected even when given a valid token-typed outer function parameter.
+  const span = location()
+  const root = strings.rep("a", 32) .. "pack:1"
+  const scope = cmodel.Origin(root, "titan/scope.h", cmodel.Namespace.tag(), "file", "titan_scope")
+  const token = cmodel.Origin(root, "titan/scope.h", cmodel.Namespace.tag(), "file", "titan_scope_token")
+  const storage = types.Type.foreign(cmodel.CType.tag(scope, cmodel.TagKind.c_struct(), true, cmodel.Builtin.scope_storage()))
+  const item = types.Type.foreign(cmodel.CType.tag(token, cmodel.TagKind.c_struct(), true, cmodel.Builtin.scope_token()))
+  const home = tir.Home(storage, tir.HomeKind.stable_local(), span)
+  const err_home = tir.Home(value_type, tir.HomeKind.root_slot(), span)
+  const trace_home = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+  const entry, body, fail, ab = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const cleanup, cont, rethrow, drop = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const region = tir.Region(nil, nil, cleanup, {home, err_home, trace_home})
+  const fall_act, prop_act, unw_act = tir.Action.fallthrough(), tir.Action.propagate(err_home, trace_home), tir.Action.unwind()
+  const param = tir.Def(item, nil, span)
+  const err_p, trace_p = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const err_in, trace_in = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  entry:seal(tir.Body({param}, {}, tir.Term.invoke(tir.Op.protect(region, body),
+      tir.ExitEdge({}, tir.Edge(body, {})),
+      tir.ExitEdge({err_p, trace_p}, tir.Edge(fail, {err_p, trace_p})),
+      tir.Edge(ab, {}), span), nil, nil))
+  body:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, fall_act), span)},
+      tir.Term.leave(region, tir.Edge(cleanup, {})), region, nil))
+  fail:seal(tir.Body({err_in, trace_in}, {
+      tir.Inst({}, tir.Op.store(err_home, err_in), span),
+      tir.Inst({}, tir.Op.store(trace_home, trace_in), span),
+      tir.Inst({}, tir.Op.save_exit(region, prop_act), span),
+    }, tir.Term.jump(tir.Edge(cleanup, {})), nil, nil))
+  ab:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, unw_act), span)},
+      tir.Term.jump(tir.Edge(cleanup, {})), nil, nil))
+  cleanup:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.scope_retract(tir.ScopePlace.local_storage(home), param), span),
+      tir.Inst({}, tir.Op.resume_exit(region), span),
+    }, tir.Term.dispatch(region, {
+      tir.Resume(fall_act, tir.Edge(cont, {})),
+      tir.Resume(prop_act, tir.Edge(rethrow, {})),
+      tir.Resume(unw_act, tir.Edge(drop, {})),
+    }), nil, nil))
+  cont:seal(tir.Body({}, {}, tir.Term.ret({}), nil, nil))
+  const e_load, t_load = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  rethrow:seal(tir.Body({}, {
+      tir.Inst({e_load}, tir.Op.load(err_home), span),
+      tir.Inst({t_load}, tir.Op.load(trace_home), span),
+    }, tir.Term.raise_error(e_load, tir.TraceMode.rethrow(t_load), nil, span), nil, nil))
+  drop:seal(tir.Body({}, {}, tir.Term.unwind(), nil, nil))
+  const fn = tir.Func(scalar_symbol({item}, {}), tir.Role.body(), nil, entry,
+                      {entry, body, fail, ab, cleanup, cont, rethrow, drop},
+                      {home, err_home, trace_home}, {region})
+  rejected(verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil)), "ScopeLifetime")
+
+  -- Reusing the exact verified tir.Inst retraction object in a pre-protect
+  -- block alongside the legitimate cleanup occurrence must also be rejected.
+  const entry2, post_pub, body2, fail2, ab2 = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const cleanup2, cont2, rethrow2, drop2 = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const region2 = tir.Region(nil, nil, cleanup2, {home, err_home, trace_home})
+  const pub_out = tir.Def(item, nil, span)
+  const pub_in = tir.Def(item, nil, span)
+  const err_a, trace_a = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const err_b, trace_b = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const err_c, trace_c = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const err_d, trace_d = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const pub_fail = tir.Block(span)
+  pub_fail:seal(tir.Body({err_b, trace_b}, {}, tir.Term.propagate(err_b, trace_b), nil, nil))
+  const shared_retract = tir.Inst({}, tir.Op.scope_retract(tir.ScopePlace.local_storage(home), pub_in), span)
+  entry2:seal(tir.Body({}, {}, tir.Term.invoke(tir.Op.scope_publish(tir.ScopePlace.local_storage(home)),
+      result_edge(post_pub, {pub_out}), result_edge(pub_fail, {err_a, trace_a}), nil, span), nil, nil))
+  post_pub:seal(tir.Body({pub_in}, {shared_retract}, tir.Term.invoke(tir.Op.protect(region2, body2),
+      tir.ExitEdge({}, tir.Edge(body2, {})),
+      tir.ExitEdge({err_c, trace_c}, tir.Edge(fail2, {err_c, trace_c})),
+      tir.Edge(ab2, {}), span), nil, nil))
+  body2:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region2, fall_act), span)},
+      tir.Term.leave(region2, tir.Edge(cleanup2, {})), region2, nil))
+  fail2:seal(tir.Body({err_d, trace_d}, {
+      tir.Inst({}, tir.Op.store(err_home, err_d), span),
+      tir.Inst({}, tir.Op.store(trace_home, trace_d), span),
+      tir.Inst({}, tir.Op.save_exit(region2, prop_act), span),
+    }, tir.Term.jump(tir.Edge(cleanup2, {})), nil, nil))
+  ab2:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region2, unw_act), span)},
+      tir.Term.jump(tir.Edge(cleanup2, {})), nil, nil))
+  cleanup2:seal(tir.Body({}, {
+      shared_retract,
+      tir.Inst({}, tir.Op.resume_exit(region2), span),
+    }, tir.Term.dispatch(region2, {
+      tir.Resume(fall_act, tir.Edge(cont2, {})),
+      tir.Resume(prop_act, tir.Edge(rethrow2, {})),
+      tir.Resume(unw_act, tir.Edge(drop2, {})),
+    }), nil, nil))
+  cont2:seal(tir.Body({}, {}, tir.Term.ret({}), nil, nil))
+  const e_load2, t_load2 = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  rethrow2:seal(tir.Body({}, {
+      tir.Inst({e_load2}, tir.Op.load(err_home), span),
+      tir.Inst({t_load2}, tir.Op.load(trace_home), span),
+    }, tir.Term.raise_error(e_load2, tir.TraceMode.rethrow(t_load2), nil, span), nil, nil))
+  drop2:seal(tir.Body({}, {}, tir.Term.unwind(), nil, nil))
+  const fn2 = tir.Func(scalar_symbol({}, {}), tir.Role.body(), nil, entry2,
+                       {entry2, post_pub, pub_fail, body2, fail2, ab2, cleanup2, cont2, rethrow2, drop2},
+                       {home, err_home, trace_home}, {region2})
+  rejected(verifier.semantic(graph(fn2, tir.Phase.semantic()), After(nil)), "ScopeLifetime")
+end

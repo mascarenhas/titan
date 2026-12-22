@@ -1,0 +1,195 @@
+--- Core execution tests migrated from spec/coder/coder_spec.lua.
+-- Runs on both native Linux and browser JSPI via ABI 3 LLVM.
+local test = import "test"
+local lua = import "lua"
+local gc = import "gc"
+local m = import "compiler_tests.execution.core_mod"
+local init_mod = import "compiler_tests.execution.init_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local test = require 'compiler_tests.execution.core_mod'\n" .. script,
+                         "=core_test", nil)
+  chunk()
+end
+
+function test_zero_return_and_nil_return_boundary(_: test.Context)
+  const arr = m.make_zero_array()
+  m.effect(arr)
+  test.assert(arr[1] == 42)
+  test.assert(m.bump_twice(m.make_ten_array()) == 12)
+  test.assert(m.adjusted_void() == nil)
+  test.assert(m.fallthrough_nil() == nil)
+  test.assert(m.bare_nil() == nil)
+  test.assert(m.call_bare_zero() == 42)
+
+  run_lua([[
+    assert(select('#', test.noop()) == 0)
+    local ok, err = pcall(test.effect, {0})
+    assert(not ok and tostring(err):find("expected array", 1, true), tostring(err))
+    assert(test.first_map({10}) == 10)
+    local t = test.make_zero_array()
+    test.effect(t)
+    assert(t[1] == 42)
+    assert(select('#', test.effect(t)) == 0)
+    assert(test.bump_twice(test.make_ten_array()) == 12)
+    assert(select('#', test.adjusted_void()) == 1)
+    assert(test.adjusted_void() == nil)
+    assert(select('#', test.fallthrough_nil()) == 1)
+    assert(test.fallthrough_nil() == nil)
+    assert(select('#', test.bare_nil()) == 1)
+    assert(test.bare_nil() == nil)
+    assert(test.call_bare_zero() == 42)
+  ]])
+end
+
+function test_call_sequencing_and_discard_nonvoid(_: test.Context)
+  test.assert(m.seq_run_or() == 0)
+  test.assert(m.seq_run_and() == 0)
+  test.assert(m.seq_args() == 1)
+  test.assert(m.seq_trailing_read() == 11)
+  test.assert(m.seq_two_calls() == 12)
+  test.assert(m.seq_binary() == 1)
+  test.assert(m.freeze_native_call("titan") == 6)
+  m.discard_nonvoid()
+end
+
+function test_allocation_and_post_call_roots_stress(_: test.Context)
+  test.assert(m.root_replaced_inside_callee() == 1)
+  test.assert(m.root_replaced_by_later_argument() == 2)
+  test.assert(m.root_replaced_first_class_callee() == 3)
+  test.assert(m.root_returned_by_native_call() == 4)
+  gc.collect()
+  gc.collect()
+  const one, two, three, four = m.root_finalization_state()
+  test.assert(one and two and three and four)
+
+  test.assert(m.shape_inside_callee() == 1)
+  test.assert(m.shape_later_arg() == 2)
+  test.assert(m.shape_first_class() == 3)
+  test.assert(m.shape_native_result() == 4)
+end
+
+function test_module_local_and_exported_variables(_: test.Context)
+  test.assert(m.get_loc_i() == 1)
+  m.set_loc_i(2)
+  test.assert(m.get_loc_i() == 2)
+  test.assert(m.get_loc_f() == 1.0)
+  m.set_loc_f(2.0)
+  test.assert(m.get_loc_f() == 2.0)
+  test.assert(m.get_loc_b())
+  m.set_loc_b(false)
+  test.assert(not m.get_loc_b())
+  test.assert(m.len_loc_a() == 0)
+  m.set_loc_a(m.one_arr())
+  test.assert(m.len_loc_a() == 1)
+  test.assert(m.early_return_reset(true) == 1)
+  test.assert(m.early_return_reset(false) == 1)
+  m.unused_locals_fn()
+
+  run_lua([[
+    assert(test.get_exp_i() == 1 and test.exp_i == 1)
+    test.exp_i = 2
+    assert(test.exp_i == 2 and test.get_exp_i() == 2)
+    assert(test.get_exp_f() == 1.0)
+    test.exp_f = 2
+    assert(test.get_exp_f() == 2.0)
+    assert(test.get_exp_b() == true)
+    test.exp_b = false
+    assert(test.get_exp_b() == false)
+    assert(test.len_exp_a() == 0)
+    test.exp_a = test.one_arr()
+    assert(test.len_exp_a() == 1)
+  ]])
+end
+
+function test_module_initializer_runs_once(_: test.Context)
+  test.assert(init_mod.answer == 42)
+  test.assert(init_mod.get() == 42)
+  const chunk = lua.load([[
+    local im = require 'compiler_tests.execution.init_mod'
+    assert(im.answer == 42 and im.get() == 42)
+  ]], "=init_mod_test", nil)
+  chunk()
+end
+
+function test_unread_gc_bearing_locals_stay_rooted(_: test.Context)
+  run_lua([[
+    local finalized = 0
+    local function make()
+      return setmetatable({}, {
+        __gc = function() finalized = finalized + 1 end,
+      })
+    end
+    local function spare() return {} end
+    local function collected()
+      collectgarbage("collect")
+      collectgarbage("collect")
+      return finalized
+    end
+
+    assert(test.unread_assigned(make, spare, collected) == 0)
+    assert(collected() == 1)
+    assert(test.unread_parameter(nil, make, spare, collected) == 1)
+    assert(collected() == 2)
+    assert(test.unread_multiple(make, spare, collected) == 2)
+    assert(collected() == 4)
+    assert(test.unread_replaced(make, spare, collected) == 5)
+    assert(collected() == 5)
+    assert(test.unread_after_defer(make, spare, collected) == 5)
+    assert(collected() == 6)
+    assert(test.unread_immediate_parameter(make, spare, collected) == 6)
+    assert(collected() == 7)
+    assert(test.unread_binder(make, spare, collected) == 7)
+    assert(collected() == 8)
+    assert(test.unread_declared(make, collected) == 8)
+    assert(collected() == 9)
+    assert(test.unread_declared_beside_storage(make, collected) == 9)
+    assert(collected() == 10)
+  ]])
+end
+
+function test_multiple_returns_and_assignments(_: test.Context)
+  const q, r = m.forward_bare()
+  test.assert(q == 6 and r == 1)
+  const a, b, c = m.forward_mixed()
+  test.assert(a == 10 and b == 6 and c == 1)
+  test.assert(m.expand_trailing() == 14)
+  test.assert(m.expand_adjusted() == 103)
+  test.assert(m.expand_gc() == "ab")
+
+  test.assert(m.multi_g1() == 4 and m.multi_g2() == 4 and m.multi_g3() == 4)
+  test.assert(m.multi_h() == "foo" and m.multi_i() == 4 and m.multi_j() == "foo")
+
+  const arr = m.multi_array_init()
+  test.assert(#arr == 5 and arr[1] == 10 and arr[2] == 20 and arr[3] == 30 and arr[4] == 40 and arr[5] == 50)
+
+  test.assert(m.ma_m1() == 4 and m.ma_m3() == 4 and m.ma_m5() == 4 and m.ma_m6() == 4 and m.ma_m9() == 4)
+  test.assert(m.ma_m2() == "foo" and m.ma_m4() == "foo" and m.ma_m7() == "foo" and m.ma_m8() == "foo" and m.ma_m10() == "foo")
+
+  run_lua([[
+    local x, y = test.multi_pair(2)
+    assert(x == 4 and y == 'foo')
+    local ex, ey = test.multi_pair(2, 'ignored')
+    assert(ex == 4 and ey == 'foo')
+  ]])
+end
+
+function test_backtrace_and_lua_entry_errorhandler_reuse(_: test.Context)
+  -- Verify Lua entry wrapper reuses the already-installed Titan errorhandler
+  -- across nested Titan -> Lua -> Titan re-entry without pushing a second copy.
+  run_lua([[
+    local outer_ef, inner_ef = test.nested_errfunc_relay(function()
+      return test.current_errfunc()
+    end)
+    assert(outer_ef > 0, "expected active errorhandler in outer Lua entry")
+    assert(outer_ef == inner_ef,
+           "expected nested Lua entry to reuse outer errorhandler: " .. outer_ef .. " vs " .. inner_ef)
+  ]])
+
+  -- Verify error raised across a Titan boundary is non-empty (native clean
+  -- titan.backtrace() assertion runs unconditionally in cli_apps_test.native.titan).
+  run_lua([[
+    local ok, err = pcall(test.wrong_value_return)
+    assert(not ok and type(err) == "string" and #err > 0)
+  ]])
+end

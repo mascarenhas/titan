@@ -39,7 +39,7 @@ A foreign function is a top-level declaration:
 end
 ```
 
-Omit `: CResult` for a C `void` function. Add `local` to keep the function private to its defining module (and direct `.titan` source collaborators); omit `local` to export it to importing Titan modules and C code via the generated `.titan.h` header. Foreign declarations cannot be nested, cannot be record or union methods, and cannot have variadic `...` parameters or multiple return values.
+Omit `: CResult` for a C `void` function. Add `local` to keep the function private to its defining module (and direct `.titan` source collaborators); omit `local` to export it to importing Titan modules and linked C code. Foreign declarations cannot be nested, cannot be record or union methods, and cannot have variadic `...` parameters or multiple return values.
 
 Inside a foreign function's signature and body, write C types **without** the `foreign` prefix (`left: const *void`, `local count: size_t = 0`, `raw as *int`). Writing `foreign` on a parameter, local, or cast inside a foreign function is a syntax error; only the expression-level layout, allocation, and struct/union literal forms keep the prefix (`foreign T.new()`, `foreign T.new_array(N)`, `foreign T.sizeof`, `foreign T.alignof`, `foreign T { ... }`).
 
@@ -89,9 +89,9 @@ end
 - **Public exports** must use exportable C types ([Chapter 16](ffi.md#public-c-types-across-modules)). Compiled `.so` and `.a` providers record the exact C signature and expose the raw C address to importing Titan modules; Lua `require` cannot see or call foreign functions.
 - **Local foreign functions** (`local foreign function`) stay private to their source module and direct explicit `.titan` source imports (`import "pkg.helper.titan"`). Compiled providers contain no local foreign entries.
 
-### Generated `.titan.h` headers
+### Calling exported foreign functions from C
 
-Every module that defines a foreign function generates a compiler-owned `<module>.titan.h` header beside its generated C file (under `-o <dir>` when specified), alongside `<module>.ffi.h` for its C imports and `foreign type` typedefs. `.titan.h` declares the module's foreign function prototypes so explicit `.titan` source collaborators and native C code built in the same source tree can call them directly. Do not hand-edit `.ffi.h` or `.titan.h`; `titanc` owns both files and refuses to overwrite user-authored files at those paths.
+Exported `foreign function` declarations emit ordinary C-ABI symbols (`<mangled_module>_<name>`) directly in the compiled object and provider. Explicit `.titan` source collaborators and importing Titan modules call them with full static checking without needing a separate generated header file; authored `--c-source` C helpers can declare the matching C prototype directly.
 
 ## Body subset
 
@@ -160,7 +160,7 @@ Two built-in opaque C types (requiring no `foreign import` in Titan, and also de
 
 ### Publishing a state scope (`in <scope> do ... end`)
 
-In ordinary Titan code, `in <scope> do ... end` publishes the current Lua state through `scope`—which must name a mutable `titan_scope` local, an `owned *titan_scope` variable/field, or an embedded record field (raw `foreign *titan_scope` pointers, `const` storage, and temporaries are rejected)—for the dynamic extent of the block, and retracts it (clearing `scope.token` if it still holds that publication) on every exit, including `return`, `break`, and `raise`:
+In ordinary Titan code, `in <scope> do ... end` publishes the current Lua state through `scope`—which must name a mutable `titan_scope` local, an `owned *titan_scope` local, module variable, or field (a `const` owner too: it is never rebound, and the storage it owns stays mutable), or an embedded record field (raw `foreign *titan_scope` pointers, `const` scope storage, and temporaries are rejected)—for the dynamic extent of the block, and retracts it (clearing `scope.token` if it still holds that publication) on every exit, including `return`, `break`, and `raise`:
 
 ```text
 local scope = foreign titan_scope.new()

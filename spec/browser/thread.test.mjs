@@ -188,7 +188,7 @@ async function runCoreScenarios(t, client, urls, {isBrowser}) {
   });
 
   await t.test('14. raise false fidelity, child dispose() failure override, and protected bootstrap diagnostic/traceback', async () => {
-    const report = await client.call('runScenario', urls.scenarios, ['value-and-dispose']);
+    const report = await client.call('runScenario', urls.scenarios, ['value-and-dispose'], {requireTrace: true});
     const ctx = JSON.stringify(report);
     assert.equal(report.error, null, ctx);
     assert.equal(report.disposal, null, ctx);
@@ -272,11 +272,52 @@ async function runCoreScenarios(t, client, urls, {isBrowser}) {
     assert.equal(report.stdout, 'basic-ok\n', ctx);
     assert.match(report.stderr, /group-boom/, ctx);
     assert.ok(
-      !report.precompiledLocated.some(name => name.endsWith('.wasm.trace') || (name.endsWith('.wasm') && !name.endsWith('.sqlite3.wasm'))),
+      !report.precompiledLocated.some(name => name.endsWith('.wasm.trace.gz') || (name.endsWith('.wasm') && !name.endsWith('.sqlite3.wasm'))),
       ctx);
   });
 }
 if (!engines.length) {
+  test('a Worker starts before trace delivery, then indexes the owner’s one download',
+    {...images, timeout: 15000}, async t => {
+      const {default: create} = await import(pathToFileURL(image('custom_app', '.mjs')));
+      const {default: imports} = await import('../fixtures/browser_thread/custom_imports.mjs');
+      const table = await readFile(image('custom_app', '.wasm.trace.gz'));
+      const entered = Promise.withResolvers();
+      const requests = [];
+      const server = createServer(async (request, response) => {
+        requests.push(request.url);
+        if (request.url === '/entered') {
+          entered.resolve();
+          response.writeHead(204).end();
+        } else {
+          await entered.promise;
+          response.end(table);
+        }
+      });
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      t.after(() => { entered.resolve(); server.closeAllConnections(); server.close(); });
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      const worker = pathToFileURL(join(fixture, 'trace-imports.mjs'));
+      worker.searchParams.set('entered', `${origin}/entered`);
+      let stdout = '';
+      const instance = create({
+        imports, importsModule: worker.href,
+        locateFile: name => name.endsWith('.trace.gz') ? `${origin}/table` : join(output, 'images', name),
+        stdout: chunk => { stdout += new TextDecoder().decode(chunk); },
+      });
+      try {
+        const result = await instance.run([]);
+        assert.equal(result.kind, 'returned', new TextDecoder().decode(result.bytes));
+        assert.equal(result.status, 0);
+        assert.equal(stdout, 'custom-import-ok:42\n');
+        assert.equal(instance.trace.state, 'ready');
+        assert.deepEqual(requests.sort(), ['/entered', '/table']);
+      } finally {
+        entered.resolve();
+        await instance.dispose();
+      }
+    });
+
   test('Node 26: browser titan.thread scenarios and thread.tests suite', images, async t => {
     const urls = {
       scenarios: pathToFileURL(image('scenarios', '.mjs')).href,

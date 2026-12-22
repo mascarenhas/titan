@@ -1,0 +1,241 @@
+-- Only the address components of a destination are evaluated before the RHS.
+-- A place never keeps an unevaluated checker expression.
+local union Place
+  binding(checker.Binding)
+  global(module: string, name: string)
+  field(owner: tir.Def, field: types.Field)
+  c_field(base: CBase, path: const {cmodel.CField})
+  c_index(base: tir.Def, key: tir.Def, element: cmodel.CType, bounds: types.IndexBounds, span: source.Span)
+  c_pointer(base: tir.Def, element: cmodel.CType, field: cmodel.CField, span: source.Span)
+  array(owner: tir.Def, key: tir.Def)
+  map(owner: tir.Def, key: tir.Def)
+end
+
+local function Builder:place(plan: checker.PlacePlan, decl_span: source.Span, address: boolean?): Place
+  case plan
+  when binding(binding) then return Place.binding(binding)
+  when global(module, name) then return Place.global(module, name)
+  when field(receiver, field) then return Place.field(self:expression(receiver), field)
+  when c_value(decl) then return Place.c_field(CBase.address(self:c_global_address(decl, decl_span)), {})
+  when c_field(receiver, field) then
+    const pointee? = pointer_type(receiver.ty)
+    if pointee then return Place.c_pointer(self:expression(receiver), pointee, field, receiver.span) end
+    const path: {cmodel.CField} = {}
+    local base? = self:c_place(receiver, path)
+    if not base and address then
+      -- Only a checked non-escaping const argument can borrow a temporary.
+      -- Copy the receiver once; the field address must survive later actuals.
+      const value = self:expression(receiver)
+      const slot = self:home(receiver.ty, tir.HomeKind.stable_local(), receiver.span)
+      self:store(slot, value, receiver.span)
+      base = CBase.home(slot)
+    end
+    path[#path + 1] = field
+    return Place.c_field(base, path as const {cmodel.CField})
+  when c_index(receiver, index, element, bounds) then
+    -- Freeze receiver and key before any RHS. The final bounds or NULL
+    -- check belongs to this particular store, not to place preparation.
+    const base = self:c_index_base(receiver, bounds)
+    const key = self:expression(index)
+    return Place.c_index(base, key, element, bounds, index.span)
+  when index(receiver, index) then
+    const owner, key = self:expression(receiver), (self:expression(index))
+    case receiver.ty
+    when array() then return Place.array(owner, key)
+    when map() then return Place.map(owner, key)
+    else raise "checked index lost its container type"
+    end
+  end
+end
+
+local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: source.Span): tir.Def
+  case plan
+  when c_field(receiver, field) then
+    const pointee? = pointer_type(receiver.ty)
+    if pointee then
+      const owner = self:expression(receiver)
+      const address = self:dereference(owner, pointee, receiver.span)
+      const result = self:define(tir.Op.c_member(address, field), ty, span)
+      -- A flexible member is storage inside the owner, not a loaded value:
+      -- the owner lives as long as the view does.
+      if not field.is_flexible then self:keep_owner(address, span)
+      else self:inherit_owners(result, address) end
+      return result
+    end
+    if storage_item(receiver.ty) then
+      case receiver.kind
+      when read(place) then return self:define(tir.Op.scope_token(self:scope_place(place, receiver.ty, span)), ty, span)
+      end
+    end
+    const value = self:expression(receiver)
+    const result = self:define(tir.Op.c_read(value, field), ty, span)
+    self:inherit_owners(result, value)
+    return result
+  when c_value(decl) then return self:define(tir.Op.c_global(decl), ty, span)
+  end
+  case self:place(plan, span)
+  when c_pointer() then raise "C member address must be checked before reading"
+  when c_field() then raise "C reads must use a snapshot"
+  when c_index(base, key, element, bounds, at) then
+    const address = self:index_address(base, key, element, bounds, at)
+    const result = self:define(tir.Op.c_load(address), ty, span)
+    self:keep_owner(address, span)
+    return result
+  when binding(binding) then
+    const home? = self.locations[binding]
+    if home then return self:load(home, span) end
+    return self.current:read(binding)
+  when global(module, name) then return self:define(tir.Op.global_read(module, name), ty, span)
+  when field(owner, field) then
+    case field.ty
+    when foreign(raw) then
+      case cmodel.normalized(raw)
+      when tag() then
+        if not field.ty:same(ty) and pointer_type(ty) then return self:embedded(owner, field, ty, span) end
+      when array(_, count) then
+        if not field.ty:same(ty) and pointer_type(ty) then return self:embedded(owner, field, ty, span) end
+        if count == nil then
+          const view = self:define(tir.Op.field_read(owner, field), ty, span)
+          self:companion(view, owner)
+          return view
+        end
+      end
+    end
+    return self:define(tir.Op.field_read(owner, field), ty, span)
+  when array(owner, key) then return self:define(tir.Op.array_get(owner, key), ty, span)
+  when map(owner, key) then return self:define(tir.Op.map_get(owner, key), ty, span)
+  end
+end
+
+local function Builder:write(place: Place, input: tir.Def, span: source.Span)
+  case place
+  when binding(binding) then self:bind(binding, input)
+  when global(module, name) then self:emit(tir.Op.global_write(module, name, input), {}, span)
+  when field(owner, field) then self:emit(tir.Op.field_write(owner, field, input), {}, span)
+  when c_field(base, path) then
+    case base
+    when home(home) then self:emit(tir.Op.c_write(home, path, input), {}, span)
+    when address(pointer) then self:store_at(pointer, path, input, span)
+    end
+  when c_index(base, key, element, bounds, at) then
+    self:store_at(self:index_address(base, key, element, bounds, at), {}, input, span)
+  when c_pointer(owner, pointee, field, at) then
+    self:store_at(self:dereference(owner, pointee, at), {field}, input, span)
+  when array(owner, key) then self:emit(tir.Op.array_set(owner, key, input), {}, span)
+  when map(owner, key) then self:emit(tir.Op.map_set(owner, key, input), {}, span)
+  end
+end
+
+local function Builder:branch(condition: checker.Expression, yes: checker.Block, no: checker.Block?, span: source.Span)
+  const flag = self:expression(condition)
+  const parent = self.current
+  const left = self:block(yes.span, Incoming.path(parent))
+  const right = self:block(no and no.span or span, Incoming.path(parent))
+  parent.exit = tir.Term.branch(flag, tir.Edge(left.block, {}), tir.Edge(right.block, {}))
+  self.current = left
+  self:statements(yes)
+  const a = self.current
+  self.current = right
+  if no then self:statements(no) end
+  const b = self.current
+  if not a.exit then
+    if b.exit then self.current = a
+    else self.current = self:block(span, Incoming.join({a, b}, {})) end
+  end
+end
+
+local function Builder:statement(stmt: checker.Statement)
+  const span = stmt.span
+  case stmt.kind
+  when bind(bindings, expressions) then
+    if #expressions == 0 then
+      local has_init = false
+      for i = 1, #bindings do
+        if bindings[i].ty:accepts_nil() then has_init = true; break end
+      end
+      if has_init then self:mark_line(span) end
+      for i = 1, #bindings do
+        const binding = bindings[i]
+        if binding.ty:accepts_nil() then
+          const empty = self:nil_value(binding.span)
+          case binding.ty
+          when nil_type() then self:declare(binding, empty)
+          when foreign(ct) then self:declare(binding, self:adjust(empty, types.Conversion.foreign(ct), binding.span))
+          else self:declare(binding, self:adjust(empty, types.Conversion.wrap(binding.ty), binding.span)) end
+        else self:declare(binding, nil) end
+      end
+    else
+      self:mark_line(span)
+      const values = self:values(expressions, #bindings, bindings)
+      for i = 1, #bindings do
+        if not bindings[i].borrow then self:retain_owners(values[i], span) end
+        self:declare(bindings[i], values[i])
+      end
+    end
+  when assign(plans, expressions) then
+    self:mark_line(span)
+    const places: {Place} = {}
+    for i = 1, #plans do places[i] = self:place(plans[i], span) end
+    const values = self:values(expressions, #plans)
+    for i = 1, #places do
+      self:write(places[i], values[i], span)
+      self:retain_owners(values[i], span)
+    end
+  when branch(condition, yes, no) then self:mark_line(condition.span); self:branch(condition, yes, no, span)
+  when case_of(subject, arms, otherwise, exhaustive) then self:mark_line(subject.span); self:select_variant(subject, arms, otherwise, exhaustive, span)
+  when while_loop(condition, body) then self:while_loop(condition, body, span)
+  when repeat_loop(body, condition) then self:repeat_loop(body, condition, span)
+  when numeric_for(index, first, last, step, body, mode) then self:mark_line(span); self:numeric_for(index, first, last, step, body, mode, span)
+  when iterate(plan, body) then self:mark_line(span); self:iterate(plan, body, span)
+  when break_loop() then self:mark_line(span); self:break_loop(span)
+  when scope(body) then self:statements(body)
+  when publish(place, storage, body) then self:mark_line(span); self:publish(place, storage, body, span)
+  when adopt(token, body, handler, otherwise, captures) then self:mark_line(token.span); self:adopt(token, body, handler, otherwise, captures, span)
+  when evaluate(expr) then self:mark_line(span); self:expression(expr)
+  when return_values(expressions) then self:mark_line(span); self:return_list(expressions, span)
+  when raise_error(payload, trace) then
+    self:mark_line(span)
+    if payload then
+      const input = self:expression(payload)
+      local mode = tir.TraceMode.capture()
+      if trace then mode = tir.TraceMode.pin((self:expression(trace))) end
+      self:raise_error(input, mode, span)
+    else self:rethrow(self.caught, span) end
+  end
+end
+
+local record Pending
+  const boundary: Boundary
+  const cleanup: checker.Block
+  const parent: checker.Block
+  const next: integer
+end
+
+local function Builder:statements(block: checker.Block, keep_anchors: boolean?)
+  const outer? = self.anchors
+  local pending: {Pending}?
+  local current, i = block, 1
+  while not self.stopped do
+    if self.cancel:cancelled() then self.stopped = true; return end
+    if i <= #current.statements and not self.current.exit then
+      const stmt = current.statements[i]
+      i = i + 1
+      case stmt.kind
+      when protected(body, handler, cleanup) then
+        if cleanup then
+          -- A defer owns its lexical suffix, not necessarily all remaining
+          -- statements: the checker flattens nested `do ... end` scopes.
+          if not pending then pending = {} end
+          pending[#pending + 1] = Pending(self:enter(body, nil, cleanup.span, stmt.span), cleanup, current, i)
+          current, i = body, 1
+        else self:guard(body, handler, stmt.span) end
+      else self:statement(stmt) end
+    elseif pending and #pending > 0 then
+      const item = pending[#pending]
+      pending[#pending] = nil
+      self:cleanup(item.boundary, item.cleanup)
+      current, i = item.parent, item.next
+    else break end
+  end
+  if not keep_anchors then self:release(outer, block.span) end
+end

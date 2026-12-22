@@ -1,0 +1,496 @@
+local fs = import "fs"
+local path = import "path"
+local exec = import "compiler_tests.execution.native_exec_support"
+local proc = import "compiler_tests.process_support"
+local strings = import "string"
+local test = import "test"
+
+local const NOMINAL_PRIVATE_H = [[
+typedef struct nominal_private_native {
+  long double precise;
+  int secret;
+  struct nominal_private_native *self;
+} nominal_private_native;
+]]
+
+local const NOMINAL_PROVIDER_SRC = [[
+foreign import "private.h"
+record State
+  local native: foreign nominal_private_native
+  local hidden: string
+  count: integer
+  label: string
+  local tail: foreign long double
+end
+record Box<|T|>
+  item: T
+  count: integer
+end
+union Choice
+  local hidden(integer)
+  ready(count: integer, label: string)
+end
+local foreign function native_secret(pointer: *nominal_private_native): int
+  return pointer.secret
+end
+function make(): State
+  const state = State(foreign nominal_private_native.new(), "hidden", 40, "old", 1.5)
+  state.native.secret = 7
+  state.native.self = state.native
+  return state
+end
+function check(state: State): integer
+  if state.native.self ~= state.native then return -100 end
+  return state.count + (native_secret(state.native) as integer) + #state.hidden + #state.label
+end
+function choice(): Choice return Choice.ready(5, "union") end
+]]
+
+function test_nominal_provider_static_dso_and_incremental_boundaries(_: test.Context)
+  const root = proc.temp_dir()
+  defer proc.remove_tree(root)
+  const win = exec.is_windows()
+  const exe_suffix = exec.exe_suffix()
+  const so_suffix = exec.shared_suffix()
+
+  -- nominal_provider_spec.lua@139: reconstructs public prefix & erased generic slots from archive alone
+  if not win then
+    const s = path.join(root, "np139_s")
+    const o = path.join(root, "np139_o")
+    const b = path.join(root, "np139_b")
+    proc.mkdir_p(s); proc.mkdir_p(o); proc.mkdir_p(b)
+    fs.write_file(path.join(s, "private.h"), NOMINAL_PRIVATE_H)
+    fs.write_file(path.join(s, "nom_arch_prov.titan"), NOMINAL_PROVIDER_SRC)
+    const bp = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-I", s, "-o", o, "nom_arch_prov"}, nil, nil)
+    test.assert(bp.code == 0 and bp.signal_number == 0, "compile archive provider: " .. bp.stdout .. bp.stderr)
+    -- Copy ONLY the .a archive into isolated binary root and delete all producer sources/headers.
+    fs.write_file(path.join(b, "nom_arch_prov.a"), fs.read_file(path.join(o, "nom_arch_prov.a")))
+    fs.unlink(path.join(s, "nom_arch_prov.titan"))
+    fs.unlink(path.join(s, "private.h"))
+    fs.write_file(path.join(s, "archive_app.titan"), [[
+local gc = import "gc"
+local provider = import "nom_arch_prov"
+function main(_: {string}): integer
+  const state = provider.make()
+  state.count = state.count + 2
+  state.label = "public"
+  const integer_box = provider.Box<|integer|>(19, 2)
+  const string_box = provider.Box<|string|>("alive", 3)
+  gc.collect()
+  if provider.check(state) ~= 61 then return 1 end
+  if integer_box.item + integer_box.count ~= 21 then return 2 end
+  if string_box.item ~= "alive" or string_box.count ~= 3 then return 3 end
+  case provider.choice()
+  when ready(count, label) then
+    if count + #label ~= 10 then return 4 end
+  else return 5
+  end
+  return 0
+end
+]])
+    const exe = path.join(root, "archive_app" .. exe_suffix)
+    const ba = proc.spawn_capture(exec.titanc_bin(),
+      {"-t", s, "-o", path.join(root, "np139_app"), "--binary-root", b, "--static", "--exe", exe, "archive_app"}, nil, nil)
+    test.assert(ba.code == 0 and ba.signal_number == 0, "compile archive_app: " .. ba.stdout .. ba.stderr)
+    const ra = proc.spawn_capture(exe, {}, nil, nil)
+    test.assert(ra.code == 0 and ra.signal_number == 0, "run archive_app failed: code=" .. ra.code .. " " .. ra.stderr)
+  end
+
+  -- nominal_provider_spec.lua@190: reconstructs public prefix from DSO alone after deleting all producer sources & headers
+  do
+    const s = path.join(root, "np190_s")
+    const o = path.join(root, "np190_o")
+    const b = path.join(root, "np190_b")
+    proc.mkdir_p(s); proc.mkdir_p(o); proc.mkdir_p(b)
+    fs.write_file(path.join(s, "private.h"), NOMINAL_PRIVATE_H)
+    fs.write_file(path.join(s, "nom_dso_prov.titan"), NOMINAL_PROVIDER_SRC)
+    const bp = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-I", s, "-o", o, "nom_dso_prov"}, nil, nil)
+    test.assert(bp.code == 0 and bp.signal_number == 0, "compile dso provider: " .. bp.stdout .. bp.stderr)
+    fs.write_file(path.join(b, "nom_dso_prov" .. so_suffix), fs.read_file(path.join(o, "nom_dso_prov" .. so_suffix)))
+    fs.unlink(path.join(s, "nom_dso_prov.titan"))
+    fs.unlink(path.join(s, "private.h"))
+    fs.write_file(path.join(s, "dso_cons.titan"), [[
+local gc = import "gc"
+local provider = import "nom_dso_prov"
+function run(): integer
+  const state = provider.make()
+  state.count = 42
+  state.label = "public"
+  gc.collect()
+  if provider.check(state) ~= 61 then return 1 end
+  const box = provider.Box<|integer|>(19, 2)
+  if box.item + box.count ~= 21 then return 2 end
+  case provider.choice()
+  when ready(count, label) then
+    if count + #label ~= 10 then return 3 end
+  else return 4
+  end
+  return 0
+end
+]])
+    const bc = proc.spawn_capture(exec.titanc_bin(),
+      {"-t", s, "-o", b, "--binary-root", b, "dso_cons"}, nil, nil)
+    test.assert(bc.code == 0 and bc.signal_number == 0, "compile dso_cons: " .. bc.stdout .. bc.stderr)
+    const rc = exec.run_lua_with_dir(b, "assert(require('dso_cons').run() == 0)")
+    test.assert(rc.code == 0 and rc.signal_number == 0, "run dso_cons: " .. rc.stdout .. rc.stderr)
+  end
+
+  -- nominal_provider_spec.lua@226: restores source-object layouts & private native projections without recompiling producer
+  do
+    const s = path.join(root, "np226_s")
+    const o = path.join(root, "np226_o")
+    proc.mkdir_p(s); proc.mkdir_p(o)
+    fs.write_file(path.join(s, "private.h"), NOMINAL_PRIVATE_H)
+    fs.write_file(path.join(s, "nom_inc_prov.titan"), NOMINAL_PROVIDER_SRC)
+    const b1 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-I", s, "-o", o, "-c", "--incremental", "nom_inc_prov"}, nil, nil)
+    test.assert(b1.code == 0 and b1.signal_number == 0, "compile inc provider: " .. b1.stdout .. b1.stderr)
+    const obj_path = path.join(o, "nom_inc_prov.o")
+    const obj_before = fs.read_file(obj_path)
+    fs.write_file(path.join(s, "inc_app.titan"), [[
+local provider = import "nom_inc_prov.titan"
+function main(_: {string}): integer
+  const state = provider.make()
+  state.native.secret = 10
+  state.hidden = "changed"
+  state.count = 20
+  state.label = "public"
+  return provider.check(state) - 43
+end
+]])
+    const exe = path.join(root, "inc_app" .. exe_suffix)
+    const args: {string} = {"-t", s, "-I", s, "-o", o, "--incremental", "--verbose", "--exe", exe}
+    if not win then args[#args + 1] = "--static" end
+    args[#args + 1] = "inc_app"
+    const b2 = proc.spawn_capture(exec.titanc_bin(), args, nil, nil)
+    test.assert(b2.code == 0 and b2.signal_number == 0, "compile inc_app: " .. b2.stdout .. b2.stderr)
+    const b2_out = b2.stdout .. b2.stderr
+    test.assert(strings.find(b2_out, "reused nom_inc_prov", 1, true) ~= nil,
+                "expected incremental verbose output to confirm reuse of nom_inc_prov:\n" .. b2_out)
+    test.assert(fs.read_file(obj_path) == obj_before, "cached producer object was unexpectedly recompiled")
+    const r2 = proc.spawn_capture(exe, {}, nil, nil)
+    test.assert(r2.code == 0 and r2.signal_number == 0, "run inc_app failed: code=" .. r2.code .. " " .. r2.stderr)
+  end
+
+  -- native_optional_storage_spec.lua@236: exact optional function signatures across source-free DSO provider
+  do
+    const sp = path.join(root, "no236_sp")
+    const sc = path.join(root, "no236_sc")
+    const o = path.join(root, "no236_o")
+    proc.mkdir_p(sp); proc.mkdir_p(sc); proc.mkdir_p(o)
+    fs.write_file(path.join(sp, "opt_prec.h"),
+      "static inline long double no236_precise(void) { return 1.0L + 1.0e-18L; }\n")
+    fs.write_file(path.join(sp, "no236_prov.titan"), [[
+foreign import "limits.h"
+foreign import "opt_prec.h"
+function wide(x: (foreign unsigned long long)?): (foreign unsigned long long)? return x end
+function precise(x: (foreign long double)?): (foreign long double)? return x end
+function initial(): foreign long double return ffi.no236_precise() end
+]])
+    const b1 = exec.compile_dso(sp, o, "no236_prov", sp)
+    test.assert(b1.code == 0 and b1.signal_number == 0, "compile no236_prov: " .. b1.stdout .. b1.stderr)
+    proc.remove_tree(sp)
+    fs.write_file(path.join(sc, "no236_cons.titan"), [[
+foreign import "limits.h"
+local provider = import "no236_prov"
+function exercise(): boolean
+  const wide = provider.wide(ffi.ULLONG_MAX)
+  const initial = provider.initial()
+  const precise = provider.precise(initial)
+  return (wide as foreign unsigned long long) == ffi.ULLONG_MAX
+    and (precise as foreign long double) == initial
+end
+]])
+    const b2 = proc.spawn_capture(exec.titanc_bin(), {"-t", sc, "-o", o, "--binary-root", o, "no236_cons"}, nil, nil)
+    test.assert(b2.code == 0 and b2.signal_number == 0, "compile no236_cons source-free: " .. b2.stdout .. b2.stderr)
+    const r2 = exec.run_lua_with_dir(o, "assert(require('no236_cons').exercise())")
+    test.assert(r2.code == 0 and r2.signal_number == 0, "run no236_cons: " .. r2.stdout .. r2.stderr)
+  end
+
+  -- nominal_storage_spec.lua@98: reconstructs only public prefix across source-free DSO (with private native & tail)
+  do
+    const sp = path.join(root, "ns98_sp")
+    const sc = path.join(root, "ns98_sc")
+    const o = path.join(root, "ns98_o")
+    proc.mkdir_p(sp); proc.mkdir_p(sc); proc.mkdir_p(o)
+    fs.write_file(path.join(sp, "ns98_priv.h"),
+      "typedef struct ns98_private_native { long double precise; int tag; } ns98_private_native;\n")
+    fs.write_file(path.join(sp, "ns98_prov.titan"), [[
+foreign import "ns98_priv.h"
+record State
+  local const native: foreign ns98_private_native
+  local hidden: string
+  count: integer
+  label: string
+  local tail: foreign long double
+end
+function make(): State
+  local native = foreign ns98_private_native.new()
+  native.tag = 11
+  return State(native, "private", 40, "hi", 1.5)
+end
+function check(s: State): integer
+  return s.count + (s.native.tag as integer) + #s.label
+end
+]])
+    const b1 = exec.compile_dso(sp, o, "ns98_prov", sp)
+    test.assert(b1.code == 0 and b1.signal_number == 0, "compile ns98_prov: " .. b1.stdout .. b1.stderr)
+    proc.remove_tree(sp)
+    fs.write_file(path.join(sc, "ns98_cons.titan"), [[
+local provider = import "ns98_prov"
+function run(): integer
+  const s = provider.make()
+  s.count = s.count + #s.label
+  s.label = "changed"
+  return provider.check(s)
+end
+]])
+    const b2 = proc.spawn_capture(exec.titanc_bin(), {"-t", sc, "-o", o, "--binary-root", o, "ns98_cons"}, nil, nil)
+    test.assert(b2.code == 0 and b2.signal_number == 0, "compile ns98_cons source-free: " .. b2.stdout .. b2.stderr)
+    const r2 = exec.run_lua_with_dir(o, "assert(require('ns98_cons').run() == 60)")
+    test.assert(r2.code == 0 and r2.signal_number == 0, "run ns98_cons: " .. r2.stdout .. r2.stderr)
+  end
+end
+
+function test_determinism_symbol_names_and_source_visibility_native(_: test.Context)
+  const root = proc.temp_dir()
+  defer proc.remove_tree(root)
+  const so_suffix = exec.shared_suffix()
+
+  -- codegen_determinism_spec.lua@173: two independent compiler processes emit identical .o bytes
+  do
+    const s = path.join(root, "det_s")
+    const o1 = path.join(root, "det_o1")
+    const o2 = path.join(root, "det_o2")
+    proc.mkdir_p(s); proc.mkdir_p(o1); proc.mkdir_p(o2)
+    fs.write_file(path.join(s, "dependency.titan"), [[
+record Loaded
+  count: integer
+end
+function Loaded:tally(): integer return self.count end
+function Loaded.make(n: integer): Loaded return Loaded(n) end
+function accept(n: integer): integer return n + 1 end
+function apply(f: function (integer): integer, n: integer): integer return f(n) end
+]])
+    fs.write_file(path.join(s, "determinism.titan"), [[
+local dependency = import "dependency"
+local foreign function relay(n: int): int return n end
+local function unused_local(n: integer): integer return n + 10 end
+local function demanded_direct(n: integer): integer return n * 2 end
+local function demanded_in_lambda(n: integer): integer return n * 3 end
+local record PrivateBox x: integer end
+local function PrivateBox.unused_make(n: integer): PrivateBox return PrivateBox(n) end
+local function PrivateBox.demanded_make(n: integer): PrivateBox return PrivateBox(n) end
+local function PrivateBox:unused_step(d: integer): integer return self.x + d end
+local function PrivateBox:bound_step(d: integer): integer return self.x + d end
+record Alpha value: integer end
+function Alpha:first(): integer return self.value end
+function Alpha:second(): integer return self.value + 1 end
+function Alpha.make(n: integer): Alpha return Alpha(n) end
+interface Reader
+  function read(): integer
+  function peek(): integer
+end
+function Alpha:read(): integer return self.value end
+function Alpha:peek(): integer return self.value + 1 end
+function forward(alpha: Alpha, n: integer): integer
+  const bound = alpha:first
+  const accepted = dependency.accept
+  const direct_fn: function (integer): integer = demanded_direct
+  const make_box: function (integer): PrivateBox = PrivateBox.demanded_make
+  const box = PrivateBox.unused_make(unused_local(n))
+  const bound_local: function (integer): integer = box:bound_step
+  const via_lambda = function (k: integer): integer
+    const inner: function (integer): integer = demanded_in_lambda
+    return inner(k)
+  end
+  return dependency.apply(accepted, bound()) + accepted(n) + dependency.accept(n)
+    + direct_fn(n) + make_box(box:unused_step(1)).x + bound_local(2) + via_lambda(3)
+end
+function owned_values(): value
+  const i = foreign int.new()
+  const _ = foreign double.new()
+  const _ = foreign short.new()
+  return i
+end
+function use(reader: Reader, f: function (integer): integer, g: function (integer): integer): integer
+  const a = "alpha"
+  const b = "beta"
+  const c = "alpha"
+  const p = Alpha(f(1) + g(2))
+  return reader:read() + reader:peek() + f(2) + g(3) + (relay(1) as integer) + p.value + #a + #b + #c
+end
+]])
+    const r1 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-o", o1, "-c", "determinism"}, nil, nil)
+    test.assert(r1.code == 0 and r1.signal_number == 0, "det build 1: " .. r1.stdout .. r1.stderr)
+    const r2 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-o", o2, "-c", "determinism"}, nil, nil)
+    test.assert(r2.code == 0 and r2.signal_number == 0, "det build 2: " .. r2.stdout .. r2.stderr)
+    const obj1 = fs.read_file(path.join(o1, "determinism.o"))
+    const obj2 = fs.read_file(path.join(o2, "determinism.o"))
+    test.assert(#obj1 > 0 and obj1 == obj2, "independent compiler processes emitted differing .o bytes")
+  end
+
+  -- native_symbol_names_spec.lua@87: UTF-8 ℳ/ℱ symbol separation and no unmangled __index/__newindex
+  do
+    const s = path.join(root, "sym_s")
+    const o = path.join(root, "sym_o")
+    proc.mkdir_p(path.join(s, "symbol"))
+    proc.mkdir_p(o)
+    fs.write_file(path.join(s, "symbol", "case.titan"), [[
+record Foo_bar n: integer end
+function Foo_bar.make(n: integer): Foo_bar return Foo_bar(n) end
+function Foo_bar:touch(): integer return self.n end
+local function Foo_bar.hidden(): integer return 11 end
+local function Foo_bar:hidden_method(): integer return self.n + 1 end
+record Foo n: integer end
+function Foo.bar_new(n: integer): Foo return Foo(n) end
+function Foo:bar_touch(): integer return self.n end
+record Empty end
+union Choice item(integer); empty() end
+function Choice:read(): integer return 1 end
+interface Reader function read(): integer end
+function exercise(): integer
+  const first = Foo_bar.make(10)
+  const second = Foo.bar_new(20)
+  const bound_first = first:touch
+  const bound_second = second:bar_touch
+  return bound_first() + bound_second() + Foo_bar.hidden() + first:hidden_method()
+end
+]])
+    const r = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-o", o, "symbol.case"}, nil, nil)
+    test.assert(r.code == 0 and r.signal_number == 0, "compile symbol.case: " .. r.stdout .. r.stderr)
+    const obj_file = path.join(o, "symbol", "case.o")
+    const nm = proc.spawn_capture(exec.llvm_nm_bin(), {obj_file}, nil, nil)
+    test.assert(nm.code == 0 and nm.signal_number == 0, "llvm-nm symbol/case.o failed: " .. nm.stdout .. nm.stderr)
+    const syms = nm.stdout
+    test.assert(strings.find(syms, "symbol_case_\226\132\179_Foo_bar.make_titan", 1, true) ~= nil, "missing Foo_bar.make UTF-8 symbol")
+    test.assert(strings.find(syms, "symbol_case_\226\132\179_Foo.bar_new_titan", 1, true) ~= nil, "missing Foo.bar_new UTF-8 symbol")
+    test.assert(strings.find(syms, "symbol_case_\226\132\179_Choice.item_titan", 1, true) ~= nil, "missing Choice.item UTF-8 symbol")
+    test.assert(strings.find(syms, "\\u2133", 1, true) == nil, "raw UCN leaked into object symbol table")
+    test.assert(strings.find(syms, "\\u2131", 1, true) == nil, "raw UCN leaked into object symbol table")
+    local pos = 1
+    while pos <= #syms do
+      const nl? = strings.find(syms, "\n", pos, true)
+      const stop = nl and (nl as integer - 1) or #syms
+      const line = exec.trim_nl(strings.sub(syms, pos, stop))
+      local sym_start = #line
+      while sym_start > 0 do
+        const b = strings.byte(line, sym_start)
+        if b == 32 or b == 9 then break end
+        sym_start = sym_start - 1
+      end
+      const sym = strings.sub(line, sym_start + 1)
+      test.assert(sym ~= "__index" and sym ~= "___index" and sym ~= "__newindex" and sym ~= "___newindex",
+                  "unmangled metamethod symbol leaked: " .. line)
+      pos = nl and (nl as integer + 1) or (#syms + 1)
+    end
+    const run = exec.run_lua_with_dir(o, "assert(require('symbol.case').exercise() == 52)")
+    test.assert(run.code == 0 and run.signal_number == 0, "run symbol.case: " .. run.stdout .. run.stderr)
+  end
+
+  -- source_import_local_visibility_spec.lua@143, @169, @498
+  do
+    const s = path.join(root, "sv_s")
+    const o1 = path.join(root, "sv_o1")
+    const o2 = path.join(root, "sv_o2")
+    proc.mkdir_p(s); proc.mkdir_p(o1); proc.mkdir_p(o2)
+    -- L143 & L169: manifest keeps logical name without .titan; consumer rejects canonical state from different physical provider
+    fs.write_file(path.join(s, "sv_owner.titan"),
+      "local pad: integer = 111\nlocal secret: integer = 42\nfunction visible(): integer return secret + pad - 111 end\n")
+    const b1 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-o", o1, "sv_owner"}, nil, nil)
+    test.assert(b1.code == 0 and b1.signal_number == 0, "sv_owner v1: " .. b1.stdout .. b1.stderr)
+    const old_so = path.join(o1, "sv_owner" .. so_suffix)
+
+    fs.write_file(path.join(s, "sv_owner.titan"),
+      "local secret: integer = 42\nfunction visible(): integer return secret end\n")
+    fs.write_file(path.join(s, "sv_cons.titan"),
+      "local owner = import \"sv_owner.titan\"\nfunction read(): integer return owner.secret end\n")
+    const b2 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-o", o2, "sv_cons"}, nil, nil)
+    test.assert(b2.code == 0 and b2.signal_number == 0, "sv_cons: " .. b2.stdout .. b2.stderr)
+    const obj_owner = fs.read_file(path.join(o2, "sv_owner.o"))
+    const mod_name, series = exec.read_ttmd_public_module(obj_owner)
+    test.assert(mod_name == "sv_owner" and strings.find(mod_name, ".titan", 1, true) == nil and series == "0.7",
+                "public TTMD module name leaked .titan suffix: " .. mod_name .. " (" .. series .. ")")
+    const r_ok = exec.run_lua_with_dir(o2, "assert(require('sv_cons').read() == 42)")
+    test.assert(r_ok.code == 0 and r_ok.signal_number == 0, "sv_cons normal run: " .. r_ok.stdout .. r_ok.stderr)
+
+    const r_diff = exec.run_lua_with_dir(o2,
+      "local open = assert(package.loadlib([[" .. old_so .. "]], 'luaopen_sv_owner'))\n" ..
+      "assert(type(open()) == 'userdata')\n" ..
+      "local ok, err = pcall(require, 'sv_cons')\n" ..
+      "assert(not ok, 'expected different physical provider error')\n" ..
+      "assert(tostring(err):find('different physical provider', 1, true), tostring(err))\n")
+    test.assert(r_diff.code == 0 and r_diff.signal_number == 0, "sv_cons physical check: " .. r_diff.stdout .. r_diff.stderr)
+
+    -- L498: inherits authored C headers (stdio.h, stdatomic.h) through transitive source imports
+    fs.write_file(path.join(s, "sv_leaf.titan"), [[
+foreign import "stdio.h"
+foreign import "stdatomic.h"
+foreign type File = FILE
+local function open(): foreign *File return ffi.tmpfile() end
+local function write(file: foreign *File): integer return ffi.fputs("source visibility", file) as integer end
+local function close(file: foreign *File): integer return ffi.fclose(file) as integer end
+]])
+    fs.write_file(path.join(s, "sv_bridge.titan"), [[
+local leaf = import "sv_leaf.titan"
+local function open(): foreign *File return leaf.open() end
+local function write(file: foreign *File): integer return leaf.write(file) end
+local function close(file: foreign *File): integer return leaf.close(file) end
+]])
+    fs.write_file(path.join(s, "sv_ffi_cons.titan"), [[
+local bridge = import "sv_bridge.titan"
+function run(): integer
+  const open = bridge.open
+  const write = bridge.write
+  const close = bridge.close
+  const file = open()
+  if file == nil then return -1 end
+  const written = write(file)
+  const closed = close(file)
+  if written < 0 or closed ~= 0 then return -1 end
+  return 42
+end
+]])
+    const b3 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-o", o2, "sv_ffi_cons"}, nil, nil)
+    test.assert(b3.code == 0 and b3.signal_number == 0, "sv_ffi_cons: " .. b3.stdout .. b3.stderr)
+    const r3 = exec.run_lua_with_dir(o2, "assert(require('sv_ffi_cons').run() == 42)")
+    test.assert(r3.code == 0 and r3.signal_number == 0, "sv_ffi_cons run: " .. r3.stdout .. r3.stderr)
+  end
+
+  -- nominal_storage_spec.lua@639: rejects typedef over-aligned native members and tails beyond _Alignof(UValue)
+  do
+    const s639 = path.join(root, "ns639_s")
+    const o639 = path.join(root, "ns639_o")
+    proc.mkdir_p(s639); proc.mkdir_p(o639)
+    fs.write_file(path.join(s639, "over_aligned.h"), [[
+#include "titan/ffi.h"
+typedef struct over_aligned { int value; } over_aligned
+  __attribute__((aligned(2 * _Alignof(UValue))));
+]])
+    fs.write_file(path.join(s639, "oa_member.titan"), [[
+foreign import "over_aligned.h"
+local record Owner
+  const object: foreign over_aligned
+end
+function make(): value
+  return Owner(foreign over_aligned.new())
+end
+]])
+    fs.write_file(path.join(s639, "oa_tail.titan"), [[
+foreign import "over_aligned.h"
+local record Owner
+  const objects: foreign *over_aligned
+end
+function make(): value
+  return Owner(foreign over_aligned.new_array(1))
+end
+]])
+    const r_mem = proc.spawn_capture(exec.titanc_bin(), {"-c", "-t", s639, "-I", s639, "-o", o639, "oa_member"}, nil, nil)
+    test.assert(r_mem.code ~= 0, "oa_member must be rejected for exceeding Lua payload alignment")
+    test.assert(strings.find(r_mem.stdout .. r_mem.stderr, "exceeds Lua payload alignment", 1, true) ~= nil,
+                "unexpected oa_member diagnostic: " .. r_mem.stdout .. r_mem.stderr)
+    const r_tail = proc.spawn_capture(exec.titanc_bin(), {"-c", "-t", s639, "-I", s639, "-o", o639, "oa_tail"}, nil, nil)
+    test.assert(r_tail.code ~= 0, "oa_tail must be rejected for exceeding Lua payload alignment")
+    test.assert(strings.find(r_tail.stdout .. r_tail.stderr, "exceeds the Lua payload alignment", 1, true) ~= nil,
+                "unexpected oa_tail diagnostic: " .. r_tail.stdout .. r_tail.stderr)
+  end
+end

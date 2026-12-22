@@ -1,0 +1,96 @@
+-- S0 ffi_bool_spec.lua@602: C bool and Titan boolean evaluates and/or by C truth with every operand kind
+foreign import "cffi_bool_1.h"
+            local function raw(b: boolean): foreign bool
+                return b
+            end
+
+            local function alias(b: boolean): foreign QB
+                return b
+            end
+
+            local function opt(kind: integer): (foreign bool)?
+                if kind == 0 then return nil end
+                return raw(kind > 1)
+            end
+
+            function raw_and_raw(a: boolean, b: boolean): boolean
+                return raw(a) and raw(b)
+            end
+
+            function raw_or_alias(a: boolean, b: boolean): boolean
+                return raw(a) or alias(b)
+            end
+
+            function raw_and_boolean(a: boolean, b: boolean): boolean
+                return raw(a) and b
+            end
+
+            function boolean_or_raw(a: boolean, b: boolean): boolean
+                return a or raw(b)
+            end
+
+            function raw_and_value(a: boolean, v: value): value
+                return raw(a) and v
+            end
+
+            function value_or_raw(v: value, b: boolean): value
+                return v or raw(b)
+            end
+
+            function raw_or_value(a: boolean, v: value): value
+                return raw(a) or v
+            end
+
+            function raw_and_integer(a: boolean, i: integer): value
+                const chosen? = raw(a) and i
+                return chosen
+            end
+
+            function integer_or_raw(i: integer, b: boolean): boolean
+                return i or raw(b)
+            end
+
+            function raw_and_optional(a: boolean, kind: integer): value
+                const chosen? = raw(a) and opt(kind)
+                return chosen
+            end
+
+            function raw_or_optional(a: boolean, kind: integer): boolean
+                return raw(a) or opt(kind)
+            end
+
+            function optional_or_value(kind: integer, v: value): value
+                return opt(kind) or v
+            end
+
+            function value_or_optional(v: value, kind: integer): value
+                return v or opt(kind)
+            end
+
+            function short_circuits(a: boolean): integer
+                local before = ffi.fb_ticks as integer
+                const unused = raw(a) and ffi.fb_tick(1)
+                const also = raw(a) or ffi.fb_tick(1)
+                if unused and also then before = before + 0 end
+                return ffi.fb_ticks as integer - before
+            end
+
+            function truthy_int_and_raw(i: integer, v: integer): (boolean, integer)
+                const before = ffi.fb_ticks as integer
+                const chosen = i and ffi.fb_tick(v)
+                return chosen, ffi.fb_ticks as integer - before
+            end
+
+            function truthy_int_and_true(i: integer): boolean
+                const chosen = i and true
+                return chosen
+            end
+
+            function in_condition(a: boolean, b: boolean, kind: integer): integer
+                local n = 0
+                if raw(a) and alias(b) then n = n + 1 end
+                if raw(a) or alias(b) then n = n + 10 end
+                if opt(kind) and raw(a) then n = n + 100 end
+                if opt(kind) or raw(b) then n = n + 1000 end
+                return n
+            end

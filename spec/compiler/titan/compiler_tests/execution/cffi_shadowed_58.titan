@@ -1,0 +1,11 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@58: C type names shadowed by function-like macros calls a function value that returns the shadowed typedef
+foreign import "cffi_macro_shadowed.h"
+            local function make(width: integer, height: integer): foreign cui_box
+                return ffi.cui_box_make(width, height)
+            end
+
+            function area(): integer
+                local maker = make
+                local box = maker(3, 4)
+                return box.width * box.height
+            end

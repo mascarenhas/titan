@@ -310,7 +310,8 @@ Windows remains DLL-only.
 Native WebSocket tests use installed public APIs and independent raw TCP/TLS
 peers under `spec/stdlib/titan/websocket/tests/`. Prerequisites are tested in
 the owning net/SSL/HTTP/URL suites. Parser/compiler/build/schema/publication
-assertions remain in Busted. Forced GC and cancellation cover retained strings,
+assertions belong in the compiler and packaging test suites. Forced GC and
+cancellation cover retained strings,
 partial frames and concurrent retirement.
 
 `websocket.tests` runs on both targets. Its shared `portable.titan` checks the

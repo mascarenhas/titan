@@ -1,0 +1,7 @@
+--- Middle module for transitive cross-module record construction and method
+-- tests migrated from spec/coder/coder_spec.lua (L3353, L3809).
+local base = import "compiler_tests.execution.cross_base"
+
+function make_point(x: float, y: float): base.Point
+  return base.Point(x, y)
+end

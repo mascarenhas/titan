@@ -1,0 +1,163 @@
+-- Portable execution fixtures for spec/coder/foreign_const_return_spec.lua (L228, L251, L262).
+foreign import "foreign_const_ret_ffi.h"
+
+local trace = ""
+
+local function note(s: string)
+  trace = trace .. s
+end
+
+-- L228: binds unassignable C struct return and runs each cleanup once.
+local function plain(): foreign fcr_cpair
+  defer note("o")
+  do
+    defer note("i")
+    return ffi.fcr_cpair_make(4, 2)
+  end
+end
+
+local function inner_raises(): foreign fcr_cpair
+  defer note("o")
+  do
+    defer raise "inner cleanup"
+    note("b")
+    return ffi.fcr_cpair_make(4, 2)
+  end
+end
+
+local function outer_raises(): foreign fcr_cpair
+  defer raise "outer cleanup"
+  do
+    defer note("i")
+    return ffi.fcr_cpair_make(4, 2)
+  end
+end
+
+local function in_loop(): foreign fcr_cpair
+  local n: integer = 0
+  while true do
+    defer note("l")
+    n = n + 1
+    if n == 3 then
+      return ffi.fcr_cpair_make(n as foreign int, 1)
+    end
+  end
+end
+
+local function caught(): foreign fcr_cpair
+  do
+    defer note("d")
+    raise "body"
+  catch
+    defer note("c")
+    return ffi.fcr_cpair_make(7, 7)
+  end
+end
+
+function run_cleanup(which: string): string
+  trace = ""
+  local result: integer = -1
+  do
+    if which == "plain" then
+      result = ffi.fcr_cpair_value(plain()) as integer
+    elseif which == "inner" then
+      result = ffi.fcr_cpair_value(inner_raises()) as integer
+    elseif which == "outer" then
+      result = ffi.fcr_cpair_value(outer_raises()) as integer
+    elseif which == "loop" then
+      result = ffi.fcr_cpair_value(in_loop()) as integer
+    else
+      result = ffi.fcr_cpair_value(caught()) as integer
+    end
+  catch
+    return trace .. "|" .. (error as string)
+  end
+  return trace .. "|" .. result
+end
+
+-- L251: unassignable C struct returned from adopted bodies (do, catch, across defer, else).
+local foreign function from_do(tok: titan_scope_token): fcr_cpair
+  in tok do
+    return ffi.fcr_cpair_make(1, 2)
+  catch
+    return ffi.fcr_cpair_make(9, 9)
+  else
+    return ffi.fcr_cpair_make(8, 8)
+  end
+end
+
+local foreign function from_catch(tok: titan_scope_token): fcr_cpair
+  in tok do
+    raise "body"
+  catch
+    return ffi.fcr_cpair_make(3, 4)
+  else
+    return ffi.fcr_cpair_make(8, 8)
+  end
+end
+
+local foreign function across_defer(tok: titan_scope_token): fcr_cpair
+  in tok do
+    defer note("d")
+    note("b")
+    return ffi.fcr_cpair_make(5, 6)
+  catch
+    return ffi.fcr_cpair_make(9, 9)
+  else
+    return ffi.fcr_cpair_make(8, 8)
+  end
+end
+
+local stale_adopted = foreign titan_scope.new()
+
+function run_adopted(): string
+  trace = ""
+  local scope = foreign titan_scope.new()
+  local a: integer, b: integer, c: integer = 0, 0, 0
+  in scope do
+    a = ffi.fcr_cpair_value(from_do(scope.token)) as integer
+    b = ffi.fcr_cpair_value(from_catch(scope.token)) as integer
+    c = ffi.fcr_cpair_value(across_defer(scope.token)) as integer
+  end
+  in stale_adopted do end
+  const refused = ffi.fcr_cpair_value(from_do(stale_adopted.token)) as integer
+  return trace .. "|" .. a .. "," .. b .. "," .. c .. "," .. refused
+end
+
+-- L262: immediate lambdas, first-class function values, plural fixed results, and adjusted adapters.
+local function single_pair(a: integer): foreign fcr_cpair
+  defer note("s")
+  return ffi.fcr_cpair_make(a as foreign int, 5)
+end
+
+local function plural_pairs(a: integer, b: integer): (integer, foreign fcr_cpair, foreign fcr_cpair)
+  defer note("p")
+  return a + b, ffi.fcr_cpair_make(a as foreign int, 1), ffi.fcr_cpair_make(b as foreign int, 2)
+end
+
+local function plural_direct(a: integer): (foreign fcr_cpair, foreign fcr_cpair)
+  return ffi.fcr_cpair_make(a as foreign int, 3), ffi.fcr_cpair_make((a + 1) as foreign int, 4)
+end
+
+function run_callables_and_plural(): string
+  trace = ""
+  const imm = (function (k: integer): foreign fcr_cpair
+    defer note("i")
+    return ffi.fcr_cpair_make(k as foreign int, 9)
+  end)(2)
+  const fn: function (integer): foreign fcr_cpair = single_pair
+  const vc = fn(3)
+  const sum, p1, p2 = plural_pairs(4, 6)
+  const d1, d2 = plural_direct(7)
+  const pfn: function (integer, integer): (integer, foreign fcr_cpair, foreign fcr_cpair) = plural_pairs
+  const sum2, vp1, vp2 = pfn(1, 2)
+  const adj: function (integer, integer): (value, foreign fcr_cpair, foreign fcr_cpair) = plural_pairs
+  const sum3, ap1, ap2 = adj(3, 5)
+  return trace .. "|"
+    .. (ffi.fcr_cpair_value(imm) as integer) .. ","
+    .. (ffi.fcr_cpair_value(vc) as integer) .. ","
+    .. sum .. "," .. (ffi.fcr_cpair_value(p1) as integer) .. "," .. (ffi.fcr_cpair_value(p2) as integer) .. ","
+    .. (ffi.fcr_cpair_value(d1) as integer) .. "," .. (ffi.fcr_cpair_value(d2) as integer) .. ","
+    .. sum2 .. "," .. (ffi.fcr_cpair_value(vp1) as integer) .. "," .. (ffi.fcr_cpair_value(vp2) as integer) .. ","
+    .. (sum3 as integer) .. "," .. (ffi.fcr_cpair_value(ap1) as integer) .. "," .. (ffi.fcr_cpair_value(ap2) as integer)
+end

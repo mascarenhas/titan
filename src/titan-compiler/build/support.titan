@@ -1,0 +1,130 @@
+-- TPS1 carries the producing pack's build key and ordered, fixed-size
+-- (owner, SHA-256) rows. It contains no tool switches or filesystem paths.
+local const support_owners: const {string} = {"titan.peg", "titan.uv", "titan.http", "titan.sqlite3", "titan.ssl"}
+local const support_limit = 72 + 33 * 65535
+
+local record Support
+  const path: string
+  const manifest: string
+  const members: const {backend.ObjectFile}
+end
+
+local function Job:support_owner(index: integer): string
+  const name? = support_owners[index]
+  if not name then raise Stop.failed({issue(diagnostic.Stage.link(), nil, "SupportOwner", "unknown support owner")}) end
+  case self.services.pack.spec.object_format
+  when wasm() then if name ~= "titan.peg" then fail("SupportOwner", "native support owner on a browser target: " .. name) end
+  end
+  for i = 1, #self.roots do if self.roots[i] == name then return name end end
+  raise Stop.failed({issue(diagnostic.Stage.link(), nil, "SupportOwner", "missing support owner in library roots: " .. name)})
+end
+
+local function Job:read_support(filename: string): Support
+  case self:product() when library() then
+  else fail("ProviderSupport", "--provider-support requires a library build") end
+  const pack = self.services.pack
+  const bytes = take(self.files:read(filename, support_limit))
+  if #bytes < 105 or strings.sub(bytes, 1, 4) ~= "TPS\1" then fail("ProviderSupport", "invalid support manifest") end
+  const member_count: integer = strings.unpack("<I4", bytes, 37)
+  if member_count < 1 or #bytes ~= 72 + member_count * 33 then fail("ProviderSupport", "invalid support member count") end
+  if strings.sub(bytes, 5, 36) ~= pack.build_key then fail("ProviderSupport", "support target pack mismatch") end
+  const hash = sha256.Context()
+  hash:write(bytes, 1, #bytes - 32)
+  if hash:finish() ~= strings.sub(bytes, -32) then fail("ProviderSupport", "support manifest checksum mismatch") end
+  const members: {backend.ObjectFile} = {}
+  const directory = path.dirname(filename)
+  local previous, remaining = 0, file_limit
+  local owner = ""
+  for i = 1, member_count do
+    checkpoint(self.cancel)
+    const at = 41 + (i - 1) * 33
+    const code = strings.byte(bytes, at)
+    if code == 0 or code < previous then fail("SupportOwner", "invalid support owner order") end
+    if code ~= previous then owner = self:support_owner(code); previous = code end
+    const name = "support." .. owner .. "." .. i .. ".o"
+    const data = take(self.files:read(path.join(directory, name), remaining))
+    remaining = remaining - #data
+    if sha256.digest(data) ~= strings.sub(bytes, at + 1, at + 32) then fail("ProviderSupport", "support object changed: " .. name) end
+    members[i] = backend.ObjectFile(name, data)
+  end
+  const inputs = members as const {backend.ObjectFile}
+  take(objects.check_provider(inputs, pack.spec, self.reader, self.cancel, objects.ProviderPolicy.support()))
+  take(self.stage:protect(filename))
+  for i = 1, #inputs do take(self.stage:protect(path.join(directory, inputs[i].name))) end
+  if self.link then
+    count(self.link_key, #inputs)
+    for i = 1, #inputs do
+      token(self.link_key, inputs[i].name)
+      token(self.link_key, sha256.digest(inputs[i].bytes))
+    end
+  end
+  return Support(filename, bytes, inputs)
+end
+
+local function Support:revalidate(files: resolver.Files, cancel: diagnostic.Cancel)
+  if take(files:read(self.path, support_limit)) ~= self.manifest then fail("ChangedInput", "support manifest changed during build") end
+  const directory = path.dirname(self.path)
+  for i = 1, #self.members do
+    checkpoint(cancel)
+    const item = self.members[i]
+    if take(files:read(path.join(directory, item.name), #item.bytes)) ~= item.bytes then
+      fail("ChangedInput", "support object changed during build: " .. item.name)
+    end
+  end
+end
+
+-- User-supplied -X/--extra-object payloads must be metadata-free support
+-- objects or archives matching the selected target. Titan modules belong on
+-- --binary-root, never smuggled in via -X.
+local record ExtraObjects
+  const paths: const {string}
+  const entries: const {backend.ObjectFile}
+end
+
+local function Job:read_extra_objects(paths: const {string}): ExtraObjects
+  local is_library = false
+  case self:product() when library() then is_library = true end
+  const ordered: {string} = {}
+  const entries: {backend.ObjectFile} = {}
+  const digests: {string: string} = {}
+  for i = 1, #paths do
+    checkpoint(self.cancel)
+    const named = paths[i]
+    if #named == 0 or strings.find(named, "\0") ~= nil then
+      fail("ExtraObject", "-X/--extra-object path must be a non-empty NUL-free string")
+    end
+    case take(self.files:inspect(named))
+    when file(canonical) then
+      if is_library and path.extension(canonical) == ".a" then
+        fail("ExtraObject", "library builds accept only object files (.o) for -X/--extra-object; use --provider-support for archives: " .. named)
+      end
+      local digest? = digests[canonical]
+      if not digest then
+        const bytes = take(self.files:read(canonical, file_limit))
+        const check: {backend.ObjectFile} = {backend.ObjectFile(path.basename(canonical), bytes)}
+        take(objects.check_provider(check as const {backend.ObjectFile}, self.services.pack.spec,
+                                    self.reader, self.cancel, objects.ProviderPolicy.support()))
+        digest = sha256.digest(bytes)
+        digests[canonical] = digest
+        entries[#entries + 1] = backend.ObjectFile(canonical, bytes)
+        take(self.stage:protect(canonical))
+      end
+      ordered[i] = canonical
+      if self.link and digest then
+        token(self.link_key, path.basename(canonical))
+        token(self.link_key, digest)
+      end
+    else fail("ExtraObject", "expected an existing regular file for -X/--extra-object: " .. named) end
+  end
+  return ExtraObjects(ordered as const {string}, entries as const {backend.ObjectFile})
+end
+
+local function ExtraObjects:revalidate(files: resolver.Files, cancel: diagnostic.Cancel)
+  for i = 1, #self.entries do
+    checkpoint(cancel)
+    const item = self.entries[i]
+    if take(files:read(item.name, #item.bytes)) ~= item.bytes then
+      fail("ChangedInput", "extra object changed during build: " .. item.name)
+    end
+  end
+end

@@ -18,16 +18,15 @@ cost against the hot path rather than removing adapters mechanically.
 
 Library modules depend on each other only through ordinary public imports
 (`import "coroutine"`, `import "os"`); no source under `titan/` uses an
-explicit `.titan` [source import](source-import-visibility.md), and the import
-graph check in `spec/libuv_build_spec.lua` rejects one. Each source module must
-therefore compile against a compatible compiled-only provider of every
-dependency. When a consumer needs a producer's private state, either the
-behavior belongs with the producer (the shell facade lives in `titan.os`, next
-to the Process and streams it owns) or the producer should export one complete
-public operation (`Coroutine:transfer` returns the outcome and trace that
-async needs). There is no second module graph in Make: `titanc --incremental`
-discovers and orders the imports itself, and `spec/libuv_build_spec.lua`
-asserts that no `STDLIB_IMPORTS_*` list or per-module object rule returns. The
+explicit `.titan` [source import](source-import-visibility.md), and the source
+invariant check in `spec/compiler/titan/compiler_tests/bundled_deps_test.native.titan`
+rejects one. Each source module must therefore compile against a compatible
+compiled-only provider of every dependency. When a consumer needs a producer's
+private state, either the behavior belongs with the producer (the shell facade
+lives in `titan.os`, next to the Process and streams it owns) or the producer
+should export one complete public operation (`Coroutine:transfer` returns the
+outcome and trace that async needs). There is no second module graph in Make:
+`titanc --incremental` discovers and orders the imports itself. The
 Makefile's source lists are audit inventories, not prerequisites
 ([Make inventories](target-source-selection.md#make-inventories-and-audits)).
 
@@ -58,10 +57,11 @@ inventory `scripts/browser_stdlib_inventory.lua`:
 
 * A change to a public declaration that both targets have updates every
   implementation that declares it (shared source, `.native.titan`, and
-  `.browser.titan`), both type fixtures
-  (`spec/fixtures/stdlib/titan_stdlib_types.lua` and
-  `titan_stdlib_browser_types.lua`, the latter regenerated with
-  `check_browser_stdlib.lua fixture`), and its inventory row. The browser
+  `.browser.titan`) and its inventory row in
+  `scripts/browser_stdlib_inventory.lua` (checked against the built native and
+  browser `TTMD` providers by `scripts/check_browser_gate.lua` and
+  `spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`).
+  The browser
   declaration keeps the native signature exactly, including parameter names,
   generics, and C facts.
 * A delivered module must not declare a public member its native module
@@ -118,10 +118,12 @@ Only these browser files may import `titan.browser`: those of `async`
 `http/client.browser.titan`, and the WebSocket browser main
 `websocket/websocket.browser.titan`, whose import the browser
 `websocket/client.browser.titan` uses within the same module.
-`scripts/browser_stdlib.lua`'s `check_path` continues to forbid `sqlite3.h`,
-`sqlite3ext.h`, and native SQLite paths in browser builds, with one narrow
-carve-out for `titan/sqlite3/*.browser.h` (which declares only Titan's
-`TITAN_WASM_IMPORT` retirement hook, never SQLite C APIs).
+`scripts/check_browser_gate.lua` and
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`
+continue to forbid `sqlite3.h`, `sqlite3ext.h`, and native SQLite paths in
+browser builds, with one narrow carve-out for `titan/sqlite3/*.browser.h`
+(which declares only Titan's `TITAN_WASM_IMPORT` retirement hook, never SQLite
+C APIs).
 
 The browser provider's other target-specific module, `titan.browser`
 (`titan/browser.browser.titan`), is the one reviewed browser-only exception.
@@ -237,7 +239,7 @@ host boundary.
 
    ```text
    -- In titan/browser.browser.titan: public foreign function called by the
-   -- compiler-generated `titan_browser_invoke` weak forward in browserentry.lua.
+   -- compiler-emitted `titan_browser_invoke` forward in llvm/launcher.titan.
    foreign function invoke(
        raw_id: unsigned long long, raw_token: unsigned int,
        raw_slot: unsigned int, raw_generation: unsigned int,
@@ -255,7 +257,8 @@ host boundary.
    hand-writing the Emscripten exports, the image launcher `protected_entry`, a
    C `states` linked list, and `titan_browser_root_callable` (validating the
    closure, copying its signature into a new userdata, and rooting it in C).
-   *Right*: `browserentry.lua` generates the launcher (sharing
+   *Right*: `llvm/launcher.titan` emits the launcher (sharing
+
    `titan_entry_error_message` with native `main`) and one-line weak forwards
    (`titan_browser_invoke`, `titan_browser_release_callable`) to public
    `foreign function`s in `titan/browser.browser.titan`. Its state record is
@@ -264,8 +267,8 @@ host boundary.
    functions, and the cross-state token map lives in the JavaScript registry.
    The libuv callbacks are local `foreign function`s whose one C helper,
    `titan_uv_push_owner` in `titan/uv/callback.h`, wraps the `setuvalue` macro
-   that the FFI cannot spell ([standard-library foreign
-   callbacks](foreign-functions.md#standard-library-foreign-callbacks)).
+   that the FFI cannot spell ([foreign functions and state
+   scopes](foreign-functions.md#state-scopes)).
    `channel_try_enqueue_native` in `titan/thread/channel.titan` is a `local
    foreign function` holding the channel mutex around enqueue; `reserve_resource`
    in `titan/transfer.titan` is an ordinary function; `titan_probe_parent_stdio`
@@ -322,8 +325,8 @@ host boundary.
 5. **Rooting.** A Titan parameter is rooted by its caller until the call
    returns, wherever the caller read the argument from, and a local by its
    frame slot, which is refreshed at its declaration and at every assignment
-   and is reused by sibling scopes once its block ends ([the function
-   frame](values-and-gc.md#1-the-function-frame-reserved-nil-initialized-stack-slots),
+   and is reused by sibling scopes once its block ends ([stack-slot
+   anchoring](values-and-gc.md#1-stack-slot-anchoring-for-freshly-allocated-objects),
    [home roots](values-and-gc.md#2-home-roots-shadow-slots-and-borrowed-c-copies),
    and [calls](values-and-gc.md#calls-c-only-inputs-immediate-result-roots-and-vm-transport)).
    Declare a value that must outlive an inner block in the outer block. A Titan

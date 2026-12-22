@@ -1,0 +1,247 @@
+--- Native ELF DSO, archive, and runtime-header ABI 3 verification migrated from
+-- spec/abi_spec.lua (@58, @166, @191, @248).
+local test = import "test"
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local backend = import "titan-compiler.backend"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local sha256 = import "titan-compiler.sha256"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local function linux_spec(): targets.TargetSpec
+  const runtime = targets.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return targets.TargetSpec(targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+                            "e-p:64:64", targets.ObjectFormat.elf(), 64, 64, true, 3,
+                            targets.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function repo_root(): string
+  const explicit? = os.getenv("TITAN_TEST_REPO_ROOT")
+  if explicit and #explicit > 0 then return explicit end
+  return fs.pwd()
+end
+
+local function clang_bin(): string
+  const cc? = os.getenv("TITAN_CLANG")
+  if cc and #cc > 0 then return cc end
+  return "clang"
+end
+
+local function ar_bin(): string
+  const ar? = os.getenv("TITAN_AR")
+  if ar and #ar > 0 then return ar end
+  return "llvm-ar"
+end
+
+local function drain_stream(stream: os.InputStream?): string
+  if not stream then return "" end
+  const out = strings.writer()
+  defer out:close()
+  while true do
+    const chunk? = stream:read()
+    if not chunk then break end
+    out:write(chunk)
+  end
+  return out:drain()
+end
+
+local function run_tool(exe: string, args: {string})
+  const proc = os.spawn(exe, args, os.with_merged_output)
+  const out = drain_stream(proc.stdout)
+  const status = proc:wait()
+  test.assert(status.signal == nil and status.code == 0,
+              exe .. " failed (" .. status.code .. "): " .. out)
+end
+
+local function make_temp_dir(ctx: test.Context): string
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  ctx:cleanup(function()
+    const entries = fs.list(dir)
+    for i = 1, #entries do fs.unlink(path.join(dir, entries[i])) end
+    fs.rmdir(dir)
+  end)
+  return dir
+end
+
+local function c_byte_array(bytes: string): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("{")
+  for i = 1, #bytes do
+    if i > 1 then out:write(",") end
+    out:write(strings.format("%d", (strings.byte(bytes, i))))
+  end
+  out:write("}")
+  return out:drain()
+end
+
+local function ttmd_abi_payload(abi_rev: integer, payload: string): string
+  const prefix = "TTMD" .. strings.pack("<BBI2I4I4", 1, 2, abi_rev, 48 + #payload, #payload)
+  const h = sha256.Context()
+  h:write(prefix, 1, 16)
+  h:write(payload, 1, #payload)
+  return prefix .. h:finish() .. payload
+end
+
+local function expect_fail<|T|>(result: diagnostic.Result<|T|>, expected: string)
+  case result
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, msg) then
+      test.assert(strings.find(msg, expected, 1, true) ~= nil,
+                  "expected '" .. expected .. "' in '" .. msg .. "'")
+    when located(problem) then
+      const msg = problem:format()
+      test.assert(strings.find(msg, expected, 1, true) ~= nil,
+                  "expected '" .. expected .. "' in '" .. msg .. "'")
+    end
+  else raise "expected failure containing '" .. expected .. "'" end
+end
+
+local function extract_define(section: string, macro: string): string
+  const re = strings.compile_regex("#define\\s+" .. macro .. "\\s+\"([^\"]+)\"")
+  const m? = re:match(section)
+  test.assert(m ~= nil, "missing #define " .. macro)
+  const hit = m as strings.RegexMatch
+  const cap? = hit:group(1)
+  test.assert(cap ~= nil, "missing capture for " .. macro)
+  return cap as string
+end
+
+function test_runtime_header_and_abi3_sync(_: test.Context)
+  const root = repo_root()
+  const header = fs.read_file(path.join(root, "titan-runtime", "titan.h"))
+  const start? = strings.find(header, "#ifndef TITAN_BUILD_ABI3", 1, true)
+  test.assert(start ~= nil, "missing TITAN_BUILD_ABI3 block in titan-runtime/titan.h")
+  const branch? = strings.find(header, "#else", start as integer, true)
+  test.assert(branch ~= nil, "missing #else ABI 3 branch in titan-runtime/titan.h")
+  const finish? = strings.find(header, "#endif", branch as integer, true)
+  test.assert(finish ~= nil, "missing #endif for TITAN_BUILD_ABI3")
+  const abi3 = strings.sub(header, branch as integer, finish as integer)
+
+  const runtime_abi = extract_define(abi3, "TITAN_ABI_VERSION")
+  const runtime_version = extract_define(abi3, "TITAN_VERSION")
+  const runtime_lib = extract_define(abi3, "TITAN_LIBRARY_VERSION")
+  const runtime_suffix = extract_define(abi3, "TITAN_LIBRARY_VERSION_SUFFIX")
+
+  test.assert(runtime_abi == "3")
+  test.assert(runtime_version == "0.7.0")
+  test.assert(runtime_lib == "0.7")
+  test.assert(runtime_suffix == "_0_7")
+  test.assert(runtime_abi ~= runtime_lib)
+  test.assert(strings.compile_regex("^\\d+$"):match(runtime_abi) ~= nil)
+  test.assert(strings.compile_regex("^\\d+\\.\\d+\\.\\d+$"):match(runtime_version) ~= nil)
+  test.assert(strings.sub(runtime_version, 1, #runtime_lib + 1) == runtime_lib .. ".")
+  const dotted = strings.gsub(runtime_lib, "\\.", function(_: string): string return "_" end)
+  test.assert(runtime_suffix == "_" .. dotted)
+
+  -- Confirm compiler public metadata and Lua 5.5.1 submodule stay aligned with ABI 3.
+  const spec = linux_spec()
+  const snap = types.InterfaceSnapshot("sync_probe", spec.abi_key, {}, {}, {}, {}, {})
+  case metadata.encode_public(snap, spec)
+  when ok(wire) then
+    const rev: integer = strings.unpack("<I2", wire, 7)
+    test.assert(strings.format("%d", rev) == runtime_abi)
+  else raise "encode_public failed" end
+
+  const submodules = fs.read_file(path.join(root, ".gitmodules"))
+  test.assert(strings.find(submodules, "lua-5.5.1", 1, true) ~= nil)
+end
+
+function test_real_elf_dso_without_abi_marker_rejected(ctx: test.Context)
+  const dir = make_temp_dir(ctx)
+  const c_path = path.join(dir, "legacy.c")
+  const so_path = path.join(dir, "legacy.so")
+  fs.write_file(c_path,
+      "int luaopen_legacy(void *L) { (void)L; return 0; }\n" ..
+      "int legacy_types(void *L) { (void)L; return 0; }\n")
+  run_tool(clang_bin(), {"-shared", "-fPIC", "-o", so_path, c_path})
+
+  const spec = linux_spec()
+  const bytes = fs.read_file(so_path)
+  -- Exporting legacy_types / luaopen_legacy without TTMD ABI metadata is a terminal orphan claim.
+  expect_fail(objects.lookup(bytes, "legacy", spec, Running(), metadata.reader(), false),
+              "incomplete or mismatched Titan provider claim for legacy")
+  expect_fail(objects.check_provider({backend.ObjectFile("legacy.so", bytes)}, spec,
+                                     metadata.reader(), Running()),
+              "orphan Titan protocol in provider: legacy")
+
+  -- A real ELF DSO whose .titan.meta lacks TTMD magic fails before any metadata load.
+  const bad_c = path.join(dir, "legacy_nomagic.c")
+  const bad_so = path.join(dir, "legacy_nomagic.so")
+  const no_magic = "NOAB\1\2\3\0" .. strings.pack("<I4I4", 64, 16) .. strings.rep("x", 48)
+  fs.write_file(bad_c,
+      "__attribute__((used, aligned(1), section(\".titan.meta\")))\n" ..
+      "static const unsigned char meta[] = " .. c_byte_array(no_magic) .. ";\n" ..
+      "int legacy_types(void *L) { (void)L; return 0; }\n")
+  run_tool(clang_bin(), {"-shared", "-fPIC", "-o", bad_so, bad_c})
+  const bad_bytes = fs.read_file(bad_so)
+  expect_fail(objects.lookup(bad_bytes, "legacy", spec, Running(), metadata.reader(), false),
+              "invalid metadata magic")
+  expect_fail(objects.check_provider({backend.ObjectFile("legacy.so", bad_bytes)}, spec,
+                                     metadata.reader(), Running()),
+              "invalid metadata magic")
+end
+
+function test_real_elf_dso_incompatible_abi_rejected_before_types(ctx: test.Context)
+  const dir = make_temp_dir(ctx)
+  const marker = path.join(dir, "executed.flag")
+  const c_path = path.join(dir, "incompatible.c")
+  const so_path = path.join(dir, "incompatible.so")
+  const payload = ttmd_abi_payload(1, "\255\255\255\255\255\255\255\255invalid-dso-metadata")
+  fs.write_file(c_path,
+      "#include <stdio.h>\n" ..
+      "__attribute__((used, aligned(1), section(\".titan.meta\")))\n" ..
+      "static const unsigned char incompatible_meta[] = " .. c_byte_array(payload) .. ";\n" ..
+      "__attribute__((constructor)) static void trap_init(void) {\n" ..
+      "  FILE *f = fopen(\"" .. marker .. "\", \"wb\");\n" ..
+      "  if (f) { fputc('1', f); fclose(f); }\n" ..
+      "}\n" ..
+      "int incompatible_types(void *L) { (void)L; trap_init(); return 0; }\n")
+  run_tool(clang_bin(), {"-shared", "-fPIC", "-o", so_path, c_path})
+
+  const spec = linux_spec()
+  const bytes = fs.read_file(so_path)
+  const tight = metadata.Reader(1024 * 1024, 0, 1024 * 1024, 1024)
+  expect_fail(objects.lookup(bytes, "incompatible", spec, Running(), tight, false),
+              "unsupported metadata kind, format or ABI")
+  expect_fail(objects.check_provider({backend.ObjectFile("incompatible.so", bytes)}, spec,
+                                     metadata.Reader(1024 * 1024, 0, 1024 * 1024, 1024), Running()),
+              "unsupported metadata kind, format or ABI")
+  -- Static inspection never dlopens or executes constructors or metadata hooks.
+  test.assert(fs.stat(marker) == nil, "DSO code executed during ABI inspection")
+end
+
+function test_real_archive_incompatible_abi_rejected_before_decoding(ctx: test.Context)
+  const dir = make_temp_dir(ctx)
+  const c_path = path.join(dir, "incompatible_archive.c")
+  const o_path = path.join(dir, "incompatible_archive.o")
+  const a_path = path.join(dir, "incompatible_archive.a")
+  const payload = ttmd_abi_payload(1, "\255\255\255\255\255\255\255\255invalid-archive-metadata")
+  fs.write_file(c_path,
+      "__attribute__((used, aligned(1), section(\".titan.meta\")))\n" ..
+      "static const unsigned char meta[] = " .. c_byte_array(payload) .. ";\n" ..
+      "int incompatible_archive_payload(void) { return 0; }\n")
+  run_tool(clang_bin(), {"-c", "-fPIC", "-o", o_path, c_path})
+  run_tool(ar_bin(), {"rcs", a_path, o_path})
+
+  const spec = linux_spec()
+  const bytes = fs.read_file(a_path)
+  -- Element budget 0 ensures protobuf decoding cannot execute before the ABI check rejects.
+  expect_fail(objects.lookup(bytes, "incompatible_archive", spec, Running(),
+                             metadata.Reader(1024 * 1024, 0, 1024 * 1024, 1024), true),
+              "unsupported metadata kind, format or ABI")
+  expect_fail(objects.check_provider({backend.ObjectFile("incompatible_archive.a", bytes)}, spec,
+                                     metadata.Reader(1024 * 1024, 0, 1024 * 1024, 1024), Running()),
+              "unsupported metadata kind, format or ABI")
+end

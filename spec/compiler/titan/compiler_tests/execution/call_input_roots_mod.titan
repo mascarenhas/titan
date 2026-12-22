@@ -1,0 +1,302 @@
+local type Make = function (): value
+local type Count = function (): integer
+local type Fill = function (): string
+
+record Holder
+  item: value
+end
+
+local function hold(make: Make): Holder
+  return Holder(make())
+end
+
+local function consume(holder: Holder, item: value, collected: Count): integer
+  holder.item = nil
+  const during = collected()
+  if item == nil then return -1 end
+  return during
+end
+
+local function clear(holder: Holder, collected: Count): integer
+  holder.item = nil
+  return collected()
+end
+
+local function second(item: value, during: integer): integer
+  if item == nil then return -1 end
+  return during
+end
+
+-- L76: keep an argument whose home the callee clears
+function argument_from_field(make: Make, collected: Count): integer
+  const holder = hold(make)
+  return consume(holder, holder.item, collected)
+end
+
+local current: Holder? = nil
+local function consume_current(holder: Holder, collected: Count): integer
+  current = nil
+  const during = collected()
+  if holder.item == nil then return -1 end
+  return during
+end
+local function fill(make: Make)
+  current = hold(make)
+end
+function argument_from_module_variable(make: Make, collected: Count): integer
+  fill(make)
+  return consume_current(current, collected)
+end
+
+local function consume_after(item: value, reset: function (): (), collected: Count): integer
+  reset()
+  const during = collected()
+  if item == nil then return -1 end
+  return during
+end
+function argument_from_captured_local(make: Make, collected: Count): integer
+  const holder = hold(make)
+  local item: value = nil
+  const move = function ()
+    item = holder.item
+    holder.item = nil
+  end
+  const reset = function () item = nil end
+  move()
+  return consume_after(item, reset, collected)
+end
+
+local function forward(holder: Holder, item: value, collected: Count): integer
+  return consume(holder, item, collected)
+end
+function parameter_passed_on(make: Make, collected: Count): integer
+  const holder = hold(make)
+  return forward(holder, holder.item, collected)
+end
+
+local function consume_variadic(holder: Holder, collected: Count, ...: value): integer
+  holder.item = nil
+  const during = collected()
+  if ...[1] == nil then return -1 end
+  return during
+end
+function static_variadic_element(make: Make, collected: Count): integer
+  const holder = hold(make)
+  return consume_variadic(holder, collected, holder.item)
+end
+
+record Pair
+  first: Holder
+  spare: Holder
+end
+local function consume_pair(pair: Pair, holder: Holder?, boxed: value, collected: Count): integer
+  pair.first = pair.spare
+  const during = collected()
+  if holder == nil or boxed == nil then return -1 end
+  return during
+end
+local function pair_over(make: Make): Pair
+  return Pair(hold(make), Holder(nil))
+end
+function argument_through_conversions(make: Make, collected: Count): integer
+  const pair = pair_over(make)
+  return consume_pair(pair, pair.first or pair.spare, pair.first, collected)
+end
+
+-- L164: keep a receiver, an Interface value, and a callee closure read from a field
+record Node
+  child: Node?
+  item: value
+end
+local function Node:detach(parent: Node, collected: Count): integer
+  parent.child = nil
+  const during = collected()
+  if self.item == nil then return -1 end
+  return during
+end
+local function tree(make: Make): Node
+  return Node(Node(nil, make()), nil)
+end
+function receiver_from_field(make: Make, collected: Count): integer
+  const parent = tree(make)
+  return parent.child:detach(parent, collected)
+end
+
+interface Stepper
+  function step(owner: Owner, collected: Count): integer
+end
+record Step
+  item: value
+end
+record Owner
+  stepper: Stepper?
+end
+function Step:step(owner: Owner, collected: Count): integer
+  owner.stepper = nil
+  const during = collected()
+  if self.item == nil then return -1 end
+  return during
+end
+local function owner_over(make: Make): Owner
+  return Owner(Step(make()))
+end
+function interface_from_field(make: Make, collected: Count): integer
+  const owner = owner_over(make)
+  return owner.stepper:step(owner, collected)
+end
+
+record Slot
+  fn: function (Slot, Count): integer
+end
+local function idle(_: Slot, _: Count): integer
+  return 0
+end
+local function slot_over(make: Make): Slot
+  const item = make()
+  return Slot(function (slot: Slot, collected: Count): integer
+    slot.fn = idle
+    const during = collected()
+    if item == nil then return -1 end
+    return during
+  end)
+end
+function callee_from_field(make: Make, collected: Count): integer
+  const slot = slot_over(make)
+  return slot.fn(slot, collected)
+end
+
+-- L229: keep an earlier argument while a later argument runs
+function positional(make: Make, collected: Count): integer
+  const holder = hold(make)
+  return second(holder.item, clear(holder, collected))
+end
+
+function named(make: Make, collected: Count): integer
+  const holder = hold(make)
+  return second {item = holder.item, during = clear(holder, collected)}
+end
+
+function through_function_value(make: Make, collected: Count): integer
+  const holder = hold(make)
+  const callee: function (value, integer): integer = second
+  return callee(holder.item, clear(holder, collected))
+end
+
+local function clear_twice(holder: Holder, collected: Count): (integer, integer)
+  holder.item = nil
+  return collected(), 0
+end
+local function third(item: value, during: integer, _: integer): integer
+  if item == nil then return -1 end
+  return during
+end
+function adjusted_list(make: Make, collected: Count): integer
+  const holder = hold(make)
+  return third(holder.item, clear_twice(holder, collected))
+end
+
+function immediate_function(make: Make, collected: Count): integer
+  const holder = hold(make)
+  local item: value = nil
+  const move = function ()
+    item = holder.item
+    holder.item = nil
+  end
+  move()
+  return second(item, (function (): integer
+    item = nil
+    return collected()
+  end)())
+end
+
+-- L277: keep a spread subject and the Array elements a variadic callee receives
+record Bag
+  items: {value}
+  during: integer
+end
+local function replace_bag(bag: Bag, collected: Count): integer
+  bag.items = {}
+  bag.during = collected()
+  return 1
+end
+local function present(...: value): boolean
+  return ...[1] ~= nil
+end
+local function bag_over(make: Make): Bag
+  return Bag({make()}, 0)
+end
+function subject_from_field(make: Make, collected: Count): integer
+  const bag = bag_over(make)
+  if not present(...bag.items[1, replace_bag(bag, collected)]) then return -1 end
+  return bag.during
+end
+
+local function consume_spread(items: {value}, collected: Count, ...: value): integer
+  items[1] = nil
+  const during = collected()
+  if ...[1] == nil then return -1 end
+  return during
+end
+local function items_over(make: Make): {value}
+  return {make()}
+end
+function array_elements(make: Make, collected: Count): integer
+  const items = items_over(make)
+  return consume_spread(items, collected, ...items)
+end
+
+function array_elements_to_function_value(make: Make, collected: Count): integer
+  const items = items_over(make)
+  const callee: function ({value}, Count, ...: value): integer = consume_spread
+  return callee(items, collected, ...items)
+end
+
+-- L323: leave an input that already has a root where it is
+function from_local(make: Make, collected: Count): integer
+  const holder = hold(make)
+  const item = holder.item
+  return consume(holder, item, collected)
+end
+
+local function consume_element(items: {value}, item: value, collected: Count): integer
+  items[1] = nil
+  const during = collected()
+  if item == nil then return -1 end
+  return during
+end
+function from_array_element(make: Make, collected: Count): integer
+  const items = items_over(make)
+  return consume_element(items, items[1], collected)
+end
+
+function to_immediate_function(make: Make, collected: Count): integer
+  const holder = hold(make)
+  return (function (item: value): integer
+    holder.item = nil
+    const during = collected()
+    if item == nil then return -1 end
+    return during
+  end)(holder.item)
+end
+
+function from_call_result(make: Make, collected: Count): integer
+  const holder = Holder(nil)
+  return consume(holder, make(), collected)
+end
+
+-- L364: keep a concatenation operand while a later operand runs
+record Named
+  name: string
+end
+function named_record(fill_fn: Fill): Named
+  return Named(fill_fn())
+end
+local function replace_name(target: Named, collect_fn: function (): (), filler: Fill): string
+  target.name = "short"
+  collect_fn()
+  const _ = filler()
+  return "!"
+end
+function concatenated(target: Named, collect_fn: function (): (), filler: Fill): string
+  return target.name .. replace_name(target, collect_fn, filler)
+end

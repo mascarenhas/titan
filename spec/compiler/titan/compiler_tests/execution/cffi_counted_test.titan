@@ -1,0 +1,204 @@
+-- Execution cases migrated from spec/coder/c_ffi_counted_strings_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _counted_128 = import "compiler_tests.execution.cffi_counted_128"
+local _counted_170 = import "compiler_tests.execution.cffi_counted_170"
+local _counted_215 = import "compiler_tests.execution.cffi_counted_215"
+local _counted_254 = import "compiler_tests.execution.cffi_counted_254"
+local _counted_294 = import "compiler_tests.execution.cffi_counted_294"
+local _counted_316 = import "compiler_tests.execution.cffi_counted_316"
+local _counted_332 = import "compiler_tests.execution.cffi_counted_332"
+local _counted_347 = import "compiler_tests.execution.cffi_counted_347"
+local _counted_383 = import "compiler_tests.execution.cffi_counted_383"
+local _counted_404 = import "compiler_tests.execution.cffi_counted_404"
+local _counted_52 = import "compiler_tests.execution.cffi_counted_52"
+local _counted_89 = import "compiler_tests.execution.cffi_counted_89"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_counted_test", nil)
+  chunk()
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@52: counted C pointer-to-string code generation copies an exact binary prefix through every supported pointer family
+function test_copies_an_exact_binary_prefix_through_every_supported_pointer_family(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_52"
+local ok, err = pcall(function()
+for kind = 1, 4 do
+    local text = test.copy(kind)
+    collectgarbage("collect")
+    assert(text == "A\0B\255" and #text == 4)
+end
+assert(test.legacy() == "A")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@89: counted C pointer-to-string code generation accepts zero-length NULL and non-NULL copies without reading the pointer
+function test_accepts_zero_length_null_and_non_null_copies_without_reading_the_pointer(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_89"
+local ok, err = pcall(function()
+assert(test.empty_null() == "" and test.empty_present() == "")
+assert(test.null_accepts(0) and not test.null_accepts(1))
+assert(not test.legacy_null_accepts())
+assert(test.present_accepts(0) and test.present_accepts(1))
+-- The predicate does not inspect the source allocation's extent.
+assert(test.present_accepts(1024 * 1024))
+assert(not test.null_accepts(-1) and not test.present_accepts(-1))
+local ok, err = pcall(test.null_copy, 1)
+assert(not ok and err:find("pointer was NULL", 1, true), tostring(err))
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@128: counted C pointer-to-string code generation checks signed, unsigned and oversized native counts before copying
+function test_checks_signed_unsigned_and_oversized_native_counts_before_copying(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_128"
+local ok, err = pcall(function()
+for _, action in ipairs({
+    function() return test.negative(-1) end,
+    test.negative_native,
+    test.huge,
+}) do
+    local ok, err = pcall(action)
+    assert(not ok and type(err) == "string", tostring(err))
+end
+assert(not test.huge_accepts())
+assert(test.native_count() == "A\0B")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@170: counted C pointer-to-string code generation evaluates pointer then length once on success, empty and rejected paths
+function test_evaluates_pointer_then_length_once_on_success_empty_and_rejected_paths(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_170"
+local ok, err = pcall(function()
+assert(test.copy(1, false) == "\0" and test.observed() == 12)
+assert(test.copy(0, true) == "" and test.observed() == 12)
+for _, row in ipairs({ {1, true}, {-1, false} }) do
+    local ok = pcall(test.copy, row[1], row[2])
+    assert(not ok and test.observed() == 12)
+end
+assert(test.accepts(0, true) and test.observed() == 12)
+assert(not test.accepts(1, true) and test.observed() == 12)
+assert(not test.accepts(-1, false) and test.observed() == 12)
+assert(test.freezes_pointer() == "\0")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@215: counted C pointer-to-string code generation captures mutable lengths and lowers generic expressions used only as counts
+function test_captures_mutable_lengths_and_lowers_generic_expressions_used_only_as(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_215"
+local ok, err = pcall(function()
+local copy = test.make()
+collectgarbage("collect")
+assert(copy() == "\0\0\0")
+assert(test.generic_copy() == "\0\0")
+assert(not test.generic_predicate())
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@254: counted C pointer-to-string code generation retains native writes and length-only reads across catch recovery
+function test_retains_native_writes_and_length_only_reads_across_catch_recovery(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_254"
+local ok, err = pcall(function()
+assert(test.recovered() == 3)
+assert(test.failing_count() == 3)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@294: counted C pointer-to-string code generation performs the counted copy when used directly as a C argument or initializer
+function test_performs_the_counted_copy_when_used_directly_as_a_c_argument_or(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_294"
+local ok, err = pcall(function()
+assert(test.prefix_length() == 3)
+assert(test.empty_length() == 0)
+assert(test.module_empty() == "")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@316: counted C pointer-to-string code generation converts counted strings to bytes in direct C variadic arguments
+function test_converts_counted_strings_to_bytes_in_direct_c_variadic_arguments(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_316"
+local ok, err = pcall(function()
+assert(test.prefixes() == "abc||")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@332: counted C pointer-to-string code generation converts counted strings to bytes in variadic C function-pointer calls
+function test_converts_counted_strings_to_bytes_in_variadic_c_function_pointer_calls(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_332"
+local ok, err = pcall(function()
+assert(test.prefix() == "abcd|")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@347: counted C pointer-to-string code generation keeps uncounted string conversions and NULL checks in C variadic arguments
+function test_keeps_uncounted_string_conversions_and_null_checks_in_c_variadic(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_347"
+local ok, err = pcall(function()
+assert(test.pointer_text() == "abcdef")
+assert(test.dynamic_text("boxed") == "boxed")
+assert(test.owner_text() == "ABC")
+assert(not pcall(test.null_text))
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@383: counted C pointer-to-string code generation keeps the result alive after native source disposal and collection
+function test_keeps_the_result_alive_after_native_source_disposal_and_collection(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_383"
+local ok, err = pcall(function()
+local text = test.detached()
+collectgarbage("collect")
+assert(text == "A\0B\255")
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_counted_strings_spec.lua@404: counted C pointer-to-string code generation rebases the frame after the copy's collection moves the stack
+function test_rebases_the_frame_after_the_copy_s_collection_moves_the_stack(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_counted_404"
+local ok, err = pcall(function()
+local function grow(depth)
+    if depth > 0 then grow(depth - 1) end
+end
+local pause = collectgarbage("param", "pause", 0)
+local stepmul = collectgarbage("param", "stepmul", 0)
+local ok, survived = pcall(test.top_survives, grow)
+collectgarbage("param", "pause", pause)
+collectgarbage("param", "stepmul", stepmul)
+assert(ok, tostring(survived))
+assert(survived, "counted string copy returned with a stale L->top")
+end)
+assert(ok, err)
+]])
+end

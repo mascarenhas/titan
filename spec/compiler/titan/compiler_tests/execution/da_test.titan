@@ -1,0 +1,68 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.da_mod"
+
+local const MOD = "compiler_tests.execution.da_mod"
+
+function test_definite_assignment_portable_execution_matrix(_: test.Context)
+  test.assert(_m.assignable_const_ptr_target() == 54)
+  test.assert(_m.check_foreign_ptr() == 1)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local function gc_now() collectgarbage("collect") end
+
+    -- L110
+    local rng, acc = m.prng_sum(1, 3)
+    assert(rng == 40 and acc == 14.25)
+    local n, p, s = m.mixed_boxed()
+    assert(n == 20 and p == 4 and s == "x!!")
+    local a, b, c, d, g = m.diverse_types(true)
+    assert(a == 11 and b == "yes" and c == 11 and d == 30 and g == 100)
+    a, b, c, d, g = m.diverse_types(false)
+    assert(a == 9 and b == "no" and c == 12 and d == 14 and g == 200)
+
+    -- L220
+    assert(m.reuse_slots(gc_now) == "stale-one|fresh-two|iter-one")
+    local rs, alen, nlen, fval = m.recover_before_assign(gc_now, true)
+    assert(rs == "fallback" and alen == 1 and nlen == 6 and fval == 99)
+    rs, alen, nlen, fval = m.recover_before_assign(gc_now, false)
+    assert(rs == "ok" and alen == 2 and nlen == 2 and fval == 2)
+
+    -- L290
+    local ra, rb, rc = m.repeat_defer_boxed(gc_now)
+    assert(ra == 10 and rb == "hi!" and rc == 6)
+    local attempts, val = m.repeat_catch_loop()
+    assert(attempts == 2 and val == 20)
+    assert(m.repeat_catch_break(1) == 11)
+    assert(m.repeat_catch_break(2) == 22)
+
+    -- L364
+    local ca, cb = m.c_struct_and_owned(gc_now, false)
+    assert(ca == 25 and cb == 15)
+    ca, cb = m.c_struct_and_owned(gc_now, true)
+    assert(ca == 3 and cb == 7)
+    assert(m.check_foreign_ptr() == 1)
+
+    -- L417
+    assert(m.dead_until_break() == 1)
+    assert(m.dead_until_branch(true) == 2)
+    assert(m.dead_until_branch(false) == 2)
+    assert(m.dead_until_defer() == 1)
+    assert(m.dead_until_before_break(true) == 4)
+    assert(m.dead_until_before_break(false) == 4)
+    assert(m.dead_until_nested_in_try() == 42)
+    assert(m.dead_until_nested_in_try_spill(false) == 42)
+    assert(m.dead_until_nested_in_try_spill(true) == 2)
+    assert(m.run_foreign_dead_until() == 3)
+    assert(m.overridden_defer_break(false) == 1)
+    local ok, err = pcall(m.overridden_defer_break, true)
+    assert(not ok and tostring(err):find("stop", 1, true), tostring(err))
+    assert(m.overridden_repeat_defer_break(false) == 1)
+    local ok2, err2 = pcall(m.overridden_repeat_defer_break, true)
+    assert(not ok2 and tostring(err2):find("stop", 1, true), tostring(err2))
+    assert(m.overridden_repeat_in_try(false) == 2)
+    assert(m.overridden_repeat_in_try(true) == 2)
+    assert(m.assignable_const_ptr_target() == 54)
+  ]], "da_test")
+  const _ = chunk()
+end

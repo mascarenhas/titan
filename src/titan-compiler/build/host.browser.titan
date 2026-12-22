@@ -1,0 +1,150 @@
+local browser = import "browser"
+
+-- Each Wasm compiler job has a private resident VFS and its own pinned host
+-- binding. No source path, executable, shell fragment or raw linker switch is
+-- interpreted by the host. Only the ABI of the selected pack crosses here.
+local function request(frame: string): string
+  const host = browser.binding("compiler.link")
+  defer host:close()
+  case host:call(browser.BrowserValue.is_bytes(frame))
+  when is_bytes(bytes) then return bytes
+  else raise Stop.failed({issue(diagnostic.Stage.link(), nil, "LinkProtocol", "expected a binary link reply")}) end
+catch
+  if not (error is browser.BrowserError) then raise end
+  const problem: browser.BrowserError = error
+  defer problem:close()
+  raise Stop.failed({issue(diagnostic.Stage.link(), nil, "LinkWorker", problem.message)})
+end
+
+local function stat_file_identity(_: string): string?
+  return nil
+end
+
+local function acquire(domains: {string}, cancel: diagnostic.Cancel): (function(), {string: boolean})
+  checkpoint(cancel)
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack("<c4BI4", "TLK\2", 0, #domains))
+  for i = 1, #domains do out:write(strings.pack("<s4", fs.realpath(domains[i]))) end
+  const lease = request(out:drain())
+  if #lease ~= 8 then fail("LinkProtocol", "invalid output lease") end
+  return function()
+    if request(strings.pack("<c4Bc8", "TLK\2", 5, lease)) ~= "" then fail("LinkProtocol", "invalid release reply") end
+  end, {}
+end
+
+-- The Wasm compiler host uses synchronous JS worker bindings; stay sequential.
+local function worker_limit(_: integer): integer
+  return 1
+end
+
+local function code(command: Command): integer
+  case command
+  when archive() then return 1
+  when shared() then return 2
+  when program() then return 3
+  when optimize() then return 4
+  end
+end
+
+local function prepare_link_cert_dir(_: string) end
+local function remove_link_cert(_: string, _: string, _: diagnostic.Cancel) end
+local function supports_native_dsym(): boolean return false end
+local function canonical_leaf(filename: string): string return filename end
+local function digest_directory(_: resolver.Files, _: string, _: diagnostic.Cancel): string? return nil end
+local function write_link_cert(_: string, _: string, _: string, _: {LinkOutput}, _: diagnostic.Cancel) end
+local function Transaction:guard_link_cert(_: string, _: boolean) end
+
+function Transaction:link_reuse(_: Product, _: const {string}, _: string, _: boolean,
+                                _: diagnostic.Cancel, _: (const {string})?,
+                                _: string?): diagnostic.Result<|(const {string})?|>
+  self.link_cert:reset(nil, nil, false)
+  return diagnostic.Result.ok(nil)
+end
+
+function Transaction:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                               _: diagnostic.Cancel, _: Progress?): diagnostic.Result<|const {CompiledC}|>
+  if #sources == 0 then return diagnostic.Result.ok({}) end
+  return diagnostic.Result.failed({issue(diagnostic.Stage.link(), nil, "NativeInputs",
+      "--c-source requires the native compiler host")})
+end
+
+local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel,
+                                   _: Progress?)
+  local exports: const {types.LinkInput} = {}
+  local providers: const {string} = {}
+  local is_program = false
+  case command
+  when shared(items, extra) then
+    if #extra > 0 then
+      const names = native_link_label(extra)
+      const verb = names == "--ldflag" and " is " or " are "
+      fail("LinkInputs", names .. verb .. "not supported in the browser compiler host")
+    end
+    exports = items
+  when program(items, extra, external) then
+    if #extra > 0 then
+      const names = native_link_label(extra)
+      const verb = names == "--ldflag" and " is " or " are "
+      fail("LinkInputs", names .. verb .. "not supported in the browser compiler host")
+    end
+    exports, providers, is_program = items, external, true
+  when optimize(preserve_frames) then
+    if preserve_frames then
+      case self.host.pack.spec.profile
+      when production() then fail("LinkProtocol", "production browser test images require the native compiler host")
+      end
+    end
+  end
+  local coff_def: string? = nil
+  case command
+  when shared() then
+    case self.host.pack.spec.object_format
+    when coff() then coff_def = self:coff_exports_def()
+    end
+  end
+  const total_inputs = #inputs + #providers + (coff_def and 1 or 0)
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack("<c4Bc32I4", "TLK\2", code(command), self.host.pack.build_key, total_inputs))
+  local remaining = file_limit
+  const files = resolver.filesystem()
+  const seen_names: {string: boolean} = {}
+  const emit_bytes = function(base: string, bytes: string)
+    if seen_names[base] then fail("LinkProtocol", "duplicate link input basename in browser compiler host: " .. base) end
+    seen_names[base] = true
+    if #bytes > remaining then fail("LinkProtocol", "link payload exceeds limit") end
+    remaining = remaining - #bytes
+    out:write(strings.pack("<s4I4", base, #bytes))
+    out:write(bytes)
+  end
+  const emit_input = function(filename: string, base: string)
+    const bytes = take(files:read(filename, remaining))
+    emit_bytes(base, bytes)
+  end
+  for i = 1, #inputs do
+    checkpoint(cancel)
+    local base = path.basename(inputs[i])
+    -- Prefix ordered invocation-local -X .a inputs with a digit so TLK2 keeps
+    -- them in exact order instead of moving them into provider archive rescans.
+    if is_program and path.extension(base) == ".a" then base = "0-" .. i .. "-" .. base end
+    emit_input(inputs[i], base)
+  end
+  for i = 1, #providers do
+    checkpoint(cancel)
+    emit_input(providers[i], path.basename(providers[i]))
+  end
+  if coff_def then emit_bytes("provider.def", coff_def) end
+  out:write(strings.pack("<I4", #exports))
+  for i = 1, #exports do
+    case exports[i]
+    when library(name) then out:write(strings.pack("<Bs4", 1, name))
+    when framework(name) then out:write(strings.pack("<Bs4", 2, name))
+    end
+  end
+  checkpoint(cancel)
+  const result = request(out:drain())
+  checkpoint(cancel)
+  if #result == 0 or #result > file_limit then fail("LinkProtocol", "invalid output image size") end
+  fs.write_file(output, result)
+end

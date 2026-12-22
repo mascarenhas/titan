@@ -1,0 +1,814 @@
+local function unique_roots(input: const {string}): const {string}
+  const seen: {string: boolean}, names: {string} = {}, {}
+  for i = 1, #input do
+    const name = input[i]
+    if not seen[name] then
+      names[#names + 1] = name
+      seen[name] = true
+    end
+  end
+  return names as const {string}
+end
+
+local function static_link(product: Product): boolean
+  case product
+  when objects(linked) then return linked == true
+  when program(_, linked) then return linked
+  when infer(linked) then return linked
+  when library() then return false end
+end
+
+local const browser_unsupported_flags: {string: boolean} = {
+  ["-fPIC"] = true, ["-fpic"] = true, ["-fPIE"] = true, ["-fpie"] = true,
+  ["-pie"] = true, ["-shared"] = true, ["-dynamiclib"] = true, ["-rdynamic"] = true,
+  ["-pthread"] = true, ["-flto"] = true, ["-ffat-lto-objects"] = true,
+  ["-m32"] = true, ["-m64"] = true,
+  ["-fwasm-exceptions"] = true, ["-fno-wasm-exceptions"] = true,
+  ["-mexception-handling"] = true, ["-mno-exception-handling"] = true,
+  ["-mlegacy-exception-handling"] = true, ["-mno-legacy-exception-handling"] = true,
+  ["-mllvm"] = true, ["-target"] = true, ["--target"] = true,
+}
+
+local const browser_unsupported_prefixes: const {string} = {
+  "-flto=", "-march=", "-mcpu=", "-mtune=", "-mllvm=", "-Xclang",
+  "--target=", "--sysroot", "-mexec-model", "--config", "@",
+  "-O", "-g", "-finline", "-fno-inline",
+  "-foptimize-sibling-calls", "-fno-optimize-sibling-calls",
+  "-fomit-frame-pointer", "-fno-omit-frame-pointer",
+}
+
+local function browser_disallowed_ldflag(value: string): boolean
+  if browser_unsupported_flags[value] then return true end
+  for i = 1, #browser_unsupported_prefixes do
+    const prefix = browser_unsupported_prefixes[i]
+    if strings.sub(value, 1, #prefix) == prefix then return true end
+  end
+  return false
+end
+
+
+local const main_signature = types.Signature({types.Type.array(types.Qualifier.mutable(), types.Type.string())},
+                                             nil, {types.Type.integer()}, nil)
+
+local function has_main(view: types.InterfaceSnapshot): boolean
+  for i = 1, #view.exports do
+    case view.exports[i]
+    when func(symbol) then
+      if not symbol.owner and not symbol.scheme and symbol.name == "main" and symbol.declared:same(main_signature) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function format_main_type(ty: types.Type): string
+  case ty
+  when option(inner) then
+    case inner
+    when callable() then return "(" .. format_main_type(inner) .. ")?"
+    when foreign() then return "(" .. format_main_type(inner) .. ")?"
+    when owned() then return "(" .. format_main_type(inner) .. ")?"
+    when array(qualifier) then
+      case qualifier
+      when mutable() then return format_main_type(inner) .. "?"
+      else return "(" .. format_main_type(inner) .. ")?"
+      end
+    else return format_main_type(inner) .. "?"
+    end
+  when array(qualifier, element) then
+    local prefix = ""
+    case qualifier
+    when immutable() then prefix = "const "
+    when view() then prefix = "const? "
+    end
+    return prefix .. "{" .. format_main_type(element) .. "}"
+  when map(key, element) then
+    return "{" .. format_main_type(key) .. ": " .. format_main_type(element) .. "}"
+  when callable(sig) then
+    return "function " .. format_main_sig(sig, nil)
+  when nominal(owner, args) then
+    const base = owner.module .. "." .. owner.name
+    if #args == 0 then return base end
+    const out = strings.writer()
+    defer out:close()
+    out:write(base .. "<|")
+    for i = 1, #args do
+      if i > 1 then out:write(", ") end
+      out:write(format_main_type(args[i]))
+    end
+    out:write("|>")
+    return out:drain()
+  else return ty:display()
+  end
+end
+
+local function format_syntax_c_type(ty: syntax.TypeSyntax): string
+  case ty.kind
+  when c_name(id) then return id.text
+  when c_pointer(base, immutable) then
+    return (immutable and "const *" or "*") .. format_syntax_c_type(base)
+  when c_array(element, immutable) then
+    return (immutable and "const " or "") .. format_syntax_c_type(element) .. "[]"
+  when c_function(inputs, result, variadic) then
+    const out = strings.writer()
+    defer out:close()
+    out:write("function (")
+    for i = 1, #inputs do
+      if i > 1 then out:write(", ") end
+      out:write(format_syntax_c_type(inputs[i]))
+    end
+    if variadic then
+      if #inputs > 0 then out:write(", ") end
+      out:write("...")
+    end
+    out:write("): " .. format_syntax_c_type(result))
+    return out:drain()
+  when grouped(inner) then return "(" .. format_syntax_c_type(inner) .. ")"
+  else return format_syntax_type(ty)
+  end
+end
+
+local function format_syntax_type_list(list: syntax.TypeList, parens: boolean): string
+  const out = strings.writer()
+  defer out:close()
+  const single = not parens and #list.fixed == 1 and not list.tail
+  if not single then out:write("(") end
+  for i = 1, #list.fixed do
+    if i > 1 then out:write(", ") end
+    out:write(format_syntax_type(list.fixed[i]))
+  end
+  const tail? = list.tail
+  if tail then
+    if #list.fixed > 0 then out:write(", ") end
+    out:write("...: " .. format_syntax_type(tail.annotation))
+  end
+  if not single then out:write(")") end
+  return out:drain()
+end
+
+local function format_syntax_type(ty: syntax.TypeSyntax): string
+  case ty.kind
+  when nil_type() then return "nil"
+  when boolean() then return "boolean"
+  when integer() then return "integer"
+  when float() then return "float"
+  when string() then return "string"
+  when value() then return "value"
+  when named(id) then return id.text
+  when qualified(mod, id) then return mod.text .. "." .. id.text
+  when applied(base, arguments) then
+    const out = strings.writer()
+    defer out:close()
+    out:write(format_syntax_type(base) .. "<|")
+    for i = 1, #arguments.items do
+      if i > 1 then out:write(", ") end
+      out:write(format_syntax_type(arguments.items[i]))
+    end
+    out:write("|>")
+    return out:drain()
+  when grouped(inner) then return "(" .. format_syntax_type(inner) .. ")"
+  when callable(inputs, results) then
+    const ret = results and format_syntax_type_list(results, false) or "()"
+    return "function " .. format_syntax_type_list(inputs, true) .. ": " .. ret
+  when array(element) then return "{" .. format_syntax_type(element) .. "}"
+  when qualified_array(element, is_view) then
+    return (is_view and "const? " or "const ") .. "{" .. format_syntax_type(element) .. "}"
+  when map(key, element) then
+    return "{" .. format_syntax_type(key) .. ": " .. format_syntax_type(element) .. "}"
+  when option(inner) then
+    case inner.kind
+    when callable() then return "(" .. format_syntax_type(inner) .. ")?"
+    when qualified_array() then return "(" .. format_syntax_type(inner) .. ")?"
+    when c_name() then return "(" .. format_syntax_type(inner) .. ")?"
+    when c_pointer() then return "(" .. format_syntax_type(inner) .. ")?"
+    when c_array() then return "(" .. format_syntax_type(inner) .. ")?"
+    when c_function() then return "(" .. format_syntax_type(inner) .. ")?"
+    when owned() then return "(" .. format_syntax_type(inner) .. ")?"
+    else return format_syntax_type(inner) .. "?"
+    end
+  when c_name() then return "foreign " .. format_syntax_c_type(ty)
+  when c_pointer() then return "foreign " .. format_syntax_c_type(ty)
+  when c_array() then return "foreign " .. format_syntax_c_type(ty)
+  when c_function() then return "foreign " .. format_syntax_c_type(ty)
+  when owned(storage) then return "owned " .. format_syntax_c_type(storage)
+  end
+end
+
+local function format_syntax_func_sig(type_params: const {syntax.TypeParameter}, params: const {syntax.Parameter},
+                                      results: const {syntax.TypeSyntax}, vararg: syntax.Tail?,
+                                      flex: syntax.Tail?): string
+  const out = strings.writer()
+  defer out:close()
+  if #type_params > 0 then
+    out:write("<|")
+    for i = 1, #type_params do
+      if i > 1 then out:write(", ") end
+      out:write(type_params[i].name.text)
+    end
+    out:write("|>")
+  end
+  out:write("(")
+  for i = 1, #params do
+    if i > 1 then out:write(", ") end
+    out:write(format_syntax_type(params[i].annotation))
+  end
+  if vararg then
+    if #params > 0 then out:write(", ") end
+    out:write("...: " .. format_syntax_type(vararg.annotation))
+  end
+  out:write("): ")
+  if #results == 0 and not flex then
+    out:write("()")
+  elseif #results == 1 and not flex then
+    out:write(format_syntax_type(results[1]))
+  else
+    out:write("(")
+    for i = 1, #results do
+      if i > 1 then out:write(", ") end
+      out:write(format_syntax_type(results[i]))
+    end
+    if flex then
+      if #results > 0 then out:write(", ") end
+      out:write("...: " .. format_syntax_type(flex.annotation))
+    end
+    out:write(")")
+  end
+  return out:drain()
+end
+
+local function format_main_sig(sig: types.Signature, scheme: types.Scheme?): string
+  const out = strings.writer()
+  defer out:close()
+  if scheme and #scheme.parameters > 0 then
+    out:write("<|")
+    for i = 1, #scheme.parameters do
+      if i > 1 then out:write(", ") end
+      out:write(scheme.parameters[i].name)
+    end
+    out:write("|>")
+  end
+  out:write("(")
+  for i = 1, #sig.inputs do
+    if i > 1 then out:write(", ") end
+    out:write(format_main_type(sig.inputs[i]))
+  end
+  if sig.vararg then
+    if #sig.inputs > 0 then out:write(", ") end
+    out:write("...: " .. format_main_type(sig.vararg))
+  end
+  out:write("): ")
+  if #sig.results == 0 and not sig.flex then
+    out:write("()")
+  elseif #sig.results == 1 and not sig.flex then
+    out:write(format_main_type(sig.results[1]))
+  else
+    out:write("(")
+    for i = 1, #sig.results do
+      if i > 1 then out:write(", ") end
+      out:write(format_main_type(sig.results[i]))
+    end
+    if sig.flex then
+      if #sig.results > 0 then out:write(", ") end
+      out:write("...: " .. format_main_type(sig.flex))
+    end
+    out:write(")")
+  end
+  return out:drain()
+end
+
+local function describe_main_entry(modname: string, entries: const {types.Export}, is_local: boolean): string?
+  for i = 1, #entries do
+    case entries[i]
+    when func(symbol) then
+      if not symbol.owner and symbol.name == "main" then
+        const sig = format_main_sig(symbol.declared, symbol.scheme)
+        if is_local then
+          return "module '" .. modname .. "' defines 'main' as a local function with signature '" ..
+                 sig .. "', expected an exported function with signature '({string}): integer'"
+        end
+        return "module '" .. modname .. "' defines 'main' with signature '" ..
+               sig .. "', expected '({string}): integer'"
+      end
+    when variable(vname, vty) then
+      if vname == "main" then
+        return "module '" .. modname .. "' defines 'main' as a variable of type '" ..
+               format_main_type(vty) .. "', expected a function with signature '({string}): integer'"
+      end
+    when record_type(owner) then
+      if owner.name == "main" then
+        return "module '" .. modname .. "' defines 'main' as a record, expected a function with signature '({string}): integer'"
+      end
+    when union_type(owner) then
+      if owner.name == "main" then
+        return "module '" .. modname .. "' defines 'main' as a union, expected a function with signature '({string}): integer'"
+      end
+    when interface_type(owner) then
+      if owner.name == "main" then
+        return "module '" .. modname .. "' defines 'main' as an interface, expected a function with signature '({string}): integer'"
+      end
+    when alias(aname) then
+      if aname == "main" then
+        return "module '" .. modname .. "' defines 'main' as a type alias, expected a function with signature '({string}): integer'"
+      end
+    when raw(entry) then
+      if entry.name == "main" then
+        return "module '" .. modname .. "' defines 'main' as a foreign function, expected a function with signature '({string}): integer'"
+      end
+    end
+  end
+  return nil
+end
+
+local function describe_syntax_func(name: string, decls: const {syntax.Decl}, want_local: boolean): string?
+  for i = 1, #decls do
+    const d = decls[i]
+    if d.is_local == want_local then
+      case d.kind
+      when func(id, params, results, _, type_params, vararg, flex) then
+        if id.text == "main" then
+          const sig = format_syntax_func_sig(type_params, params, results, vararg, flex)
+          if want_local then
+            return "module '" .. name .. "' defines 'main' as a local function with signature '" ..
+                   sig .. "', expected an exported function with signature '({string}): integer'"
+          end
+          return "module '" .. name .. "' defines 'main' with signature '" ..
+                 sig .. "', expected '({string}): integer'"
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function describe_main_root(name: string, item: resolver.SourceModule): string?
+  const pub_fn? = describe_syntax_func(name, item.tree.declarations, false)
+  if pub_fn then return pub_fn end
+  const pub_msg? = describe_main_entry(name, item.checked:declared_interface().exports, false)
+  if pub_msg then return pub_msg end
+  const priv_fn? = describe_syntax_func(name, item.tree.declarations, true)
+  if priv_fn then return priv_fn end
+  case item.checked:source_view()
+  when source(_, priv) then
+    const priv_msg? = describe_main_entry(name, priv, true)
+    if priv_msg then return priv_msg end
+  end
+  for i = 1, #item.tree.declarations do
+    case item.tree.declarations[i].kind
+    when raw_func(id) then
+      if id.text == "main" then
+        return "module '" .. name .. "' defines 'main' as a foreign function, expected a function with signature '({string}): integer'"
+      end
+    when import_module(id) then
+      if id.text == "main" then
+        return "module '" .. name .. "' defines 'main' as an import, expected a function with signature '({string}): integer'"
+      end
+    when c_alias(id) then
+      if id.text == "main" then
+        return "module '" .. name .. "' defines 'main' as a foreign type alias, expected a function with signature '({string}): integer'"
+      end
+    end
+  end
+  return nil
+end
+
+local function Job:missing_main_message(): string
+  const prefix = "--exe is only valid when compiling a standalone or test executable"
+  const details: {string} = {}
+  for i = 1, #self.roots do
+    const name = self.roots[i]
+    const item? = self.by_name[name]
+    if item then
+      const detail? = describe_main_root(name, item)
+      if detail then details[#details + 1] = detail end
+    end
+  end
+  if #details > 0 then
+    const out = strings.writer()
+    defer out:close()
+    out:write(prefix .. ": ")
+    for i = 1, #details do
+      if i > 1 then out:write("; ") end
+      out:write(details[i])
+    end
+    return out:drain()
+  elseif #self.roots == 1 then
+    return prefix .. ": module '" .. self.roots[1] .. "' does not define 'main' and --test was not passed"
+  elseif #self.roots > 1 then
+    const out = strings.writer()
+    defer out:close()
+    out:write(prefix .. ": none of the root modules (")
+    for i = 1, #self.roots do
+      if i > 1 then out:write(", ") end
+      out:write("'" .. self.roots[i] .. "'")
+    end
+    out:write(") define 'main' and --test was not passed")
+    return out:drain()
+  end
+  return prefix
+end
+
+-- Compare only complete dotted components. A public prefix may end in a
+-- component called 'titan' even though that spelling is reserved on imports.
+local function common_prefix(roots: const {string}): string
+  const first = roots[1]
+  local length = #first
+  for i = 2, #roots do
+    const name = roots[i]
+    local common = 0
+    for j = 1, length do
+      if j > #name or strings.byte(first, j) ~= strings.byte(name, j) then break end
+      if (j == length or strings.byte(first, j + 1) == 46) and (j == #name or strings.byte(name, j + 1) == 46) then
+        common = j
+      end
+    end
+    length = common
+    if length == 0 then fail("ProviderPrefix", "library roots must share a common module prefix") end
+  end
+  return strings.sub(first, 1, length)
+end
+
+local function slash(name: string): string
+  return (strings.gsub(name, [[\.]], function(_: string): string return path.separator end))
+end
+
+local function Job:product(): Product
+  case self.request.product
+  when infer(linked) then
+    const entry? = self.entry
+    if not entry then return Product.library() end
+    local owner = entry
+    if self.request.test_build then owner = self.roots[1]
+    elseif self.coverage_target then owner = self.coverage_target end
+    const unit = self.by_name[owner].unit
+    const rel = slash(owner)
+    const folder = unit.output_stem ~= rel
+    const stem = folder and (rel .. "__main") or rel
+    local filename = raw_join(self.request.output, stem)
+    case self.services.pack.spec.object_format
+    when wasm() then filename = filename .. ".mjs"
+    when coff() then
+      const exe_name = folder and (owner .. "__main") or owner
+      filename = raw_join(raw_join(self.request.output, "bin"), exe_name .. ".exe")
+    end
+    return Product.program(filename, linked)
+  else return self.request.product end
+end
+
+local function mangle(name: string): string
+  return (strings.gsub(name, "[.-]", function(_: string): string return "_" end))
+end
+
+local function Job:plan()
+  const spec = self.services.pack.spec
+  const symbols: {string: string} = {}
+  for i = 1, #self.graph.bindings do
+    const binding = self.graph.bindings[i]
+    const name, provider? = binding.name, binding.provider
+    const key = mangle(name)
+    if symbols[key] then fail("SymbolCollision", "modules '" .. symbols[key] .. "' and '" .. name .. "' have the same native symbol") end
+    symbols[key] = name
+    local shared: string?
+    if provider then
+      self.providers[name] = provider
+      if provider.shared then shared = provider.relative_path end
+    end
+    self.modules[i] = backend.Module(name, shared)
+  end
+  const paths: {string: string} = {}
+  for i = 1, #self.graph.bindings do
+    const provider? = self.graph.bindings[i].provider
+    if provider then take(self.stage:protect(provider.canonical_path)) end
+  end
+  for i = 1, #self.graph.ordered do
+    const item = self.graph.ordered[i]
+    const stem, name = item.unit.output_stem, item.checked.name
+    if item.unit.installed and self.request.source_adjacent then
+      fail("InstalledOutput", "installed source '" .. name .. "' requires --output DIR")
+    end
+    const folded = strings.lower(stem)
+    if paths[folded] then fail("OutputCollision", "modules '" .. paths[folded] .. "' and '" .. name .. "' have the same output") end
+    paths[folded], self.by_name[name] = name, item
+    if not (self.synthetic_name and name == self.synthetic_name) then
+      for j = 1, #item.tree.files do take(self.stage:protect(item.tree.files[j].file.canonical_path)) end
+      for j = 1, #item.checked.observations do
+        const resolved? = item.checked.observations[j].resolved
+        if resolved then take(self.stage:protect(resolved)) end
+      end
+    end
+  end
+  case self.request.product
+  when objects() then
+  else
+    if self.synthetic_name then
+      self.entry = self.synthetic_name
+    else
+      for i = 1, #self.roots do
+        const name = self.roots[i]
+        if has_main(self.by_name[name].checked:declared_interface()) then
+          if self.entry then fail("MultipleMain", "more than one requested module declares main") end
+          self.entry = name
+        end
+      end
+    end
+  end
+  const exports? = self.request.exports
+  if exports then
+    case self:product() when library() then
+    else fail("LinkInputs", "--export-lib and --export-framework require a library build") end
+    const group = types.LinkGroup(common_prefix(self.roots), exports)
+    take(metadata.check_link_group(group, spec))
+    self.exported = group
+  end
+  const extra? = self.request.native_links
+  if extra and #extra > 0 then
+    const names = native_link_label(extra)
+    case self.request.product
+    when objects() then fail("LinkInputs", names .. " cannot be combined with --compile-only")
+    end
+    local browser_target = false
+    case spec.object_format
+    when wasm() then browser_target = true
+    end
+    for i = 1, #extra do
+      local text = ""
+      local is_lib = false
+      case extra[i]
+      when library_dir(dir) then text = dir; is_lib = true
+      when library(name) then text = name; is_lib = true
+      when flag(value) then text = value
+      end
+      if #text == 0 or strings.find(text, "\0") ~= nil then
+        fail("LinkInputs", "native link argument must be a non-empty NUL-free string")
+      end
+      if browser_target then
+        if is_lib then fail("LinkInputs", "-l and -L require a native target") end
+        if browser_disallowed_ldflag(text) then
+          fail("LinkInputs", "browser target does not support --ldflag flag \"" .. text .. "\"")
+        end
+      end
+    end
+  end
+
+  const extra_objs? = self.request.extra_objects
+  if extra_objs and #extra_objs > 0 then
+    case self.request.product
+    when objects() then fail("LinkInputs", "-X/--extra-object cannot be combined with --compile-only")
+    end
+  end
+  if self.request.no_uv_bootstrap then
+    case self.request.product
+    when objects() then fail("LinkInputs", "--no-uv-bootstrap cannot be combined with --compile-only")
+    when library() then fail("InvalidProduct", "--no-uv-bootstrap is only valid when compiling a standalone executable")
+    when infer() then
+      if not self.entry then
+        fail("InvalidProduct", "--no-uv-bootstrap is only valid when compiling a standalone executable")
+      end
+    end
+  end
+  const library = not self.entry and not static_link(self.request.product)
+  local obligation_roots = self.roots
+  if self.synthetic_name and self.entry then
+    const expanded: {string} = {}
+    for i = 1, #self.roots do expanded[i] = self.roots[i] end
+    expanded[#expanded + 1] = self.synthetic_name
+    obligation_roots = expanded as const {string}
+  end
+  self.obligations = take<|resolver.Obligations|>(self.graph:obligations(obligation_roots, library, self.cancel))
+  case self.request.product
+  when program(filename) then
+    if not self.entry then fail("MissingMain", self:missing_main_message()) end
+    if #filename == 0 then fail("ProgramPath", "executable path cannot be empty") end
+    case spec.object_format
+    when wasm() then if strings.sub(filename, -4) ~= ".mjs" then fail("ProgramPath", "browser executable path must end in .mjs") end
+    end
+  when library() then if self.entry then fail("LibraryMain", "a library root declares main") end
+  when objects() then self.link = false; return
+  end
+  if not self.entry then
+    if static_link(self.request.product) then fail("StaticLibrary", "--static is not a library-production mode") end
+    common_prefix(self.roots)
+    for i = 1, #self.graph.bindings do
+      const provider? = self.graph.bindings[i].provider
+      if provider and not provider.shared then
+        case spec.object_format
+        when wasm() then
+        else fail("ArchiveOnly", "library import '" .. provider.view.name .. "' needs a shared provider") end
+      end
+    end
+  end
+  case spec.object_format
+  when coff() then if static_link(self.request.product) then fail("StaticTarget", "Windows does not support static providers") end
+  end
+  -- Reject cross-family linked symbol collisions (e.g. luaopen.bundle.foo's
+  -- emitted luaopen_bundle_foo_<suffix> vs bundle.foo_<suffix>'s opener)
+  -- before emitting code. This covers every externally linked module-level
+  -- symbol in llvm/provider.titan without widening the on-disk DSO protocol.
+  const linked_suffixes: const {string} = {
+    "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols",
+    "_source_owner", "_ttmd",
+  }
+  const linked_symbols: {string: string} = {}
+  const claim_symbol = function(sym: string, owner: string)
+    const prev? = linked_symbols[sym]
+    if prev and prev ~= owner then
+      fail("SymbolCollision", "cannot link C symbol '" .. sym .. "' for both '" .. prev .. "' and '" .. owner .. "'")
+    end
+    linked_symbols[sym] = owner
+  end
+  for i = 1, #self.graph.bindings do
+    const binding = self.graph.bindings[i]
+    const provider? = binding.provider
+    if not provider or (self.entry ~= nil and not provider.shared) then
+      const key = mangle(binding.name)
+      claim_symbol("luaopen_" .. key, binding.name)
+      for j = 1, #linked_suffixes do claim_symbol(key .. linked_suffixes[j], binding.name) end
+      if self.request.coverage then claim_symbol(key .. "_coverage_read", binding.name) end
+    end
+  end
+  self:begin_link_key()
+  const path_prefix = function(parent: string, child: string): boolean
+    if #parent == 0 or #parent >= #child then return false end
+    if strings.sub(child, 1, #parent) ~= parent then return false end
+    const last = strings.sub(parent, -1)
+    if last == "/" or last == path.separator then return true end
+    const sep = strings.sub(child, #parent + 1, #parent + 1)
+    return sep == "/" or sep == path.separator
+  end
+  const paths_overlap = function(a: string, b: string): boolean
+    return a == b or path_prefix(a, b) or path_prefix(b, a)
+  end
+  const product = self:product()
+  const reserved: {string} = {}
+  local output_kind = "executable path"
+  case product
+  when program(filename) then
+    reserved[1] = canonical_output(filename)
+    case spec.object_format
+    when wasm() then
+      const stem = strings.sub(filename, 1, #filename - 4)
+      reserved[2] = canonical_output(stem .. ".wasm")
+      reserved[3] = canonical_output(stem .. ".wasm.map")
+      reserved[4] = canonical_output(stem .. ".wasm.trace.gz")
+    when macho() then
+      reserved[2] = canonical_output(filename .. ".dSYM")
+    end
+  when library() then
+    output_kind = "library output"
+    const stem = raw_join(self.request.output, slash(common_prefix(self.roots)))
+    case spec.object_format
+    when coff() then reserved[1] = canonical_output(stem .. ".dll")
+    when wasm() then reserved[1] = canonical_output(stem .. ".a")
+    when macho() then
+      reserved[1] = canonical_output(stem .. ".a")
+      reserved[2] = canonical_output(stem .. ".so")
+      reserved[3] = canonical_output(stem .. ".so.dSYM")
+    else
+      reserved[1] = canonical_output(stem .. ".a")
+      reserved[2] = canonical_output(stem .. ".so")
+    end
+  end
+  if #reserved > 0 then
+    const out_root = canonical_output(self.request.output)
+    const blocked: {string} = {
+      raw_join(out_root, ".titan-build.lock"),
+      raw_join(out_root, ".titan-target"),
+      raw_join(out_root, ".titan-links"),
+      raw_join(out_root, ".native"),
+      raw_join(out_root, ".titan"),
+      raw_join(out_root, ".coverage"),
+    }
+    const try_lstat = function(filename: string): fs.Stat?
+      return fs.lstat(filename)
+    catch
+      if not (error is async.OperationError) then raise end
+      return nil
+    end
+    const cov_cfg? = self.request.coverage
+    local cov_dir: string?
+    const cov_reports: {string} = {}
+    const cov_stats: {fs.Stat} = {}
+    if cov_cfg then
+      const dir = canonical_output(cov_cfg.output)
+      cov_dir = dir
+      const add_report = function(name: string)
+        const leaf = raw_join(dir, name)
+        const info? = try_lstat(leaf)
+        if info then
+          if info.kind == "symlink" then
+            fail("OutputCollision", "coverage report path cannot be a symlink: " .. leaf)
+          elseif info.kind == "file" and info.inode ~= 0 then
+            cov_stats[#cov_stats + 1] = info
+          end
+        end
+        cov_reports[#cov_reports + 1] = leaf
+        const real = canonical_output(leaf)
+        if real ~= leaf then cov_reports[#cov_reports + 1] = real end
+      end
+      add_report("coverage.gcov")
+      for f = 1, #cov_cfg.formats do
+        case cov_cfg.formats[f]
+        when lcov() then add_report("coverage.info")
+        when cobertura() then add_report("coverage.xml")
+        when html() then add_report("coverage.html")
+        end
+      end
+    end
+    for r = 1, #reserved do
+      const dest = reserved[r]
+      if cov_dir then
+        if dest == cov_dir or path_prefix(dest, cov_dir) then
+          fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+        end
+        for f = 1, #cov_reports do
+          if paths_overlap(dest, cov_reports[f]) then
+            fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+          end
+        end
+        if #cov_stats > 0 then
+          const dest_info? = try_lstat(dest)
+          if dest_info and dest_info.kind == "file" and dest_info.inode ~= 0 then
+            for f = 1, #cov_stats do
+              if cov_stats[f].device == dest_info.device and cov_stats[f].inode == dest_info.inode then
+                fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+              end
+            end
+          end
+        end
+      end
+      const dest_parent = raw_parent(dest)
+      if paths_overlap(dest, raw_join(dest_parent, ".titan-build.lock")) or
+         paths_overlap(dest, raw_join(dest_parent, ".titan-target")) then
+        fail("OutputCollision", output_kind .. " overlaps compiler metadata: " .. dest)
+      end
+      for b = 1, #blocked do
+        if paths_overlap(dest, blocked[b]) then
+          fail("OutputCollision", output_kind .. " overlaps compiler metadata: " .. dest)
+        end
+      end
+      for i = 1, #self.graph.ordered do
+        const item = self.graph.ordered[i]
+        if not (self.synthetic_name and item.checked.name == self.synthetic_name) then
+          const obj_path = canonical_output(raw_join(self.request.output, object_filename(item, cov_cfg ~= nil)))
+          if paths_overlap(dest, obj_path) then
+            fail("OutputCollision", output_kind .. " overlaps an object: " .. dest)
+          end
+          for j = 1, #item.tree.files do
+            const file = item.tree.files[j].file
+            if paths_overlap(dest, canonical_output(file.display_path)) or paths_overlap(dest, file.canonical_path) then
+              fail("OutputCollision", output_kind .. " overlaps an input: " .. dest)
+            end
+          end
+          for j = 1, #item.checked.observations do
+            const resolved? = item.checked.observations[j].resolved
+            if resolved and paths_overlap(dest, resolved) then
+              fail("OutputCollision", output_kind .. " overlaps an input: " .. dest)
+            end
+          end
+        end
+      end
+      for i = 1, #self.graph.bindings do
+        const provider? = self.graph.bindings[i].provider
+        if provider and paths_overlap(dest, provider.canonical_path) then fail("OutputCollision", output_kind .. " overlaps a provider: " .. dest) end
+      end
+      if extra_objs then
+        for i = 1, #extra_objs do
+          if paths_overlap(dest, canonical_output(extra_objs[i])) then fail("OutputCollision", output_kind .. " overlaps an input: " .. dest) end
+        end
+      end
+      const c_inputs? = self.request.c_sources
+      if c_inputs then
+        for i = 1, #c_inputs do
+          if paths_overlap(dest, canonical_output(c_inputs[i])) then fail("OutputCollision", output_kind .. " overlaps an input: " .. dest) end
+        end
+      end
+    end
+  end
+end
+
+local function native_link_label(items: const {LinkArg}): string
+  for i = 1, #items do
+    case items[i]
+    when library_dir() then return "-l and -L"
+    when library() then return "-l and -L"
+    end
+  end
+  return "--ldflag"
+end
+
+local function Job:external_inputs(): const {string}
+  const included: {string: boolean} = {}
+  const archives: {string} = {}
+  for i = 1, #self.graph.bindings do
+    const provider? = self.graph.bindings[i].provider
+    if provider and not included[provider.canonical_path] then
+      included[provider.canonical_path] = true
+      -- Dynamic rows are resolved at runtime. Libraries never republish an
+      -- external provider's objects, even for archive-only browser builds.
+      if self.entry and not provider.shared then archives[#archives + 1] = provider.canonical_path end
+      token(self.link_key, provider.relative_path)
+      token(self.link_key, provider.digest)
+    end
+  end
+  return archives as const {string}
+end

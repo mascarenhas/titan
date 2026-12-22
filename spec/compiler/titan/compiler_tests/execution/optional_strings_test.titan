@@ -1,0 +1,24 @@
+local strings = import "string"
+local test = import "test"
+local m = import "compiler_tests.execution.optional_strings_mod"
+
+function test_present_strings_lend_their_bytes(_: test.Context)
+  test.assert(m.length("hello") == 5)
+  test.assert(m.first("A") == 65)
+  test.assert(m.titled("abc") == 3)
+  test.assert(not m.absent("x"))
+end
+
+function test_absent_strings_raise_or_stay_absent(_: test.Context)
+  test.assert(m.absent(nil))
+  const sinks = {m.length, m.first, m.titled}
+  for i = 1, #sinks do
+    local refused = false
+    do
+      sinks[i](nil)
+    catch
+      refused = strings.find(error as string, "nil", 1, true) ~= nil
+    end
+    test.assert(refused, "an absent string reached a C pointer sink " .. i)
+  end
+end

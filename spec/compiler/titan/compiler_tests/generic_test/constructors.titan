@@ -1,0 +1,327 @@
+local function closed_list(items: const {types.Type}): boolean
+  for i = 1, #items do if not closed(items[i]) then return false end end
+  return true
+end
+
+-- A checked occurrence never retains a callee's inference parameter.
+local function closed(ty: types.Type?): boolean
+  if not ty then return true end
+  case ty
+  when parameter() then return false
+  when option(inner) then return closed(inner)
+  when array(_, item) then return closed(item)
+  when map(key, item) then return closed(key) and closed(item)
+  when nominal(_, args) then return closed_list(args)
+  when callable(sig) then
+    return closed_list(sig.inputs) and closed_list(sig.results) and closed(sig.vararg) and closed(sig.flex)
+  end
+  return true
+end
+
+local function closed_application(expr: checker.Expression)
+  const selected = invocation(expr).application
+  test.assert(closed_list(selected.owner_args) and closed_list(selected.function_args), expr.span:text())
+  test.assert(closed_list(selected.applied.inputs) and closed_list(selected.applied.results), expr.span:text())
+end
+
+local function argument(stmt: checker.Statement, index: integer): checker.Expression
+  return invocation(init(stmt)).actuals[index].expr
+end
+
+local function items(expr: checker.Expression): const {checker.Expression}
+  case expr.kind when array(values) then return values else raise "missing array: " .. expr.span:text() end
+end
+
+local function entries(expr: checker.Expression): const {checker.MapEntry}
+  case expr.kind when map(values) then return values else raise "missing map: " .. expr.span:text() end
+end
+
+local function record_fields(expr: checker.Expression): (const {checker.Actual}, const {checker.Slot})
+  case expr.kind when record_literal(_, actuals, slots) then return actuals, slots
+  else raise "missing record literal: " .. expr.span:text() end
+end
+
+local function converted(expr: checker.Expression): types.Conversion
+  case expr.kind when convert(_, plan) then return plan else raise "missing conversion: " .. expr.span:text() end
+end
+
+local function taken(slot: checker.Slot, actual: integer)
+  case slot when take(index) then test.assert(index == actual) else raise "missing written field" end
+end
+
+local function omitted(slot: checker.Slot)
+  case slot when omitted() then else raise "missing omitted field" end
+end
+
+function test_constructor_order(_: test.Context)
+  const module = program([[record Pair<|T|> first:T second:T end
+function arrays<|T|>(items:{T}):{T} return items end
+function symmetric<|T|>(items:{T:T}):{T:T} return items end
+function pairs<|T|>(item:Pair<|T|>):Pair<|T|> return item end
+function whole<|T|>(item:T):T return item end
+function use()
+  local ai=arrays({1, 2.0})
+  local af=arrays({1.0, 2})
+  local key_first=symmetric({[2.5]=1, [3]=4})
+  local integer_key=symmetric({[1]=2.0})
+  local pi=pairs({first=1, second=2.0})
+  local pf=pairs({second=1.0, first=2})
+  local nested=whole({{1}, {2.5}})
+  local omitted=pairs({})
+end]])
+  const body = find_fn(module, "use").body
+  expect_locals(body, {"{ integer }", "{ float }", "{ float : float }", "{ integer : integer }", "test.Pair<|integer|>",
+                       "test.Pair<|float|>", "{ { integer } }", "test.Pair<|nil|>"})
+  const stats = body.statements
+  numeric_step(converted(items(argument(stats[1], 1))[2]), false)
+  numeric_step(converted(items(argument(stats[2], 1))[2]), true)
+  -- A computed key selects before its value; the next field again
+  -- contributes its key, then its value.
+  const key_first = entries(argument(stats[3], 1))
+  numeric_step(converted(key_first[1].item), true)
+  numeric_step(converted(key_first[2].key), true)
+  numeric_step(converted(key_first[2].item), true)
+  numeric_step(converted(entries(argument(stats[4], 1))[1].item), false)
+  const integers = record_fields(argument(stats[5], 1))
+  numeric_step(integers[2].conversion, false)
+  const floats, written = record_fields(argument(stats[6], 1))
+  numeric_step(floats[2].conversion, true)
+  taken(written[1], 2)
+  taken(written[2], 1)
+  numeric_step(converted(items(items(argument(stats[7], 1))[2])[1]), false)
+  const none, absent = record_fields(argument(stats[8], 1))
+  test.assert(#none == 0)
+  omitted(absent[1])
+  omitted(absent[2])
+end
+
+function test_dependent_constructors(_: test.Context)
+  const module = program([[record Plain<|T|> item:T end
+record Pair<|T|> first:T second:T end
+record Nested<|T|> inner:Plain<|T|> item:T end
+function make<|T|>():T return (nil as value) as T end
+function key<|T|>():T return (nil as value) as T end
+function array_left<|T|>(items:{T}, item:T):integer return 0 end
+function array_right<|T|>(item:T, items:{T}):integer return 0 end
+function array_only<|T|>(items:{T}):integer return 0 end
+function map_left<|T|>(items:{string:T}, item:T):integer return 0 end
+function map_right<|T|>(item:T, items:{string:T}):integer return 0 end
+function map_only<|T|>(items:{string:T}):integer return 0 end
+function plain_left<|T|>(box:Plain<|T|>, item:T):integer return 0 end
+function plain_right<|T|>(item:T, box:Plain<|T|>):integer return 0 end
+function plain_pair<|T|>(left:Plain<|T|>, right:Plain<|T|>):integer return 0 end
+function pair_only<|T|>(box:Pair<|T|>):integer return 0 end
+function nested_only<|T|>(box:Nested<|T|>):integer return 0 end
+function use_array_left():integer return array_left({make()}, 42) end
+function use_array_right():integer return array_right(42, {make()}) end
+function use_array_internal_left():integer return array_only({make(), 42}) end
+function use_array_internal_right():integer return array_only({42, make()}) end
+function use_map_left():integer return map_left({[key()]=make()}, 42) end
+function use_map_right():integer return map_right(42, {[key()]=make()}) end
+function use_map_internal_left():integer return map_only({[key()]=make(), ["right"]=42}) end
+function use_map_internal_right():integer return map_only({["left"]=42, [key()]=make()}) end
+function use_named_left():integer return plain_left({item=make()}, 42) end
+function use_named_right():integer return plain_right(42, {item=make()}) end
+function use_named_pair():integer return plain_pair({item=make()}, {item=42}) end
+function use_named_fields_left():integer return pair_only({first=make(), second=42}) end
+function use_named_fields_right():integer return pair_only({second=42, first=make()}) end
+function use_named_nested_left():integer return nested_only({inner={item=make()}, item=42}) end
+function use_named_nested_right():integer return nested_only({item=42, inner={item=make()}}) end
+function use_positional_left():integer return plain_left(Plain.new(make()), 42) end
+function use_positional_right():integer return plain_right(42, Plain.new(make())) end]])
+  for i = 1, #module.functions do
+    const fn = module.functions[i]
+    if strings.sub(fn.symbol.name, 1, 4) == "use_" then closed_application(returned(fn)) end
+  end
+  expect(invocation(returned(find_fn(module, "use_array_left"))).application.function_args[1], "integer")
+  expect(invocation(returned(find_fn(module, "use_named_left"))).application.function_args[1], "integer")
+end
+
+function test_nested_defaults(_: test.Context)
+  const module = program([[function id<|T|>(item:T):T return item end
+record Receiver end
+function Receiver:method<|T|>(item:T):T return item end
+function use(receiver:Receiver)
+  local nested_empty=id({{}})
+  local generic_value=id({id})
+  local generic_method=id({receiver:method})
+  local computed_key=id({[id]=1})
+  local computed_value=id({[1]=id})
+  local empty_key=id({[{}]=1})
+  local empty_value=id({[1]={}})
+  local nested_computed=id({{[id]=1}})
+end]])
+  expect_locals(find_fn(module, "use").body, {"{ { integer } }", "{ function (value): value }",
+      "{ function (value): value }", "{ function (value): value : integer }", "{ integer : function (value): value }",
+      "{ { integer } : integer }", "{ integer : { integer } }", "{ { function (value): value : integer } }"})
+  const lambda = check([[function id<|T|>(item:T):T return item end
+function bad() local got=id({function(item) return item end}) end]])
+  test.assert(#lambda.issues == 1)
+  test.assert(strings.find(located(lambda.issues[1]).message, "cannot infer type of parameter 'item'", 1, true) ~= nil)
+  const computed = check([[record Box end
+function id<|T|>(item:T):T return item end
+function bad(box:Box) local got=id({{[box.missing]=1}}) end]])
+  test.assert(#computed.issues == 1)
+  test.assert(strings.find(located(computed.issues[1]).message, "field 'missing' not found", 1, true) ~= nil)
+end
+
+function test_contextual_constructor_runs(_: test.Context)
+  const module = program([[function agree<|T|>(left:T, right:T):T return left end
+function strings():{string} return {"witness"} end
+record CallbackBox callback:value callbacks:{value} end
+function callbacks():{{function(integer):integer}} return {{function(x:integer):integer return x end}} end
+function use(callback:value):{string}
+  local inferred=agree({callback()}, strings())
+  return inferred
+end
+function field(box:CallbackBox):{string}
+  local inferred=agree({box.callback()}, strings())
+  return inferred
+end
+function indexed(box:CallbackBox):{string}
+  local inferred=agree({box.callbacks[1]()}, strings())
+  return inferred
+end
+function nested():{{function(integer):integer}} return agree({{function(x) return x end}}, callbacks()) end]])
+  const names = {"use", "field", "indexed"}
+  for i = 1, #names do
+    const stats = find_fn(module, names[i]).body.statements
+    expect(binding(stats[1]).ty, "{ string }")
+    -- The deferred dynamic call keeps its complete open run.
+    case items(argument(stats[1], 1))[1].kind
+    when expand(_, _, tail) then expect(tail.element.target_type, "string")
+    else raise "missing open constructor run in " .. names[i] end
+  end
+  expect(invocation(returned(find_fn(module, "nested"))).application.function_args[1],
+         "{ { function (integer): integer } }")
+end
+
+local function callable_adjustment(expr: checker.Expression): boolean
+  case expr.kind
+  when adjust(input, plan) then
+    case plan when callable() then return true end
+    return callable_adjustment(input)
+  when array(values) then
+    for i = 1, #values do if callable_adjustment(values[i]) then return true end end
+  end
+  return false
+end
+
+function test_context_only_constructors(_: test.Context)
+  const module = program([[function agree<|T|>(left:T, right:T):T return left end
+function make<|U|>():U return (nil as value) as U end
+function integers():{integer:string} return {[1]="one"} end
+function typed(item:integer):value return item end
+function identity<|T|>(item:T):T return item end
+record CallbackBox callback:function(integer):integer end
+function callback_box():CallbackBox return CallbackBox.new(function(x:integer):integer return x + 1 end) end
+type Callback = function(integer):integer
+function callback_map():{Callback:integer} return {[function(x:integer):integer return x end]=1} end
+function left<|T|>(items:{T}, witness:T) end
+function right<|T|>(witness:T, items:{T}) end
+function use()
+  local empty_left=agree({}, integers())
+  local empty_right=agree(integers(), {})
+  local contextual=agree({make()}, integers())
+  local named_contextual=agree({callback=function(item) return item + 2 end}, callback_box())
+  local named_generic=agree({callback=identity}, callback_box())
+  local computed_contextual=agree({[function(item) return item end]=1}, callback_map())
+  left({function(item):integer return item end}, typed)
+  right(typed, {function(item):integer return item end})
+end]])
+  const body = find_fn(module, "use").body
+  expect_locals(body, {"{ integer : string }", "{ integer : string }", "{ integer : string }", "test.CallbackBox",
+                       "test.CallbackBox", "{ function (integer): integer : integer }"})
+  for i = 7, 8 do
+    case body.statements[i].kind
+    when evaluate(expr) then
+      const plan = invocation(expr)
+      test.assert(callable_adjustment(plan.actuals[i - 6].expr), "missing callable adapter")
+    else raise "missing call statement" end
+  end
+  const bodies = check([[function typed(item:integer):value return item end
+function left<|T|>(items:{T}, witness:T) end
+function right<|T|>(witness:T, items:{T}) end
+function bad()
+  left({function(item):integer
+    local number:integer="bad"
+    return item
+  end}, typed)
+  right(typed, {function(item):integer
+    local number:integer="bad"
+    return item
+  end})
+end]])
+  test.assert(#bodies.issues == 2)
+  for i = 1, 2 do
+    const message = located(bodies.issues[i]).message
+    test.assert(strings.find(message, "expected integer but found string", 1, true) ~= nil, message)
+    test.assert(not strings.find(message, "conflicting type evidence", 1, true), message)
+  end
+  const recovery = check([[record Plain item:integer end
+function plain():Plain return Plain.new(1) end
+function make<|U|>():U return (nil as value) as U end
+function agree<|T|>(left:T, right:T):T return left end
+function bad() local got=agree({make()}, plain()) end]])
+  test.assert(#recovery.issues == 2)
+  test.assert(strings.find(located(recovery.issues[1]).message, "missing field in initializer", 1, true) ~= nil)
+  test.assert(strings.find(located(recovery.issues[2]).message, "field 'item' of record 'test.Plain' cannot be omitted",
+                           1, true) ~= nil)
+  const invalid = check([[record Box item:integer end
+function id<|T|>(item:T):T return item end
+function bad(box:Box) local got=id({box.missing}) end]])
+  test.assert(#invalid.issues == 1)
+  const missing = located(invalid.issues[1]).message
+  test.assert(strings.find(missing, "field 'missing' not found", 1, true) ~= nil)
+  test.assert(not strings.find(missing, "array initializer", 1, true))
+  rejects([[function id<|T|>(item:T):T return item end
+function bad() local got=id({item=1}) end]], "no context to provide type for record constructor")
+end
+
+function test_option_record_context(_: test.Context)
+  const module = program([[record Plain item:integer end
+function maybe():Plain? return Plain.new(42) end
+function agree<|T|>(left:T, right:T):T return left end
+function inferred_left():integer
+  local got=agree({item=42}, maybe())
+  return got.item
+end
+function inferred_right():integer
+  local got=agree(maybe(), {item=42})
+  return got.item
+end
+function result_left():Plain? return agree({item=42}, maybe()) end
+function result_right():Plain? return agree(maybe(), {item=42}) end]])
+  const names = {"inferred_left", "inferred_right", "result_left", "result_right"}
+  for i = 1, #names do
+    const fn = find_fn(module, names[i])
+    const call = i < 3 and init(fn.body.statements[1]) or returned(fn)
+    const actual = invocation(call).actuals[i % 2 == 1 and 1 or 2]
+    expect(actual.expr.ty, "test.Plain")
+    case actual.expr.kind when record_literal() then else raise "missing deferred record in " .. names[i] end
+    case actual.conversion when wrap(to) then expect(to, "test.Plain?")
+    else raise "missing Option wrap in " .. names[i] end
+  end
+end
+
+function test_record_diagnostics(_: test.Context)
+  const prelude = [[record Plain
+    item: integer
+end
+function maybe(): Plain? return Plain.new(42) end
+function agree<|T|>(left: T, right: T): T return left end
+function accept(item: Plain): Plain return item end
+function bad()
+    local got = ]]
+  const cases = {"agree({missing = 42}, maybe())", "agree(maybe(), {missing = 42})", "accept({missing = 42})"}
+  const columns = {{24, 23}, {33, 32}, {25, 24}}
+  for i = 1, #cases do
+    const result = check(prelude .. cases[i] .. "\nend")
+    test.assert(#result.issues == 2, cases[i])
+    const unknown, absent = located(result.issues[1]), located(result.issues[2])
+    test.assert(unknown:format() == "test.titan:8:" .. columns[i][1] ..
+                ": type error: field 'missing' not found in record type 'test.Plain'", unknown:format())
+    test.assert(absent:format() == "test.titan:8:" .. columns[i][2] .. ": type error: field 'item' of record " ..
+                "'test.Plain' cannot be omitted because its type integer does not accept nil", absent:format())
+  end
+end

@@ -1,0 +1,385 @@
+local function counted_symbol(vararg: types.Type?, results: const {types.Type}, flex: types.Type?): types.Callable
+  const shape = types.Signature({}, vararg, results, flex)
+  return types.Callable("app", nil, "f", {}, nil, shape, shape)
+end
+
+function test_range_components_are_not_interchangeable(_: test.Context)
+  const span = location()
+  const symbol = counted_symbol(int, {int:optional()}, nil)
+  const source_run = tir.RunSource.dots()
+  const first, count, key = tir.Def(int, nil, span), tir.Def(int, nil, span), tir.Def(int, nil, span)
+  const item = tir.Def(int:optional(), nil, span)
+  const block = tir.Block(span)
+  const prep = tir.Inst({first, count}, tir.Op.run_range(source_run, int, nil, nil), span)
+  const forged = tir.Run(source_run, int, count, first)
+  const read = tir.Inst({item}, tir.Op.run_read(forged, key, true), span)
+  block:seal(tir.Body({}, {prep, iconst(key, 1), read}, tir.Term.ret({item})))
+  rejected(semantic(symbol, {block}), "RunRange")
+  const hidden = tir.Block(span)
+  hidden:seal(tir.Body({}, {tir.Inst({count}, tir.Op.dots_count(), span)}, tir.Term.ret({count})))
+  rejected(semantic(scalar_symbol({}, {int}), {hidden}), "VarargScope")
+end
+
+local function tail_return(allocated: integer, initialized: boolean, finish: boolean): diagnostic.Result<|tir.TirModule|>
+  const span, entry = location(), tir.Block(location())
+  const roots = tir.Home(string_type, tir.HomeKind.tail_roots(allocated), span)
+  const home = tir.Home(string_type, tir.HomeKind.tail_backing(roots), span)
+  const code: {tir.Inst} = {}
+  if initialized then code[#code + 1] = tir.Inst({}, tir.Op.flex_begin(home), span) end
+  if finish then code[#code + 1] = tir.Inst({}, tir.Op.flex_finish(home), span) end
+  entry:seal(tir.Body({}, code as const {tir.Inst}, tir.Term.ret({})))
+  const body = tir.Func(counted_symbol(nil, {}, string_type), tir.Role.body(), nil, entry, {entry}, {roots, home}, {})
+  return verifier.semantic(graph(body, tir.Phase.semantic()), After(nil))
+end
+
+function test_return_capacity_is_not_a_gc_root(_: test.Context)
+  rejected(tail_return(199, true, true), "TailRoots")
+  rejected(tail_return(200, false, true), "UninitializedTail")
+  rejected(tail_return(200, true, false), "FlexCount")
+  const fn = ok(tail_return(200, true, true)).functions[1]
+  case fn.homes[2].kind
+  when tail_backing(range) then test.assert(range == fn.homes[1])
+  else raise "flexible backing lost its independent root range" end
+end
+
+local function bad_prefix(visible: const {types.Type}, want: integer): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const entry, done, failed, abandoned = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const sym = counted_symbol(nil, {int}, int)
+  const home = tir.Home(int, tir.HomeKind.tail_backing(), span)
+  const op = tir.Op.direct(sym, nil, {}, nil, nil, tir.Flex(home, want))
+  const produced: {tir.Def}, params: {tir.Def} = {}, {}
+  for i = 1, #visible do
+    produced[i], params[i] = tir.Def(visible[i], nil, span), tir.Def(visible[i], nil, span)
+  end
+  const failure = result_edge(failed, {tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)})
+  entry:seal(tir.Body({}, {}, tir.Term.invoke(op, result_edge(done, produced as const {tir.Def}),
+                                            failure, tir.Edge(abandoned, {}), span)))
+  done:seal(tir.Body(params as const {tir.Def}, {}, tir.Term.unreachable()))
+  const err, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  failed:seal(tir.Body({err, trace}, {}, tir.Term.propagate(err, trace)))
+  abandoned:seal(tir.Body({}, {}, tir.Term.unwind()))
+  const fn = tir.Func(sym, tir.Role.body(), nil, entry, {entry, done, failed, abandoned}, {home}, {})
+  return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
+end
+
+function test_direct_prefix_cannot_skip_or_invent_slots(_: test.Context)
+  rejected(bad_prefix({}, 1), "ResultDemand")
+  rejected(bad_prefix({int, int}, 0), "ResultDemand")
+  rejected(bad_prefix({string_type}, 0), "ValueType")
+end
+
+local function packed_native(bad: boolean, element: types.Type?, rooted: boolean?): diagnostic.Result<|verifier.VerifiedModule|>
+  const span, tail = location(), element or int
+  const spec, fn = destination(), counted_symbol(tail, {value_type, int}, tail)
+  const entry, prepared, done = tir.Block(span), tir.Block(span), tir.Block(span)
+  const failure, abandon = tir.Block(span), tir.Block(span)
+  const params = hidden(span)
+  const pointer = params[1].ty
+  const p = function(): tir.Def return tir.Def(pointer, abi.Rep.pointer(), span) end
+  const n = function(): tir.Def return tir.Def(int, abi.Rep.i32(), span) end
+  params[4], params[5], params[6], params[7], params[8], params[9] = p(), n(), p(), p(), p(), n()
+  local roots: tir.Home?
+  if rooted then roots = tir.Home(tail, tir.HomeKind.tail_roots(200), span) end
+  const input = tir.Home(tail, tir.HomeKind.tail_backing(), span)
+  const output = tir.Home(tail, tir.HomeKind.tail_backing(), span)
+  const previous = tir.Home(tail, tir.HomeKind.tail_backing(roots), span)
+  const flex = tir.Flex(output, 0)
+  const err = function(): tir.ExitEdge
+    return result_edge(failure, {tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)})
+  end
+  entry:seal(tir.Body(params as const {tir.Def}, {}, tir.Term.invoke(tir.Op.pack(input, {}, nil),
+                 result_edge(prepared, {}), err(), nil, span)))
+  const closure = tir.Def(value_type, abi.Rep.collectable(), span)
+  const arg, start, first, next, target, want = p(), n(), p(), p(), p(), n()
+  const code: const {tir.Inst} = {
+    tir.Inst({closure}, tir.Op.null_closure(), span),
+    tir.Inst({arg,start}, tir.Op.tail_params(input), span),
+    tir.Inst({first}, tir.Op.result_address(1,value_type), span),
+    tir.Inst({next}, tir.Op.result_address(2,int), span),
+    tir.Inst({target,want}, tir.Op.tail_results(flex), span),
+  }
+  const args: const {tir.Def} = {params[1],params[2],closure,arg,start,first,next,target,bad and start or want}
+  const call = tir.Op.native_call(fn, abi.signature(fn, spec), args)
+  const results = function(): const {tir.Def} return {tir.Def(value_type, abi.Rep.boxed(), span),tir.Def(int, abi.Rep.i64(), span)} end
+  prepared:seal(tir.Body({}, code, tir.Term.invoke(call, result_edge(done, results()), err(), tir.Edge(abandon, {}), span)))
+  const values = results()
+  done:seal(tir.Body(values, {tir.Inst({}, tir.Op.flex_begin(previous), span), tir.Inst({}, tir.Op.flex_finish(previous), span)},
+                      tir.Term.ret(values)))
+  const e, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  failure:seal(tir.Body({e,trace}, {}, tir.Term.propagate(e,trace)))
+  abandon:seal(tir.Body({}, {}, tir.Term.unwind()))
+  const homes: {tir.Home} = {input, output, previous}
+  if roots then homes[4] = roots end
+  return physical(fn, {entry, prepared, done, failure, abandon}, homes as const {tir.Home})
+end
+
+function test_physical_tail_descriptor_order(_: test.Context)
+  rejected(packed_native(true), "AbiTail")
+  const ir = ok(packed_native(false)).ir
+  const fn = ir.functions[1]
+  test.assert(#fn.signature.parameters == 9 and fn.signature.result == nil)
+  const call, continuation = next_normal(fn.blocks[2])
+  case call
+  when native_call(_, sig, args) then
+    test.assert(#args == 9 and sig.parameters[5]:same(abi.Rep.i32()) and sig.parameters[9]:same(abi.Rep.i32()))
+    test.assert(#returned(continuation) == 2)
+  else raise "missing ABI 3 typed native tail transfer" end
+end
+
+function test_native_option_descriptors_require_numeric_payloads(_: test.Context)
+  const wide = cmodel.CType.integer(5, 64, false)
+  const numeric = types.Type.foreign(wide)
+  const fn = ok(packed_native(false, numeric:optional())).ir.functions[1]
+  test.assert(fn.homes[1].ty:same(numeric:optional()) and fn.homes[2].ty:same(fn.homes[1].ty))
+  case fn.homes[3].kind
+  when tail_backing(roots) then test.assert(roots == nil)
+  else raise "native option results lost their untraced backing" end
+  rejected(packed_native(false, numeric), "TailElement")
+  rejected(packed_native(false, types.Type.foreign(cmodel.CType.pointer(wide)):optional()), "TailElement")
+  const tag = cmodel.Origin(destination().abi_key .. "include:1", "sample.h", cmodel.Namespace.tag(), "file", "Sample")
+  const sample = cmodel.CType.tag(tag, cmodel.TagKind.c_struct(), true)
+  rejected(packed_native(false, types.Type.foreign(sample):optional()), "TailElement")
+
+  -- Pinned Lua TValue (and its Option) is admitted as TitanVargValue and requires tail_roots when capacity > 0;
+  -- forged user struct TValue and foreign *Udata remain rejected.
+  const lua_tv = cmodel.CType.tag(
+    cmodel.Origin(destination().abi_key .. "pack:lua", "lobject.h", cmodel.Namespace.tag(), "file", "TValue"),
+    cmodel.TagKind.c_struct(), true)
+  const tv = types.Type.foreign(lua_tv)
+  rejected(packed_native(false, tv), "TailRoots")
+  rejected(packed_native(false, tv:optional()), "TailRoots")
+  test.assert(ok(packed_native(false, tv, true)).ir.functions[1].homes[1].ty:same(tv))
+  test.assert(ok(packed_native(false, tv:optional(), true)).ir.functions[1].homes[1].ty:same(tv:optional()))
+
+  const fake_tv = cmodel.CType.tag(
+    cmodel.Origin(destination().abi_key .. "include:1", "sample.h", cmodel.Namespace.tag(), "file", "TValue"),
+    cmodel.TagKind.c_struct(), true)
+  rejected(packed_native(false, types.Type.foreign(fake_tv)), "TailElement")
+  rejected(packed_native(false, types.Type.foreign(fake_tv):optional()), "TailElement")
+
+  const lua_ud = cmodel.CType.pointer(cmodel.CType.tag(
+    cmodel.Origin(destination().abi_key .. "pack:lua", "lobject.h", cmodel.Namespace.tag(), "file", "Udata"),
+    cmodel.TagKind.c_struct(), true))
+  rejected(packed_native(false, types.Type.foreign(lua_ud)), "TailElement")
+  rejected(packed_native(false, types.Type.foreign(lua_ud):optional()), "TailElement")
+
+  -- Non-zero capacity TValue tail requires traced tail_roots backing.
+  const tv_pack = function(element: types.Type, rooted: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+    const span = location()
+    const fn = scalar_symbol({element}, {})
+    const params = hidden(span)
+    const arg = tir.Def(element, abi.Rep.boxed(), span)
+    params[4] = arg
+    local roots: tir.Home?
+    if rooted then roots = tir.Home(element, tir.HomeKind.tail_roots(1), span) end
+    const backing = tir.Home(element, tir.HomeKind.tail_backing(roots), span)
+    const entry, done, fail_b = tir.Block(span), tir.Block(span), tir.Block(span)
+    const err = result_edge(fail_b, {tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)})
+    entry:seal(tir.Body(params as const {tir.Def}, {},
+      tir.Term.invoke(tir.Op.pack(backing, {arg}, nil), result_edge(done, {}), err, nil, span)))
+    done:seal(tir.Body({}, {}, tir.Term.ret({})))
+    const e, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    fail_b:seal(tir.Body({e, trace}, {}, tir.Term.propagate(e, trace)))
+    const homes: {tir.Home} = {backing}
+    if roots then homes[2] = roots end
+    return physical(fn, {entry, done, fail_b}, homes as const {tir.Home})
+  end
+  rejected(tv_pack(tv, false), "TailRoots")
+  test.assert(#ok(tv_pack(tv, true)).ir.functions[1].homes == 2)
+  rejected(tv_pack(tv:optional(), false), "TailRoots")
+  test.assert(#ok(tv_pack(tv:optional(), true)).ir.functions[1].homes == 2)
+end
+
+local function input_adapter(second: types.AdapterAction): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const actual = types.Signature({value_type, value_type}, nil, {value_type}, nil)
+  const expected = types.Signature({value_type}, value_type, {}, value_type)
+  const identity = types.Adjustment.scalar(types.Conversion.identity())
+  const plan = types.CallableAdapter(actual, expected,
+    {types.AdapterAction.slot(1, identity), second, types.AdapterAction.discard_tail()},
+    {types.AdapterAction.into_tail(1, identity)})
+  const callback = tir.Def(types.Type.callable(actual), nil, span)
+  const result = tir.Def(bool, nil, span)
+  const op = tir.Op.type_test(callback, types.Type.callable(expected), types.Adjustment.callable(plan))
+  const entry = tir.Block(span)
+  entry:seal(tir.Body({callback}, {tir.Inst({result}, op, span)}, tir.Term.ret({result})))
+  return semantic(scalar_symbol({callback.ty}, {bool}), {entry})
+end
+
+function test_input_tail_supplies_fixed_argument_before_nil_fill(_: test.Context)
+  const ir = compile([[type Capture = function (value, ...: value): (...: value)
+    function second(first: value, other: value): value return other end
+    function capture(): Capture return second end]])
+  case next_normal(ir.functions[2].entry)
+  when adjust(_, _, adjustment) then
+    case adjustment
+    when callable(plan) then
+      const action = plan.inputs[2]
+      case action
+      when from_tail(index, item, absent) then
+        test.assert(index == 2)
+        case absent when keep_nil() then else raise "empty varargs must supply nil" end
+        const probe = ok(input_adapter(action)).functions[1].entry
+        test.assert(returned(probe)[1] == probe:body().instructions[1].outputs[1])
+        rejected(input_adapter(types.AdapterAction.fill_nil(2, value_type)), "AdapterSlot")
+        rejected(input_adapter(types.AdapterAction.from_tail(2, item, types.Absence.require_present())), "AdapterSlot")
+      else raise "present variadic argument replaced by nil" end
+    else raise "missing callback schedule" end
+  else raise "missing variadic callback adapter" end
+end
+
+function test_inline_tail_and_presence_are_lexically_isolated(_: test.Context)
+  const ir = compile([[function f(...:string):(...:string)
+    return (function(...:string):(...:string) defer do end return ... end)("local", ...)
+  end]])
+  const fn = ir.functions[1]
+  local input: tir.Home?, result: tir.Home?
+  local inner, outer = false, false
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    const frame? = body.inline_frame
+    if frame then
+      input, result = frame.input, frame.output.home
+      test.assert(input ~= nil and result ~= input)
+    end
+    for j = 1, #body.instructions do
+      case body.instructions[j].op
+      when run_range(source_run) then
+        case source_run
+        when dots(home) then if frame then inner = home == frame.input else outer = home == nil end
+        end
+      end
+    end
+  end
+  test.assert(input ~= nil and result ~= nil and inner and outer)
+end
+
+function test_root_clear_invalidates_paired_tail_backing_until_republish(_: test.Context)
+  -- Mode 1: range normalized BEFORE root_clear(roots), then run_read after clear -> UninitializedTail
+  -- Mode 2: range normalized AFTER root_clear(roots), then run_read -> UninitializedTail
+  -- Mode 3: root_clear(roots) followed by fresh pack(backing) + fresh run_range -> legal republish succeeds
+  -- Mode 4: range normalized BEFORE root_clear(roots), then collect consumer after clear -> UninitializedTail
+  -- Mode 5: range normalized BEFORE clear + repack(0), then run_read using OLD range -> UninitializedTail
+  -- Mode 6: range normalized BEFORE gc_poll (NO clear/repack), then run_read across block hop -> succeeds
+  const opt_str = string_type:optional()
+  const arr_str = types.Type.array(types.Qualifier.mutable(), string_type)
+  const run_probe = function(mode: integer): diagnostic.Result<|verifier.VerifiedModule|>
+    const span = location()
+    const entry, packed, polled, after_repub = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const failure = tir.Block(span)
+    const orig_root = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+    const roots = tir.Home(string_type, tir.HomeKind.tail_roots(2), span)
+    const backing = tir.Home(string_type, tir.HomeKind.tail_backing(roots), span)
+    const params = hidden(span)
+    const str = tir.Def(string_type, abi.Rep.collectable(), span)
+    const err1, trace1 = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const err2, trace2 = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const err3, trace3 = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const a, b = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    failure:seal(tir.Body({a, b}, {}, tir.Term.propagate(a, b)))
+    entry:seal(tir.Body(params as const {tir.Def}, {
+        tir.Inst({str}, tir.Op.constant(types.Constant.string("hi")), span),
+        tir.Inst({}, tir.Op.root_publish(orig_root, str), span),
+      }, tir.Term.invoke(tir.Op.pack(backing, {str}, nil), tir.ExitEdge({}, tir.Edge(packed, {})),
+                         result_edge(failure, {err1, trace1}), nil, span)))
+    const origin = tir.RunSource.buffer(backing)
+    const first_pre, count_pre = tir.Def(int, abi.Rep.i64(), span), tir.Def(int, abi.Rep.i64(), span)
+    const first_post, count_post = tir.Def(int, abi.Rep.i64(), span), tir.Def(int, abi.Rep.i64(), span)
+    const idx, out = tir.Def(int, abi.Rep.i64(), span), tir.Def(opt_str, abi.Rep.boxed(), span)
+    if mode == 1 then
+      packed:seal(tir.Body({}, {
+          tir.Inst({first_pre, count_pre}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+        }, tir.Term.invoke(tir.Op.gc_poll(), tir.ExitEdge({}, tir.Edge(polled, {})),
+                           result_edge(failure, {err2, trace2}), nil, span)))
+      polled:seal(tir.Body({}, {
+          tir.Inst({idx}, tir.Op.constant(types.Constant.integer(0)), span),
+          tir.Inst({out}, tir.Op.run_read(tir.Run(origin, string_type, first_pre, count_pre), idx, true), span),
+          tir.Inst({}, tir.Op.keep_alive(out), span),
+        }, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, polled, failure}, {orig_root, roots, backing})
+    elseif mode == 2 then
+      packed:seal(tir.Body({}, {
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+        }, tir.Term.invoke(tir.Op.gc_poll(), tir.ExitEdge({}, tir.Edge(polled, {})),
+                           result_edge(failure, {err2, trace2}), nil, span)))
+      polled:seal(tir.Body({}, {
+          tir.Inst({first_post, count_post}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({idx}, tir.Op.constant(types.Constant.integer(0)), span),
+          tir.Inst({out}, tir.Op.run_read(tir.Run(origin, string_type, first_post, count_post), idx, true), span),
+          tir.Inst({}, tir.Op.keep_alive(out), span),
+        }, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, polled, failure}, {orig_root, roots, backing})
+    elseif mode == 3 then
+      const str2 = tir.Def(string_type, abi.Rep.collectable(), span)
+      packed:seal(tir.Body({}, {
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+          tir.Inst({str2}, tir.Op.constant(types.Constant.string("ok")), span),
+          tir.Inst({}, tir.Op.root_publish(orig_root, str2), span),
+        }, tir.Term.invoke(tir.Op.pack(backing, {str2}, nil), tir.ExitEdge({}, tir.Edge(after_repub, {})),
+                           result_edge(failure, {err3, trace3}), nil, span)))
+      after_repub:seal(tir.Body({}, {
+          tir.Inst({first_post, count_post}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({idx}, tir.Op.constant(types.Constant.integer(0)), span),
+          tir.Inst({out}, tir.Op.run_read(tir.Run(origin, string_type, first_post, count_post), idx, true), span),
+          tir.Inst({}, tir.Op.keep_alive(out), span),
+        }, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, after_repub, failure}, {orig_root, roots, backing})
+    elseif mode == 4 then
+      const done = tir.Block(span)
+      const collected = tir.Def(arr_str, abi.Rep.collectable(), span)
+      const ret_arr = tir.Def(arr_str, abi.Rep.collectable(), span)
+      const proj = types.Projection(string_type, string_type, types.Adjustment.scalar(types.Conversion.identity()), nil)
+      const rest = tir.Append(tir.Run(origin, string_type, first_pre, count_pre), types.OpenRun(proj, 1))
+      packed:seal(tir.Body({}, {
+          tir.Inst({first_pre, count_pre}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+        }, tir.Term.invoke(tir.Op.gc_poll(), tir.ExitEdge({}, tir.Edge(polled, {})),
+                           result_edge(failure, {err2, trace2}), nil, span)))
+      polled:seal(tir.Body({}, {},
+          tir.Term.invoke(tir.Op.collect(arr_str, {}, rest), result_edge(done, {collected}),
+                          result_edge(failure, {err3, trace3}), nil, span)))
+      done:seal(tir.Body({ret_arr}, {tir.Inst({}, tir.Op.keep_alive(ret_arr), span)}, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, polled, done, failure}, {orig_root, roots, backing})
+    elseif mode == 5 then
+      packed:seal(tir.Body({}, {
+          tir.Inst({first_pre, count_pre}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+        }, tir.Term.invoke(tir.Op.gc_poll(), tir.ExitEdge({}, tir.Edge(polled, {})),
+                           result_edge(failure, {err2, trace2}), nil, span)))
+      polled:seal(tir.Body({}, {},
+          tir.Term.invoke(tir.Op.pack(backing, {}, nil), tir.ExitEdge({}, tir.Edge(after_repub, {})),
+                          result_edge(failure, {err3, trace3}), nil, span)))
+      after_repub:seal(tir.Body({}, {
+          tir.Inst({idx}, tir.Op.constant(types.Constant.integer(0)), span),
+          tir.Inst({out}, tir.Op.run_read(tir.Run(origin, string_type, first_pre, count_pre), idx, true), span),
+          tir.Inst({}, tir.Op.keep_alive(out), span),
+        }, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, polled, after_repub, failure}, {orig_root, roots, backing})
+    else
+      packed:seal(tir.Body({}, {
+          tir.Inst({first_pre, count_pre}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+        }, tir.Term.invoke(tir.Op.gc_poll(), tir.ExitEdge({}, tir.Edge(polled, {})),
+                           result_edge(failure, {err2, trace2}), nil, span)))
+      polled:seal(tir.Body({}, {
+          tir.Inst({idx}, tir.Op.constant(types.Constant.integer(0)), span),
+          tir.Inst({out}, tir.Op.run_read(tir.Run(origin, string_type, first_pre, count_pre), idx, true), span),
+          tir.Inst({}, tir.Op.keep_alive(out), span),
+        }, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, polled, failure}, {orig_root, roots, backing})
+    end
+  end
+  rejected(run_probe(1), "UninitializedTail")
+  rejected(run_probe(2), "UninitializedTail")
+  ok(run_probe(3))
+  rejected(run_probe(4), "UninitializedTail")
+  rejected(run_probe(5), "UninitializedTail")
+  ok(run_probe(6))
+end

@@ -1,0 +1,28 @@
+local strings = import "string"
+local test = import "test"
+local m = import "compiler_tests.execution.c_numerals_mod"
+
+function test_numerals_compute_in_their_c_types(_: test.Context)
+  test.assert(m.mask_not(7) == 0)
+  test.assert(m.minus_u32_max(5) == 6)
+  test.assert(m.minus_one(5) == 4)
+  test.assert(m.wraps_u64(1))
+end
+
+function test_titan_integers_take_the_usual_conversions(_: test.Context)
+  test.assert(m.add_u64(-1) == 4 and m.add_u64(1) == 6)
+  test.assert(not m.le_u64(-1) and m.le_u64(1))
+  test.assert(m.ge_u32(-1) and m.ge_u32(1))
+  test.assert(not m.written_u64(1))
+  local refused = false
+  do
+    m.written_u64(-1)
+  catch
+    refused = strings.find(error as string, "outside the range", 1, true) ~= nil
+  end
+  test.assert(refused, "a written cast lost its range check")
+end
+
+function test_read_only_arrays_decay_to_const_pointers(_: test.Context)
+  test.assert(m.read_only_arrays() == 7)
+end

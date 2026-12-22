@@ -1,0 +1,1269 @@
+-- Dual-host (native + Node 26 JSPI) browsertrace suite covering final Wasm
+-- parsing, standard SourceMap v3 validation, TTRC binary table semantics,
+-- fixed-Huffman gzip round-trip, byte limits, rejected-body attribution,
+-- and DWARF v4 line-program conversion.
+local test = import "test"
+local strings = import "string"
+local trace = import "titan-compiler.browsertrace"
+local diagnostic = import "titan-compiler.diagnostic"
+
+local record Running
+  left: integer
+end
+
+function Running:cancelled(): boolean
+  self.left = self.left - 1
+  return self.left < 0
+end
+
+local const header = "\0asm\1\0\0\0"
+local const types = "\1\4\1\96\0\0"
+local const code = "\3\2\1\0\10\10\1\8\0\1\1\1\1\1\1\11"
+local const unit_head = "\1\1\1\251\14\13\0\1\1\1\1\0\0\0\1\0\0\1src\0\0demo.titan\0\1\0\0\0"
+local const start = "\0\5\2\2\0\0\0"
+local const stop = "\0\1\1"
+local const instructions = "\3\4\1\2\2\3\1\1\2\1\3\122\1\2\1"
+local const small_map = '{"version":3,"names":[],"sources":["demo.titan"],"mappings":"sBAAA"}'
+local const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function key(): string return strings.rep("\170", 32) end
+local function hex_key(): string return strings.rep("aa", 32) end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason when external(_, _, why) then raise why else raise "unexpected diagnostic" end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function rejected<|T|>(result: diagnostic.Result<|T|>, reason: string)
+  case result
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label, why) then
+      test.assert(label == "BrowserTrace" and strings.find(why, reason) ~= nil, reason .. " not in " .. why)
+    else raise "unexpected diagnostic" end
+  else raise "accepted invalid trace: " .. reason end
+end
+
+local function leb(value: integer): string
+  local n = value
+  const w = strings.writer()
+  defer w:close()
+  repeat
+    local digit = n & 127
+    n = n >> 7
+    if n > 0 then digit = digit | 128 end
+    w:write(strings.char(digit))
+  until n == 0
+  return w:drain()
+end
+
+local function sleb(value: integer): string
+  local n = value
+  const w = strings.writer()
+  defer w:close()
+  while true do
+    local byte = n & 127
+    n = n // 128
+    const done = (n == 0 and (byte & 64) == 0) or (n == -1 and (byte & 64) ~= 0)
+    if not done then byte = byte | 128 end
+    w:write(strings.char(byte))
+    if done then break end
+  end
+  return w:drain()
+end
+
+local function vlq(value: integer): string
+  local n = value < 0 and ((-value << 1) | 1) or (value << 1)
+  const w = strings.writer()
+  defer w:close()
+  repeat
+    local digit = n & 31
+    n = n >> 5
+    if n > 0 then digit = digit | 32 end
+    w:write(strings.sub(alphabet, digit + 1, digit + 1))
+  until n == 0
+  return w:drain()
+end
+
+local function text(data: string): string
+  return leb(#data) .. data
+end
+
+local function section(id: integer, data: string): string
+  return strings.char(id) .. leb(#data) .. data
+end
+
+local function custom(name: string, data: string): string
+  return section(0, text(name) .. data)
+end
+
+local function names_section(payload: string): string
+  return custom("name", section(1, payload))
+end
+
+local function two_fn_image(extra: string?): string
+  return header .. types .. section(3, "\2\0\0") .. section(10, "\2\2\0\11\3\0\1\11") .. (extra or "")
+end
+
+local function unit(program: string): string
+  const payload = strings.pack("<I2I4", 4, #unit_head) .. unit_head .. program
+  return custom(".debug_line", strings.pack("<I4", #payload) .. payload)
+end
+
+local record DwarfFile
+  const name: string
+  const dir: integer
+end
+
+local record UnitOpts
+  const version: integer?
+  const max_ops: integer?
+  const min_inst: integer?
+  const line_base: integer?
+  const line_range: integer?
+end
+
+local function line_unit(dirs: const {string}, files: const {DwarfFile}, program: string, opts: UnitOpts?): string
+  const ver = (opts and opts.version) or 4
+  const min_inst = (opts and opts.min_inst) or 1
+  const max_ops = (opts and opts.max_ops) or 1
+  const line_base = (opts and opts.line_base) or -5
+  const line_range = (opts and opts.line_range) or 14
+  const h = strings.writer()
+  defer h:close()
+  h:write(strings.pack("<BBBbBB", min_inst, max_ops, 1, line_base, line_range, 13))
+  h:write("\0\1\1\1\1\0\0\0\1\0\0\1")
+  for i = 1, #dirs do h:write(dirs[i] .. "\0") end
+  h:write("\0")
+  for i = 1, #files do
+    h:write(files[i].name .. "\0" .. leb(files[i].dir) .. "\0\0")
+  end
+  h:write("\0")
+  const hdr = h:drain()
+  const payload = strings.pack("<I2I4", ver, #hdr) .. hdr .. program
+  return strings.pack("<I4", #payload) .. payload
+end
+
+local function dw_set_address(addr: integer): string
+  return "\0\5\2" .. strings.pack("<I4", addr)
+end
+local function dw_advance_pc(delta: integer): string return "\2" .. leb(delta) end
+local function dw_advance_line(delta: integer): string return "\3" .. sleb(delta) end
+local function dw_set_file(idx: integer): string return "\4" .. leb(idx) end
+local function dw_set_col(col: integer): string return "\5" .. leb(col) end
+local const dw_copy = "\1"
+local const dw_end_seq = "\0\1\1"
+
+local function image(): string
+  return header .. types .. custom(".debug_info", "before CODE") .. code ..
+         custom("name", "\1\6\1\0\3run") .. unit(start .. instructions .. stop)
+end
+
+-- =========================================================================
+-- Independent pure-Titan fixed-Huffman gunzip + TTRC binary table decoder
+-- =========================================================================
+
+local const len_base: const {integer} = {
+  3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258,
+}
+local const len_extra: const {integer} = {
+  0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0,
+}
+local const dist_base: const {integer} = {
+  1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,
+  8193,12289,16385,24577,
+}
+local const dist_extra: const {integer} = {
+  0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13,
+}
+
+local function crc32_bytes(data: string): integer
+  const raw = data as foreign const *unsigned char
+  local c = 0xffffffff
+  for i = 0, #data - 1 do
+    c = c ~ (raw[i] as integer)
+    for _ = 1, 8 do
+      if (c & 1) == 1 then c = (c >> 1) ~ 0xedb88320 else c = c >> 1 end
+    end
+  end
+  return (c ~ 0xffffffff) & 0xffffffff
+end
+
+local function gunzip_fixed(gz: string): string
+  test.assert(#gz >= 18, "gzip too short")
+  test.assert(strings.sub(gz, 1, 10) == "\31\139\8\0\0\0\0\0\0\255", "bad gzip header")
+  const raw = gz as foreign const *unsigned char
+  const payload_end = #gz - 8
+  local byte_pos, bit_buf, bit_cnt = 10, 0, 0
+  const get_bits = function(n: integer): integer
+    while bit_cnt < n do
+      test.assert(byte_pos < payload_end, "truncated deflate stream")
+      bit_buf = bit_buf | ((raw[byte_pos] as integer) << bit_cnt)
+      byte_pos = byte_pos + 1
+      bit_cnt = bit_cnt + 8
+    end
+    const val = bit_buf & ((1 << n) - 1)
+    bit_buf = bit_buf >> n
+    bit_cnt = bit_cnt - n
+    return val
+  end
+  const read_rev = function(n: integer): integer
+    local r = 0
+    for _ = 1, n do r = (r << 1) | get_bits(1) end
+    return r
+  end
+  const read_lit = function(): integer
+    const code7 = read_rev(7)
+    if code7 <= 23 then return 256 + code7 end
+    const code8 = (code7 << 1) | get_bits(1)
+    if code8 >= 48 and code8 <= 191 then return code8 - 48 end
+    if code8 >= 192 and code8 <= 199 then return 280 + (code8 - 192) end
+    const code9 = (code8 << 1) | get_bits(1)
+    test.assert(code9 >= 400 and code9 <= 511, "bad fixed Huffman code: " .. code9)
+    return 144 + (code9 - 400)
+  end
+  test.assert(get_bits(1) == 1, "expected BFINAL=1")
+  test.assert(get_bits(2) == 1, "expected BTYPE=01 (fixed Huffman)")
+  local cap = 1024
+  local out = foreign unsigned char.new_array(cap)
+  local len = 0
+  const push_byte = function(b: integer)
+    if len == cap then
+      const next_cap = cap * 2
+      const next_buf = foreign unsigned char.new_array(next_cap)
+      for i = 0, len - 1 do next_buf[i] = out[i] end
+      out, cap = next_buf, next_cap
+    end
+    out[len] = b
+    len = len + 1
+  end
+  while true do
+    const sym = read_lit()
+    if sym < 256 then
+      push_byte(sym)
+    elseif sym == 256 then
+      break
+    else
+      const li = sym - 256
+      const match_len = len_base[li] + (len_extra[li] > 0 and get_bits(len_extra[li]) or 0)
+      const di = read_rev(5) + 1
+      const dist = dist_base[di] + (dist_extra[di] > 0 and get_bits(dist_extra[di]) or 0)
+      test.assert(dist >= 1 and dist <= len, "invalid LZ77 distance")
+      for _ = 1, match_len do
+        push_byte(out[len - dist] as integer)
+      end
+    end
+  end
+  const ptr: foreign *unsigned char = out
+  const result = ptr as string(len)
+  const expected_crc: integer, expected_size: integer = strings.unpack("<I4I4", gz, #gz - 7)
+  test.assert(expected_size == (len & 0xffffffff), "gzip ISIZE mismatch")
+  test.assert(expected_crc == crc32_bytes(result), "gzip CRC32 mismatch")
+  return result
+end
+
+local record DecodedBody
+  const first: integer
+  const limit: integer
+  const file: string
+end
+
+local record DecodedRow
+  const pc: integer
+  const file: string?
+  const line: integer
+end
+
+local record DecodedTable
+  const identity: string
+  const imports: integer
+  const bodies: const {DecodedBody}
+  const rows: const {DecodedRow}
+  const bases: const {string}
+  const names: const {string}
+end
+
+local function decode_ttrc(bytes: string): DecodedTable
+  test.assert(strings.sub(bytes, 1, 4) == "TTRC", "missing TTRC magic")
+  const ver: integer = strings.unpack("<I4", bytes, 5)
+  test.assert(ver == 1, "bad TTRC version")
+  const id = strings.sub(bytes, 9, 72)
+  const imports: integer, count: integer, rows_n: integer, bases_n: integer, text_n: integer, pos0: integer =
+    strings.unpack("<I4I4I4I4I4", bytes, 73)
+  local pos = pos0
+  const read_u32s = function(n: integer): {integer}
+    const vals: {integer} = {}
+    for i = 1, n do
+      const v: integer, next_p: integer = strings.unpack("<I4", bytes, pos)
+      vals[i], pos = v, next_p
+    end
+    return vals
+  end
+  const read_i16s = function(n: integer): {integer}
+    const vals: {integer} = {}
+    for i = 1, n do
+      const v: integer, next_p: integer = strings.unpack("<i2", bytes, pos)
+      vals[i], pos = v, next_p
+    end
+    return vals
+  end
+  const gaps = read_u32s(count)
+  const lengths = read_u32s(count)
+  const pc_deltas = read_u32s(rows_n)
+  const line_deltas = read_u32s(rows_n)
+  const offsets = read_u32s(bases_n + imports + count + 1)
+  const sources = read_i16s(rows_n)
+  const first = read_i16s(count)
+  test.assert(#bytes == pos + text_n - 1, "TTRC length mismatch")
+  const str_at = function(idx: integer): string
+    return strings.sub(bytes, pos + offsets[idx], pos + offsets[idx + 1] - 1)
+  end
+  const bases: {string} = {}
+  for i = 1, bases_n do bases[i] = str_at(i) end
+  const names: {string} = {}
+  for i = 1, imports + count do names[i] = str_at(bases_n + i) end
+  const bodies: {DecodedBody} = {}
+  local finish = 0
+  for i = 1, count do
+    const s = finish + gaps[i]
+    finish = s + lengths[i]
+    bodies[i] = DecodedBody(s, finish, first[i] >= 0 and bases[first[i] + 1] or "?")
+  end
+  const rows: {DecodedRow} = {}
+  local pc, line = 0, 0
+  for i = 1, rows_n do
+    pc = pc + pc_deltas[i]
+    line = (line + line_deltas[i]) & 0xffffffff
+    local row_file: string? = nil
+    if sources[i] >= 0 then row_file = bases[sources[i] + 1] end
+    rows[i] = DecodedRow(pc, row_file, line)
+  end
+  return DecodedTable(id, imports, bodies as const {DecodedBody}, rows as const {DecodedRow},
+                      bases as const {string}, names as const {string})
+end
+
+local function locate_ttrc(tbl: DecodedTable, pc: integer): (string?, integer?)
+  for i = 1, #tbl.bodies do
+    const body = tbl.bodies[i]
+    if pc >= body.first and pc < body.limit then
+      local found: DecodedRow? = nil
+      for j = 1, #tbl.rows do
+        const r = tbl.rows[j]
+        if r.pc <= pc then found = r else break end
+      end
+      if found and found.pc >= body.first and found.file then
+        return found.file, found.line
+      end
+      return body.file, 0
+    end
+  end
+  return nil, nil
+end
+
+local record Seg
+  const pc: integer
+  const src: integer?
+  const line: integer
+end
+
+local record Range
+  const first: integer
+  const limit: integer
+end
+
+local function titan_base(sources: const {string}, idx: integer?): string?
+  if idx == nil then return nil end
+  const s = sources[idx + 1]
+  if strings.sub(s, -6) ~= ".titan" then return nil end
+  local cut = #s
+  while cut > 0 do
+    const b = strings.byte(s, cut)
+    if b == 47 or b == 92 then break end
+    cut = cut - 1
+  end
+  return strings.sub(s, cut + 1)
+end
+
+local function oracle_locate(segments: const {Seg}, sources: const {string}, ranges: const {Range},
+                             pc: integer): (string?, integer?)
+  for i = 1, #ranges do
+    const rg = ranges[i]
+    if pc >= rg.first and pc < rg.limit then
+      local declared = "?"
+      local found: Seg? = nil
+      for j = 1, #segments do
+        const seg = segments[j]
+        const final = j == #segments or segments[j + 1].pc ~= seg.pc
+        const tb? = titan_base(sources, seg.src)
+        if final and seg.pc >= rg.first and seg.pc < rg.limit and tb and declared == "?" then
+          declared = tb
+        end
+        if seg.pc <= pc then found = seg end
+      end
+      if found and found.pc >= rg.first then
+        const ftb? = titan_base(sources, found.src)
+        if ftb then return ftb, found.line + 1 end
+      end
+      return declared, 0
+    end
+  end
+  return nil, nil
+end
+
+-- Build a real minimal valid Wasm image whose function bodies occupy the exact
+-- specified lengths (and compute their exact stripped file offsets).
+local function build_ranges_wasm(lengths: const {integer}, imports_n: integer,
+                                 fn_names: {integer: string}): (string, const {Range})
+  const imp = strings.writer()
+  defer imp:close()
+  if imports_n > 0 then
+    imp:write(leb(imports_n))
+    for i = 1, imports_n do imp:write(text("env") .. text("f" .. i) .. "\0\0") end
+  end
+  const imp_sec = imports_n > 0 and section(2, imp:drain()) or ""
+  const fn_w = strings.writer()
+  defer fn_w:close()
+  fn_w:write(leb(#lengths))
+  for _ = 1, #lengths do fn_w:write("\0") end
+  const fn_sec = section(3, fn_w:drain())
+  const code_w = strings.writer()
+  defer code_w:close()
+  code_w:write(leb(#lengths))
+  for i = 1, #lengths do
+    const sz = lengths[i]
+    test.assert(sz >= 2, "body size >= 2")
+    code_w:write(leb(sz) .. "\0" .. strings.rep("\1", sz - 2) .. "\11")
+  end
+  const code_body = code_w:drain()
+  const code_sec = section(10, code_body)
+  local name_sec = ""
+  const ids: {integer} = {}
+  for idx = 0, imports_n + #lengths - 1 do
+    if fn_names[idx] then ids[#ids + 1] = idx end
+  end
+  if #ids > 0 then
+    const nw = strings.writer()
+    defer nw:close()
+    nw:write(leb(#ids))
+    for i = 1, #ids do nw:write(leb(ids[i]) .. text(fn_names[ids[i]])) end
+    name_sec = names_section(nw:drain())
+  end
+  const prefix = header .. types .. imp_sec .. fn_sec
+  const wasm = prefix .. code_sec .. name_sec
+  -- Exact zero-based file offsets of each body inside the code section.
+  local off = #prefix + 1 + #leb(#code_body) + #leb(#lengths)
+  const ranges: {Range} = {}
+  for i = 1, #lengths do
+    const sz = lengths[i]
+    off = off + #leb(sz)
+    ranges[i] = Range(off, off + sz)
+    off = off + sz
+  end
+  return wasm, ranges as const {Range}
+end
+
+local function make_std_map(sources: const {string}, segments: const {Seg}): string
+  const mq = strings.writer()
+  defer mq:close()
+  mq:write('{"version":3,"sources":[')
+  for i = 1, #sources do
+    if i > 1 then mq:write(",") end
+    -- Minimal escaping for backslashes & quotes used in test paths.
+    const s1 = strings.gsub(sources[i], "\\\\", function(_: string): string return "\\\\" end)
+    const s = strings.gsub(s1, '"', function(_: string): string return '\\"' end)
+    mq:write('"' .. s .. '"')
+  end
+  mq:write('],"names":[],"mappings":"')
+  local prev_pc, prev_src, prev_line = 0, 0, 0
+  for i = 1, #segments do
+    if i > 1 then mq:write(",") end
+    const seg = segments[i]
+    mq:write(vlq(seg.pc - prev_pc))
+    prev_pc = seg.pc
+    if seg.src ~= nil then
+      const src_i = seg.src as integer
+      mq:write(vlq(src_i - prev_src) .. vlq(seg.line - prev_line) .. "A")
+      prev_src, prev_line = src_i, seg.line
+    end
+  end
+  mq:write('"}')
+  return mq:drain()
+end
+
+-- =========================================================================
+-- Existing core tests (preserved verbatim)
+-- =========================================================================
+
+function test_rows_survive_stripping_and_handoff(_: test.Context)
+  const bytes = image()
+  const output = ok(trace.build(bytes, key(), Running(1000), "fixture.wasm"))
+  const expected = header .. types .. code .. custom("name", "\1\6\1\0\3run") ..
+                   custom("sourceMappingURL", text("fixture.wasm.map"))
+  test.assert(output.wasm == expected)
+  test.assert(strings.find(output.map, '"file":"fixture.wasm"') ~= nil)
+  test.assert(strings.find(output.map, '"mappings":"sBAIA,EACA,C,C"') ~= nil, output.map)
+  test.assert(strings.find(output.map, '"x_titan_function_ranges":[[22,30]]') ~= nil)
+  test.assert(strings.find(output.map, '"x_titan_function_names":["run"]') ~= nil)
+  test.assert(strings.find(output.map, '"x_titan_image":"' .. hex_key() .. '"') ~= nil)
+  test.assert(strings.sub(output.trace_gzip, 1, 10) == "\31\139\8\0\0\0\0\0\0\255")
+  const prepared = ok(trace.prepare_trace(bytes, Running(1000), "fixture.wasm"))
+  const mapped = ok(trace.build_trace(prepared.wasm, prepared.map, key(), Running(1000), "fixture.wasm"))
+  test.assert(mapped.trace_gzip == output.trace_gzip and mapped.map == output.map and mapped.wasm == output.wasm)
+  test.assert(strings.find(prepared.map, "x_titan_") == nil)
+end
+
+function test_link_gated_capabilities(_: test.Context)
+  const namespace = text("env")
+  const imports = "\3" .. namespace .. text("titan_browser_sql_retire_sync") .. "\0\0" ..
+                  namespace .. text("titan_browser_process_linked") .. "\0\0" ..
+                  namespace .. text("titan_browser_thread_spawn") .. "\0\0"
+  const bytes = header .. types .. "\2" .. text(imports) .. code .. unit(start .. instructions .. stop)
+  const before = ok(trace.prepare_trace(bytes, Running(1000)))
+  case before.capabilities.storage when sql() then else raise "lost SQLite capability" end
+  test.assert(before.capabilities.process and before.capabilities.threads)
+  const basic = header .. types .. code
+  const after = ok(trace.build_trace(basic, small_map, key(), Running(1000)))
+  case after.capabilities.storage when none() then else raise "invented storage capability" end
+  test.assert(not after.capabilities.process and not after.capabilities.threads)
+end
+
+function test_final_image_guards(_: test.Context)
+  const forbidden = "\1" .. text("env") .. text("_dlopen") .. "\0\0"
+  const plain = header .. types .. "\2" .. text(forbidden) .. code
+  rejected(trace.build_trace(plain, small_map, key(), Running(1000)), "forbidden symbol _dlopen")
+  const prefix = header .. types .. "\3\2\1\0\10"
+  const body = "\0" .. strings.rep("\1", 7654319) .. "\11"
+  const equal = prefix .. "\182\151\211\3\1\177\151\211\3" .. body
+  const large = prefix .. "\183\151\211\3\1\178\151\211\3" .. body .. "\11"
+  const map = '{"version":3,"names":[],"sources":["src/demo.titan"],"mappings":"4BAQY"}'
+  const why = 'exceeds maximum of 7654321 bytes; first mapped source "src/demo.titan":9:13'
+  const image_ok = ok(trace.build_trace(equal, map, key(), Running(1000)))
+  test.assert(image_ok.wasm == equal)
+  rejected(trace.build_trace(large, map, key(), Running(1000)), why)
+  const lines = unit("\0\5\2\5\0\0\0\3\8\5\13\1\2\1" .. stop)
+  rejected(trace.build(large .. lines, key(), Running(1000)), why)
+end
+
+function test_duplicate_pc_and_body_gap(_: test.Context)
+  const plain = header .. types .. code
+  const prefix = '{"version":3,"names":[],"sources":["demo.titan","skip.c"],"mappings":"'
+  const overwritten = ok(trace.build_trace(plain, prefix .. 'sBAAA,ACAA,CAAA"}', key(), Running(1000)))
+  const unmapped = ok(trace.build_trace(plain, prefix .. 'sB,C"}', key(), Running(1000)))
+  test.assert(overwritten.trace_gzip == unmapped.trace_gzip)
+  const named = ok(trace.build_trace(plain, small_map, key(), Running(1000)))
+  test.assert(overwritten.trace_gzip ~= named.trace_gzip)
+end
+
+function test_binary_bounds_and_dead_sequences(_: test.Context)
+  const base = header .. types .. code
+  rejected(trace.build(base, key(), Running(1000)), "missing .debug_line")
+  rejected(trace.build(base .. unit(start .. "\1"), key(), Running(1000)), "unterminated")
+  rejected(trace.build(base .. unit(start .. "\4\2\1" .. stop), key(), Running(1000)), "undefined")
+  rejected(trace.build(base .. unit(start .. "\0\9\2"), key(), Running(1000)), "truncated")
+  rejected(trace.build(base .. unit("") .. unit(""), key(), Running(1000)), "duplicate .debug_line")
+  rejected(trace.build(header .. "\0\128\128\128\128\16", key(), Running(1000)), "LEB overflow")
+  rejected(trace.build(base .. custom("name", "\1\3\1\1\0"), key(), Running(1000)), "name index")
+  rejected(trace.build(base, "wrong", Running(1000)), "32-byte")
+  rejected(trace.build(base, key(), Running(1000), "private/app.wasm"), "basename")
+  rejected(trace.build_trace(image(), small_map, key(), Running(1000)), "unstripped DWARF")
+  const dead = "\0\5\2\255\255\255\255\1\2\3" .. stop
+  const output = ok(trace.prepare_trace(base .. unit(dead), Running(1000)))
+  test.assert(strings.find(output.map, '"sources":[]') ~= nil)
+  case trace.build(image(), key(), Running(3)) when cancelled() then else raise "cancelled job ran" end
+end
+
+function test_premapped_schema_and_vlq_errors(_: test.Context)
+  const base = header .. types .. code
+  const bad = {"D", "sBA", "sBAAAAA", "sBCAAA", "sBAAA,", "sBAAA;;C", "///////", "?"}
+  for i = 1, #bad do
+    const map = '{"version":3,"names":[],"sources":["demo.titan"],"mappings":"' .. bad[i] .. '"}'
+    case trace.build_trace(base, map, key(), Running(1000))
+    when failed(issues) then test.assert(#issues == 1)
+    else raise "accepted invalid mappings: " .. bad[i] end
+  end
+  rejected(trace.build_trace(base, '{"version":3,"names":[],"sources":[]}', key(), Running(1000)), "source map")
+  const extended = strings.sub(small_map, 1, -2) .. ',"x_titan_image":"fake"}'
+  rejected(trace.build_trace(base, extended, key(), Running(1000)), "source map already contains x_titan_image")
+end
+
+-- =========================================================================
+-- Migrated spec/browser_trace_map_spec.lua comprehensive coverage
+-- =========================================================================
+
+-- Covers L53, L65, L87, L95, L210, L213.
+function test_final_map_imports_exports_padded_lebs_and_json_escapes(_: test.Context)
+  const std = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAAA,E","x_other":{"keep":[null,true,false,1.25e+2]}}\n'
+  const wasm = two_fn_image(names_section("\2\0" .. text("module_ℳ_run_titan") .. "\1" .. text('quoted"name')))
+  const out = ok(trace.build_trace(wasm, std, key(), Running(1000)))
+  test.assert(strings.sub(out.map, 1, #std - 2) == strings.sub(std, 1, -3),
+              "standard map bytes and x_other extension were not preserved verbatim")
+  const base_off = #header + #types + 5 + 4
+  test.assert(strings.find(out.map, '"x_titan_image":"' .. hex_key() .. '"') ~= nil)
+  test.assert(strings.find(out.map, '"x_titan_function_imports":0') ~= nil)
+  test.assert(strings.find(out.map, '"x_titan_function_ranges":[[' .. base_off .. ',' .. (base_off + 2) ..
+                                    '],[' .. (base_off + 3) .. ',' .. (base_off + 6) .. ']]') ~= nil, out.map)
+  test.assert(strings.find(out.map, '"x_titan_function_names":["module_ℳ_run_titan","quoted\\"name"]') ~= nil, out.map)
+  -- Standard optional extensions (ignoreList, x_google_ignoreList) and deep extensions up to depth 128 survive verbatim.
+  const ig_map = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAAA,E","ignoreList":[0],"x_google_ignoreList":[0],"deep33":' ..
+                 strings.rep("[", 33) .. "0" .. strings.rep("]", 33) .. ',"deep":' ..
+                 strings.rep("[", 127) .. "0" .. strings.rep("]", 127) .. ',"deepObj":' ..
+                 strings.rep('{"a":', 127) .. "0" .. strings.rep("}", 127) .. "}"
+  const ig_out = ok(trace.build_trace(wasm, ig_map, key(), Running(1000)))
+  test.assert(strings.sub(ig_out.map, 1, #ig_map - 1) == strings.sub(ig_map, 1, -2),
+              "ignoreList/deep extension bytes were not preserved verbatim")
+  -- Already-extended maps and all four reserved x_titan_* keys are refused specifically.
+  rejected(trace.build_trace(wasm, out.map, key(), Running(1000)), "source map already contains x_titan_image")
+  const reserved: const {string} = {
+    "x_titan_image", "x_titan_function_imports", "x_titan_function_ranges", "x_titan_function_names",
+  }
+  for i = 1, #reserved do
+    const dup = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAAA,E","' ..
+                reserved[i] .. '":0}'
+    rejected(trace.build_trace(wasm, dup, key(), Running(1000)), "source map already contains " .. reserved[i])
+  end
+
+  -- L65: Counts only function imports across all 5 import kinds and indexes names imports-first.
+  const t2 = section(1, "\2\96\0\0\96\2\127\126\1\124")
+  const imps = section(2, "\6" .. text("env") .. text("left") .. "\0\1" ..
+                          text("env") .. text("memory") .. "\2\1\1\2" ..
+                          text("env") .. text("table") .. "\1\112\0\1" ..
+                          text("env") .. text("global") .. "\3\127\0" ..
+                          text("env") .. text("tag") .. "\4\0\0" ..
+                          text("env") .. text("right") .. "\0\0")
+  const imp_wasm = header .. t2 .. imps .. section(3, "\2\0\0") .. section(10, "\2\2\0\11\3\0\1\11") ..
+                   names_section("\2\1" .. text("imported") .. "\3" .. text("defined"))
+  const imp_out = ok(trace.build_trace(imp_wasm, std, key(), Running(1000)))
+  test.assert(strings.find(imp_out.map, '"x_titan_function_imports":2') ~= nil, imp_out.map)
+  test.assert(strings.find(imp_out.map, '"x_titan_function_names":[null,"imported",null,"defined"]') ~= nil, imp_out.map)
+
+  -- L87: Bounded 5-byte padded LEBs and skipped optional custom & unknown name subsections.
+  const padded = header .. types .. "\3\135\128\128\128\0\130\128\128\128\0\0\0" ..
+                 section(10, "\2\2\0\11\3\0\1\11") ..
+                 custom("optional", "opaque") ..
+                 custom("name", section(9, "opaque") .. section(1, "\0"))
+  const pad_out = ok(trace.build_trace(padded, std, key(), Running(1000)))
+  test.assert(strings.find(pad_out.map, '"x_titan_function_names":[null,null]') ~= nil)
+
+  -- L95: Exports with all 7 Wasm valtypes + local function & memory export.
+  const exp_wasm = header .. section(1, "\2\96\7\127\126\125\124\123\112\111\0\96\1\127\1\127") ..
+                   section(2, "\1" .. text("env") .. text("input") .. "\0\0") ..
+                   section(3, "\1\1") ..
+                   section(7, "\3" .. text("exported") .. "\0\0" .. text("run") .. "\0\1" .. text("memory") .. "\2\0") ..
+                   section(10, "\1\4\0\32\0\11")
+  const exp_out = ok(trace.build_trace(exp_wasm, std, key(), Running(1000)))
+  test.assert(strings.find(exp_out.map, '"x_titan_function_imports":1') ~= nil)
+
+  -- L210: Accepts empty trailing generated lines.
+  const trail_map = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAA;;"}'
+  ok(trace.build_trace(wasm, trail_map, key(), Running(1000)))
+
+  -- L213: Accepts JSON escapes, paired surrogates, empty/null/string sourcesContent; rejects bad key.
+  const contents: const {string} = {"", "null", '"source\\ntext"'}
+  for i = 1, #contents do
+    const esc = '{"version":3,"sources":["\\ud835\\udc00\\/\\\\\\b\\f\\n\\r\\t\\""],"names":[],"mappings":"AAAA,EAAA","sourcesContent":[' ..
+                contents[i] .. ']}'
+    ok(trace.build_trace(wasm, esc, key(), Running(1000)))
+  end
+  rejected(trace.build_trace(wasm, std, "UPPER", Running(1000)), "32-byte")
+end
+
+local record BadCase
+  const input: string
+  const expect: string
+end
+
+-- Covers all 38 malformed final Wasm cases (L155 x 2).
+function test_malformed_final_wasm_matrix(_: test.Context)
+  const std = '{"version":3,"sources":["demo.titan"],"names":["run"],"mappings":"AAAAA,E"}'
+  const fns = section(3, "\2\0\0")
+  const c2 = section(10, "\2\2\0\11\3\0\1\11")
+  const cases: const {BadCase} = {
+    BadCase("other", "invalid Wasm image"),
+    BadCase("\0asm\2\0\0\0", "invalid Wasm image"),
+    BadCase(header .. "\3\5\0", "truncated binary input"),
+    BadCase(header .. "\3\128", "truncated binary input"),
+    BadCase(header .. "\3\255\255\255\255\16", "Wasm unsigned LEB overflow"),
+    BadCase(header .. "\3\128\128\128\128\128\0", "Wasm unsigned LEB overflow"),
+    BadCase(two_fn_image() .. c2, "invalid Wasm section order"),
+    BadCase(header .. types .. c2 .. fns, "Wasm function/code counts disagree"),
+    BadCase(header .. section(14, ""), "invalid Wasm section order"),
+    BadCase(header .. types .. fns, "missing Wasm code section"),
+    BadCase(header .. types .. section(3, "\1\0") .. c2, "Wasm function/code counts disagree"),
+    BadCase(header .. types .. section(3, "\1\0") .. section(10, "\1\0"), "empty Wasm function body"),
+    BadCase(header .. types .. section(3, "\1\0") .. section(10, "\1\5\0"), "truncated binary input"),
+    BadCase(header .. types .. section(3, "\127"), "invalid Wasm vector count"),
+    BadCase(header .. types .. section(3, "\0\0"), "trailing bytes in Wasm section"),
+    BadCase(two_fn_image(names_section("\0") .. names_section("\0")), "duplicate Wasm name section"),
+    BadCase(two_fn_image(custom("name", section(1, "\0") .. section(1, "\0"))), "duplicate Wasm function name subsection"),
+    BadCase(two_fn_image(names_section("\1\2" .. text("outside"))), "invalid Wasm function name index"),
+    BadCase(two_fn_image(names_section("\2\0" .. text("first") .. "\0" .. text("second"))), "duplicate Wasm function name index"),
+    BadCase(two_fn_image(names_section("\1\0" .. text("\255"))), "invalid UTF-8 in Wasm name"),
+    BadCase(two_fn_image(names_section("\1\0\127x")), "truncated binary input"),
+    BadCase(two_fn_image(names_section("\127")), "invalid Wasm vector count"),
+    BadCase(two_fn_image(names_section("\0\0")), "trailing bytes in Wasm section"),
+    BadCase(two_fn_image(custom("name", "\1\127")), "truncated binary input"),
+    BadCase(header .. types .. section(2, "\1" .. text("env") .. text("x") .. "\9"), "invalid Wasm import kind"),
+    BadCase(header .. types .. section(2, "\1" .. text("env") .. text("x")), "truncated binary input"),
+    BadCase(header .. types .. section(2, "\1" .. text("env") .. text("x") .. "\1"), "truncated binary input"),
+    BadCase(header .. types .. section(2, "\1" .. text("env") .. text("x") .. "\2\4\1"), "unsupported Wasm limits"),
+    BadCase(header .. types .. section(2, "\1" .. text("env") .. text("x") .. "\3\127\2"), "invalid Wasm global mutability"),
+    BadCase(header .. section(1, "\1\94\0\0"), "unsupported Wasm type form"),
+    BadCase(header .. section(1, "\1\96\1\99\0"), "unsupported Wasm value type"),
+    BadCase(header .. section(1, "\1\96\9"), "invalid Wasm vector count"),
+    BadCase(header .. section(1, "\1\96\0\0") .. section(2, "\1" .. text("env") .. text("x") .. "\0\1"), "invalid Wasm import type index"),
+    BadCase(header .. types .. section(2, "\1" .. text("env") .. text("x") .. "\4"), "truncated binary input"),
+    BadCase(header .. section(1, "\1\96\0\0") .. section(2, "\1" .. text("env") .. text("t") .. "\4\0\1"), "invalid Wasm import type index"),
+    BadCase(header .. types .. section(7, "\1" .. text("x") .. "\9\0"), "invalid Wasm export"),
+    BadCase(header .. types .. section(7, "\1" .. text("x")), "truncated binary input"),
+    BadCase(header .. types .. fns .. section(7, "\2" .. text("x") .. "\0\0" .. text("x") .. "\0\0") .. c2, "duplicate Wasm export name"),
+  }
+  test.assert(#cases == 38)
+  for i = 1, #cases do
+    rejected(trace.build_trace(cases[i].input, std, key(), Running(1000)), cases[i].expect)
+  end
+  -- Also confirm surrogate and overlong UTF-8 in function name are rejected specifically as UTF-8.
+  rejected(trace.build_trace(two_fn_image(names_section("\1\0" .. text("\237\160\128"))), std, key(), Running(1000)), "UTF-8")
+  rejected(trace.build_trace(two_fn_image(names_section("\1\0" .. text("\192\128"))), std, key(), Running(1000)), "UTF-8")
+end
+
+-- Covers all 27 malformed standard JSON maps (L187 x 2) and all 19 malformed mappings (L202 x 2).
+function test_malformed_standard_maps_and_mappings_matrix(_: test.Context)
+  const wasm = two_fn_image()
+  const bad_maps: const {BadCase} = {
+    BadCase("", "expected a JSON value"),
+    BadCase("[]", "expected JSON object"),
+    BadCase(small_map .. "x", "unexpected data after JSON value"),
+    BadCase('{"version":3,"version":3,"sources":[],"names":[],"mappings":""}', "duplicate JSON object member"),
+    BadCase('{version:3}', "expected a quoted object key"),
+    BadCase('{"version" 3}', "expected ':' after object key"),
+    BadCase('{"version":3 "sources":[]}', "expected ',' or '}' after object member"),
+    BadCase('{"version":3,}', "expected a quoted object key"),
+    BadCase('{"version":"unterminated}', "expected closing quote"),
+    BadCase('{"version":"\\x"}', "invalid JSON string escape"),
+    BadCase('{"version":"\\u00xx"}', "expected a hexadecimal digit in Unicode escape"),
+    BadCase('{"version":"\\ud800"}', "expected a low surrogate escape"),
+    BadCase('{"version":"\\udfff"}', "unexpected low surrogate escape"),
+    BadCase('{"version":"\255"}', "invalid UTF-8 in JSON string"),
+    BadCase('{"version":03}', "leading zero in JSON number"),
+    BadCase('{"version":3.}', "expected a digit after decimal point"),
+    BadCase('{"version":3e+}', "expected an exponent digit"),
+    BadCase('{"version":3e999}', "number is outside the finite float range"),
+    BadCase('{"version":2,"sources":["a.titan"],"names":[],"mappings":""}', "invalid source-map version"),
+    BadCase('{"version":3,"sections":[],"sources":["a.titan"],"names":[],"mappings":""}', "indexed source maps are unsupported"),
+    BadCase('{"version":3,"sources":{},"names":[],"mappings":""}', "expected JSON array for sources"),
+    BadCase('{"version":3,"sources":["a.titan"],"names":[null],"mappings":""}', "expected JSON string in names"),
+    BadCase('{"version":3,"sources":["a.titan"],"names":[],"mappings":null}', "expected JSON string for mappings"),
+    BadCase('{"version":3,"file":false,"sources":["a.titan"],"names":[],"mappings":""}', "expected JSON string for file"),
+    BadCase('{"version":3,"sources":["a.titan"],"sourcesContent":[null,null],"names":[],"mappings":""}', "source map sourcesContent count mismatch"),
+    BadCase('{"version":3,"sources":["a.titan"],"sourcesContent":[3],"names":[],"mappings":""}', "expected JSON string or null in sourcesContent"),
+    BadCase('{"extra":' .. strings.rep("[", 128) .. "0" .. strings.rep("]", 128) .. "}", "JSON container nesting exceeds max_depth"),
+  }
+  test.assert(#bad_maps == 27)
+  for i = 1, #bad_maps do
+    rejected(trace.build_trace(wasm, bad_maps[i].input, key(), Running(1000)), bad_maps[i].expect)
+  end
+  -- Also verify S0's 257-nested-array case is rejected cleanly with the exact depth diagnostic.
+  rejected(trace.build_trace(wasm, '{"extra":' .. strings.rep("[", 257) .. "0" .. strings.rep("]", 257) .. "}",
+                             key(), Running(1000)), "JSON container nesting exceeds max_depth")
+
+  const bad_mappings: const {BadCase} = {
+    BadCase("!", "invalid source-map VLQ"),
+    BadCase("g", "truncated binary input"),
+    BadCase("///////", "source-map VLQ overflow"),
+    BadCase("gggggggg", "overlong source-map VLQ"),
+    BadCase("D", "nonmonotonic source-map offset"),
+    BadCase("+/////H,+/////H", "nonmonotonic source-map offset"),
+    BadCase("AA", "truncated binary input"),
+    BadCase("AAA", "truncated binary input"),
+    BadCase("AAAAAA", "invalid source-map segment arity"),
+    BadCase("ACAA", "invalid source-map source index"),
+    BadCase("ADAA", "invalid source-map source index"),
+    BadCase("AADA", "invalid source-map location"),
+    BadCase("AAAD", "invalid source-map location"),
+    BadCase("AAAAC", "invalid source-map name index"),
+    BadCase("AAAA,", "empty source-map segment"),
+    BadCase("AAAA,,AAAA", "empty source-map segment"),
+    BadCase("AAAA,;", "empty source-map segment"),
+    BadCase("AAAA;AAAA", "invalid generated source-map line"),
+    BadCase(";AAAA", "invalid generated source-map line"),
+  }
+  test.assert(#bad_mappings == 19)
+  for i = 1, #bad_mappings do
+    const doc = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"' .. bad_mappings[i].input .. '"}'
+    rejected(trace.build_trace(wasm, doc, key(), Running(1000)), bad_mappings[i].expect)
+  end
+end
+
+-- Covers TTRC binary table semantics (L307, L325, L342, L358, L383, L397, L440).
+function test_ttrc_table_inlining_coalescing_fuzz_layout_multichunk_and_limits(_: test.Context)
+  -- 1. L307: C inlined into body as gap, Titan inlined from another file, C-only, wholly unmapped.
+  do
+    const wasm, ranges = build_ranges_wasm({20, 10, 10, 10}, 1, {
+      [0] = "import", [1] = "trampoline_titan", [2] = "caller_titan", [4] = "unnamed_c",
+    })
+    const sources: const {string} = {"path/coroutine.titan", "runtime/minicoro.c", "C:\\path\\other.titan"}
+    const b1, b2, b3, b4 = ranges[1].first, ranges[2].first, ranges[3].first, ranges[4].first
+    const segs: const {Seg} = {
+      Seg(b1, 1, 65), Seg(b1 + 5, 0, 43), Seg(b1 + 10, 1, 65),
+      Seg(b2, 0, 9), Seg(b2 + 5, 2, 4),
+      Seg(b3, 1, 0), Seg(b4, nil, 0),
+    }
+    const out = ok(trace.build_trace(wasm, make_std_map(sources, segs), key(), Running(5000)))
+    const tbl = decode_ttrc(gunzip_fixed(out.trace_gzip))
+    test.assert(#tbl.bases == 2 and tbl.bases[1] == "coroutine.titan" and tbl.bases[2] == "other.titan")
+    test.assert(tbl.bodies[1].file == "coroutine.titan" and tbl.bodies[2].file == "coroutine.titan" and
+                tbl.bodies[3].file == "?" and tbl.bodies[4].file == "?")
+    test.assert(#tbl.names == 5 and tbl.names[1] == "import" and tbl.names[2] == "trampoline_titan" and
+                tbl.names[3] == "caller_titan" and tbl.names[4] == "" and tbl.names[5] == "unnamed_c")
+    test.assert(#tbl.rows == 4 and tbl.rows[1].pc == b1 + 5 and tbl.rows[1].line == 44 and
+                tbl.rows[2].pc == b1 + 10 and tbl.rows[2].file == nil and tbl.rows[2].line == 44 and
+                tbl.rows[3].pc == b2 and tbl.rows[3].line == 10 and
+                tbl.rows[4].pc == b2 + 5 and tbl.rows[4].file == "other.titan" and tbl.rows[4].line == 5)
+    for pc = b1 - 4, ranges[4].limit + 4 do
+      const ef?, el? = oracle_locate(segs, sources, ranges, pc)
+      const gf?, gl? = locate_ttrc(tbl, pc)
+      test.assert(ef == gf and el == gl, "L307 mismatch at pc " .. pc)
+    end
+  end
+
+  -- 2. L325: Coalesces repeated locations, keeps last segment at one offset, drops outside-body segments.
+  do
+    const wasm, ranges = build_ranges_wasm({10, 5, 10}, 0, {})
+    const sources: const {string} = {"a/one.titan", "b/one.titan", "helper.c"}
+    const b1, b3 = ranges[1].first, ranges[3].first
+    const segs: const {Seg} = {
+      Seg(4, 0, 1), Seg(b1, 0, 2), Seg(b1 + 2, 0, 2), Seg(b1 + 2, 1, 2),
+      Seg(b1 + 4, nil, 0), Seg(b1 + 4, 0, 2), Seg(b1 + 6, 0, 3), Seg(b1 + 6, 2, 7),
+      Seg(b1 + 8, 0, 3), Seg(b3, 0, 9), Seg(b3 + 1, 0, 9),
+    }
+    const out = ok(trace.build_trace(wasm, make_std_map(sources, segs), key(), Running(5000)))
+    const tbl = decode_ttrc(gunzip_fixed(out.trace_gzip))
+    test.assert(#tbl.bases == 1 and tbl.bases[1] == "one.titan")
+    test.assert(#tbl.rows == 4 and tbl.rows[1].pc == b1 and tbl.rows[1].line == 3 and
+                tbl.rows[2].pc == b1 + 6 and tbl.rows[2].file == nil and
+                tbl.rows[3].pc == b1 + 8 and tbl.rows[3].line == 4 and
+                tbl.rows[4].pc == b3 and tbl.rows[4].line == 10)
+    for pc = 0, ranges[3].limit + 2 do
+      const ef?, el? = oracle_locate(segs, sources, ranges, pc)
+      const gf?, gl? = locate_ttrc(tbl, pc)
+      test.assert(ef == gf and el == gl, "L325 mismatch at pc " .. pc)
+    end
+  end
+
+  -- 3. L342: Names only what replaces a segment at a body's start.
+  do
+    const wasm, ranges = build_ranges_wasm({10, 10}, 0, {})
+    const sources: const {string} = {"stale.titan", "actual.titan", "inlined.c", "own.titan"}
+    const b1, b2 = ranges[1].first, ranges[2].first
+    const segs: const {Seg} = {
+      Seg(b1, 0, 98), Seg(b1, 1, 0), Seg(b1 + 4, 1, 1),
+      Seg(b2, 0, 5), Seg(b2, 2, 7), Seg(b2 + 4, 3, 2),
+    }
+    const out = ok(trace.build_trace(wasm, make_std_map(sources, segs), key(), Running(5000)))
+    const tbl = decode_ttrc(gunzip_fixed(out.trace_gzip))
+    test.assert(#tbl.bases == 2 and tbl.bases[1] == "actual.titan" and tbl.bases[2] == "own.titan")
+    test.assert(tbl.bodies[1].file == "actual.titan" and tbl.bodies[2].file == "own.titan")
+    test.assert(#tbl.rows == 3)
+    for pc = b1 - 2, ranges[2].limit + 2 do
+      const ef?, el? = oracle_locate(segs, sources, ranges, pc)
+      const gf?, gl? = locate_ttrc(tbl, pc)
+      test.assert(ef == gf and el == gl, "L342 mismatch at pc " .. pc)
+    end
+  end
+
+  -- 4. L358: Deterministic LCG 400-segment generated map matches oracle at every single PC.
+  do
+    local seed = 12345
+    const next_rnd = function(limit: integer): integer
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      return seed % limit
+    end
+    const lengths: {integer} = {}
+    for _ = 1, 25 do lengths[#lengths + 1] = 4 + next_rnd(28) end
+    const wasm, ranges = build_ranges_wasm(lengths as const {integer}, 0, {})
+    const sources: const {string} = {"src/a.titan", "lib/b.titan", "src/c.c", "lua/lvm.c", "other/a.titan"}
+    const segs: {Seg} = {}
+    local pc = ranges[1].first - 2
+    while pc < ranges[#ranges].limit + 2 and #segs < 400 do
+      pc = pc + next_rnd(3)
+      const src = next_rnd(6)
+      if src == 5 then segs[#segs + 1] = Seg(pc, nil, 0)
+      else segs[#segs + 1] = Seg(pc, src, next_rnd(4)) end
+    end
+    const segs_c = segs as const {Seg}
+    const out = ok(trace.build_trace(wasm, make_std_map(sources, segs_c), key(), Running(10000)))
+    const tbl = decode_ttrc(gunzip_fixed(out.trace_gzip))
+    test.assert(#tbl.rows < #segs_c)
+    for at = ranges[1].first - 2, ranges[#ranges].limit + 2 do
+      const ef?, el? = oracle_locate(segs_c, sources, ranges, at)
+      const gf?, gl? = locate_ttrc(tbl, at)
+      test.assert(ef == gf and el == gl, "L358 fuzz mismatch at pc " .. at)
+    end
+  end
+
+  -- 5. L383: Exact TTRC binary layout size formula & identity binding.
+  do
+    const wasm = two_fn_image(names_section("\2\0" .. text("module_ℳ_run_titan") .. "\1" .. text('quoted"name')))
+    const std = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAAA,E"}'
+    const out = ok(trace.build_trace(wasm, std, key(), Running(1000)))
+    const raw = gunzip_fixed(out.trace_gzip)
+    const tbl = decode_ttrc(raw)
+    test.assert(tbl.identity == hex_key())
+    const expected_layout = 92 + 4 * (2 * 2 + 0 + 0 + 2 + 1) + 2 * (0 + 2) + #'module_ℳ_run_titanquoted"name'
+    test.assert(#raw == expected_layout, "layout " .. #raw .. " ~= " .. expected_layout)
+  end
+
+  -- 6. L397: Multi-chunk (> 8200 rows, > 16 KiB slab boundary) + wide VLQ line/pc deltas.
+  do
+    const line_steps: const {integer} = {1, -1, 15, -15, 16, -16, 2048, -2048, 2049, -2049, 5000, -5000}
+    const body_len = 90000
+    const wasm, ranges = build_ranges_wasm({body_len}, 0, {})
+    const sources: const {string} = {"alpha.titan", "beta.titan"}
+    const segs: {Seg} = {}
+    local pc, line = ranges[1].first, 0
+    for i = 1, 8200 do
+      const step = line_steps[((i - 1) % #line_steps) + 1]
+      local nl = line + step
+      if nl < 0 then nl = 3000 + (i % 17) end
+      line = nl
+      pc = pc + (i == 4096 and 4097 or (i == 8192 and 16385 or 2))
+      const src = (i % 2 == 0) and 0 or 1
+      segs[i] = Seg(pc, src, line)
+    end
+    const out = ok(trace.build_trace(wasm, make_std_map(sources, segs as const {Seg}), key(), Running(50000)))
+    const tbl = decode_ttrc(gunzip_fixed(out.trace_gzip))
+    test.assert(#tbl.rows == 8200)
+    const probes: const {integer} = {1, 2, 4095, 4096, 4097, 8191, 8192, 8193, 8200}
+    for i = 1, #probes do
+      const idx = probes[i]
+      const exp = segs[idx]
+      const exp_file = sources[(exp.src as integer) + 1]
+      test.assert(tbl.rows[idx].pc == exp.pc and tbl.rows[idx].file == exp_file and tbl.rows[idx].line == exp.line + 1)
+      const gf?, gl? = locate_ttrc(tbl, exp.pc)
+      test.assert(gf == exp_file and gl == exp.line + 1)
+    end
+  end
+
+  -- 7. L440: Unused sources do not count toward the 32,767 basename limit; 32,768 used basenames fail.
+  do
+    const wasm, ranges = build_ranges_wasm({33000}, 0, {})
+    const many: {string} = {}
+    const used: {Seg} = {}
+    for i = 1, 32768 do
+      many[i] = "s" .. i .. ".titan"
+      used[i] = Seg(ranges[1].first + i - 1, i - 1, 0)
+    end
+    const many_c = many as const {string}
+    -- Unused sources succeed even with 32,768 declared.
+    ok(trace.build_trace(wasm, make_std_map(many_c, {}), key(), Running(100000)))
+    -- 32,768 distinct Titan basenames actually referenced inside a body fail cleanly.
+    rejected(trace.build_trace(wasm, make_std_map(many_c, used as const {Seg}), key(), Running(200000)),
+             "too many Titan trace basenames")
+  end
+end
+
+-- Covers body byte limits (L554, L559, L575, L581) and rejected-body attribution (L598, L605, L613, L626).
+function test_body_limits_and_rejected_body_attribution(_: test.Context)
+  const MAX_BODY = 7654321
+  const make_body_wasm = function(sizes: const {integer}, imp_n: integer, fn_names: {integer: string}): (string, const {Range})
+    return build_ranges_wasm(sizes, imp_n, fn_names)
+  end
+
+  -- L554: 7654320 and 7654321 accepted.
+  const w_below, _ = make_body_wasm({MAX_BODY - 1}, 0, {})
+  ok(trace.build_trace(w_below, '{"version":3,"sources":[],"names":[],"mappings":""}', key(), Running(1000)))
+  const w_exact, _ = make_body_wasm({MAX_BODY}, 0, {})
+  ok(trace.build_trace(w_exact, '{"version":3,"sources":[],"names":[],"mappings":""}', key(), Running(1000)))
+
+  -- L559: First oversize body reported with imports-first index (2) and quoted name ('z-first"body').
+  const w_over, r_over = make_body_wasm({MAX_BODY + 1, MAX_BODY + 2}, 2, {
+    [1] = "wrong-import", [2] = 'z-first"body', [3] = "a-second-body",
+  })
+  const b1 = r_over[1].first
+  -- L598: First mapped instruction inside body (not preceding pc b1 - 1), with & without sourceRoot.
+  const map_body = function(mappings: string, extra: string?): string
+    return '{"version":3,"sources":["previous.c","actual.browser.titan"],"names":[],"mappings":"' ..
+           mappings .. '"' .. (extra or "") .. '}'
+  end
+  const m_first = vlq(b1 - 1) .. "AAA," .. vlq(2) .. vlq(1) .. vlq(41) .. vlq(6)
+  rejected(trace.build_trace(w_over, map_body(m_first), key(), Running(1000)),
+           'browser image function "z-first\\"body" (Wasm index 2) body is 7654322 bytes, exceeds maximum of 7654321 bytes; first mapped source "actual.browser.titan":42:7')
+  rejected(trace.build_trace(w_over, map_body(m_first, ',"sourceRoot":"https://example.test/src/"'), key(), Running(1000)),
+           'first mapped source "actual.browser.titan":42:7 (sourceRoot "https://example.test/src/")')
+
+  -- L575: Unnamed body (absent and empty string "") identified as "function at Wasm index 0".
+  const w_un1, r_un1 = make_body_wasm({MAX_BODY + 1}, 0, {})
+  const w_un2, _ = make_body_wasm({MAX_BODY + 1}, 0, {[0] = ""})
+  const ub = r_un1[1].first
+  const un_expect = "browser image function at Wasm index 0 body is 7654322 bytes, exceeds maximum of 7654321 bytes; source unavailable"
+  rejected(trace.build_trace(w_un1, '{"version":3,"sources":[],"names":[],"mappings":""}', key(), Running(1000)), un_expect)
+  rejected(trace.build_trace(w_un2, '{"version":3,"sources":[],"names":[],"mappings":""}', key(), Running(1000)), un_expect)
+
+  -- L605: Unmapped same-offset replacement & half-open end boundary.
+  const m_repl = vlq(ub) .. "AAA,A," .. vlq(2) .. vlq(1) .. vlq(4) .. vlq(2)
+  rejected(trace.build_trace(w_un1, map_body(m_repl), key(), Running(1000)),
+           'first mapped source "actual.browser.titan":5:3')
+  rejected(trace.build_trace(w_un1, map_body(vlq(r_un1[1].limit) .. "AAA"), key(), Running(1000)),
+           "source unavailable (no mapped source within function body)")
+
+  -- L613: Wholly unmapped ("", "AAAA", 1-field at body start) and empty source filename "".
+  const unmapped_cases: const {string} = {"", "AAAA", vlq(ub)}
+  for i = 1, #unmapped_cases do
+    rejected(trace.build_trace(w_un1, map_body(unmapped_cases[i]), key(), Running(1000)),
+             "source unavailable (no mapped source within function body)")
+  end
+  rejected(trace.build_trace(w_un1, '{"version":3,"sources":[""],"names":[],"mappings":"' .. vlq(ub) .. 'AAA"}',
+                             key(), Running(1000)),
+           "source unavailable (no mapped source within function body)")
+
+  -- L626: Complete map is validated before trusting a mapped location (VLQ & sourceRoot errors win).
+  rejected(trace.build_trace(w_un1, map_body(vlq(ub) .. "AAA,!"), key(), Running(1000)), "invalid source-map VLQ")
+  rejected(trace.build_trace(w_un1, map_body("AAAA", ',"sourceRoot":7'), key(), Running(1000)), "source map")
+
+  -- L581: Bounded-parser failure preserved cleanly.
+  rejected(trace.build_trace("not Wasm", small_map, key(), Running(1000)), "invalid Wasm image")
+end
+
+-- Covers full DWARF v4 opcodes (L724), line 0/sequence end/restart (L467), --wrap & twins (L488),
+-- all 30 malformed DWARF/image errors (L754), pre-mapped check (L804), VLQ/LEB edge boundaries (L829),
+-- empty/quoted/UTF-8/>20 KiB basename (L914), zero-span ties & dead-sequence undef files (L987),
+-- and DW_LNE_set_address size 1 + mixed-invalid precedence (L1034).
+function test_dwarf_line_program_opcodes_overlap_ties_and_malformed_matrix(_: test.Context)
+  -- 1. L724: Complete DWARF v4 opcode set + define_file + tombstones + stripping.
+  do
+    const define = "def.titan\0\1\0\0"
+    const fn1 = dw_set_address(2) .. dw_advance_line(9) .. dw_copy ..
+                strings.char(13 + (1 - -5) + 14) .. dw_set_file(4) .. dw_copy .. dw_advance_pc(1) .. dw_end_seq
+    const fn2 = dw_set_address(5) .. dw_set_file(2) .. dw_set_col(3) .. dw_advance_line(4) ..
+                dw_copy .. "\9\1\0" .. dw_set_file(3) .. "\6\7\10\12\1" .. dw_copy .. dw_advance_line(-5) .. dw_copy ..
+                "\0\2\4\9" .. "\0" .. leb(#define + 1) .. "\3" .. define .. dw_set_file(5) .. dw_advance_line(7) ..
+                dw_copy .. dw_advance_pc(2) .. dw_end_seq
+    const tomb = dw_set_address(0xffff0000) .. "\8" .. dw_copy .. dw_end_seq
+    const dead = dw_set_address(0) .. dw_copy .. dw_end_seq
+    const dirs: const {string} = {"app"}
+    const files: const {DwarfFile} = {
+      DwarfFile("demo.titan", 1), DwarfFile("/abs/x.c", 1),
+      DwarfFile("plain.c", 0), DwarfFile("C:\\w\\y.titan", 1),
+    }
+    const named = names_section("\1\0" .. text("run"))
+    const wasm = header .. types .. section(3, "\2\0\0") .. custom(".debug_info", "info") ..
+                 section(10, "\2\2\0\11\3\0\1\11") .. named ..
+                 custom("sourceMappingURL", text("old.map")) ..
+                 custom(".debug_line", line_unit(dirs, files, tomb .. fn2 .. dw_end_seq) ..
+                                       line_unit(dirs, files, fn1 .. dead))
+    const prep = ok(trace.prepare_trace(wasm, Running(5000), "t.wasm"))
+    const expected_wasm = header .. types .. section(3, "\2\0\0") .. section(10, "\2\2\0\11\3\0\1\11") ..
+                          named .. custom("sourceMappingURL", text("t.wasm.map"))
+    test.assert(prep.wasm == expected_wasm)
+    const code_off = #header + #types + 5 + 2
+    const exp_m = vlq(code_off + 2) .. vlq(0) .. vlq(9) .. vlq(0) .. "," ..
+                  vlq(1) .. vlq(0) .. vlq(1) .. vlq(0) .. "," ..
+                  vlq(0) .. vlq(1) .. vlq(0) .. vlq(0) .. "," ..
+                  vlq(1) .. "," ..
+                  vlq(1) .. vlq(1) .. vlq(-6) .. vlq(2) .. "," ..
+                  vlq(1) .. vlq(1) .. vlq(0) .. vlq(0) .. "," ..
+                  vlq(0) .. "," ..
+                  vlq(0) .. vlq(1) .. vlq(2) .. vlq(0) .. "," .. vlq(2)
+    test.assert(strings.find(prep.map, '"sources":["app/demo.titan","C:\\\\w\\\\y.titan","/abs/x.c","plain.c","app/def.titan"]') ~= nil, prep.map)
+    test.assert(strings.find(prep.map, '"mappings":"' .. exp_m .. '"') ~= nil, prep.map)
+    const built = ok(trace.build(wasm, key(), Running(5000), "t.wasm"))
+    const mapped = ok(trace.build_trace(prep.wasm, prep.map, key(), Running(5000), "t.wasm"))
+    test.assert(built.trace_gzip == mapped.trace_gzip and built.map == mapped.map)
+    test.assert(strings.sub(gunzip_fixed(built.trace_gzip), 1, 4) == "TTRC")
+  end
+
+  -- 2. L467: Ends DWARF row at sequence end & line 0 inside body, restarts at same offset.
+  do
+    const prog = dw_set_address(2) .. dw_advance_line(4) .. dw_copy ..
+                 dw_advance_pc(2) .. dw_advance_line(1) .. dw_copy ..
+                 dw_advance_pc(1) .. dw_advance_line(-6) .. dw_copy ..
+                 dw_advance_pc(1) .. dw_end_seq ..
+                 dw_set_address(6) .. dw_advance_line(9) .. dw_copy ..
+                 dw_advance_pc(2) .. dw_end_seq
+    const wasm = header .. types .. section(3, "\1\0") ..
+                 section(10, "\1\8\0" .. strings.rep("\1", 6) .. "\11") ..
+                 custom(".debug_line", line_unit({}, {DwarfFile("inside.titan", 0)}, prog))
+    const built = ok(trace.build(wasm, key(), Running(5000), "inside.wasm"))
+    const tbl = decode_ttrc(gunzip_fixed(built.trace_gzip))
+    const code_off = #header + #types + 4 + 2
+    const exp_lines: {integer: integer} = {
+      [2] = 5, [3] = 5, [4] = 6, [5] = 0, [6] = 10, [7] = 10, [8] = 0, [9] = 0,
+    }
+    for rel = 2, 9 do
+      const gf?, gl? = locate_ttrc(tbl, code_off + rel)
+      test.assert(gf == "inside.titan" and gl == exp_lines[rel], "L467 mismatch at +" .. rel)
+    end
+  end
+
+  -- 3. L488: Keeps body's own DWARF sequence over --wrap copy; drops twin & backwards sequences.
+  do
+    const backwards = dw_set_address(19) .. dw_advance_line(49) .. dw_copy ..
+                      dw_set_address(17) .. dw_advance_line(1) .. dw_copy .. dw_advance_pc(4) .. dw_end_seq
+    const own_first = dw_set_address(2) .. dw_advance_line(1) .. dw_copy ..
+                      dw_advance_pc(2) .. dw_advance_line(1) .. dw_copy .. dw_advance_pc(2) .. dw_end_seq
+    const wrapped = dw_set_address(7) .. dw_set_file(2) .. dw_advance_line(19) .. dw_copy ..
+                    dw_advance_pc(2) .. dw_end_seq
+    const wrapper = dw_set_address(7) .. dw_advance_line(9) .. dw_copy ..
+                    dw_advance_pc(2) .. dw_advance_line(1) .. dw_copy .. dw_advance_pc(2) .. dw_end_seq
+    const twin_a = dw_set_address(12) .. dw_advance_line(29) .. dw_copy .. dw_advance_pc(4) .. dw_end_seq
+    const twin_b = dw_set_address(12) .. dw_advance_line(39) .. dw_copy .. dw_advance_pc(4) .. dw_end_seq
+    const body4 = "\4\0\1\1\11"
+    const wasm = header .. types .. section(3, "\4\0\0\0\0") .. section(10, "\4" .. strings.rep(body4, 4)) ..
+                 custom(".debug_line", line_unit({}, {DwarfFile("own.titan", 0), DwarfFile("wrapped.titan", 0)},
+                                                 backwards .. twin_b .. wrapped .. own_first .. wrapper .. twin_a))
+    const built = ok(trace.build(wasm, key(), Running(5000)))
+    const tbl = decode_ttrc(gunzip_fixed(built.trace_gzip))
+    test.assert(#tbl.bases == 1 and tbl.bases[1] == "own.titan")
+    test.assert(tbl.bodies[1].file == "own.titan" and tbl.bodies[2].file == "own.titan" and
+                tbl.bodies[3].file == "?" and tbl.bodies[4].file == "?")
+    const f1?, l1? = locate_ttrc(tbl, tbl.bodies[1].first)
+    const f2?, l2? = locate_ttrc(tbl, tbl.bodies[2].first)
+    test.assert(f1 == "own.titan" and l1 == 2 and f2 == "own.titan" and l2 == 10)
+  end
+
+  -- 4. L829 + L914: Reference VLQ/LEB boundaries, empty map, quoted/control/UTF-8 filenames, >20 KiB basename.
+  do
+    const empty_wasm = two_fn_image(custom(".debug_line", line_unit({}, {}, "")))
+    const emp = ok(trace.prepare_trace(empty_wasm, Running(1000)))
+    test.assert(emp.map == '{"version":3,"sources":[],"names":[],"mappings":""}', emp.map)
+
+    const prog_q = dw_set_address(2) .. dw_advance_line(4) .. dw_copy ..
+                   dw_advance_pc(1) .. dw_set_file(2) .. dw_advance_line(2) .. dw_copy ..
+                   dw_advance_pc(1) .. dw_end_seq ..
+                   dw_set_address(5) .. dw_set_file(3) .. dw_advance_line(7) .. dw_copy ..
+                   dw_advance_pc(3) .. dw_end_seq
+    const q_wasm = two_fn_image(names_section("\2\0" .. text("f_one") .. "\1" .. text("f_two")) ..
+                   custom("sourceMappingURL", text("stale.map")) ..
+                   custom(".debug_line", line_unit({'dir"a\\b'}, {
+                     DwarfFile("ctrl\1\10\31\"\\.titan", 1),
+                     DwarfFile("café_🚀.titan", 0),
+                     DwarfFile("C:\\sub\\dup.titan", 0),
+                   }, prog_q)))
+    const big_name = strings.rep("u", 20480) .. ".wasm"
+    const q_out = ok(trace.build(q_wasm, key(), Running(5000), big_name))
+    test.assert(strings.find(q_out.map, "café_🚀.titan") ~= nil, q_out.map)
+    test.assert(strings.find(q_out.wasm, big_name .. ".map") ~= nil)
+
+    const deltas: const {integer} = {0, 1, 15, 16, 63, 64, 127, 128, 2048, 2049, -1, -15, -16, -64, -65, -2048, -2049, 100000}
+    const body_sz = #deltas * 4 + 4
+    const pw = strings.writer()
+    defer pw:close()
+    pw:write(dw_set_address(2))
+    local cur_addr, cur_line = 2, 1
+    const exp_addrs: {integer} = {}
+    const exp_lines: {integer} = {}
+    for i = 1, #deltas do
+      const step = (cur_line + deltas[i] <= 0) and (5000 - cur_line) or deltas[i]
+      cur_line = cur_line + step
+      pw:write(dw_advance_line(step) .. dw_copy .. dw_advance_pc(4))
+      exp_addrs[i], exp_lines[i] = cur_addr, cur_line
+      cur_addr = cur_addr + 4
+    end
+    pw:write(dw_end_seq)
+    const body = "\0" .. strings.rep("\1", body_sz - 2) .. "\11"
+    const c_sec = section(10, "\1" .. leb(#body) .. body)
+    const e_wasm = header .. types .. section(3, "\1\0") .. c_sec ..
+                   custom(".debug_line", line_unit({}, {DwarfFile("edge.titan", 0)}, pw:drain()))
+    const e_prep = ok(trace.prepare_trace(e_wasm, Running(5000)))
+    const c_off = #header + #types + 4 + (#c_sec - (#body + 1 + #leb(#body)))
+    const sw = strings.writer()
+    defer sw:close()
+    local pg, pl = 0, 0
+    for i = 1, #exp_addrs do
+      const g, l = c_off + exp_addrs[i], exp_lines[i] - 1
+      if i > 1 then sw:write(",") end
+      sw:write(vlq(g - pg) .. "A" .. vlq(l - pl) .. "A")
+      pg, pl = g, l
+    end
+    sw:write("," .. vlq(c_off + cur_addr - pg))
+    test.assert(e_prep.map == '{"version":3,"sources":["edge.titan"],"names":[],"mappings":"' .. sw:drain() .. '"}', e_prep.map)
+  end
+
+  -- 5. L987: Deterministic 4-way zero-span tie-breaking + overlapping owner/partial/twins + undef file in dead/backwards.
+  do
+    const ties = dw_set_address(2) .. dw_set_file(1) .. dw_advance_line(1) .. dw_copy .. dw_end_seq ..
+                 dw_set_address(2) .. dw_set_file(2) .. dw_advance_line(2) .. dw_copy .. dw_end_seq ..
+                 dw_set_address(2) .. dw_set_file(3) .. dw_advance_line(3) .. dw_copy .. dw_end_seq ..
+                 dw_set_address(2) .. dw_set_file(4) .. dw_advance_line(4) .. dw_copy .. dw_end_seq
+    const tie_w = two_fn_image(custom(".debug_line", line_unit({}, {
+      DwarfFile("a.titan", 0), DwarfFile("b.titan", 0), DwarfFile("c.titan", 0), DwarfFile("d.titan", 0),
+    }, ties)))
+    const tie_p = ok(trace.prepare_trace(tie_w, Running(2000)))
+    test.assert(strings.find(tie_p.map, '"sources":["a.titan","b.titan","c.titan","d.titan"]') ~= nil, tie_p.map)
+
+    const ov = dw_set_address(2) .. dw_set_file(1) .. dw_copy .. dw_advance_pc(2) .. dw_end_seq ..
+               dw_set_address(2) .. dw_set_file(2) .. dw_copy .. dw_advance_pc(1) .. dw_end_seq ..
+               dw_set_address(5) .. dw_set_file(3) .. dw_copy .. dw_advance_pc(3) .. dw_end_seq ..
+               dw_set_address(5) .. dw_set_file(4) .. dw_copy .. dw_advance_pc(3) .. dw_end_seq
+    const ov_w = two_fn_image(custom(".debug_line", line_unit({}, {
+      DwarfFile("owner.titan", 0), DwarfFile("partial.titan", 0),
+      DwarfFile("dup1.titan", 0), DwarfFile("dup2.titan", 0),
+    }, ov)))
+    const ov_p = ok(trace.prepare_trace(ov_w, Running(2000)))
+    test.assert(strings.find(ov_p.map, '"sources":["owner.titan"]') ~= nil, ov_p.map)
+
+    const one: const {DwarfFile} = {DwarfFile("ok.titan", 0)}
+    rejected(trace.prepare_trace(two_fn_image(custom(".debug_line",
+      line_unit({}, one, dw_set_address(0xffff0000) .. dw_set_file(9) .. dw_copy .. dw_end_seq))),
+      Running(1000)), "undefined DWARF file")
+    rejected(trace.prepare_trace(two_fn_image(custom(".debug_line",
+      line_unit({}, one, dw_set_address(4) .. dw_copy .. dw_set_address(2) .. dw_set_file(9) .. dw_copy .. dw_end_seq))),
+      Running(1000)), "undefined DWARF file")
+  end
+
+  -- 6. L754 + L804 + L1034: Malformed DWARF/image matrix + unstripped .debug_* on pre-mapped + addr size 1.
+  do
+    const hand = strings.pack("<BBBbBB", 1, 1, 1, -5, 14, 13) .. "\0\1\1\1\1\0\0\0\1\0\0\1app"
+    const unterm = strings.pack("<I2I4", 4, #hand) .. hand .. "\0\0\0"
+    const f1: const {DwarfFile} = {DwarfFile("a.c", 0)}
+    const wl = function(p: string): string return two_fn_image(custom(".debug_line", p)) end
+    const bad_dwarf: const {BadCase} = {
+      BadCase("not-wasm", "invalid Wasm image"),
+      BadCase(header .. "\10\5\0", "truncated binary input"),
+      BadCase(header .. "\10\128", "truncated binary input"),
+      BadCase(header .. "\10" .. strings.rep("\128", 10) .. "\0", "Wasm unsigned LEB overflow"),
+      BadCase(header .. section(0, "\5ab"), "truncated binary input"),
+      BadCase(two_fn_image(custom(".debug_line", "") .. custom(".debug_line", "")), "duplicate .debug_line section"),
+      BadCase(header .. custom(".debug_line", ""), "missing Wasm code section"),
+      BadCase(header .. types .. section(3, "\1\0") .. section(10, "\1\9\0") .. custom(".debug_line", ""), "truncated binary input"),
+      BadCase(header .. "\0" .. strings.rep("\128", 5) .. "\0", "Wasm unsigned LEB overflow"),
+      BadCase(header .. "\0\128\128\128\128\16", "Wasm unsigned LEB overflow"),
+      BadCase(header .. section(0, strings.rep("\128", 5) .. "\0"), "Wasm unsigned LEB overflow"),
+      BadCase(header .. section(0, "\128\128\128\128\16"), "Wasm unsigned LEB overflow"),
+      BadCase(header .. types .. section(10, "\10\0") .. custom(".debug_line", ""), "invalid Wasm vector count"),
+      BadCase(header .. types .. section(10, "\1\128\128\128\128\16") .. custom(".debug_line", ""), "Wasm function/code counts disagree"),
+      BadCase(two_fn_image(), "missing .debug_line section"),
+      BadCase(wl("\1\0"), "truncated binary input"),
+      BadCase(wl("\255\255\255\255"), "64-bit DWARF"),
+      BadCase(wl(strings.pack("<I4", 100) .. "\4\0"), "truncated binary input"),
+      BadCase(wl(line_unit({}, f1, "", UnitOpts {version = 5})), "expected DWARF v4 .debug_line"),
+      BadCase(wl(strings.pack("<I4I2I4", 6, 4, 50)), "truncated binary input"),
+      BadCase(wl(line_unit({}, f1, "", UnitOpts {max_ops = 2})), "unsupported DWARF line header"),
+      BadCase(wl(strings.pack("<I4", #unterm) .. unterm), "unterminated DWARF string"),
+      BadCase(wl(line_unit({}, {DwarfFile("a.c", 3)}, "")), "invalid DWARF file entry"),
+      BadCase(wl(line_unit({}, f1, dw_set_address(2) .. dw_set_file(9) .. dw_copy)), "undefined DWARF file number"),
+      BadCase(wl(line_unit({}, f1, "\0\9\2\0")), "truncated binary input"),
+      BadCase(wl(line_unit({}, f1, "\0\0")), "truncated binary input"),
+      BadCase(wl(line_unit({}, f1, "\0\1\2" .. dw_end_seq)), "invalid DWARF address size"),
+      BadCase(wl(line_unit({}, f1, "\0\11\2" .. strings.rep("\0", 10))), "invalid DWARF address size"),
+      BadCase(wl(line_unit({}, f1, dw_set_address(2) .. dw_copy)), "unterminated DWARF line sequence"),
+      BadCase(wl(line_unit({}, f1, "\9\1")), "truncated binary input"),
+      BadCase(wl(line_unit({}, f1, "\2")), "truncated binary input"),
+      BadCase(wl(line_unit({}, f1, "\0" .. strings.rep("\128", 5) .. "\0")), "Wasm unsigned LEB overflow"),
+    }
+    for i = 1, #bad_dwarf do
+      rejected(trace.build(bad_dwarf[i].input, key(), Running(1000), "t.wasm"), bad_dwarf[i].expect)
+    end
+
+    -- L804: Pre-mapped image must carry no remaining .debug_* custom sections.
+    const dbg_names: const {string} = {".debug_line", ".debug_info", ".debug_abbrev"}
+    for i = 1, #dbg_names do
+      rejected(trace.build_trace(two_fn_image(custom(dbg_names[i], "data")), small_map, key(), Running(1000)),
+               "unstripped DWARF section in pre-mapped image")
+    end
+  end
+end

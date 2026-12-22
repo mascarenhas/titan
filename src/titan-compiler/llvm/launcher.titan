@@ -1,0 +1,176 @@
+-- The runtime binary searches this image-local table with strcmp. Its order
+-- is independent of dependency traversal and preload installation order.
+local function before(left: string, right: string): boolean
+  const common = #left < #right and #left or #right
+  for i = 1, common do
+    const a, b = strings.byte(left, i), (strings.byte(right, i))
+    if a ~= b then return a < b end
+  end
+  return #left < #right
+end
+
+local function catalog_order(modules: const {backend.Module}): const {integer}
+  const order: {integer} = {}
+  for i = 1, #modules do order[i] = i end
+  const sift = function(root: integer, limit: integer)
+    while root * 2 <= limit do
+      local child = root * 2
+      if child < limit and before(modules[order[child]].name, modules[order[child + 1]].name) then
+        child = child + 1
+      end
+      if not before(modules[order[root]].name, modules[order[child]].name) then return end
+      order[root], order[child] = order[child], order[root]
+      root = child
+    end
+  end
+  for i = #order // 2, 1, -1 do sift(i, #order) end
+  for i = #order, 2, -1 do
+    order[1], order[i] = order[i], order[1]
+    sift(1, i - 1)
+  end
+  return order as const {integer}
+end
+
+local function Image:coverage_opener(coverage_modules: const {string}): Function
+  const open = self:declare("titan_coverage_open", internal, i32, {ptr}, uwtable)
+  self:start(open)
+  const state = self:parameter(open, 0)
+  self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(4), self:c_string("coverage table")})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(#coverage_modules), self:int(0)})
+  for i = 1, #coverage_modules do
+    const stem = mangle(coverage_modules[i])
+    const reader = self:declare(stem .. "_coverage_read", imported, i32, {ptr})
+    self:external("lua_pushcclosure", void, {ptr, ptr, i32}, {state, self:address(reader), self:int(0)})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-2), self:integer(i)})
+  end
+  self:ret(self:int(1))
+  return open
+end
+
+local function Image:install(entry: string, modules: const {backend.Module}, no_uv_bootstrap: boolean?,
+                             coverage_modules: (const {string})?): Function
+  local cov_open: Function?
+  if coverage_modules and #coverage_modules > 0 then cov_open = self:coverage_opener(coverage_modules) end
+  const install = self:declare("titan_image_install", internal, void, {ptr}, uwtable)
+  const rows: {integer} = {}
+  const seen: {string: boolean} = {}
+  local selected = false
+  self:start(install)
+  const state = self:parameter(install, 0)
+  for i = 1, #modules do
+    const item = modules[i]
+    const name = self:c_string(item.name)
+    const stem = mangle(item.name)
+    if seen[stem] then raise Failure("LLVMModule", "conflicting linked module: " .. item.name) end
+    seen[stem] = true
+    local resolver, path_id = self:none(), self:none()
+    const provider? = item.provider
+    if provider then
+      case self.spec.source_label
+      when browser() then raise Failure("LLVMModule", "browser programs cannot load a dynamic provider: " .. item.name)
+      end
+      path_id = self:c_string(provider)
+    else
+      resolver = self:address(self:declare(stem .. "_symbols", imported, ptr, {ptr}))
+      const opener = self:address(self:declare("luaopen_" .. stem, imported, i32, {ptr}))
+      self:external("titan_module_preload", void, {ptr, ptr, self.size_type, ptr, ptr},
+                    {state, name, self:size(#item.name), opener, resolver})
+    end
+    if item.name == entry then selected = true end
+    rows[i] = self:structure({name, resolver, path_id})
+  end
+  if not selected then raise Failure("LLVMModule", "program entry is not in the linked catalog") end
+  const order = catalog_order(modules)
+  const sorted: {integer} = {}
+  for i = 1, #order do sorted[i] = rows[order[i]] end
+  const catalog = self:array(sorted as const {integer}, "titan_linked_entries")
+  self:external("titan_entry_catalog", void, {ptr, ptr, self.size_type}, {state, catalog, self:size(#rows)})
+  if cov_open then
+    const cov_name = "titan:coverage/native"
+    self:external("titan_module_preload", void, {ptr, ptr, self.size_type, ptr, ptr},
+                  {state, self:c_string(cov_name), self:size(#cov_name), self:address(cov_open), self:none()})
+  end
+  if no_uv_bootstrap then self:external("titan_entry_skip_bootstrap", void, {ptr}, {state}) end
+  self:ret()
+  return install
+end
+
+local function hex(key: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #key do out:write(strings.format("%02x", (strings.byte(key, i)))) end
+  return out:drain()
+end
+
+local function Image:browser_forward(export_name: string, member: string, result: integer,
+                                     params: const {integer}, flags: integer, has_browser: boolean)
+  const fn = self:declare(export_name, public, result, params, flags)
+  self:start(fn)
+  if has_browser then
+    const args: {integer} = {}
+    for i = 1, #params do args[i] = self:parameter(fn, i - 1) end
+    const target = cmodel.public_entry("titan.browser", member)
+    const out = self:external(target, result, params, args as const {integer})
+    if result == void then self:ret() else self:ret(out) end
+  elseif export_name == "titan_browser_invoke" then
+    self:ret(self:external("titan_entry_invoke_unavailable", i32, {i64}, {self:parameter(fn, 0)}))
+  elseif export_name == "titan_browser_call_sync" then
+    self:ret(self:external("titan_entry_call_sync_unavailable", i32, {ptr}, {self:parameter(fn, 3)}))
+  elseif result == void then self:ret()
+  else self:ret(self:int(3)) end
+end
+
+local function Image:launcher(entry: string, modules: const {backend.Module}, image_key: string?,
+                              no_uv_bootstrap: boolean?, coverage_modules: (const {string})?)
+  const name = self:c_string(entry)
+  const install = self:address(self:install(entry, modules, no_uv_bootstrap, coverage_modules))
+  case self.spec.source_label
+  when browser() then
+    if not image_key or #image_key ~= 32 then raise Failure("LLVMTrace", "browser link requires a SHA-256 image key") end
+    local has_browser, has_thread = false, false
+    for i = 1, #modules do
+      if modules[i].name == "titan.browser" then has_browser = true
+      elseif modules[i].name == "titan.thread" then has_thread = true end
+    end
+    const browser_flag = self:int(flag(has_browser))
+    const identity = self:declare("titan_browser_trace_identity", public, ptr, {}, wasm_export)
+    self:start(identity)
+    self:ret(self:c_string(hex(image_key)))
+    const init = self:declare("titan_browser_initialize", public, i32, {i64}, wasm_export)
+    self:start(init)
+    self:ret(self:external("titan_entry_initialize", i32, {i64, ptr, ptr, i32},
+                           {self:parameter(init, 0), name, install, browser_flag}))
+    const run = self:declare("titan_browser_entry", public, i32, {i64, i32, ptr, ptr}, wasm_export)
+    self:start(run)
+    self:ret(self:external("titan_entry_run", i32, run.params,
+                           {self:parameter(run, 0), self:parameter(run, 1), self:parameter(run, 2), self:parameter(run, 3)}))
+    if has_thread then
+      const t_init = self:declare("titan_browser_initialize_thread", public, i32, {i64}, wasm_export)
+      self:start(t_init)
+      self:ret(self:external("titan_entry_initialize_thread", i32, {i64, ptr, i32},
+                             {self:parameter(t_init, 0), install, browser_flag}))
+      const t_run = self:declare("titan_browser_thread_entry", public, i32, {i64, i32}, wasm_export)
+      self:start(t_run)
+      self:ret(self:external("titan_entry_thread_run", i32, t_run.params,
+                             {self:parameter(t_run, 0), self:parameter(t_run, 1)}))
+    end
+    self:browser_forward("titan_browser_invoke", "invoke", i32, {i64, i32, i32, i32, i32, ptr},
+                         wasm_export, has_browser)
+    self:browser_forward("titan_browser_release_callable", "release_callable", i32, {i32, i32, i32},
+                         wasm_export, has_browser)
+    self:browser_forward("titan_browser_call_sync", "call_sync", i32, {ptr, i32, ptr, ptr},
+                         wasm_export, has_browser)
+    self:browser_forward("titan_browser_callback_enter", "callback_enter", i32, {i32, ptr},
+                         0, has_browser)
+    self:browser_forward("titan_browser_callback_leave", "callback_leave", void, {ptr},
+                         0, has_browser)
+    const close = self:declare("titan_browser_close", public, i32, {i64}, wasm_export)
+    self:start(close)
+    self:ret(self:external("titan_entry_close", i32, close.params, {self:parameter(close, 0)}))
+  else
+    const main = self:declare("main", public, i32, {i32, ptr}, uwtable)
+    self:start(main)
+    self:ret(self:external("titan_entry_main", i32, {i32, ptr, ptr, ptr},
+                           {self:parameter(main, 0), self:parameter(main, 1), name, install}))
+  end
+end

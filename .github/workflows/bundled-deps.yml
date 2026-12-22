@@ -5,33 +5,53 @@ on:
     # Weekly on Mondays at 13:00 UTC.
     - cron: "0 13 * * 1"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run check and print report without creating, updating, or closing the tracking issue"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - "Makefile"
+      - "Makefile.win"
+      - "luarocks.lock"
+      - "titan-*.rockspec"
+      - "vendor/**"
+      - "scripts/check_bundled_deps.lua"
+      - "scripts/json_codec.lua"
+      - "scripts/build_uwasi_bundle.mjs"
+      - "scripts/bootstrap_inputs.tsv"
+      - ".github/workflows/bundled-deps.yml"
 
 permissions:
   contents: read
   issues: write
 
 concurrency:
-  group: bundled-deps-check
+  group: titan-bundled-deps-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  check-dependencies:
-    name: check bundled and rockspec dependencies
-    if: github.event_name == 'workflow_dispatch' || github.repository == 'mascarenhas/titan'
+  check:
+    name: Check bundled & rockspec dependencies
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.repository == 'mascarenhas/titan'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
 
-      - name: Install Lua 5.4
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lua5.4
+      - name: Install Lua 5.4 and curl (zero Python, zero LuaRocks/Busted)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lua5.4 curl
 
-      - name: Run offline unit tests
-        run: lua5.4 spec/check_bundled_deps_spec.lua
+      - name: Run offline bundled-dependency & rockspec union parity check
+        run: |
+          set -euo pipefail
+          lua5.4 scripts/check_bundled_deps.lua --offline --format json --output "$RUNNER_TEMP/offline.json"
 
-      - name: Check bundled and rockspec dependencies
+      - name: Check upstream releases (schedule and manual dispatch only)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -54,8 +74,10 @@ jobs:
           echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
           exit "$rc"
 
-      - name: Sync rolling tracking issue
-        if: steps.check.outputs.exit_code == '0'
+      - name: Sync rolling tracking issue (create, update, or close when current)
+        if: >
+          (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+          && steps.check.outputs.exit_code == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}

@@ -1,0 +1,381 @@
+-- Native migration regressions for spec/coder/test_root_discovery_spec.lua (Batch 6A):
+-- Exercises resolver.discover across root naming, bytewise sort, explicit ordering,
+-- exclusions, input validation, first-containing-tree & symlinked parent prefixes,
+-- shadowing/blocked folder constituents, folder modules, target variants & reserved
+-- spellings, symlinks/broken/excluded/non-regular/hidden entries, filesystem errors,
+-- cancellation, warm re-inventory, and real checkout spec/stdlib/titan inventory.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local record Cancelled end
+function Cancelled:cancelled(): boolean return true end
+local const cancelled_token = Cancelled()
+
+local record CancelAfter
+  remaining: integer
+end
+function CancelAfter:cancelled(): boolean
+  if self.remaining <= 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p.label
+  when external(_, code) then return code
+  end
+end
+
+local function issue_message(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p.message
+  when external(_, _, msg) then return msg
+  end
+end
+
+local function dump_issues(issues: const {diagnostic.Issue}): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #issues do
+    if i > 1 then w:write("; ") end
+    w:write(issue_label(issues[i]) .. ": " .. issue_message(issues[i]))
+  end
+  return w:drain()
+end
+
+local function ok_list(res: diagnostic.Result<|const {string}|>): const {string}
+  case res
+  when ok(list) then return list
+  when failed(issues) then raise dump_issues(issues)
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function expect_fail(res: diagnostic.Result<|const {string}|>, label: string, sub: string?)
+  case res
+  when failed(issues) then
+    test.assert(#issues > 0 and issue_label(issues[1]) == label,
+                "expected " .. label .. ", got " .. dump_issues(issues))
+    if sub then
+      test.assert(strings.find(issue_message(issues[1]), sub) ~= nil,
+                  "expected '" .. sub .. "' in " .. dump_issues(issues))
+    end
+  else raise "expected failure " .. label end
+end
+
+local function same_list(actual: const? {string}, expected: const? {string}, msg: string)
+  test.assert(#actual == #expected, msg .. ": length " .. #actual .. " ~= " .. #expected)
+  for i = 1, #actual do
+    test.assert(actual[i] == expected[i], msg .. " [" .. i .. "]: " .. actual[i] .. " ~= " .. expected[i])
+  end
+end
+
+local function run_cmd(program: string, args: {string})
+  const child = os.spawn(program, args)
+  child.stdin:close()
+  const st = child:wait()
+  test.assert(st.code == 0 and st.signal_number == 0, program .. " failed")
+end
+
+local function mkdir_p(dir: string)
+  if fs.stat(dir) then return end
+  const parent = path.dirname(dir)
+  if parent ~= dir and parent ~= "" then mkdir_p(parent) end
+  do fs.mkdir(dir) catch end
+end
+
+local function put(root: string, rel: string, content: string)
+  const full = path.join(root, rel)
+  mkdir_p(path.dirname(full))
+  fs.write_file(full, content)
+end
+
+local function make_temp(tag: string): string
+  const probe = fs.tmpname()
+  fs.unlink(probe)
+  const dir = probe .. "-" .. tag
+  fs.mkdir(dir)
+  return dir
+end
+
+local function rm_rf(dir: string)
+  run_cmd("rm", {"-rf", dir})
+end
+
+-- L178..L582: root naming, bytewise sort, explicit order, exclusions, validation,
+-- source-root prefixes, symlinked parents, shadowing, blocked constituents, folder modules.
+function test_discovery_naming_selection_roots_and_folders(_: test.Context)
+  const root = make_temp("disc1")
+  defer rm_rf(root)
+  const lin = target.SourceLabel.linux()
+
+  -- L178 + L215 + L235 + L250 + L266: conventional names, ignored helpers, bytewise order, explicit first & override
+  put(root, "n/test.titan", "")
+  put(root, "n/tests.titan", "")
+  put(root, "n/spec.titan", "")
+  put(root, "n/specs.titan", "")
+  put(root, "n/alpha_test.titan", "")
+  put(root, "n/beta_tests.titan", "")
+  put(root, "n/gamma_spec.titan", "")
+  put(root, "n/delta_specs.titan", "")
+  put(root, "n/helper.titan", "")
+  put(root, "n/testing.titan", "")
+  put(root, "n/test_helper.titan", "")
+  put(root, "n/notes.txt", "")
+  put(root, "n/Z_test.titan", "")
+  put(root, "n/a_test.titan", "")
+  put(root, "n/_test.titan", "")
+  put(root, "n/custom_suite.titan", "")
+
+  const nroot = path.join(root, "n")
+  const auto = ok_list(resolver.discover({nroot}, {nroot}, {}, {}, lin, active))
+  same_list(auto, {
+    "Z_test", "_test", "a_test", "alpha_test", "beta_tests",
+    "delta_specs", "gamma_spec", "spec", "specs", "test", "tests",
+  }, "L178/L215 conventional names bytewise")
+
+  -- L235 + L250 + L266: explicit roots come first in CLI order and beat --test-exclude
+  const with_exp = ok_list(resolver.discover({nroot}, {nroot}, {"beta_tests", "a_test"}, {"custom_suite", "a_test"}, lin, active))
+  test.assert(with_exp[1] == "custom_suite" and with_exp[2] == "a_test" and with_exp[3] == "Z_test", "explicit order")
+  for i = 1, #with_exp do test.assert(with_exp[i] ~= "beta_tests", "excluded automatic root must be absent") end
+
+  -- L291 + L303 + L320 + L340 + L352: invalid names, dedup overlapping dirs, empty dir list, empty/NUL dir path
+  expect_fail(resolver.discover({nroot}, {nroot}, {"bad name"}, {}, lin, active), "TestDiscovery", "invalid --test-exclude")
+  expect_fail(resolver.discover({nroot}, {nroot}, {}, {"bad name"}, lin, active), "TestDiscovery", "invalid module name")
+  expect_fail(resolver.discover({nroot}, {}, {}, {}, lin, active), "TestDiscovery", "at least one --test-dir")
+  expect_fail(resolver.discover({nroot}, {nroot, ""}, {}, {}, lin, active), "TestDirectory", "invalid --test-dir")
+  expect_fail(resolver.discover({nroot}, {nroot, nroot .. "\0bad"}, {}, {}, lin, active), "TestDirectory", "invalid --test-dir")
+
+  put(root, "ov/tests/beta_test.titan", "")
+  put(root, "ov/tests/unit/alpha_test.titan", "")
+  const ov = path.join(root, "ov")
+  const ov_tests, ov_unit = path.join(ov, "tests"), path.join(ov, "tests/unit")
+  same_list(ok_list(resolver.discover({ov}, {ov_unit, ov_tests, ov_unit}, {}, {}, lin, active)),
+            {"tests.beta_test", "tests.unit.alpha_test"}, "L303 dedup overlapping dirs")
+
+  -- L365..L509: source roots, symlinked parent, first-containing-tree order, nested trees,
+  -- empty dir in earlier tree, shadowing, blocked folder constituent, dedup across areas, outside root
+  put(root, "sr/a/tests/inner_test.titan", "")
+  put(root, "sr/b/tests/outer_test.titan", "")
+  const sr_a, sr_b = path.join(root, "sr/a"), path.join(root, "sr/b")
+  same_list(ok_list(resolver.discover({sr_a, sr_b}, {path.join(sr_b, "tests")}, {}, {}, lin, active)),
+            {"tests.outer_test"}, "L365 first containing root")
+
+  mkdir_p(path.join(root, "sym/physical/src/tests"))
+  put(root, "sym/physical/src/tests/alpha_tests.titan", "")
+  run_cmd("ln", {"-s", path.join(root, "sym/physical"), path.join(root, "sym/alias")})
+  const phys_tree = fs.realpath(path.join(root, "sym/physical/src"))
+  const alias_tree = path.join(root, "sym/alias/src")
+  same_list(ok_list(resolver.discover({phys_tree}, {path.join(alias_tree, "tests")}, {}, {}, lin, active)),
+            {"tests.alpha_tests"}, "L380 symlink parent prefix")
+  same_list(ok_list(resolver.discover({alias_tree}, {path.join(phys_tree, "tests")}, {}, {}, lin, active)),
+            {"tests.alpha_tests"}, "L380 reverse symlink parent prefix")
+  same_list(ok_list(resolver.discover({path.join(root, "sym/physical"), phys_tree},
+            {path.join(alias_tree, "tests")}, {}, {}, lin, active)),
+            {"src.tests.alpha_tests"}, "L405/L421 outer tree first")
+
+  -- L433: empty matching directory in earlier tree does NOT block later tree's module
+  mkdir_p(path.join(root, "emp/t1/pkg/mod_test"))
+  put(root, "emp/t2/pkg/mod_test.titan", "")
+  same_list(ok_list(resolver.discover({path.join(root, "emp/t1"), path.join(root, "emp/t2")},
+            {path.join(root, "emp/t2/pkg")}, {}, {}, lin, active)),
+            {"pkg.mod_test"}, "L433 empty dir ignored")
+
+  -- L446: earlier tree shadows discovery area
+  put(root, "sh/t1/pkg/mod_test.titan", "")
+  put(root, "sh/t2/pkg/mod_test.titan", "")
+  expect_fail(resolver.discover({path.join(root, "sh/t1"), path.join(root, "sh/t2")},
+              {path.join(root, "sh/t2/pkg")}, {}, {}, lin, active), "TestDiscovery", "shadowed")
+
+  -- L473: earlier tree folder constituent blocks discovery
+  put(root, "blk/t1/pkg/pkg.titan", "")
+  put(root, "blk/t1/pkg/mod_test.titan", "")
+  put(root, "blk/t2/pkg/mod_test.titan", "")
+  expect_fail(resolver.discover({path.join(root, "blk/t1"), path.join(root, "blk/t2")},
+              {path.join(root, "blk/t2/pkg")}, {}, {}, lin, active), "FolderConstituent")
+
+  -- L509: outside every source root
+  mkdir_p(path.join(root, "outside"))
+  expect_fail(resolver.discover({sr_a}, {path.join(root, "outside")}, {}, {}, lin, active), "TestDirectory", "outside")
+
+  -- L525 + L554 + L568: folder modules (contributors not roots, nested subdirs still discovered),
+  -- sibling flat module skips empty matching dir as folder module, selected folder itself
+  put(root, "fm/suite/tests/tests.titan", "")
+  put(root, "fm/suite/tests/helper_test.titan", "")
+  put(root, "fm/suite/tests/nested/deep_spec.titan", "")
+  put(root, "fm/suite/flat_tests.titan", "")
+  mkdir_p(path.join(root, "fm/suite/flat_tests"))
+  const fm = path.join(root, "fm")
+  same_list(ok_list(resolver.discover({fm}, {path.join(fm, "suite")}, {}, {}, lin, active)),
+            {"suite.flat_tests", "suite.tests", "suite.tests.nested.deep_spec"}, "L525/L554 folder module & flat sibling")
+  same_list(ok_list(resolver.discover({fm}, {path.join(fm, "suite/tests")}, {}, {}, lin, active)),
+            {"suite.tests", "suite.tests.nested.deep_spec"}, "L568 selected directory is itself a folder module")
+end
+
+-- L611..L1207: target variants, reserved names, symlinks, hidden dirs, FS errors,
+-- cancellation, warm re-inventory, real checkout stdlib inventory & Foundry 17/16 policy.
+function test_discovery_variants_symlinks_errors_and_repository_inventory(_: test.Context)
+  const root = make_temp("disc2")
+  defer rm_rf(root)
+  const lin = target.SourceLabel.linux()
+  const br = target.SourceLabel.browser()
+
+  -- L611..L726: variants only, skip inactive, dedup variants, OS > native > default,
+  -- folder without target main skipped, dotted stems skipped, reserved spellings diagnosed
+  put(root, "v/only_linux_test.linux.titan", "")
+  put(root, "v/only_browser_test.browser.titan", "")
+  put(root, "v/multi_test.titan", "")
+  put(root, "v/multi_test.native.titan", "")
+  put(root, "v/multi_test.linux.titan", "")
+  put(root, "v/nofolder_tests/nofolder_tests.browser.titan", "")
+  put(root, "v/nofolder_tests/part.titan", "")
+  put(root, "v/okfolder_tests/okfolder_tests.native.titan", "")
+  put(root, "v/okfolder_tests/part.linux.titan", "")
+  put(root, "v/notes_test.helper.titan", "")
+  const v = path.join(root, "v")
+  same_list(ok_list(resolver.discover({v}, {v}, {}, {}, lin, active)),
+            {"multi_test", "okfolder_tests", "only_linux_test"}, "L611..L712 linux variants")
+  same_list(ok_list(resolver.discover({v}, {v}, {}, {}, br, active)),
+            {"multi_test", "nofolder_tests", "only_browser_test"}, "L611..L712 browser variants")
+
+  put(root, "badvar/stacked_test.linux.native.titan", "")
+  expect_fail(resolver.discover({path.join(root, "badvar")}, {path.join(root, "badvar")}, {}, {}, lin, active),
+              "StackedTargets", "stacked")
+
+  -- L744..L912: file symlink, dir symlink not descended, explicit dir symlink descended,
+  -- unrelated broken link ignored, excluded source link never followed, reserved link to file vs non-file,
+  -- hidden dirs skipped & empty-only-hidden diagnosed!
+  put(root, "sl/real.titan", "function f(): integer return 1 end\n")
+  put(root, "sl/sub_target/deep_test.titan", "")
+  put(root, "sl/.hidden/hidden_test.titan", "")
+  put(root, "sl/visible_test.titan", "")
+  run_cmd("ln", {"-s", path.join(root, "sl/real.titan"), path.join(root, "sl/linked_test.titan")})
+  run_cmd("ln", {"-s", path.join(root, "sl/sub_target"), path.join(root, "sl/sub_link")})
+  run_cmd("ln", {"-s", path.join(root, "sl/absent"), path.join(root, "sl/notes.txt")})
+  run_cmd("ln", {"-s", path.join(root, "sl/absent"), path.join(root, "sl/inactive_test.browser.titan")})
+  run_cmd("ln", {"-s", path.join(root, "sl/absent"), path.join(root, "sl/excluded_test.titan")})
+  run_cmd("ln", {"-s", path.join(root, "sl/absent"), path.join(root, "sl/stacked_test.linux.native.titan")})
+  const sl = path.join(root, "sl")
+  same_list(ok_list(resolver.discover({sl}, {sl}, {"excluded_test"}, {}, lin, active)),
+            {"linked_test", "sub_target.deep_test", "visible_test"}, "L744..L900 symlinks & hidden dirs")
+  same_list(ok_list(resolver.discover({sl}, {path.join(sl, "sub_link")}, {}, {}, lin, active)),
+            {"sub_link.deep_test"}, "L782 explicit symlinked search dir")
+
+  -- L831: reserved source link resolving to a regular file IS diagnosed
+  put(root, "rsl/ok_test.titan", "")
+  put(root, "rsl/real.titan", "")
+  run_cmd("ln", {"-s", path.join(root, "rsl/real.titan"), path.join(root, "rsl/cased_test.Linux.titan")})
+  expect_fail(resolver.discover({path.join(root, "rsl")}, {path.join(root, "rsl")}, {}, {}, lin, active),
+              "MisCasedTarget")
+
+  -- L912: only hidden dir -> no test modules found
+  put(root, "onlyhid/.hidden/a_test.titan", "")
+  expect_fail(resolver.discover({path.join(root, "onlyhid")}, {path.join(root, "onlyhid")}, {}, {}, lin, active),
+              "TestDiscovery", "no test modules found")
+
+  -- L871: non-regular FIFO entry ignored whatever its name spells (even reserved variant spelling!)
+  put(root, "fifo/alpha_test.titan", "")
+  run_cmd("mkfifo", {path.join(root, "fifo/fifo.linux.native.titan")})
+  same_list(ok_list(resolver.discover({path.join(root, "fifo")}, {path.join(root, "fifo")}, {}, {}, lin, active)),
+            {"alpha_test"}, "L871 non-regular FIFO entry ignored")
+
+  -- L925, L936, L1030, L1066, L1080, L1099: missing dir, non-dir, uninspectable symlink target, broken link, cancellation
+  expect_fail(resolver.discover({sl}, {path.join(sl, "no_such_dir")}, {}, {}, lin, active), "TestDirectory")
+  expect_fail(resolver.discover({sl}, {path.join(sl, "visible_test.titan")}, {}, {}, lin, active), "TestDirectory")
+  put(root, "brk/ok_test.titan", "")
+  run_cmd("ln", {"-s", path.join(root, "brk/absent.titan"), path.join(root, "brk/broken_test.titan")})
+  expect_fail(resolver.discover({path.join(root, "brk")}, {path.join(root, "brk")}, {}, {}, lin, active),
+              "TestDiscovery", "cannot inspect test source link")
+  -- L1030: symlink pointing into chmod-000 directory fails stat on target
+  put(root, "noacc/secret/target.titan", "")
+  run_cmd("ln", {"-s", path.join(root, "noacc/secret/target.titan"), path.join(root, "noacc/linked_test.titan")})
+  const sec_dir = path.join(root, "noacc/secret")
+  run_cmd("chmod", {"000", sec_dir})
+  defer do run_cmd("chmod", {"755", sec_dir}) end
+  expect_fail(resolver.discover({path.join(root, "noacc")}, {path.join(root, "noacc")}, {}, {}, lin, active),
+              "FileAccess", "EACCES")
+  case resolver.discover({sl}, {sl}, {}, {}, lin, cancelled_token)
+  when cancelled() then
+  else raise "L1080 expected cancelled result" end
+  -- L1099: mid-walk cancellation while enumerating unselected files (a_unrelated.titan before selected_tests.titan)
+  put(root, "midcan/a_unrelated.titan", "")
+  put(root, "midcan/selected_tests.titan", "")
+  const mid = path.join(root, "midcan")
+  case resolver.discover({mid}, {mid}, {}, {}, lin, CancelAfter(2))
+  when cancelled() then
+  else raise "L1099 expected mid-walk cancelled result" end
+
+  -- L948 + L1116: unreadable discovery directory refused; unreadable source bytes still inventoried without reading!
+  put(root, "perm/a_test.titan", "invalid @@@ never read during discovery\n")
+  const perm = path.join(root, "perm")
+  const perm_file = path.join(perm, "a_test.titan")
+  run_cmd("chmod", {"000", perm_file})
+  defer do run_cmd("chmod", {"644", perm_file}) end
+  same_list(ok_list(resolver.discover({perm}, {perm}, {}, {}, lin, active)),
+            {"a_test"}, "L1116 discovery never reads source file bytes")
+
+  mkdir_p(path.join(root, "unr"))
+  const unr = path.join(root, "unr")
+  run_cmd("chmod", {"000", unr})
+  defer do run_cmd("chmod", {"755", unr}) end
+  expect_fail(resolver.discover({root}, {unr}, {}, {}, lin, active), "FileAccess")
+
+  -- L1145: re-inventory reflects added, renamed, and removed roots immediately
+  put(root, "dyn/first_test.titan", "")
+  const dyn = path.join(root, "dyn")
+  same_list(ok_list(resolver.discover({dyn}, {dyn}, {}, {}, lin, active)), {"first_test"}, "L1145 initial")
+  put(root, "dyn/second_test.titan", "")
+  fs.unlink(path.join(dyn, "first_test.titan"))
+  same_list(ok_list(resolver.discover({dyn}, {dyn}, {}, {}, lin, active)), {"second_test"}, "L1145 updated")
+
+  -- L1181 + L1195: real checkout spec/stdlib/titan repository inventory!
+  const stdlib_tree = "spec/stdlib/titan"
+  if fs.stat(stdlib_tree) then
+    const expected_std: const {string} = {
+      "async.tests", "coroutine.tests", "fs.tests", "gc.tests", "http.tests",
+      "io.tests", "iteration.tests", "json.lua_tests", "json.tests", "lua.tests", "math.tests",
+      "net.tests", "os.process_tests", "os.tests", "path.tests", "peg.tests",
+      "protobuf.portable_tests", "protobuf.resource_tests", "protobuf.tests",
+      "reflect.lua_tests", "reflect.tests", "sqlite3.tests", "ssl.tests",
+      "string.core_test", "string.format_pack_test", "string.regex_test",
+      "test.host_tests", "test.tests", "thread.tests", "timer.tests", "transfer.tests", "url.tests",
+      "uv.public_tests", "uv.runtime_tests", "uv.task_tests", "websocket.tests",
+    }
+    same_list(ok_list(resolver.discover({stdlib_tree}, {stdlib_tree}, {}, {}, lin, active)),
+              expected_std, "L1181 exact repository stdlib native test owners")
+    const exp_first = ok_list(resolver.discover({stdlib_tree}, {stdlib_tree}, {}, {"test.tests"}, lin, active))
+    test.assert(exp_first[1] == "test.tests" and #exp_first == #expected_std, "L1195 explicit aggregate first")
+  end
+
+  -- L1207: Foundry 17-owner and Windows 16-owner policy
+  const foundry: const {string} = {
+    "tests.api_test", "tests.browser_test", "tests.cdp_test",
+    "tests.foundry_session_test", "tests.integration_test", "tests.log_test",
+    "tests.logging_http_test", "tests.process_test", "tests.protocol_test",
+    "tests.replies_test", "tests.router_test", "tests.session_crypto_test",
+    "tests.session_http_test", "tests.sessions_test", "tests.store_concurrency_test",
+    "tests.store_test", "tests.threading_test",
+  }
+  const froot = path.join(root, "foundry")
+  for i = 1, #foundry do
+    const rel = strings.gsub(foundry[i], "\\.", function(_: string): string return "/" end) .. ".titan"
+    put(froot, rel, "")
+  end
+  put(froot, "tests/helper.titan", "")
+  same_list(ok_list(resolver.discover({froot}, {path.join(froot, "tests")}, {}, {}, lin, active)),
+            foundry, "L1207 foundry 17 owners")
+  const win16 = ok_list(resolver.discover({froot}, {path.join(froot, "tests")}, {"tests.process_test"}, {}, lin, active))
+  test.assert(#win16 == 16, "L1207 foundry 16 windows owners")
+  for i = 1, #win16 do test.assert(win16[i] ~= "tests.process_test") end
+end

@@ -1,0 +1,20 @@
+-- Portable execution fixture for spec/coder/optional_metadata_spec.lua@82 (variadic & flexible unguardable boundaries).
+
+function accept(...: {foreign *void}): integer
+  return #...
+end
+
+function passthrough(f: function (): (...: {foreign *void})): (...: {foreign *void})
+  return f()
+end
+
+function empty_int_array(): {integer}
+  return {}
+end
+
+function direct_titan_ok(): integer
+  const n0 = accept()
+  const empty = function (): (...: {foreign *void}) end
+  passthrough(empty)
+  return n0
+end

@@ -1,0 +1,161 @@
+-- Titan strings lent as C pointers: the 0.6 ffi_string_pointer_spec.lua checks over the fixture
+-- headers in checker_ffi/ffi_string_pointer/.
+function test_string_pointer_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 ffi_string_pointer_spec.lua@72: converts implicitly to a const pointee
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function lengths(s: string): integer
+    return ffi.sp_const_char(s) as integer
+        + ffi.sp_const_void(s) as integer
+        + ffi.sp_const_uchar(s) as integer
+        + ffi.sp_const_schar(s) as integer
+        + ffi.sp_typedef_const(s) as integer
+        + ffi.sp_typedef_pointee(s) as integer
+        + ffi.sp_char_const(s) as integer
+end
+
+function locals(s: string): integer
+    local p: foreign const *char = s
+    local q: foreign const *void = s
+    local r: foreign sp_cstr = s
+    return ffi.sp_const_char(p) as integer
+        + ffi.sp_const_void(q) as integer
+        + ffi.sp_typedef_const(r) as integer
+end
+
+function fields(s: string): integer
+    local holder = foreign sp_holder.new()
+    holder.name = s
+    holder.view = s
+    return ffi.sp_const_char(holder.name) as integer
+end
+
+function variadic(s: string): integer
+    return ffi.sp_vprint("%s", s) as integer
+end
+
+function literal(): integer
+    return ffi.sp_const_char("abc") as integer
+end
+]],
+    [[]])
+  -- S0 ffi_string_pointer_spec.lua@110: rejects an implicit conversion to a mutable pointee
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string): integer
+    return ffi.sp_mutable_char(s) as integer
+end
+]],
+    [[test.titan:3:32: type error: types in argument 1 of call to function 'ffi.sp_mutable_char' do not match, expected foreign *char but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *char' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string): integer
+    return ffi.sp_mutable_void(s) as integer
+end
+]],
+    [[test.titan:3:32: type error: types in argument 1 of call to function 'ffi.sp_mutable_void' do not match, expected foreign *void but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *void' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string): integer
+    return ffi.sp_mutable_uchar(s) as integer
+end
+]],
+    [[test.titan:3:33: type error: types in argument 1 of call to function 'ffi.sp_mutable_uchar' do not match, expected foreign *unsigned char but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *unsigned char' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string): integer
+    return ffi.sp_typedef_mutable(s) as integer
+end
+]],
+    [[test.titan:3:35: type error: types in argument 1 of call to function 'ffi.sp_typedef_mutable' do not match, expected foreign sp_mstr but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign sp_mstr' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string): integer
+    local p: foreign *char = s
+    return ffi.sp_mutable_char(p) as integer
+end
+]],
+    [[test.titan:3:30: type error: types in declaration of local variable p do not match, expected foreign *char but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *char' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string)
+    local holder = foreign sp_holder.new()
+    holder.buffer = s
+end
+]],
+    [[test.titan:4:21: type error: types in assignment do not match, expected foreign *char but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *char' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string)
+    local holder = foreign sp_holder.new()
+    holder.data = s
+end
+]],
+    [[test.titan:4:19: type error: types in assignment do not match, expected foreign *void but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *void' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(): integer
+    return ffi.sp_mutable_char("literal") as integer
+end
+]],
+    [[test.titan:3:32: type error: types in argument 1 of call to function 'ffi.sp_mutable_char' do not match, expected foreign *char but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *char' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string): foreign *char
+    return s
+end
+]],
+    [[test.titan:3:12: type error: types in return do not match, expected foreign *char but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *char' if the callee does not write
+]])
+  -- S0 ffi_string_pointer_spec.lua@161: rejects a C callee that fills a string as its buffer
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function fill(): string
+    local buffer = "................"
+    ffi.sp_fill(buffer, 16)
+    return buffer
+end
+]],
+    [[test.titan:4:17: type error: types in argument 1 of call to function 'ffi.sp_fill' do not match, expected foreign *char but found string: a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); copy it into an 'owned char[]' for a writable buffer, or write 'as foreign *char' if the callee does not write
+]])
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function fill(): string
+    local buffer: owned char[] = foreign char.new_array(16)
+    ffi.sp_fill(buffer, 16)
+    return buffer as string
+end
+]],
+    [[]])
+  -- S0 ffi_string_pointer_spec.lua@180: keeps the written cast as an explicit assertion
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function casts(s: string, o: string?): integer
+    local total = ffi.sp_mutable_char(s as foreign *char) as integer
+        + ffi.sp_mutable_void(s as foreign *void) as integer
+        + ffi.sp_mutable_uchar(s as foreign *unsigned char) as integer
+        + ffi.sp_typedef_mutable(s as foreign sp_mstr) as integer
+    local holder = foreign sp_holder.new()
+    holder.buffer = s as foreign *char
+    holder.data = s as foreign *void
+    if o ~= nil then
+        total = total + ffi.sp_mutable_char(o as foreign *char) as integer
+    end
+    return total
+end
+
+function optional_cast(o: string?): foreign *char
+    return o as foreign *char
+end
+
+function tested(s: string): boolean
+    return s is foreign *char
+end
+]],
+    [[]])
+  -- S0 ffi_string_pointer_spec.lua@206: never makes a string a pointer to a non-character object
+  out:module([[foreign import "ffi_string_pointer/1.h"
+function f(s: string): foreign const *int
+    return s
+end
+]],
+    [[test.titan:3:12: type error: types in return do not match, expected foreign const *int but found string
+]])
+  if out.text ~= "" then raise out.text end
+end

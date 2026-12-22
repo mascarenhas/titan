@@ -484,9 +484,31 @@ creates the owner with `new_tcp_stdio` (`uv.tcp_init`), and adopts the
 duplicate with `uv.tcp_open(native, uv.os_sock_t.from_integer(duplicate))`.
 Until that call succeeds, the lexical `defer` owns the duplicate, and
 `discard_unpublished_stdio` closes an initialized handle whose open failed.
-Afterwards the handle owns it. `uv_tcp_open` sets `O_NONBLOCK` on the shared
-open file description and marks the handle readable and writable without
-consulting earlier shutdown state.
+Afterwards the handle owns it. `uv_tcp_open` (like `uv_pipe_open` and
+`uv_tty_init`) sets `O_NONBLOCK` on the shared open file description and marks
+the handle readable and writable without consulting earlier shutdown state.
+Before libuv opens a non-file parent descriptor on POSIX,
+`initialize_parent_stdio` records whether that descriptor started blocking and
+registers a single `async.add_close_listener` for the loop so Runtime close
+restores blocking mode after `uv.loop_close` (and a failed open restores it
+immediately via `defer`), without ever clearing caller-requested `O_NONBLOCK`.
+`try_register_parent_close_listener` registers that listener before opening
+an uncached parent stream and catches only
+`"cannot register a close listener while async Runtime is shutting down"`.
+When no close listener was already registered before shutdown began, `kind()`
+and `is_tty()` on an unopened parent stream inspect `parent_stdio_kind`
+directly without opening a handle or changing `O_NONBLOCK` (normal non-shutdown
+calls still go through `initialize_parent_stdio`), and uncached `input_handle`
+/ `output_handle` calls invoke `async.checkpoint()` before opening a handle;
+when a sibling parent stream already armed the Runtime's close listener,
+`try_register_parent_close_listener` returns `true`, the stream opens
+normally, and the armed listener still restores blocking mode after
+`uv.loop_close` before `async.loop()` returns (so both paths preserve
+`O_NONBLOCK` deterministically before `async.loop()` returns even in embedded
+hosts). If `initialize_parent_stdio` is still reached after shutdown has begun
+without an armed listener, a zero-allocation `gc.finalizable` guard restores
+blocking mode on Lua-state close (or when a subsequent Runtime calls
+`initialize_parent_stdio`).
 
 On Windows, `GetFileType` reports sockets as `FILE_TYPE_PIPE`. libuv maps
 that to `uv.NAMED_PIPE` and never guesses `uv.TCP`. For both `uv.NAMED_PIPE`

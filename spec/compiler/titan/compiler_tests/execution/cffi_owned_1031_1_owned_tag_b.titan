@@ -1,0 +1,18 @@
+-- S0 c_ffi_owned_types_spec.lua@1031: source-written owned C type code generation shares declaration scopes for independent users of one physical header
+foreign import "cffi_owned_13.h"
+                        foreign type Pointer = NativePointer
+                        foreign type Array = NativeArray
+                        function make(): value
+                            local item: owned Pointer = foreign shared_payload.new()
+                            item.number = 43
+                            return item
+                        end
+                        function make_array(): value
+                            local items: owned Array = foreign shared_payload.new_array(1)
+                            items[0].number = 43
+                            return items
+                        end
+                        local function read(item: owned Pointer): integer
+                            return item.number as integer
+                        end
+                        function reader(): value return read end

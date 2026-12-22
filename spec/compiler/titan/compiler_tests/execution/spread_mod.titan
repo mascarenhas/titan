@@ -1,0 +1,311 @@
+-- L30: whole Arrays and inclusive/default/reversed slices
+function arr_whole(): {integer}
+  const items: {integer} = {10, 20, 30, 40}
+  return {...items}
+end
+function arr_through_upper(): {integer}
+  const items: {integer} = {10, 20, 30, 40}
+  return {...items[, 2]}
+end
+function arr_through_lower(): {integer}
+  const items: {integer} = {10, 20, 30, 40}
+  return {...items[3,]}
+end
+function arr_between(): {integer}
+  const items: {integer} = {10, 20, 30, 40}
+  return {...items[2, 3]}
+end
+function arr_reversed(): {integer}
+  const items: {integer} = {10, 20, 30, 40}
+  return {...items[4, 2]}
+end
+function arr_indexed_subject(): {integer}
+  const rows: {{integer}} = {{1, 2}, {30, 40}}
+  return {...rows[2]}
+end
+function arr_missing_indexed(): {integer}
+  const rows: {{integer}} = {}
+  return {...rows[1]}
+end
+function arr_const_whole(): {integer}
+  const mutable: {integer} = {50, 60}
+  const frozen: const {integer} = mutable as const {integer}
+  return {...frozen}
+end
+
+-- L95: input-vararg slice forms
+function varg_whole(...: integer): {integer} return {...} end
+function varg_through_upper(last: integer, ...: integer): {integer} return {...[, last]} end
+function varg_through_lower(first: integer, ...: integer): {integer} return {...[first,]} end
+function varg_between(first: integer, last: integer, ...: integer): {integer} return {...[first, last]} end
+
+-- L131: prefix, subject, bounds once in order (including zero-demand)
+local order_trace: integer = 0
+local function mark_o(digit: integer, result: integer): integer
+  order_trace = order_trace * 10 + digit
+  return result
+end
+local function o_prefix(): integer return mark_o(1, 99) end
+local function o_subject(): {integer} order_trace = order_trace * 10 + 2; return {10, 20, 30} end
+local function o_lower(): float return mark_o(3, 2) end
+local function o_upper(): float return mark_o(4, 3) end
+
+function eval_ordered(): integer
+  order_trace = 0
+  const items: {integer} = { o_prefix(), ...o_subject()[o_lower(), o_upper()] }
+  if #items ~= 3 or items[1] ~= 99 or items[2] ~= 20 or items[3] ~= 30 then return -order_trace end
+  return order_trace
+end
+
+local function touch_zero(): () return ...o_subject()[o_lower(), o_upper()] end
+function eval_zero_demand(): integer
+  order_trace = 0
+  touch_zero()
+  return order_trace
+end
+
+-- L187: finite spreads for declarations, assignments, calls, returns
+local function accept3(first: integer?, second: integer?, third: integer?): boolean
+  if not first or first ~= 5 then return false end
+  if not second or second ~= 6 then return false end
+  return not third
+end
+function fin_declared(): (integer?, integer?, integer?)
+  const items: {integer} = {4, 5, 6}
+  const first?: integer, second?: integer, third?: integer = ...items[2, 3]
+  return first, second, third
+end
+function fin_assigned(): (integer?, integer?, integer?)
+  const items: {integer} = {4, 5, 6}
+  local first?: integer, second?: integer, third?: integer
+  first, second, third = ...items[2, 3]
+  return first, second, third
+end
+function fin_called(): boolean
+  const items: {integer} = {4, 5, 6}
+  return accept3(...items[2, 3])
+end
+function fin_returned(): (integer?, integer?, integer?)
+  const items: {integer} = {4, 5, 6}
+  return ...items[2, 3]
+end
+
+-- L284, L308: open Array and vararg runs to variadic calls & flexible returns
+local function collect_ints(...: integer): {integer} return {...} end
+function open_call_array(): {integer}
+  const items: {integer} = {10, 20, 30, 40}
+  return collect_ints(99, ...items[2, 3])
+end
+function open_call_vararg(first: integer, ...: integer): {integer}
+  return collect_ints(77, ...[first,])
+end
+function open_ret_array(): (...: integer)
+  const items: {integer} = {10, 20, 30, 40}
+  return 5, ...items[2, 3]
+end
+function open_ret_vararg(...: integer): (...: integer)
+  return 6, ...[2,]
+end
+
+-- L328, L374: Map length/indexing for finite/open ranges and holes
+function map_finite(items: {integer: integer}): (integer?, integer?, integer?) return ...items[2, 4] end
+function map_collect(items: {integer: integer}): {integer} return {99, ...items[2,]} end
+function map_reversed(items: {integer: integer}): {integer} return {...items[4, 2]} end
+function map_optional(items: {integer: integer}): (integer?, integer?, integer?) return ...items[1, 3] end
+function map_strict(items: {integer: integer}): {integer} return {...items[1, 3]} end
+
+-- L396: buffered Map metamethod result roots
+local function consume_maps(...: {integer: string}): string
+  const a, b, c = ...[1], ...[2], ...[3]
+  return (a[1] or "") .. (b[1] or "") .. (c[1] or "")
+end
+function map_through_native(items: {integer: {integer: string}}): string return consume_maps(...items) end
+function map_through_value(sink: function (...: {integer: string}): string,
+                           items: {integer: {integer: string}}): string
+  return sink(...items)
+end
+function map_through_titan_value(items: {integer: {integer: string}}): string
+  const sink: function (...: {integer: string}): string = consume_maps
+  return sink(...items)
+end
+function map_through_array(items: {integer: {integer: string}}): {{integer: string}} return {...items} end
+function map_through_results(items: {integer: {integer: string}}): (...: {integer: string}) return ...items end
+
+-- L500, L602: Interface roots in delayed Array views and allocating open adjustments
+interface View
+  function get(): integer
+end
+record Item
+  number: integer
+end
+function Item:get(): integer return self.number end
+
+local function witnessed(item: Item): View return item end
+
+local function make_views(): {View}
+  const concrete: {Item} = { Item(10), Item(20), Item(30) }
+  const dynamic: {value} = concrete as {value}
+  const _ = witnessed(Item(0))
+  return dynamic as {View}
+end
+
+local function churn_views()
+  local junk: {string} = { "x" }
+  local i = 1
+  while i <= 400 do junk = { "j" .. i }; i = i + 1 end
+  if #junk ~= 1 then raise "unreachable" end
+end
+
+local function fixed_views(first: View, second: View, third: View): integer
+  churn_views()
+  return first:get() + second:get() + third:get()
+end
+local function open_views(...: View): integer
+  churn_views()
+  local total = 0
+  for i = 1, #... do
+    const item: View = ...[i]
+    total = total + item:get()
+  end
+  return total
+end
+function views_through_fixed(): integer return fixed_views(...make_views()) end
+function views_through_open(): integer return open_views(...make_views()) end
+function views_finite_results(): (View, View, View) return ...make_views() end
+function views_flexible_results(): (...: View) return ...make_views() end
+function views_through_constructor(): {View} return {...make_views()} end
+
+local function churn_iface()
+  local latest: View = Item(0)
+  for i = 1, 500 do latest = Item(i) end
+  if latest:get() ~= 500 then raise "unreachable" end
+end
+local function req_views(force: function (): (), ...: View): integer
+  force()
+  churn_iface()
+  return (...[1]):get() + (...[2]):get() + (...[3]):get()
+end
+local function opt_views(force: function (): (), ...: View?): integer
+  force()
+  churn_iface()
+  local total = 0
+  const first?: View = ...[1]
+  const second?: View = ...[2]
+  const third?: View = ...[3]
+  if first then total = total + first:get() end
+  if second then total = total + second:get() end
+  if third then total = total + third:get() end
+  return total
+end
+function alloc_array_required(force: function (): ()): integer
+  const items: {value} = { Item(10), Item(20), Item(30) }
+  return req_views(force, ...items)
+end
+function alloc_map_required(force: function (): ()): integer
+  const items: {integer: value} = { Item(10), Item(20), Item(30) }
+  return req_views(force, ...items)
+end
+function alloc_array_optional(force: function (): ()): integer
+  const items: {value?} = { Item(40), nil, Item(60) }
+  return opt_views(force, ...items)
+end
+
+-- L689: Map read roots separated from nonallocating open adjustments
+local function sum_ints(...: integer): integer
+  local total = 0
+  for i = 1, #... do total = total + ...[i] end
+  return total
+end
+function map_sum(): integer
+  const items: {integer: value} = {10, 20, 30}
+  return sum_ints(...items)
+end
+
+-- L709: nested generic Array and Map producers after inference
+local function make_g_array<|T|>(): {T} return { ((42 as value) as T) } end
+local function make_g_map<|T|>(): {integer: T}
+  const out: {integer: T} = { ((42 as value) as T) }
+  return out
+end
+local function make_g_opt_array<|T|>(present: boolean): {T}?
+  if not present then return nil end
+  return make_g_array<|T|>()
+end
+local function make_g_opt_map<|T|>(present: boolean): {integer: T}?
+  if not present then return nil end
+  return make_g_map<|T|>()
+end
+local function g_second<|T|>(_: T, tail: T): T return tail end
+local function g_open_head<|T|>(_: T, ...: T): T return ...[1] end
+
+function gen_array_fixed(): integer return g_second(1, ...make_g_array()) end
+function gen_array_open(): integer return g_open_head(1, ...make_g_array()) end
+function gen_map_fixed(): integer return g_second(1, ...make_g_map()) end
+function gen_map_open(): integer return g_open_head(1, ...make_g_map()) end
+function gen_opt_array_fixed(): integer return g_second(1, ...make_g_opt_array(true)) end
+function gen_opt_array_open(): integer return g_open_head(1, ...make_g_opt_array<|integer|>(true)) end
+function gen_opt_map_fixed(): integer return g_second(1, ...make_g_opt_map(true)) end
+function gen_opt_map_open(): integer return g_open_head(1, ...make_g_opt_map<|integer|>(true)) end
+function gen_missing_opt_array(): integer return g_second(1, ...make_g_opt_array<|integer|>(false)) end
+
+-- L789: forces closed generic spread subject before evaluating bounds
+local record Cell<|T|>
+  const items: {integer: T}?
+end
+local g_order = 0
+local function g_mark(digit: integer): integer g_order = g_order * 10 + digit; return digit end
+local function g_subject<|T|>(items: {T}?): {T}? const _ = g_mark(1); return items end
+
+function gen_force_array(present: boolean): {integer}
+  g_order = 0
+  local items: {integer}? = nil
+  if present then items = {10, 20, 30} end
+  return {...(g_subject<|integer|>(items))[g_mark(2), g_mark(3)]}
+end
+function gen_force_map(present: boolean): {integer}
+  local items: {integer: integer}? = nil
+  if present then items = {[1] = 41, [2] = 42} end
+  const cell = Cell<|integer|>(items)
+  return {...cell.items[1, 2]}
+end
+function gen_evaluation_order(): integer return g_order end
+
+-- L839: four-slot generic-for setup tuple
+local function iter_step(state: value, control: value): value
+  const limit = state as integer
+  const next = (control as integer) + 1
+  if next > limit then return nil as value end
+  return next as value
+end
+local function iter_setup(): {value} return {iter_step as value, 3 as value, 0 as value} end
+function for_iterate(): integer
+  local total = 0
+  for item: integer in ...iter_setup() do total = total + item end
+  return total
+end
+
+local closed_state: integer = 0
+local function g_iter_step<|T|>(_: T, _: T): T? return nil end
+local function g_iter_setup<|U|>(state: U, control: U, finish: U): {U} return {state, control, finish} end
+local function g_iter_finish(state: value) closed_state = state as integer end
+function for_generic_iterate(): integer
+  closed_state = 0
+  const state: value = 7
+  const control: value = 0
+  const closer: value = g_iter_finish
+  for _: value in g_iter_step, ...g_iter_setup(state, control, closer) do end
+  return closed_state
+end
+
+-- L894: preflights sink limits and full-width range counts before reads
+local function count_v(...: integer): integer return #... end
+function preflight_call(items: {integer: integer}): integer return count_v(...items) end
+function preflight_prefixed(items: {integer: integer}): integer return count_v(0, ...items) end
+function preflight_flexible(items: {integer: integer}): (...: integer) return ...items end
+function impossible_array(): {integer}
+  const items: {integer} = {1}
+  return {...items[-9223372036854775808, 9223372036854775807]}
+end
+function impossible_map(items: {integer: integer}): {integer: integer}
+  return {...items[-9223372036854775808, 9223372036854775807]}
+end

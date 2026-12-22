@@ -1,0 +1,27 @@
+-- Cross-module consumer B for bound_methods_spec.lua@168 and @195.
+
+local a = import "compiler_tests.execution.bound_mod_a"
+
+function run_bump(): integer
+  const c = a.newc(10)
+  const g: function (): integer = c:bump
+  return g() + g()
+end
+
+record Caller
+  tag: integer
+end
+
+function Caller:call(p: function (): integer): integer
+  return p() + self.tag
+end
+
+function run_fast(p: function (): integer): integer
+  const c = Caller(0)
+  return a.inner(c:call, p)
+end
+
+function run_slow(g: function (function (): integer): integer,
+                  p: function (): integer): integer
+  return a.inner(g, p)
+end

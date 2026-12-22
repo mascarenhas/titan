@@ -1,0 +1,63 @@
+local function namespace_code(space: cmodel.Namespace): integer
+  case space
+  when ordinary() then return 0
+  when tag() then return 1
+  when macro() then return 2
+  end
+end
+
+local function string_list(out: strings.StringWriter, values: const {string})
+  if #values > 65535 then raise Failure("ClangInput", "too many C query arguments") end
+  out:write(strings.pack("<I4", #values))
+  for i = 1, #values do out:write(strings.pack("<s4", values[i])) end
+end
+
+-- Unevaluated typeof preserves the lvalue category and all original C
+-- qualifiers, including for macros that refer to a function-local cell.
+-- Emit probes inside an unemitted block scope so C99 compound literals with
+-- non-constant initializers reach AST validation instead of failing file-scope
+-- constant-initializer rules before exact diagnosis.
+local function probes(unit: cmodel.Unit, questions: const {cmodel.Query}): string
+  const out = strings.writer()
+  defer out:close()
+  out:write(unit.source)
+  local opened = false
+  for i = 1, #questions do
+    const question = questions[i]
+    local expand = question.value_only
+    case question.namespace when macro() then expand = true end
+    if expand then
+      const name = question.name
+      if not identifier:match(name) then raise Failure("ClangInput", "invalid C macro name") end
+      if not opened then out:write("\nstatic void __titan_query_probe(void) {\n"); opened = true end
+      out:write("#ifdef " .. name .. "\ntypedef __typeof__((" .. name .. ")) __titan_query_" .. i .. ";\n#endif\n")
+    end
+  end
+  if opened then out:write("}\n") end
+  return out:drain()
+end
+
+local const identifier = strings.compile_regex("^[A-Za-z_][A-Za-z_0-9]*$")
+
+local function Client:encode(environment: cmodel.Environment, questions: const {cmodel.Query}): Job
+  if #self.pack.build_key ~= 32 then raise Failure("ClangInput", "expected a 32-byte pack key") end
+  if #questions > 65535 then raise Failure("ClangInput", "too many C queries") end
+  const spec = self.pack.spec
+  const unit = environment:unit(self.pack, self.tools)
+  const body = strings.writer()
+  defer body:close()
+  body:write(strings.pack("<s4s4s4s4s4", self.tools.clang, spec.triple, spec.data_layout,
+                          environment.module .. ".ffi.h", probes(unit, questions)))
+  string_list(body, unit.arguments)
+  string_list(body, unit.roots)
+  body:write(strings.pack("<I4", #questions))
+  for i = 1, #questions do
+    const q = questions[i]
+    body:write(strings.pack("<Bs4", q.type_only and 3 or q.value_only and 4 or namespace_code(q.namespace), q.name))
+  end
+  const payload = body:drain()
+  const identity = strings.pack("<c4I4c32", "TCQ\6", self.serial, self.pack.build_key)
+  if #identity + #payload > limit then raise Failure("ClangInput", "C query exceeds frame budget") end
+  return Job(strings.pack("<I4", #identity + #payload) .. identity .. payload, identity, unit.roles,
+             spec.abi_key, environment.headers)
+end

@@ -1,0 +1,168 @@
+-- Dual-host compiler IR and checker invariants for Batch 2c
+-- (const_values@303 linear vs aliased array_freeze, map_metamethods@1006
+-- initializer implicit Map call exposure, interfaces@1790 allocation-free
+-- adjusted `is` check, dense_arrays@74/@1538 array_freeze & raw Array lowering).
+
+local test = import "test"
+local strings = import "string"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local verifier = import "titan-compiler.verifier"
+
+local record Cancel
+  const stop: boolean
+end
+
+function Cancel:cancelled(): boolean return self.stop end
+
+local const active = Cancel(false)
+
+local function make_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+    {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true)},
+    {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+    "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime,
+    strings.rep("n", 32))
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function lower_physical(name: string, text: string): tir.TirModule
+  const spec = make_spec()
+  const file = source.SourceFile(name .. ".titan", "/src/" .. name .. ".titan", text, 1)
+  const tree = ok(parser.parse_request(file, active))
+  const assembled = ok(checker.assemble(name, { tree }))
+  const result = ok(checker.check(assembled, {}, spec, nil, active))
+  test.assert(#result.issues == 0 and result.checked ~= nil)
+  const sem = ok(lower.build(result.checked as checker.CheckedModule, active))
+  const phys = ok(physical.lower(sem, active)).ir
+  ok(verifier.physical(phys, active))
+  return phys
+end
+
+local function first_issue(name: string, text: string, imports: const {checker.Imported}): string?
+  const spec = make_spec()
+  const file = source.SourceFile(name .. ".titan", "/src/" .. name .. ".titan", text, 1)
+  const tree = ok(parser.parse_request(file, active))
+  const assembled = ok(checker.assemble(name, { tree }))
+  const result = ok(checker.check(assembled, imports, spec, nil, active))
+  if #result.issues == 0 then return nil end
+  case result.issues[1].reason
+  when located(problem) then return problem.message
+  when external(_, _, message) then return message
+  end
+end
+
+function test_const_values_linear_vs_aliased_array_freeze_in_tir(_: test.Context)
+  -- const_values_spec.lua@303 & dense_arrays_spec.lua@1538
+  const ir = lower_physical("freeze_ir", [[
+function linear(): const {integer}
+  local items = { 1, 2 }
+  return items as const {integer}
+end
+function copied(): const {integer}
+  local items = { 1, 2 }
+  local alias = items
+  local _ = #alias
+  return items as const {integer}
+end
+]])
+  local linear_inplace, linear_copy, copied_inplace, copied_copy = 0, 0, 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      const check_op = function (op: tir.Op)
+        case op
+        when adjust(_, _, plan) then
+          case plan
+          when array_freeze(in_place) then
+            if fn.symbol.name == "linear" then
+              if in_place then linear_inplace = linear_inplace + 1 else linear_copy = linear_copy + 1 end
+            elseif fn.symbol.name == "copied" then
+              if in_place then copied_inplace = copied_inplace + 1 else copied_copy = copied_copy + 1 end
+            end
+          end
+        end
+      end
+      for k = 1, #body.instructions do check_op(body.instructions[k].op) end
+      case body.terminator when invoke(op) then check_op(op) end
+    end
+  end
+  test.assert(linear_inplace == 1 and linear_copy == 0)
+  test.assert(copied_inplace == 0 and copied_copy == 1)
+end
+
+function test_interfaces_adjusted_is_check_does_not_allocate_wrapper(_: test.Context)
+  -- interfaces_spec.lua@1790
+  const ir = lower_physical("iface_is_ir", [[
+interface Dynamic
+  function apply(input: value): value
+end
+record Concrete end
+function Concrete:apply(input: integer): integer return input end
+function implements(v: Concrete): boolean return v is Dynamic end
+]])
+  local found_fn, allocations = false, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "implements" then
+      found_fn = true
+      for j = 1, #fn.blocks do
+        const body = fn.blocks[j]:body()
+        for k = 1, #body.instructions do
+          case body.instructions[k].op when adjust() then allocations = allocations + 1 end
+        end
+        case body.terminator
+        when invoke(op) then
+          case op when adjust() then allocations = allocations + 1 end
+        end
+      end
+    end
+  end
+  test.assert(found_fn and allocations == 0)
+end
+
+function test_map_initializer_rejects_implicit_index_and_eq_callback_exposure(_: test.Context)
+  -- map_metamethods_spec.lua@1006 (both __index keys and __eq operands)
+  const spec = make_spec()
+  const pfile = source.SourceFile("dep.titan", "/src/dep.titan", [[
+registry: {value: value} = {}
+]], 1)
+  const ptree = ok(parser.parse_request(pfile, active))
+  const passembled = ok(checker.assemble("dep", { ptree }))
+  const pres = ok(checker.check(passembled, {}, spec, nil, active))
+  test.assert(#pres.issues == 0 and pres.checked ~= nil)
+  const imports: const {checker.Imported} = {
+    checker.Imported.public((pres.checked as checker.CheckedModule):declared_interface()),
+  }
+
+  const decls = [[
+local dep = import "dep"
+local seed: integer?
+record Box number: integer end
+function Box:read(): integer return seed end
+]]
+  const msg_index? = first_issue("c1", decls .. "result: integer = dep.registry[Box(1):read]\ndo seed = 42 end\n", imports)
+  test.assert(msg_index ~= nil and strings.find(msg_index as string, "module variable initializer cannot", 1, true) ~= nil, msg_index or "nil")
+
+  const msg_eq? = first_issue("c2", decls .. "result = dep.registry == ({[\"k\"] = Box(1):read} as {value: value})\ndo seed = 42 end\n", imports)
+  test.assert(msg_eq ~= nil and strings.find(msg_eq as string, "module variable initializer cannot", 1, true) ~= nil, msg_eq or "nil")
+end

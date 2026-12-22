@@ -1,0 +1,19 @@
+-- S0 ffi_struct_literal_spec.lua@161: C struct literal code generation sets const, bool and bit-field members
+foreign import "cffi_literal_1.h"
+            function named(on: boolean, mode: integer): integer
+                local n = foreign sl_named {
+                    name = "abc", id = 4, on = on, mode = mode as foreign unsigned int,
+                }
+                return ffi.sl_named_check(n) as integer
+            end
+
+            function const_members(): integer
+                return ffi.sl_const_pair_sum(foreign sl_const_pair {
+                    first = foreign sl_point { x = 1, y = 2 }, count = 3,
+                }) as integer
+            end
+
+            function const_member_local(): integer
+                local p = foreign sl_const_pair { count = 5 }
+                return p.count as integer
+            end

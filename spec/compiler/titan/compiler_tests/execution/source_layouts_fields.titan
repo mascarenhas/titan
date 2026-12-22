@@ -1,0 +1,11 @@
+-- Lends the owner's C struct out of its local record and union, by address.
+local owner = import "compiler_tests.execution.source_layouts_owner.titan"
+
+function held(v: integer): integer return owner.red_at(owner.holder(v).color) end
+
+function painted(v: integer): integer
+  case owner.painted(v)
+  when painted(color) then return owner.red_at(color)
+  else return 0
+  end
+end

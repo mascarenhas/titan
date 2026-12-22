@@ -1,0 +1,595 @@
+local function single(outputs: const {tir.Def}, span: source.Span): tir.Def
+  if #outputs ~= 1 then raise problem(span, "OutputArity", "operation requires one result") end
+  return outputs[1]
+end
+
+local function no_result(outputs: const {tir.Def}, span: source.Span)
+  if #outputs ~= 0 then raise problem(span, "OutputArity", "operation cannot produce a result") end
+end
+
+local function Graph:result(outputs: const {tir.Def}, ty: types.Type, span: source.Span)
+  const def = single(outputs, span)
+  expect(def, ty)
+  if self.module.physical then carrier(def, abi.parameter(ty)) end
+end
+
+local function literal_type(item: types.Constant): types.Type
+  case item
+  when nil_value() then return nil_type
+  when boolean() then return boolean_type
+  when integer() then return integer_type
+  when float() then return float_type
+  when string() then return string_type
+  end
+end
+
+local function Graph:integer_operands(left: tir.Def, right: tir.Def)
+  expect(left, integer_type); expect(right, integer_type)
+  if self.module.physical then
+    carrier(left, abi.parameter(integer_type)); carrier(right, abi.parameter(integer_type))
+  end
+end
+
+local function Graph:conversion(input: tir.Def, plan: types.Conversion, outputs: const {tir.Def}, span: source.Span)
+  const output = single(outputs, span)
+  if not scalar_shape(input.ty, output.ty, plan) then
+    raise problem(span, "Conversion", "scalar plan cannot adjust " .. input.ty:display() .. " to " .. output.ty:display())
+  end
+  if self.module.physical then
+    carrier(output, abi.parameter(output.ty))
+    case plan
+    when identity() then
+      if not input.rep:same(output.rep) then expect(input, boolean_type); carrier(input, flag_rep) end
+    when int_to_float() then carrier(input, abi.parameter(integer_type))
+    end
+  end
+end
+
+local function Module:member_type(ty: types.Type, scheme: types.Scheme?, args: const {types.Type},
+                                  span: source.Span): types.Type
+  -- A nongeneric owner can still contain an applied nominal type.
+  if self.physical then return types.erase(ty, scheme, nil) end
+  const projection? = instantiate(scheme, args, span)
+  return projection and projection:rewrite(ty) or ty
+end
+
+local function Module:field(owner: tir.Def, field: types.Field, span: source.Span): types.Type
+  case owner.ty
+  when nominal(id, args) then
+    const key = qualify(id.module, id.name)
+    const fields? = self.records[key]
+    if fields then
+      for i = 1, #fields do
+        if same_field(fields[i], field) then return self:member_type(field.ty, self.schemes[key], args, span) end
+      end
+    end
+  end
+  raise problem(span, "UnknownField", "field is not part of the receiver's declared shape")
+end
+
+local function index_type(owner: tir.Def, key: tir.Def, array: boolean, write: boolean): types.Type
+  case owner.ty
+  when array(qualifier, element) then
+    if array then
+      expect(key, integer_type)
+      if write then
+        case qualifier when mutable() then else raise problem(owner.span, "ConstArray", "cannot write a read-only array") end
+      end
+      return element:optional()
+    end
+  when map(key_type, element) then
+    if not array then expect(key, key_type); return element:optional() end
+  end
+  raise problem(owner.span, "IndexType", "index operation does not match its receiver")
+end
+
+local function Module:global(module: string, name: string, ty: types.Type, span: source.Span)
+  const key = qualify(module, name)
+  const fn? = self.calls[key]
+  if fn then
+    const sig = self.physical and fn.erased or fn.declared
+    if not ty:same(types.Type.callable(sig)) then raise problem(span, "GlobalType", "incompatible function reference") end
+    return
+  end
+  const expected? = self.globals[key]
+  if expected then
+    const storage = self.physical and types.erase(expected, nil, nil) or expected
+    if not ty:same(storage) then raise problem(span, "GlobalType", "incompatible global access") end
+  else raise problem(span, "MissingRequirement", "unrecorded global access to " .. key) end
+end
+
+local function Graph:write_global(module: string, name: string, input: tir.Def, span: source.Span)
+  const key = qualify(module, name)
+  if not self.module.globals[key] then raise problem(span, "GlobalStore", "no writable variable " .. key) end
+  if self.module.immutable[key] then
+    local permitted = false
+    case self.fn.role when initializer() then permitted = module == self.module.ir.name end
+    if not permitted then raise problem(span, "ConstGlobal", "cannot assign to const " .. key) end
+  end
+  self.module:global(module, name, input.ty, span)
+  if self.module.physical then ordinary_carrier(input) end
+end
+
+local function Graph:home(home: tir.Home, root: boolean)
+  if not self.homes[home] then raise problem(home.span, "ForeignHome", "storage belongs to another function") end
+  if root then
+    case home.kind when root_slot() then else raise problem(home.span, "NotRoot", "expected a traced root slot") end
+  end
+end
+
+local function Graph:region(region: tir.Region, span: source.Span)
+  if not self.regions[region] then raise problem(span, "ForeignRegion", "unknown protected region") end
+end
+
+local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: source.Span, frame: tir.InlineFrame?)
+  const physical_phase = self.module.physical
+  case op
+  when constant(item) then self:result(outputs, literal_type(item), span)
+  when add_wrap(left, right) then self:integer_operands(left, right); self:result(outputs, integer_type, span)
+  when sub_wrap(left, right) then self:integer_operands(left, right); self:result(outputs, integer_type, span)
+  when mul_wrap(left, right) then self:integer_operands(left, right); self:result(outputs, integer_type, span)
+  when raw_call(raw, args) then
+    self.module:raw_binding(raw, span, true)
+    self:c_call(raw.prototype, {}, args, outputs, span)
+  when raw_address(raw) then
+    self.module:raw_binding(raw, span, false)
+    self:result(outputs, function_pointer(raw.prototype), span)
+  when from_foreign(input, target) then
+    self:from_c(input, target, span)
+    self:result(outputs, target, span)
+  when c_constant(item) then self:c_constant(item, single(outputs, span), span)
+  when c_cast(input, target) then
+    case self.fn.role
+    when raw() then
+      case input.ty
+      when foreign(from) then
+        if (numeric(from) and numeric(target)) or cmodel.normalized(from):same(cmodel.normalized(target)) or
+           pointer_conversion(from, target) then
+          if self.module.physical then ordinary_carrier(input) end
+          self:result(outputs, types.Type.foreign(target), span)
+          return
+        end
+      end
+    end
+    raise problem(span, "RawCast", "unchecked numeric conversions require a raw C body")
+  when lua_state() then
+    const value = single(outputs, span)
+    if raw(self.fn) or not lua_type(pointer_item(value), "lua_State") then
+      raise problem(span, "LuaState", "current state requires the actual Lua state carrier")
+    end
+    if physical_phase then ordinary_carrier(value) end
+  when module_self() then
+    const value = single(outputs, span)
+    if raw(self.fn) or not udata_type(value.ty) then raise problem(span, "LuaModule", "invalid module carrier") end
+    if physical_phase then ordinary_carrier(value) end
+  when c_binary(kind, a, b) then self:c_arithmetic(kind, a, b, single(outputs, span), span)
+  when c_unary(kind, input) then
+    if not c_numeric(input.ty) then raise problem(span, "COperator", "expected promoted numeric unary operand") end
+    case kind
+    when bit_not() then if not integral(input.ty) then raise problem(span, "COperator", "expected C integer") end
+    when logical_not() then raise problem(span, "COperator", "logical operation requires a truth test")
+    end
+    if physical_phase then ordinary_carrier(input) end
+    self:result(outputs, input.ty, span)
+  when c_compare(kind, a, b) then self:c_compare(kind, a, b, outputs, span)
+  when c_truth(input) then
+    const ct = foreign_type(input.ty, span)
+    if not numeric(ct) and not element_of(ct) then raise problem(span, "CTruth", "condition requires a C scalar") end
+    if physical_phase then ordinary_carrier(input) end
+    self:result(outputs, boolean_type, span)
+  when c_global(decl) then self:c_global(decl, false, outputs, span)
+  when c_global_address(decl) then self:c_global(decl, true, outputs, span)
+  when c_reference(input, target) then self:c_reference(input, target, outputs, span)
+  when c_field_address(address, path, target) then self:field_address(address, path, target, outputs, span)
+  when c_member(address, field) then
+    self.module:check_field(c_value(self:checked_address(address, span)), field, span, false)
+    self:result(outputs, c_value(field.ty), span)
+  when scope_publish(place) then
+    self:scope_place(place, span)
+    self:scope_token(single(outputs, span), span)
+  when scope_token(place) then
+    self:scope_place(place, span)
+    self:scope_token(single(outputs, span), span)
+  when scope_retract(place, token) then
+    self:scope_place(place, span)
+    self:scope_token(token, span)
+    no_result(outputs, span)
+  when embedded(owner, field) then
+    const ty = self.module:field(owner, field, span)
+    const target = embedded_type(ty, span)
+    self:result(outputs, types.Type.foreign(cmodel.CType.pointer(target)), span)
+    if physical_phase then ordinary_carrier(owner); self.module:storage(owner, field, span) end
+  when record_field(object, owner, field) then self:record_field(object, owner, field, single(outputs, span), span)
+  when c_literal(layout, fields) then self:c_literal(layout, fields, single(outputs, span), span)
+  when c_read(receiver, field) then
+    self.module:check_field(receiver.ty, field, span, false)
+    self:result(outputs, c_value(field.ty), span)
+  when c_write(home, path, input) then
+    self:home(home, false)
+    if #path == 0 then raise problem(span, "CField", "C store is missing its field path") end
+    expect(input, self.module:path_type(home.ty, path, span, true))
+    no_result(outputs, span)
+  when borrow(owner, target) then
+    if not can_borrow(owner.ty, target) then raise problem(span, "CBorrow", "incompatible owner for borrowed C view") end
+    if physical_phase then ordinary_carrier(owner) end
+    self:result(outputs, types.Type.foreign(target), span)
+  when inline_storage(payload, count, storage, previous, owner, variant) then
+    self:inline_storage(payload, count, storage, previous, owner, variant, single(outputs, span), span)
+  when allocate_c(payload, count, storage) then self:allocation_plan(payload, count, storage, outputs, span)
+  when own_c(input, count) then self:owned_copy(input, count, outputs, span)
+  when c_storage(home, path) then
+    self:home(home, false)
+    self:array_storage(home.ty, path, outputs, span)
+  when c_subarray(address, path) then
+    const item = self:checked_address(address, span)
+    self:array_storage(c_value(item), path, outputs, span)
+  when c_index(owner, index, element, bounds) then self:element_address(owner, index, element, bounds, outputs, span)
+  when raw_index(owner, index, element) then self:element_address(owner, index, element, nil, outputs, span)
+  when c_load(address) then self:result(outputs, c_value(self:checked_address(address, span)), span)
+  when c_store(address, path, input) then
+    const item = self:checked_address(address, span)
+    const _, immutable = cmodel.normalized(item)
+    if immutable or self:readonly_global(address) then
+      raise problem(span, "ConstCElement", "cannot store through a const C address")
+    end
+    operand(self.module:path_type(c_value(item), path, span, true), physical_phase, input)
+    no_result(outputs, span)
+  when root_clear(slot) then
+    self:home(slot, false)
+    case slot.kind
+    when root_slot() then
+    when cell() then
+    when tail_roots() then
+    else raise problem(span, "NotRoot", "expected a traced root slot") end
+    no_result(outputs, span)
+  when foreign(adapter, pointer, args) then
+    if not self.module.bridges[adapter] then raise problem(span, "MissingAdapter", "foreign call uses an unregistered adapter") end
+    case adapter
+    when forward(_, callee, proto, extras) then
+      if (callee == nil) ~= (pointer ~= nil) then raise problem(span, "AdapterArguments", "wrong C callee kind") end
+      if pointer then expect(pointer, function_pointer(proto)) end
+      self:c_call(proto, extras, args, outputs, span)
+    else raise problem(span, "AdapterDirection", "foreign call requires a forward adapter") end
+  when dots_count() then self:run_operation(op, outputs, span, frame)
+  when run_range() then self:run_operation(op, outputs, span, frame)
+  when run_read() then self:run_operation(op, outputs, span, frame)
+  when pack() then self:run_operation(op, outputs, span, frame)
+  when collect() then self:run_operation(op, outputs, span, frame)
+  when flex_begin() then self:run_operation(op, outputs, span, frame)
+  when flex_push() then self:run_operation(op, outputs, span, frame)
+  when flex_append() then self:run_operation(op, outputs, span, frame)
+  when flex_finish() then self:run_operation(op, outputs, span, frame)
+  when arithmetic(kind, a, b) then self:arithmetic(kind, a, b, outputs, span)
+  when compare(kind, a, b, mode) then self:compare(kind, a, b, mode, outputs, span)
+  when unary(kind, input) then
+    const ty = unary_type(kind)
+    operand(ty, physical_phase, input)
+    self:result(outputs, ty, span)
+  when is_nil(input) then
+    if not input.ty:accepts_nil() then raise problem(span, "Presence", "expected a nullable value") end
+    if physical_phase then ordinary_carrier(input) end
+    self:result(outputs, boolean_type, span)
+  when length(owner) then
+    if not self.module:measurable(owner.ty, span) then raise problem(span, "Length", "expected a counted collection") end
+    if physical_phase then ordinary_carrier(owner) end
+    self:result(outputs, integer_type, span)
+  when alloc_array(ty, count) then
+    if count < 0 then raise problem(span, "ArraySize", "negative array capacity") end
+    case ty
+    when array(q) then
+      case q when view() then raise problem(span, "ArrayQualifier", "a view cannot create a proxy") end
+    else raise problem(span, "ArrayType", "expected an array allocation") end
+    self:result(outputs, ty, span)
+  when array_init(owner, index, input) then
+    self:array_init(owner, index, input, span)
+    no_result(outputs, span)
+  when for_init(index, limit, step, mode) then
+    local integer, native = false, false
+    case mode when integer() then integer = true when c_integer() then native = true when c_floating() then native = true end
+    if native ~= raw(self.fn) then raise problem(span, "ForControl", "wrong iteration policy for this entry role") end
+    self:controls(index, limit, step, integer, false, outputs, span)
+  when for_step(index, limit, step, remaining) then
+    if remaining then operand(integer_type, physical_phase, remaining) end
+    self:controls(index, limit, step, remaining ~= nil, true, outputs, span)
+  when gc_poll() then no_result(outputs, span)
+  when coverage_hit(site) then
+    no_result(outputs, span)
+    if not self.module.ir.coverage_enabled or site < 1 or site > #self.module.ir.coverage then
+      raise problem(span, "CoverageSite", "invalid coverage site index")
+    end
+  when less_signed(left, right) then
+    self:integer_operands(left, right)
+    const output = single(outputs, span)
+    expect(output, boolean_type)
+    if physical_phase then carrier(output, flag_rep) end
+  when convert(input, plan) then self:conversion(input, plan, outputs, span)
+  when closure(symbol, captures) then self:closure(symbol, captures, outputs, span)
+  when capture(ordinal) then self:result(outputs, self:capture(ordinal, false, span), span)
+  when cell_capture(home, ordinal) then
+    self:cell(home, span)
+    if not self:capture(ordinal, true, span):same(home.ty) then
+      raise problem(span, "CellType", "wrong element type for forwarded capture")
+    end
+    no_result(outputs, span)
+  when cell_new(home, initial) then
+    self:cell(home, span)
+    if initial then operand(home.ty, physical_phase, initial) end
+    no_result(outputs, span)
+  when cell_get(home) then self:cell(home, span); self:result(outputs, home.ty, span)
+  when cell_set(home, input) then
+    self:cell(home, span)
+    operand(home.ty, physical_phase, input)
+    no_result(outputs, span)
+  when load(home) then self:plain_home(home, span); self:result(outputs, home.ty, span)
+  when store(home, input) then self:plain_home(home, span); expect(input, home.ty); no_result(outputs, span)
+  when address(home) then
+    case home.kind
+    when stable_local() then
+    when foreign_auto() then
+    when recovery_field() then
+    when external() then
+    else raise problem(span, "AddressHome", "address requires a stable home")
+    end
+    const def = single(outputs, span)
+    self:address(home, def, span)
+    if physical_phase then carrier(def, pointer_rep) end
+  when field_write(owner, field, input) then
+    const ty = self.module:field(owner, field, span)
+    if field.is_const then raise problem(span, "ConstField", "cannot replace a const field") end
+    expect(input, ty); no_result(outputs, span)
+  -- The physical store includes the owning module's backward barrier.
+  when global_read(module, name) then
+    const value = single(outputs, span)
+    self.module:global(module, name, value.ty, span)
+    if physical_phase then ordinary_carrier(value) end
+  when global_write(module, name, input) then
+    self:write_global(module, name, input, span)
+    no_result(outputs, span)
+  when keep_alive() then no_result(outputs, span)
+  when protect(region, entry) then
+    self:region(region, span)
+    if not self.nodes[entry] then raise problem(span, "ForeignBlock", "protected entry is outside the function") end
+    no_result(outputs, span)
+  when save_exit(region) then self:region(region, span); no_result(outputs, span)
+  when resume_exit(region) then self:region(region, span); no_result(outputs, span)
+  when pin_begin(slot, input) then self:home(slot, true); expect(input, slot.ty); no_result(outputs, span)
+  when pin_end(slot) then self:home(slot, true); no_result(outputs, span)
+  else
+    if physical_phase then self:physical_op(op, outputs, span, frame)
+    else self:semantic_op(op, outputs, span, frame) end
+  end
+end
+
+-- A raw initialization must use the normal result of this allocation,
+-- not an incoming parameter, alias or arbitrary block argument.
+local function Graph:allocation(owner: tir.Def): tir.Op?
+  const site? = self.sites[owner]
+  if not site or site.position ~= 0 or #site.node.incoming ~= 1 then return nil end
+  const arc = site.node.incoming[1]
+  case arc.origin.body.terminator
+  when invoke(op, normal) then
+    if arc.exit == normal and #normal.produced == 1 and site.node.body.parameters[1] == owner and
+       arc.edge.arguments[1] == normal.produced[1] then return op end
+  end
+  return nil
+end
+
+local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span, frame: tir.InlineFrame?)
+  case op
+  when direct(symbol, receiver, args, application, input, output) then
+    self:call(symbol, receiver, args, outputs, span, application, output)
+    self:tails(application and application.applied or symbol.declared, input, output, span, nil)
+  when alloc_variant(owner, variant, args) then self:allocate_variant(owner, variant, args, single(outputs, span), span)
+  when case_part(subject, variant, part) then self:case_part(subject, variant, part, outputs, span)
+  when instantiate(input, app) then
+    const fn = app.declaration
+    self.module:check_callable(fn, span)
+    expect(input, types.Type.callable(fn.declared))
+    const applied = self.module:application(app, fn, span)
+    self:result(outputs, types.Type.callable(applied), span)
+  when bound_method(receiver, method) then
+    self.module:check_method(receiver, method, span)
+    self:result(outputs, types.Type.callable(self.module.physical and method.erased or method.declared), span)
+  when adjust(input, target, plan) then
+    self.module:adjustment(input.ty, target, plan, false, span)
+    self:result(outputs, target, span)
+  when type_test(input, target, plan) then
+    self.module:adjustment(input.ty, target, plan, true, span)
+    self:result(outputs, boolean_type, span)
+  when c_bytes(input, count, test_only) then
+    if not byte_source(input.ty) then raise problem(span, "ByteSource", "expected a C character buffer") end
+    if count and not count.ty:byte_count() then raise problem(span, "ByteCount", "expected an integer byte count") end
+    self:result(outputs, test_only and boolean_type or string_type, span)
+  when indirect(callee, sig, args, request, input, output, raw_tail) then
+    if not callee.ty:same(value_type) then expect(callee, types.Type.callable(sig)) end
+    self:tails(sig, input, output, span, request)
+    if raw_tail then
+      case raw_tail.run.source
+      when dots() then
+      else raise problem(span, "OpenRun", "indirect raw tail requires a variadic '...' source") end
+      if not input then raise problem(span, "TailShape", "indirect raw tail requires a variadic input descriptor") end
+      self:backing(input, sig.vararg, 200, span)
+      self:append(raw_tail, sig.vararg, frame, span)
+    end
+    -- Lua 5.5.1: LUA_MULTRET in lua.h, MAXRESULTS in lstate.h.
+    if request < -1 or request > 250 then raise problem(span, "ResultDemand", "Lua result request is out of range") end
+    arguments(args, sig.inputs, span)
+    const expected_outputs = (sig.flex and request >= 0) and request or tir.visible_results(sig, request)
+    if #outputs ~= expected_outputs then
+      raise problem(span, "ResultDemand", "indirect call projects results outside its visible demand")
+    end
+    for i = 1, #outputs do
+      expect(outputs[i], i <= #sig.results and sig.results[i] or (sig.flex as types.Type):optional())
+    end
+  when number_text(input) then
+    if not input.ty:same(integer_type) and not input.ty:same(float_type) then
+      raise problem(span, "NumberText", "numeric string conversion requires integer or float")
+    end
+    self:result(outputs, string_type, span)
+  when concat(parts) then
+    dense(parts, span)
+    if #parts < 2 then raise problem(span, "ConcatArity", "concatenation requires at least two operands") end
+    for i = 1, #parts do expect(parts[i], string_type) end
+    self:result(outputs, string_type, span)
+  when string_length(input) then expect(input, string_type); self:result(outputs, integer_type, span)
+  when alloc_record(owner, args) then
+    const name = qualify(owner.module, owner.name)
+    if not self.module.literals[name] then raise problem(span, "LiteralAuthority", "no construction authority for " .. name) end
+    const fields? = self.module.records[name]
+    if not fields or #args ~= #fields then raise problem(span, "RecordShape", "unknown record shape or wrong field count") end
+    dense(args, span)
+    self:placement(owner, nil, args, fields, span)
+    const output = single(outputs, span)
+    case output.ty
+    when nominal(id, parameters) then
+      if not owner:same(id) then raise problem(span, "RecordShape", "allocation has a different nominal result") end
+      const scheme? = self.module.schemes[name]
+      local applied: types.Substitution?
+      if self.module.physical then carrier(output, collectable_rep)
+      else applied = instantiate(scheme, parameters, span) end
+      for i = 1, #args do
+        local ty = fields[i].ty
+        if applied then ty = applied:rewrite(ty)
+        elseif self.module.physical then ty = types.erase(ty, scheme, nil) end
+        expect(args[i], ty)
+      end
+    else raise problem(span, "RecordShape", "expected a nominal result") end
+  when field_read(owner, field) then self:result(outputs, self.module:field(owner, field, span), span)
+  when array_get(owner, key) then self:result(outputs, index_type(owner, key, true, false), span)
+  when array_set(owner, key, input) then expect(input, index_type(owner, key, true, true)); no_result(outputs, span)
+  when alloc_map(key, item) then
+    case key
+    when nil_type() then raise problem(span, "MapKey", "nil Map key")
+    when option() then raise problem(span, "MapKey", "optional Map key")
+    end
+    self:result(outputs, types.Type.map(key, item), span)
+  when map_init(owner, key, input) then
+    const init? = self:allocation(owner)
+    local fresh = false
+    if init then case init when alloc_map() then fresh = true end end
+    if not fresh then raise problem(span, "MapInitialization", "raw insertion requires a fresh Map") end
+    case owner.ty
+    when map(k, item) then expect(key, k); expect(input, item)
+    else raise problem(span, "IndexType", "raw insertion requires a Map")
+    end
+    no_result(outputs, span)
+  when map_get(owner, key) then self:result(outputs, index_type(owner, key, false, false), span)
+  when map_set(owner, key, input) then expect(input, index_type(owner, key, false, true)); no_result(outputs, span)
+  when close_protected(region) then self:region(region, span); no_result(outputs, span)
+  else raise problem(span, "PhysicalOperation", "physical operation in semantic TIR")
+  end
+end
+
+local function Graph:state_argument(state: tir.Def, span: source.Span)
+  if state ~= self.nodes[self.fn.entry].body.parameters[1] then
+    raise problem(span, "StateArgument", "call must use the active Lua state")
+  end
+end
+
+local function ordinary_carrier(def: tir.Def)
+  carrier(def, abi.parameter(def.ty))
+end
+
+local function Graph:producer(def: tir.Def): tir.Op?
+  const site? = self.sites[def]
+  if not site or site.position == 0 or site.exit then return nil end
+  return site.node.body.instructions[site.position].op
+end
+
+local function Graph:hidden_arguments(symbol: types.Callable, args: const {tir.Def}, span: source.Span)
+  self:state_argument(args[1], span)
+  local matched = args[2] == self.nodes[self.fn.entry].body.parameters[2] and symbol.module == self.module.ir.name
+  const module_op? = self:producer(args[2])
+  if module_op then
+    case module_op when module_ref(module) then matched = module == symbol.module end
+  end
+  if not matched then raise problem(span, "CalleeModule", "native call must pass the callee's own module") end
+  const closure? = self:producer(args[3])
+  if closure then case closure when null_closure() then return end end
+  raise problem(span, "CalleeClosure", "direct call must pass a null closure")
+end
+
+local function Graph:managed(op: tir.Op, outputs: const {tir.Def}, span: source.Span, frame: tir.InlineFrame?)
+  self:semantic_op(op, outputs, span, frame)
+  op:each_input(ordinary_carrier)
+end
+
+local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span, frame: tir.InlineFrame?)
+  const target = self.module.ir.target
+  case op
+  when number_text() then self:managed(op, outputs, span)
+  when concat() then self:managed(op, outputs, span)
+  when string_length() then self:managed(op, outputs, span)
+  when alloc_variant() then
+    self:managed(op, outputs, span)
+    carrier(outputs[1], collectable_rep)
+  when case_part() then self:managed(op, outputs, span)
+  when indirect() then self:managed(op, outputs, span, frame); for i = 1, #outputs do ordinary_carrier(outputs[i]) end
+  when bound_method() then self:managed(op, outputs, span)
+  when adjust() then self:managed(op, outputs, span)
+  when type_test() then self:managed(op, outputs, span)
+  when c_bytes() then self:managed(op, outputs, span)
+  when alloc_record(owner) then
+    self:managed(op, outputs, span)
+    self.module:layout(owner, span)
+  when field_read(owner, field) then
+    self:managed(op, outputs, span)
+    case owner.ty
+    when nominal(id) then case id.kind when interface_type() then return end end
+    self.module:storage(owner, field, span)
+  when array_get() then self:managed(op, outputs, span)
+  when array_set() then self:managed(op, outputs, span)
+  when alloc_map() then self:managed(op, outputs, span)
+  when map_init() then self:managed(op, outputs, span)
+  when map_get() then self:managed(op, outputs, span)
+  when map_set() then self:managed(op, outputs, span)
+  when module_ref(name) then
+    local found = false
+    const imports = self.module.ir.declared.imports
+    for i = 1, #imports do if imports[i].name == name then found = true; break end end
+    if not found then raise problem(span, "CalleeModule", "unresolved module reference " .. name) end
+    const output = single(outputs, span)
+    expect(output, value_type); carrier(output, collectable_rep)
+  when null_closure() then
+    const output = single(outputs, span)
+    expect(output, value_type); carrier(output, collectable_rep)
+  when tail_params(home) then self:backing(home, home.ty, 0, span); descriptor_pair(outputs, 1, span)
+  when tail_results(output) then self:backing(output.home, output.home.ty, 0, span); descriptor_pair(outputs, 1, span)
+  when result_address(ordinal) then
+    if ordinal < 1 then raise problem(span, "ResultAddress", "invalid result position") end
+    const output = single(outputs, span)
+    expect(output, opaque_pointer); carrier(output, pointer_rep)
+  when native_call(symbol, signature, args) then
+    self.module:check_callable(symbol, span)
+    if not signature:same(abi.signature(symbol, target)) then raise problem(span, "AbiSignature", "call ABI mismatch") end
+    carriers(args, signature.parameters, span)
+    const first = fixed_results(symbol.erased, signature)
+    result_tuple(outputs, symbol.erased, span)
+    self:hidden_arguments(symbol, args, span)
+    local start = 4
+    if symbol.receiver then
+      self.module:check_method(args[start], symbol, span)
+      start = start + 1
+    end
+    for i = 1, #symbol.erased.inputs do expect(args[start + i - 1], symbol.erased.inputs[i]) end
+    self:native_tails(symbol.erased, args, start + #symbol.erased.inputs, span)
+    for i = first, #outputs do
+      const destination = args[out_position(symbol.erased, #args, i)]
+      const address? = self:producer(destination)
+      local matches = false
+      if address then
+        case address when result_address(ordinal, ty) then matches = ordinal == i and ty:same(outputs[i].ty) end
+      end
+      if not matches then raise problem(span, "ResultAddress", "missing or mismatched native result destination") end
+    end
+  when runtime(helper, args) then
+    const signature = abi.contract(helper, target).signature
+    carriers(args, signature.parameters, span); physical_result(outputs, signature.result, span)
+    self:state_argument(args[1], span)
+  when root_publish(slot, input) then self:home(slot, true); expect(input, slot.ty); no_result(outputs, span)
+  when stack_save() then carrier(single(outputs, span), offset_rep)
+  when stack_rebase(offset) then carrier(offset, offset_rep); carrier(single(outputs, span), address_rep)
+  when barrier(owner) then carrier(owner, collectable_rep); no_result(outputs, span)
+  else raise problem(span, "SemanticOperation", "unlowered operation in physical TIR")
+  end
+end

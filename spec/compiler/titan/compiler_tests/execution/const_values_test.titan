@@ -1,0 +1,72 @@
+-- Portable ABI 3 execution suite for spec/coder/const_values_spec.lua (9/9).
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.const_values_mod"
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=const_values_test", nil)
+  const _ = fn()
+end
+
+function test_const_values_and_initializers(_: test.Context)
+  -- @59
+  test.assert(_m.omitted_scalar() == nil and _m.omitted_array() == nil)
+  const ps?, pa? = _m.omitted_pair()
+  test.assert(ps == nil and pa == nil)
+
+  -- @106, @172, @207
+  test.assert(_m.first_init == 1 and _m.second_init == 2 and _m.box_init:read() == 3)
+  test.assert(_m.method_init == 4 and _m.bound_init() == 5)
+  test.assert(_m.values_init[1] == 6 and _m.values_init[2] == 7 and _m.indexed_init == 8)
+  test.assert(_m.imported_seed == 100)
+  test.assert(_m.init_named == 21 and _m.init_discarded == 0)
+  test.assert(_m.init_multiple == 56 and _m.init_spread == 78)
+  test.assert(_m.init_trace() == "12345678123456789")
+  test.assert(_m.dispatched_reader == 9 and _m.called_reader == 10)
+
+  -- @303 execution check (IR in-place vs copy proof is in nominal_ir_test.titan)
+  const fl = _m.freeze_linear()
+  const fc = _m.freeze_copied()
+  test.assert(fl[1] == 1 and fl[2] == 2 and fc[1] == 1 and fc[2] == 2)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.const_values_mod"
+
+    -- @83
+    assert(m.answer == 42 and m.delayed == "ready")
+    assert(not pcall(function () m.answer = 0 end))
+    assert(not pcall(function () m.delayed = nil end))
+    local a, d = m.read_consts()
+    assert(a == 42 and d == "ready")
+
+    -- @207 GC check on init Interface wrappers
+    assert(m.bound_reader() == 8)
+    collectgarbage("collect")
+    assert(m.read_stored_reader() == 7 and m.bound_reader() == 8)
+
+    -- @234 const record fields read-only while mutable siblings work
+    local fb = m.make_field_box()
+    assert(fb.label == "fixed" and fb.count == 1)
+    fb.count = 2
+    assert(not pcall(function () fb.label = "changed" end))
+    local lbl, cnt = m.inspect_field_box(fb)
+    assert(lbl == "fixed" and cnt == 2)
+
+    -- @260 const Arrays exposed through distinct immutable Lua proxy
+    local items = m.make_const_array()
+    assert(#items == 2 and items[1] == 10 and items[2] == 20)
+    local ic, im = m.classify_array(items)
+    assert(ic and not im)
+    assert(not pcall(function () items[1] = 99 end))
+    assert(not pcall(function () items[1] = nil end))
+    assert(not pcall(function () table.insert(items, 30) end))
+    assert(#items == 2 and items[1] == 10 and items[2] == 20)
+
+    -- @281 shallow-copy escaped mutable Array before freezing
+    local frozen, mutable = m.snapshot_const()
+    assert(not rawequal(frozen, mutable))
+    assert(frozen[1].number == 1 and mutable[1].number == 2)
+    assert(not pcall(function () frozen[1] = mutable[1] end))
+  ]])
+end

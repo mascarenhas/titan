@@ -1,0 +1,464 @@
+-- Browser Coder Migration Batch 4B: live browser execution, docs, budget,
+-- bridge, scheduler, stdlib gate, and live HTTP/WebSocket network suites on
+-- real ABI 3 browser images (Node 26 + Chromium 156).
+local async = import "async"
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+
+local function run_checked(program: string, args: {string}, env: {string: string},
+                           cwd: string?): proc.RunResult
+  const r = proc.spawn_capture(program, args, env, cwd)
+  test.assert(r.code == 0 and r.signal_number == 0,
+              program .. " failed (" .. r.code .. "):\n" .. r.stdout .. r.stderr)
+  return r
+end
+
+local function lua_bin(): string
+  return path.join(proc.lua_prefix(), "bin", "lua")
+end
+
+local function parse_uint(s: string): integer
+  local n = 0
+  for i = 1, #s do
+    const b = strings.byte(s, i)
+    test.assert(b >= 48 and b <= 57, "not a decimal integer: " .. s)
+    n = n * 10 + (b - 48)
+  end
+  return n
+end
+
+local function wasi_sdk(): string
+  const w? = os.getenv("WASI_SDK_PATH")
+  test.assert(w ~= nil and #w > 0, "set WASI_SDK_PATH for browser migration suites")
+  return w
+end
+
+local function wasm_opt_bin(): string
+  const w? = os.getenv("WASM_OPT")
+  test.assert(w ~= nil and #w > 0, "set WASM_OPT for browser migration suites")
+  return w
+end
+
+local function chrome_bin(): string
+  const c? = os.getenv("TITAN_CHROME")
+  test.assert(c ~= nil and #c > 0, "set TITAN_CHROME for dual-engine browser migration suites")
+  return c
+end
+
+local function lld_bin(): string
+  const l? = os.getenv("TITAN_LD_LLD")
+  if l and #l > 0 then return l end
+  return "ld.lld"
+end
+
+local function abi3_browser_env(extra: ({string: string})?): {string: string}
+  const ap = proc.abi3_prefix()
+  const clang = proc.clang_bin()
+  const lld = lld_bin()
+  const w = wasi_sdk()
+  const base_path = path.join(ap, "bin") .. ":" .. path.dirname(clang) .. ":" ..
+                    path.dirname(lld) .. ":" .. path.join(w, "bin") .. ":/usr/bin:/bin"
+  const env = proc.clean_env({
+    ["PATH"] = base_path,
+    ["TITAN_CLANG"] = clang,
+    ["TITAN_LD_LLD"] = lld,
+    ["TITAN_LLVM_AR"] = path.join(path.dirname(clang), "llvm-ar"),
+    ["WASI_SDK_PATH"] = w,
+    ["WASM_OPT"] = wasm_opt_bin(),
+    ["TITAN_NODE"] = proc.node_bin(),
+    ["TITAN_CHROME"] = chrome_bin(),
+  })
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+local function abi3_native_env(extra: ({string: string})?): {string: string}
+  const ap = proc.abi3_prefix()
+  const env = abi3_browser_env({["TITAN_PATH_0_7"] = path.join(ap, "lib", "titan", "0.7")})
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+local function check_imports(lua_bin: string, wasm_or_mjs: string, classes: const {string})
+  proc.check_browser_imports(lua_bin, wasm_or_mjs, classes, nil, false)
+end
+
+local function run_runner(runner: string, engine: string, root: string, args: {string},
+                          env_extra: ({string: string})?): proc.RunResult
+  const argv: {string} = {"--engine", engine, "--timeout", "120000", "--grace", "1500", "--root", root}
+  if engine == "chromium" then
+    argv[#argv + 1] = "--chrome"
+    argv[#argv + 1] = chrome_bin()
+  end
+  for i = 1, #args do argv[#argv + 1] = args[i] end
+  return run_checked(runner, argv, abi3_browser_env(env_extra))
+end
+
+local function run_both_engines(runner: string, root: string, args: {string},
+                                env_extra: ({string: string})?): (proc.RunResult, proc.RunResult)
+  const r_node = run_runner(runner, "node", root, args, env_extra)
+  const r_chrome = run_runner(runner, "chromium", root, args, env_extra)
+  return r_node, r_chrome
+end
+
+local record BuildJob
+  const name: string
+  const modname: string
+  const bootstrap: boolean
+  const fidelity: boolean
+end
+
+-- ===========================================================================
+-- 1. browser_docs_spec L41 (http-dev-server.titan) &
+--    browser_budgets_spec L81 (2 MiB native vs 256 KiB browser coroutine stack
+--    and explicit ABI 3 browser link budgets).
+-- ===========================================================================
+function test_browser_docs_dev_server_and_budget_contracts(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const lsdk = path.join(ap, "lib", "titan", "0.7")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- browser_docs_spec L41: native http-dev-server.titan + loopback suite >= 44/44 tests.
+  const docs_src = path.join(dir, "docs-src")
+  const docs_out = path.join(dir, "docs-out")
+  proc.mkdir_p(docs_src)
+  proc.mkdir_p(docs_out)
+  fs.write_file(path.join(docs_src, "http-dev-server.titan"), fs.read_file("doc/language/http-dev-server.titan"))
+  fs.write_file(path.join(docs_src, "http_dev_server_test.titan"),
+                fs.read_file("spec/fixtures/browser_docs/http_dev_server_test.titan"))
+  const srv_exe = path.join(docs_out, "http-dev-server-tests")
+  run_checked(titanc, {"-q", "--test", "-t", docs_src, "-o", docs_out, "--exe", srv_exe, "http_dev_server_test"},
+              abi3_native_env())
+  const srv_run = run_checked(srv_exe, {}, abi3_native_env())
+  const ran_m? = strings.match(srv_run.stdout, "\\[==========\\] (\\d+) tests ran\\.")
+  const pass_m? = strings.match(srv_run.stdout, "\\[  PASSED  \\] (\\d+) tests\\.")
+  test.assert(ran_m ~= nil and pass_m ~= nil, "missing test summary:\n" .. srv_run.stdout)
+  const ran_s? = ran_m:group(1)
+  const pass_s? = pass_m:group(1)
+  test.assert(ran_s ~= nil and pass_s ~= nil)
+  const ran = parse_uint(ran_s)
+  const passed = parse_uint(pass_s)
+  test.assert(ran >= 44 and ran == passed,
+              "http-dev-server tests failed: " .. srv_run.stdout)
+
+  -- browser_budgets_spec L81: explicit ABI 3 browser budgets + 2 MiB native vs 256 KiB browser coroutine stack.
+  const link_src = fs.read_file("src/titan-compiler/build/link.titan")
+  test.assert(strings.find(link_src, "stack-size=1048576") ~= nil, "missing 1 MiB browser stack-size budget")
+  test.assert(strings.find(link_src, "--initial-heap=15728640") ~= nil, "missing 15 MiB browser initial-heap budget")
+  test.assert(strings.find(link_src, "--max-memory=2147483648") ~= nil, "missing 2 GiB browser max-memory budget")
+
+  const probe_c = path.join(dir, "stack_budget.c")
+  fs.write_file(probe_c, [[
+#include "titan.h"
+_Static_assert(TITAN_COROUTINE_STACK_SIZE == EXPECTED_STACK, "unexpected TITAN_COROUTINE_STACK_SIZE");
+int ok_budget(void) { return (int)TITAN_COROUTINE_STACK_SIZE; }
+]])
+  -- Native default: 2 MiB (2097152)
+  run_checked(proc.clang_bin(), {
+    "-std=c99", "-DTITAN_BUILD_ABI3", "-DEXPECTED_STACK=2097152",
+    "-I" .. path.join(lsdk, "include", "runtime"),
+    "-I" .. path.join(lsdk, "include", "lua"),
+    "-c", probe_c, "-o", path.join(dir, "native_budget.o"),
+  }, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  -- Browser target: 256 KiB (262144)
+  run_checked(path.join(wasi_sdk(), "bin", "clang"), {
+    "--target=wasm32-wasip1", "--sysroot=" .. path.join(bsdk, "sysroot"),
+    "-std=c99", "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false",
+    "-DTITAN_BUILD_ABI3", "-DTITAN_TARGET_BROWSER=1",
+    "-DTITAN_COROUTINE_STACK_SIZE=262144", "-DLUAI_MAXCCALLS=100",
+    "-DLUA_USE_BROWSER", "-DLUA_USE_OFF_T", "-Dl_signalT=int",
+    "-DEXPECTED_STACK=262144",
+    "-I" .. path.join(bsdk, "include", "runtime"),
+    "-I" .. path.join(bsdk, "include", "lua"),
+    "-c", probe_c, "-o", path.join(dir, "browser_budget.o"),
+  }, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+end
+
+-- ===========================================================================
+-- 2. browser_fixtures_spec L11 (coroutine.tests + gc.tests + close.c),
+--    browser_bridge_spec L128 (browser.portable_tests, 17 tests + 39,725 peer assertions),
+--    browser_bridge_spec L149 (environment libc env),
+--    browser_scheduler_spec L294 (bootstrap async Task main) — all Node + Chromium!
+-- ===========================================================================
+function test_browser_fixtures_portable_bridge_environment_and_bootstrap_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- Shared fixture-imports.mjs + portable JS assets under workspace root.
+  fs.write_file(path.join(dir, "fixture-imports.mjs"), fs.read_file("spec/fixtures/browser_runtime/fixture-imports.mjs"))
+  fs.write_file(path.join(dir, "portable.mjs"), fs.read_file("spec/fixtures/browser_bridge/portable.mjs"))
+  fs.write_file(path.join(dir, "portable-peer.mjs"), fs.read_file("spec/fixtures/browser_bridge/portable-peer.mjs"))
+  fs.write_file(path.join(dir, "titan-protobuf.mjs"), fs.read_file(path.join(bsdk, "titan-protobuf.mjs")))
+  fs.write_file(path.join(dir, "environment.mjs"), fs.read_file("spec/fixtures/browser_bridge/environment.mjs"))
+  fs.write_file(path.join(dir, "support.mjs"), fs.read_file("spec/fixtures/browser_scheduler/support.mjs"))
+  fs.write_file(path.join(dir, "bootstrap.mjs"), fs.read_file("spec/fixtures/browser_scheduler/bootstrap.mjs"))
+
+  -- 2a. browser_fixtures_spec L11: 6 coroutine/GC 301 categories with close.c
+  const pub_out = path.join(dir, "public")
+  proc.mkdir_p(pub_out)
+  const pub_mjs = path.join(pub_out, "public.mjs")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--test",
+    "--c-source", "spec/fixtures/browser_runtime/close.c",
+    "-t", "spec/stdlib/titan;spec/fixtures/browser_runtime",
+    "-o", pub_out, "--exe", pub_mjs, "coroutine.tests", "gc.tests",
+  }, abi3_browser_env())
+  check_imports(lua_exe, pub_mjs, {"entry"})
+  const fix_args: {string} = {
+    pub_mjs, "--",
+    "--filter=^coroutine[.]tests[.]test_routes_nested_tagged_yield_through_suspended_outer_handler$",
+    "--filter=^coroutine[.]tests[.]test_roots_nested_stacked_payloads_and_tags_across_gc$",
+    "--filter=^coroutine[.]tests[.]test_unwind_runs_suspended_defers_innermost_first$",
+    "--filter=^coroutine[.]tests[.]test_unwind_resumed_error_runs_defer_once$",
+    "--filter=^coroutine[.]tests[.]test_unwind_browser_lua_close$",
+    "--filter=^gc[.]tests[.]test_gc_weak_maps_preserve_metatables$",
+  }
+  const f_node, f_chrome = run_both_engines(runner, dir, fix_args)
+  for _, out in iter.ipairs({f_node.stdout, f_chrome.stdout}) do
+    test.assert(strings.find(out, "[==========] 6 tests ran.") ~= nil, "expected 6 fixture tests:\n" .. out)
+    test.assert(strings.find(out, "[  PASSED  ] 6 tests.") ~= nil, "expected 6 passed:\n" .. out)
+    test.assert(strings.find(out, "category=retained_close") ~= nil, "missing retained_close:\n" .. out)
+  end
+
+  -- 2b. browser_bridge_spec L128: portable values bridge (17 tests + peer assertions)
+  const port_out = path.join(dir, "portable")
+  proc.mkdir_p(port_out)
+  const port_mjs = path.join(port_out, "portable.mjs")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--no-uv-bootstrap", "--test",
+    "-t", "spec/stdlib/titan", "-o", port_out, "--exe", port_mjs, "browser.portable_tests",
+  }, abi3_browser_env())
+  check_imports(lua_exe, port_mjs, {"entry"})
+  const p_node, p_chrome = run_both_engines(runner, dir, {
+    "--imports", path.join(dir, "fixture-imports.mjs"),
+    "--js-test", path.join(dir, "portable.mjs"), "--", "portable/portable.mjs",
+  })
+  for _, out in iter.ipairs({p_node.stdout, p_chrome.stdout}) do
+    test.assert(strings.find(out, "PASS portable bridge") ~= nil, "portable bridge failed:\n" .. out)
+    test.assert(strings.find(out, "[  PASSED  ] 17 tests") ~= nil, "expected 17 portable tests:\n" .. out)
+  end
+
+  -- 2c. browser_bridge_spec L149: exact libc environments (-D_GNU_SOURCE)
+  const env_out = path.join(dir, "env-img")
+  proc.mkdir_p(env_out)
+  const env_mjs = path.join(env_out, "environment.mjs")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--no-uv-bootstrap", "-D_GNU_SOURCE",
+    "-t", "spec/fixtures/browser_bridge", "-o", env_out, "--exe", env_mjs, "environment",
+  }, abi3_browser_env())
+  check_imports(lua_exe, env_mjs, {"entry"})
+  const e_node, e_chrome = run_both_engines(runner, dir, {
+    "--imports", path.join(dir, "fixture-imports.mjs"),
+    "--js-test", path.join(dir, "environment.mjs"), "--", "env-img/environment.mjs",
+  })
+  for _, out in iter.ipairs({e_node.stdout, e_chrome.stdout}) do
+    test.assert(strings.find(out, 'ENVIRONMENT {"verdict":"PASS"') ~= nil, "environment bridge failed:\n" .. out)
+  end
+
+  -- 2d. browser_scheduler_spec L294: drives main as async bootstrap Task
+  const boot_out = path.join(dir, "boot-img")
+  proc.mkdir_p(boot_out)
+  const boot_mjs = path.join(boot_out, "bootstrap.mjs")
+  run_checked(titanc, {
+    "-q", "--target", "browser",
+    "-t", "spec/fixtures/browser_scheduler", "-o", boot_out, "--exe", boot_mjs, "bootstrap",
+  }, abi3_browser_env())
+  check_imports(lua_exe, boot_mjs, {"entry"})
+  const b_node, b_chrome = run_both_engines(runner, dir, {
+    "--imports", path.join(dir, "fixture-imports.mjs"),
+    "--js-test", path.join(dir, "bootstrap.mjs"), "--", "boot-img/bootstrap.mjs",
+  })
+  for _, out in iter.ipairs({b_node.stdout, b_chrome.stdout}) do
+    test.assert(strings.find(out, 'BOOTSTRAP {"verdict":"PASS"}') ~= nil, "bootstrap failed:\n" .. out)
+  end
+end
+
+-- ===========================================================================
+-- 3. browser_stdlib_gate_spec L49: initializes all 24 delivered browser stdlib
+--    modules alone and together, checks Wasm import allowlists, and preserves
+--    binary failures after fibers on Node 26 + Chromium 156.
+-- ===========================================================================
+function test_browser_stdlib_gate_all_24_modules_and_fidelity_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const images_dir = path.join(dir, "images")
+  proc.mkdir_p(images_dir)
+  fs.write_file(path.join(dir, "gate.mjs"), fs.read_file("spec/fixtures/browser_stdlib/gate.mjs"))
+
+  const modules: const {string} = {
+    "test", "coroutine", "gc", "math", "iteration", "reflect", "json", "protobuf",
+    "transfer", "peg", "string", "url", "path", "browser", "async", "timer",
+    "os", "io", "fs", "lua", "sqlite3", "http", "websocket", "thread",
+  }
+
+  const jobs: {BuildJob} = {}
+  for i = 1, #modules do
+    jobs[#jobs + 1] = BuildJob("init_" .. modules[i], "init_" .. modules[i], false, false)
+  end
+  jobs[#jobs + 1] = BuildJob("init_subset", "init_subset", false, false)
+  jobs[#jobs + 1] = BuildJob("init_lua_states", "init_lua_states", false, false)
+  jobs[#jobs + 1] = BuildJob("init_async_bootstrap", "init_async", true, false)
+  jobs[#jobs + 1] = BuildJob("fidelity_test", "fidelity_test", false, true)
+
+  -- Compile in bounded waves of 4 parallel single-job titanc children.
+  local idx = 1
+  while idx <= #jobs do
+    const tasks: {async.Task<|boolean, string|>} = {}
+    const limit = (idx + 3 <= #jobs) and (idx + 3) or #jobs
+    for j = idx, limit do
+      const job = jobs[j]
+      tasks[#tasks + 1] = async.run<|boolean, string|>(function(): boolean
+        const out_dir = path.join(images_dir, job.name)
+        proc.mkdir_p(out_dir)
+        const argv: {string} = {
+          "-q", "--target", "browser", "--incremental", "--test", "-j1",
+          "-t", "spec/fixtures/browser_stdlib;spec/stdlib/titan",
+          "-o", out_dir, "--exe", path.join(out_dir, job.name .. ".mjs"),
+        }
+        if not job.bootstrap then argv[#argv + 1] = "--no-uv-bootstrap" end
+        if job.fidelity then
+          argv[#argv + 1] = "--c-source"
+          argv[#argv + 1] = "spec/fixtures/browser_runtime/close.c"
+        end
+        argv[#argv + 1] = job.modname
+        run_checked(titanc, argv, abi3_browser_env())
+        return true
+      end)
+    end
+    for k = 1, #tasks do
+      case async.join(tasks[k])
+      when succeeded(_) then
+      when failed(err) then raise err.error
+      when cancelled() then raise "build job cancelled"
+      end
+    end
+    idx = limit + 1
+  end
+
+  -- Check Wasm import allowlist classes on all 28 images.
+  const vfs: const {string} = {"entry", "vfs"}
+  const vfs_proc: const {string} = {"entry", "vfs", "process"}
+  const sql: const {string} = {"entry", "vfs", "sqlite3"}
+  const thr: const {string} = {"entry", "thread"}
+  const all: const {string} = {"entry", "vfs", "sqlite3", "process", "thread"}
+  const entry_only: const {string} = {"entry"}
+  const storage: {string: const {string}} = {
+    ["init_fs"] = vfs,
+    ["init_lua"] = vfs_proc,
+    ["init_sqlite3"] = sql,
+    ["init_thread"] = thr,
+    ["init_lua_states"] = all,
+    ["init_subset"] = all,
+  }
+  for i = 1, #jobs do
+    const name = jobs[i].name
+    const classes = storage[name] or entry_only
+    check_imports(lua_exe, path.join(images_dir, name, name .. ".mjs"), classes)
+  end
+
+  -- Run gate.mjs on Node 26 + Chromium 156 with --cross-origin-isolated.
+  const gate_args: {string} = {
+    "--cross-origin-isolated", "--js-test", path.join(dir, "gate.mjs"), "--",
+    "" .. #modules,
+    "images/init_subset/init_subset.mjs",
+    "images/fidelity_test/fidelity_test.mjs",
+    "images/init_lua_states/init_lua_states.mjs",
+    "images/init_async_bootstrap/init_async_bootstrap.mjs",
+  }
+  for i = 1, #modules do
+    gate_args[#gate_args + 1] = "images/init_" .. modules[i] .. "/init_" .. modules[i] .. ".mjs"
+  end
+  const g_node, g_chrome = run_both_engines(runner, dir, gate_args)
+  for _, out in iter.ipairs({g_node.stdout, g_chrome.stdout}) do
+    test.assert(strings.find(out, '"verdict":"PASS"') ~= nil, "stdlib gate failed:\n" .. out)
+    test.assert(strings.find(out, '"subsetInitializeRunDisposeCycles":3') ~= nil, "missing cycles:\n" .. out)
+    test.assert(strings.find(out, '"independentStateRoots":24') ~= nil, "missing 24 roots:\n" .. out)
+    test.assert(strings.find(out, '"bootstrapLinkedInitializer":"images/init_async_bootstrap/init_async_bootstrap.mjs"') ~= nil,
+                "missing bootstrap initializer:\n" .. out)
+  end
+end
+
+-- ===========================================================================
+-- 4. browser_net_spec L24: real verified HTTP + WebSocket peers with streaming,
+--    messages, TLS certificate rejections, and abort ownership on Node + Chromium.
+-- ===========================================================================
+function test_browser_net_live_http_and_websocket_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const native_dir = path.join(dir, "native")
+  const images_dir = path.join(dir, "images")
+  const obj_http = path.join(dir, "objects", "http")
+  const obj_ws = path.join(dir, "objects", "websocket")
+  proc.mkdir_p(native_dir)
+  proc.mkdir_p(images_dir)
+  proc.mkdir_p(obj_http)
+  proc.mkdir_p(obj_ws)
+
+  run_checked(titanc, {
+    "-q", "--incremental", "-t", "spec/fixtures/browser_net",
+    "-o", native_dir, "--exe", path.join(native_dir, "server"), "server",
+  }, abi3_native_env())
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--no-uv-bootstrap", "--test", "--incremental",
+    "-t", "spec/stdlib/titan", "-o", obj_http, "--exe", path.join(images_dir, "http.mjs"), "http.browser_tests",
+  }, abi3_browser_env())
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--no-uv-bootstrap", "--test", "--incremental",
+    "-t", "spec/stdlib/titan", "-o", obj_ws, "--exe", path.join(images_dir, "websocket.mjs"), "websocket.browser_tests",
+  }, abi3_browser_env())
+
+  fs.write_file(path.join(images_dir, "net.test.mjs"), fs.read_file("spec/fixtures/browser_net/net.test.mjs"))
+  fs.write_file(path.join(images_dir, "same-origin.mjs"), fs.read_file("spec/fixtures/browser_net/same-origin.mjs"))
+  fs.write_file(path.join(images_dir, "websocket.test.mjs"), fs.read_file("spec/fixtures/browser_net/websocket.test.mjs"))
+  fs.write_file(path.join(images_dir, "fixture-imports.mjs"), fs.read_file("spec/fixtures/browser_runtime/fixture-imports.mjs"))
+
+  check_imports(lua_exe, path.join(images_dir, "http.mjs"), {"entry", "vfs", "process"})
+  check_imports(lua_exe, path.join(images_dir, "websocket.mjs"), {"entry", "fixture:net"})
+
+  const repo = fs.realpath(".")
+  const engines: const {string} = {"node", "chromium"}
+  for i = 1, #engines do
+    const engine = engines[i]
+    const net_run = run_checked(proc.node_bin(), {
+      "spec/fixtures/browser_net/run.mjs",
+      "--root", dir, "--engine", engine,
+      "--sdk", bsdk, "--runner", path.join(bsdk, "titan-browser-run.mjs"),
+      "--repository", repo,
+    }, abi3_native_env())
+    const out = net_run.stdout .. net_run.stderr
+    test.assert(strings.find(out, 'BROWSER-NET {"verdict":"PASS","cases":68,"cancellation":["headers","settled","metadata","body"]') ~= nil,
+                "browser net failed (" .. engine .. "):\n" .. out)
+    const want_origin = engine == "node" and '"sameOrigin":0' or '"sameOrigin":1'
+    test.assert(strings.find(out, want_origin) ~= nil, "wrong sameOrigin (" .. engine .. "):\n" .. out)
+    test.assert(strings.find(out, '"engine":"' .. engine .. '"') ~= nil, "wrong engine:\n" .. out)
+    test.assert(strings.find(out, '"verified":true') ~= nil, "expected verified TLS:\n" .. out)
+  end
+end

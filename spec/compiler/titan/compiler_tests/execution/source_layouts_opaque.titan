@@ -1,0 +1,5 @@
+-- Uses only the owner's opaque pointer, yet still lays out its local record
+-- and union, which hold the C struct by value.
+local owner = import "compiler_tests.execution.source_layouts_owner.titan"
+
+function absent(): boolean return owner.none() == nil end

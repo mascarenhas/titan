@@ -192,13 +192,12 @@ provider call and one integer test rather than an execution lookup.
 (`TITAN_BRAND == TITAN_RECORD`) without Lua stack or heap allocation; all
 erased applications of a generic record (`Sender<|integer|>`,
 `Sender<|string|>`, `Sender<|value|>`) share one canonical metatable identity.
-At module initialization, `protobuf` validates the state's live
-`TITAN_METATABLES_KEY` registry table (`LUA_TTABLE`) and caches that table
-reference in traced `resource_nominals`. `find_resource_codec_by_name(name)`
-resolves `name` through `resource_nominals[name]` to the live metatable and
-then looks up `resource_codecs[identity]`, so modules loaded after `protobuf`
-and retried module initializations remain visible and a type name spelling
-alone grants no capability. `write_resource_index_bytes` is the single C-only
+`nominal_table` uses `titan_reflect_named` to obtain the published owner's
+checked metatable slot and caches only hits in traced `nominal_tables`.
+`find_resource_codec_by_name(name)` uses that identity to read
+`resource_codecs[identity]`. Modules loaded after `protobuf` and retried
+initializations remain visible; a type name spelling alone grants no
+capability. `write_resource_index_bytes` is the single C-only
 four-byte little-endian index writer shared by `write_resource_index` (which
 reserves and appends four bytes into an owned `titan_protobuf_buffer`) and
 `transfer.attach_resource` (which builds the four-byte index string for opaque
@@ -257,7 +256,7 @@ in its own short-lived frame. Conditional trace updates use small helpers
 rather than adding temporary root slots to every retained traversal frame.
 
 The native x86-64 validation (`-O0`) budget is a sum of at most 6 KiB of
-generated C frame reservations per nesting level for each recursive shape.
+compiled stack frame reservations per nesting level for each recursive shape.
 At 128 levels this reserves at most 768 KiB of a 2 MiB coroutine stack,
 leaving more than 1 MiB for the caller, raising, and failure-only replay.
 The measured dispatcher reservations, in bytes, are:
@@ -311,23 +310,45 @@ parts directory serves the selected variant, so variant count does not grow
 that directory. Wider records or payloads stay reflective, whose per-level C
 stack does not grow with field count.
 
-The declaring module emits one `TitanTransferCodec` entry per codec and
-binds the nominal's canonical metatable to it under `TITAN_MT_CODEC`
-([closure transfer metadata](codegen-overview.md#cross-state-closure-transfer-metadata)).
-These layouts and the inline codec runtime in `transfer.h` are generated-code
-ABI that no load-time check covers
-([compiled-module ABI](codegen-overview.md#compiled-module-abi)).
+The declaring module emits one `TitanTransferCodec` entry per codec
+(`src/titan-compiler/llvm/codecs.titan`, `llvm/reflection_rows.titan`). In
+ABI 3 (`TITAN_BUILD_ABI3`), the owner's optional `__titan_codecs`
+(`TITAN_CODECS_SYMBOL`) resolver branch returns a `TitanCodecModule` pairing
+the exact `TitanReflectionModule *arena`, its nominal count, and one entry
+pointer per nominal in that arena's order. LLVM-emitted nominal callbacks
+drive the nine C wire primitives in `titan-runtime/abi3_codecs.c`
+(`titan_wire_enter`, `titan_wire_leave`, `titan_wire_begin`, `titan_wire_end`,
+`titan_wire_depth`, `titan_wire_put`, `titan_wire_select`, `titan_wire_parse`,
+and `titan_wire_get`), which bridge into
+the shared buffer and reflective handoff runtime in `titan-runtime/transfer.h`.
+A missing table or a null pointer in the vector selects reflection. A different
+arena, mismatched count, wrong kind or name, missing callback, or a codec for a
+nonpublic or partially visible declaration is an error. The initializer needs
+no separate registration call: publication indexes each canonical metatable in
+the private activation so `titan_generated_codec` runs in constant time;
+`TITAN_MT_CODEC` remains defined in `titan/ffi.h`, but its lookup in
+`titan-runtime/transfer.h` sits in the non-ABI 3 `#else` branch so no
+metatable-supplied code address is ever followed under `TITAN_BUILD_ABI3`. During initialization the
+owner can already use its metatables through the checked arena; a failed or
+displaced initializer cannot keep that authority.
+
+*(Historical ABI 2 note: the legacy generated-C provider bound the canonical
+metatable under `TITAN_MT_CODEC`; in ABI 3 that `#else` branch is disabled.)*
+These layouts and the inline codec runtime in `transfer.h` are
+[generated-code ABI](codegen-overview.md#compiled-module-abi).
 `find_generated_codec` reads the binding with raw table reads and returns nil
 when the metatable also has a registered resource codec
 (`transfer.h` `titan_codec_for_metatable`), so resource capabilities keep their
 precedence. Erased generic applications share the one metatable and entry.
 
-The entry's address is the nominal's codec identity tag; no codec path
-compares nominal names. The entry is an element of the declaring module's
+The entry's address is the nominal's codec identity tag. ABI 3 checks the
+qualified name at registration, not on the published lookup path. In the
+generated-C backend the entry is an element of the declaring module's
 `TITAN_MODULE_PRIVATE const` `<prefix>\u2119_transfer_codecs` array, defined
 once in the module's part 0 (internal linkage when the module is unsplit; an
 unexported symbol shared by its parts when it is
-[split](codegen-overview.md#translation-unit-parts)), not a
+emitted under [the object anatomy](codegen-overview.md#anatomy-of-a-generated-object)), not a
+
 string literal, so the linker cannot merge it with another nominal's entry,
 and each entry also points at its own distinct name. The address is defined
 exactly once in each image that contains the declaring module, and no other
@@ -379,15 +400,18 @@ C array helpers take a stack-allocated `TitanCodecCProfile` (`wire_family`,
 `value` holding a nominal, Array, or `owned T[]`, or a scalar Array containing
 holes or mixed elements—is handed to the reflective field codec through one
 fixed Titan entry (`codec_handoff`), called through its native entry like any
-first-class Titan call. Each call checks only the closure's shape and
-`TITAN_BRAND` by pointer, with no string comparison. `titan.protobuf`'s
-initializer, the sole producer of `TitanCodecState.handoff`, checks once per
-Lua state that `codec_handoff`'s function-type tag spells
+first-class Titan call. `titan.protobuf`'s initializer, the sole producer
+of `TitanCodecState.handoff`, authenticates the entry at initialization.
+ABI 3 checks the actual binding again before each indirect call. Only after
+the declaring owner's roster authorizes the key pointer does it compare
+the counted key to
 `TITAN_CODEC_HANDOFF_TYPE`, the exact type
 `function (value, value, value, value): (value)`, and raises
 `protobuf: invalid codec handoff` otherwise, so a changed handoff signature
-fails module initialization. `spec/coder/nominal_codec_spec.lua` pins that
-spelling and the `TitanCodecHandoffEntry` typedef to the compiler's own
+fails module initialization.
+`spec/compiler/titan/compiler_tests/execution/nom_codec_test.titan` and
+`nominal_ir_test.titan` pin that spelling and the `TitanCodecHandoffEntry`
+typedef to the compiler's own
 function-type identity and native-entry signature. A generated codec compiled
 against another `transfer.h` relies on the one-SDK rule. A registered resource
 field runs the reflective resource branch with the carried context (resolved
@@ -477,7 +501,7 @@ steps (`luaS_newudata`, module metatable, zeroed payload), roots it before any
 other allocation, stores traced fields with `luaC_barrierback`, and never calls
 `new`. Reflectively decoded fields stay on the Lua stack until the frame has
 decoded every field and are then stored in field order (`if (!_fast_done_k)`
-for fields with a fast path) through `coder._reflection_store`, because
+for fields with a fast path) through `abi3_codecs.c` wire helpers, because
 `decode_record` decodes every field before `construct` converts any: a later
 malformed field therefore raises before an earlier field's conversion error,
 and every field's hooks and resource claims run first, as on the reflective path.
@@ -499,6 +523,17 @@ collaboration entry `serialize_generated_to_buffer` runs the supplied generated 
 the diagnostic `use_generated_codecs(false)` disables ordinary generated
 lookup. Native differential tests use that diagnostic as the reflective
 oracle, comparing error messages up to the optional abbreviated suffix.
+
+### ABI 3 codec handoff
+
+The [ABI 3 runtime](binary-compatibility.md#abi-3-runtime-views) checks the
+handoff's counted `TAK` key for four `value` inputs and one `value` result.
+`titan_codec_call` snapshots the handle, item, packet context, and kept
+value before passing their addresses to the native entry. In particular,
+the item pointer can refer to a Lua stack that the call moves. The caller's
+traced owners keep each snapshot live; the first indirect result has a
+separate `TValue` destination. The generated-C runtime retains its own
+by-value convention and checks its own textual tag.
 
 ## Error positions
 
@@ -728,10 +763,15 @@ Destination metatable identity and element byte size never come from wire bytes:
   `TITAN_MT_TYPE`, and `TITAN_MT_PAYLOAD == b->elem_size`), raising
   `"invalid Titan owned C metatable registry entry"` on tampering, and publishes
   a new metatable only when `create_if_missing != 0`.
-- **Typedefs & compiler `_init` verification:** `titan-compiler/types.lua`
-  records module declaration scope via `types.c_declaration_origin` (exposed on
-  `reflect.Type.is_foreign_typedef.origin`). `titan-compiler/coder/generate.lua`
-  (`register_reachable_owned_c_arrays`, `owned_primitive_sizeof_ctype`) emits
+  In ABI 3 the builtin `TITAN_MT_TYPE` is the exact closed surface name
+  (`char`, `signed char`, `unsigned char`, etc.), not a Lua expression or
+  a pointer into a particular image. Counted storage has exactly one
+  integer UV. Check its count against the payload byte length *before*
+  conversion to `size_t`; even on wasm32 the count is a Lua integer.
+- **Typedefs & compiler `_init` verification:** `src/titan-compiler/cmodel.titan`
+  records `cmodel.Origin` declaration scope (exposed on
+  `reflect.Type.is_foreign_typedef.origin`), and `src/titan-compiler/llvm/reflection_c.titan` emits
+
   `[TITAN_MT_MOD]` on owned metatables and `[TITAN_MT_PAYLOAD] = (lua_Integer)sizeof(ctype)`
   **only** for counted owned arrays over supported complete primitive pointees
   (never `sizeof` on `owned *void`, incomplete aggregates, or function pointees).
@@ -864,6 +904,61 @@ final C range, qualifier, fixed-array extent, and construction checks. A decoded
 pointer remains a borrowed address. No GC object from the source state enters
 the destination heap.
 
+### Metered compiler input
+
+The compiler's metadata reader calls the compiled `titan.protobuf` provider
+with a local, closed schema. The transport's `context` and the decoder's
+`budget` are separate: supplying a packet context never enables metering,
+and metered input has no packet authority.
+
+```text
+DecodeBudget.new(work: integer, elements: integer, allocation_bytes: integer,
+                 max_depth: integer): DecodeBudget
+DecodeBudget:charge(work: integer, bytes: integer)
+deserialize_metered(bytes: string, descriptor: reflect.Type,
+                    budget: DecodeBudget): value
+```
+
+One job shares the budget across the directory and its pages. The three
+remaining counters are private; the depth ceiling is constant. Negative
+limits fail construction. The compiler charges its own framing, checksums,
+and graph materialization through `:charge` on that same budget. A charge
+rejects negative amounts and checks both allowances before subtracting
+either. Failure raises immediately and never refunds previous charges.
+
+* **Work.** Prepay each message scan by its byte length, including unknown
+  fields, groups, malformed input, and overwritten occurrences. Nested and
+  merged slices pay for their own scans. Charge schema traversal, directory
+  growth, index construction and each collision-chain probe, field and Array
+  traversal, and byte copies separately. A long bucket chain cannot turn a
+  small input into unbounded work.
+* **Elements.** Debit each Array position before inserting it, in wire
+  order, for legacy slots and packed and unpacked scalars. Reject a missing
+  slot value before a trailing hole can disappear from the Array's length.
+  A zero-length Array consumes no elements.
+* **Allocation bytes.** Use conservative charges for decoder-owned storage,
+  not a measurement of the Lua heap or allocator overhead. Charge native
+  directory and index buffers at their new capacity times the entry width
+  plus a header allowance, checking the product against the budget and
+  `size_t`. Charge builders and fresh reflected instances before construction.
+  Each Array position reserves 64 bytes for cumulative backing-store growth.
+  A merge charges its ordinal scratch space, writer, chunk strings, contiguous
+  buffer, and final string before their respective copies. Borrowed byte
+  ranges retain their existing `holder` and need no byte copy.
+* **Depth.** The configured ceiling applies to field traversal, Array
+  elements, and nested groups. It cannot relax `TITAN_CODEC_DEPTH_LIMIT`.
+
+Check all fields and all union arms, even absent or unselected ones, following
+recursive nominal names once. Allow only public records and unions with all
+members public, scalars, Options, and Arrays of fixed mutability. Refuse
+transfer hooks, registered packet resources, `value`, foreign storage, and
+other open or unsupported types. Reflected construction never invokes `new`.
+The reader uses neither generated nominal dispatch nor the packed bulk
+allocator, even in a nested field. It does not change `use_generated_codecs`
+and does not replay failures to attribute paths. Normalization follows the
+ordinary wire rules, including duplicate scalars and oneof merging; it does
+not compare re-encoded bytes. The caller validates graph semantics separately.
+
 ## Anonymous root messages
 
 `serialize_fields` accepts an ordered `const {reflect.Type}` descriptor and an
@@ -910,14 +1005,11 @@ references name entries in the closed table rather than recursively expanding
 them. Name emission escapes JSON quotes, backslashes and control bytes without
 adding a `json` import.
 
-`portable_module` obtains the module name from `resource_nominals`, the traced
-canonical-metatable registry already used for resource exclusion. A borrowed
-`Table *` enters the existing `titan_codec_module` inline; the module's
-`TitanModuleData.symbols` resolver supplies the immutable transfer manifest.
-Its name is the same one `titan_codec_nominal_module` uses for a dynamic
-nominal's wire arm. The registry retains the metatable and declaring module
-through the borrow, and the name is copied immediately to a Titan string.
-No Lua stack transaction or new C helper is involved.
+`portable_module` obtains the published nominal's checked reflection view
+and copies the immutable transfer manifest's name into a Titan string.
+The same manifest names a dynamic nominal's wire arm. The lookup neither
+imports a module nor dereferences a resolver obtained from an arbitrary
+userdata payload.
 
 When `text` is nonempty, a temporary path Map records requested and resolved
 positions. Description construction visits each canonical root, public field

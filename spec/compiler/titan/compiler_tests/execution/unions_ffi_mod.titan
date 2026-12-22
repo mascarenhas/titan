@@ -1,0 +1,222 @@
+-- Portable ABI 3 C FFI union payload matrix for unions_spec.lua@1020 and @1113.
+
+foreign import "titan/ffi.h"
+foreign import "lua.h"
+foreign import "unions_ffi_runtime.h"
+
+local type SpecOwner = owned union_ffi_int[]
+local type IntOwner = owned int[]
+
+local record Box
+  number: integer
+end
+
+local union Inner
+  text(string)
+end
+
+-- @1020 representative union payload storage
+local union RepPayload
+  primitive(integer)
+  text(string)
+  array({Box})
+  maybe_array({Box}?)
+  record_item(Box)
+  callback(function (integer): integer)
+  pointer(foreign *union_ffi_int)
+  owner(SpecOwner)
+  raw(foreign TValue)
+end
+
+local function rep_value(payload: RepPayload): integer
+  case payload
+  when primitive(item) then return item
+  when text(item) then return #item
+  when array(values) then return values[1].number
+  when maybe_array(maybe) then
+    const values: {Box} = maybe
+    return values[1].number
+  when record_item(item) then return item.number
+  when callback(cb) then return cb(1)
+  when pointer(ptr) then return ptr[0] as integer
+  when owner(own) then return own[0] as integer
+  when raw(r) then
+    const boxed: value = r
+    const item: string = boxed as string
+    return #item
+  else return -1000
+  end
+end
+
+function exercise_representative(): integer
+  const ptr_owner: SpecOwner = foreign union_ffi_int.new_array(1)
+  ptr_owner[0] = 8 as foreign union_ffi_int
+  const ptr: foreign *union_ffi_int = ptr_owner
+
+  const own: SpecOwner = foreign union_ffi_int.new_array(1)
+  own[0] = 7 as foreign union_ffi_int
+
+  const raw: foreign TValue = "raw"
+  const delta = 5
+  return rep_value(RepPayload.primitive(1))
+    + rep_value(RepPayload.text("ok"))
+    + rep_value(RepPayload.array({ Box(3) }))
+    + rep_value(RepPayload.maybe_array({ Box(4) }))
+    + rep_value(RepPayload.record_item(Box(5)))
+    + rep_value(RepPayload.callback(function (input: integer): integer return input + delta end))
+    + rep_value(RepPayload.pointer(ptr))
+    + rep_value(RepPayload.owner(own))
+    + rep_value(RepPayload.raw(raw))
+end
+
+-- @1113 full payload matrix across full and minor GC
+local union FullPayload
+  primitive(integer)
+  text(string)
+  array({Box})
+  maybe_array({Box}?)
+  map({string: Box})
+  record_item(Box)
+  nested(Inner)
+  callback(function (integer): integer)
+  boxed(value)
+  maybe_text(string?)
+  pointer(foreign *int)
+  owner(IntOwner)
+  recursive(FullPayload?)
+  raw(foreign TValue)
+  udata(foreign *Udata)
+end
+
+local function select_gc(generational: boolean)
+  if generational then ffi.lua_gc(L, ffi.LUA_GCGEN)
+  else ffi.lua_gc(L, ffi.LUA_GCINC) end
+  ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+end
+
+local function collect_after_store(generational: boolean)
+  if generational then
+    for _ = 1, 4 do ffi.lua_gc(L, ffi.LUA_GCSTEP, 0 as foreign lua_Integer) end
+  else
+    ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+  end
+end
+
+local function make_primitive(): FullPayload return FullPayload.primitive(1) end
+local function make_text(): FullPayload return FullPayload.text("fresh-" .. "text") end
+local function make_array(): FullPayload return FullPayload.array({ Box(20), Box(22) }) end
+local function make_maybe_array(present: boolean): FullPayload
+  local values: {Box}?
+  if present then values = { Box(30) } end
+  return FullPayload.maybe_array(values)
+end
+local function make_map(): FullPayload
+  return FullPayload.map({ ["left"] = Box(3), ["right"] = Box(4) })
+end
+local function make_record(): FullPayload return FullPayload.record_item(Box(8)) end
+local function make_nested(): FullPayload return FullPayload.nested(Inner.text("nested")) end
+local function make_callback(): FullPayload
+  const delta = 40
+  return FullPayload.callback(function (input: integer): integer return input + delta end)
+end
+local function make_boxed(): FullPayload
+  const b: value = Box(9)
+  return FullPayload.boxed(b)
+end
+local function make_maybe_text(): FullPayload
+  const t: string? = "option"
+  return FullPayload.maybe_text(t)
+end
+local function make_pointer(owner: IntOwner): FullPayload
+  const p: foreign *int = owner
+  return FullPayload.pointer(p)
+end
+local function make_owner(): FullPayload
+  const own: IntOwner = foreign int.new_array(1)
+  own[0] = 12 as foreign int
+  return FullPayload.owner(own)
+end
+local function make_recursive(): FullPayload
+  return FullPayload.recursive(FullPayload.primitive(13))
+end
+local function make_raw(): FullPayload
+  const r: foreign TValue = "raw"
+  return FullPayload.raw(r)
+end
+local function make_udata(): FullPayload
+  const b: value = Box(15)
+  const p: foreign *Udata = b as foreign *Udata
+  return FullPayload.udata(p)
+end
+
+local function score_full(p: FullPayload): integer
+  case p
+  when primitive(n) then return n
+  when text(t) then return #t
+  when array(vs) then return vs[1].number + vs[2].number
+  when maybe_array(m) then
+    if m == nil then return 0 end
+    return (m as {Box})[1].number
+  when map(mp) then return mp["left"].number + mp["right"].number
+  when record_item(b) then return b.number
+  when nested(inner) then
+    case inner
+    when text(t) then return #t
+    end
+  when callback(cb) then return cb(1)
+  when boxed(b) then return (b as Box).number
+  when maybe_text(t) then
+    if t == nil then return 0 end
+    return #(t as string)
+  when pointer(ptr) then return ptr[0] as integer
+  when owner(own) then return own[0] as integer
+  when recursive(child) then
+    if child == nil then return 0 end
+    return score_full(child as FullPayload)
+  when raw(r) then
+    const b: value = r
+    return #(b as string)
+  when udata(u) then
+    const b: value = u
+    return (b as Box).number
+  end
+end
+
+function exercise_full_matrix(generational: boolean): integer
+  select_gc(generational)
+  const ptr_owner: IntOwner = foreign int.new_array(1)
+  ptr_owner[0] = 11 as foreign int
+  const items: {FullPayload} = {
+    make_primitive(),
+    make_text(),
+    make_array(),
+    make_maybe_array(true),
+    make_map(),
+    make_record(),
+    make_nested(),
+    make_callback(),
+    make_boxed(),
+    make_maybe_text(),
+    make_pointer(ptr_owner),
+    make_owner(),
+    make_recursive(),
+    make_raw(),
+    make_udata(),
+  }
+  collect_after_store(generational)
+  local total = 0
+  for i = 1, #items do total = total + score_full(items[i]) end
+  select_gc(false)
+  return total
+end
+
+function array_option_is_nil(generational: boolean): boolean
+  select_gc(generational)
+  const item = make_maybe_array(false)
+  collect_after_store(generational)
+  select_gc(false)
+  case item
+  when maybe_array(m) then return m == nil
+  else return false
+  end
+end

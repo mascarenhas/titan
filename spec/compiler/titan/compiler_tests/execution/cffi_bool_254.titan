@@ -1,0 +1,23 @@
+-- S0 ffi_bool_spec.lua@254: C bool and Titan boolean keeps written casts and the integer conversions
+foreign import "cffi_bool_1.h"
+            function to_boolean(x: integer): boolean
+                return ffi.fb_is_pos(x as foreign int) as boolean
+            end
+
+            function to_c_bool(b: boolean): integer
+                return ffi.fb_as_int(b as foreign bool) as integer
+            end
+
+            function to_integer(x: integer): integer
+                const n: integer = ffi.fb_is_pos(x as foreign int)
+                return n + (ffi.fb_q_is_pos(x as foreign int) as integer)
+            end
+
+            function from_integer(n: integer): integer
+                const raw: foreign bool = n
+                return ffi.fb_as_int(raw) as integer
+            end
+
+            function is_c_bool(b: boolean): boolean
+                return b is foreign bool
+            end

@@ -6,6 +6,7 @@ foreign import "stdint.h"
 foreign import "string.h"
 foreign import "lua.h"
 foreign import "lauxlib.h"
+foreign import "titan.h"
 foreign import "titan/ffi.h"
 foreign import "titan/browser.h"
 
@@ -783,12 +784,16 @@ local function apply_release(slot: foreign uint32_t, generation: foreign uint32_
   end
 end
 
--- The protected entry of a wrapper release: it runs on a callback thread with
--- the collector stopped. A raise leaves the release unapplied, and the pin
--- then stays until state close.
-local function release_entry(slot: foreign uint32_t, generation: foreign uint32_t)
-  apply_release(slot, generation)
-catch
+local foreign function release_protected_body(thread: *lua_State, raw_env: *void)
+  local identity = raw_env as *titan_browser_identity
+  local state = ffi.titan_browser_host_state_record(identity.state)
+  if state == nil then
+    return
+  end
+  local handler = ffi.lmacro_clCvalue(state.release_handler)
+  local module = ffi.lmacro_uvalue(handler.upvalue[0])
+  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as ReleaseEntry
+  entry(thread, module, handler, identity.slot, identity.generation)
 end
 
 foreign function invoke(
@@ -871,21 +876,21 @@ foreign function release_callable(raw_token: unsigned int, raw_slot: unsigned in
   if status ~= ffi.TITAN_BROWSER_OK then
     return status
   end
-  local handler = ffi.lmacro_clCvalue(state.release_handler)
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as ReleaseEntry
   local top = ffi.lua_gettop(thread)
   local old_errfunc = ffi.lmacro_get_errfunc(thread)
   local old_gcstp = ffi.lmacro_get_gcstp(thread)
-  ffi.lua_pushcclosure(thread, ffi.errorhandler, 0)
-  ffi.lmacro_set_errfunc(thread, ffi.lmacro_savestack_top(thread))
+  local identity = foreign titan_browser_identity.new()
+  identity.state = token
+  identity.slot = slot
+  identity.generation = generation
+  ffi.lmacro_set_errfunc(thread, 0)
   -- Stop the collector as GCTM does around a finalizer: a compiled function
   -- polls it on entry, and no finalizer may run inside the embedder's
-  -- release(). The restore below is exact only if nothing raises before
-  -- release_entry's catch, so that function's own frame must fit in the
-  -- LUA_MINSTACK reservation less the error handler's slot.
+  -- release(). Protecting apply_release directly with titan_protect uses zero
+  -- Lua stack slots for the landing frame, so apply_release fits well within
+  -- the LUA_MINSTACK reservation with zero stack growth.
   ffi.lmacro_set_gcstp(thread, old_gcstp | ffi.GCSTPGC)
-  entry(thread, module, handler, slot, generation)
+  ffi.titan_protect(thread, release_protected_body, identity as *void, 0)
   ffi.lmacro_set_gcstp(thread, old_gcstp)
   ffi.lmacro_set_errfunc(thread, old_errfunc)
   ffi.lua_settop(thread, top)
@@ -1647,7 +1652,7 @@ do
   end
   invoke_provisioned[1] = nil
   const inv = invoke_entry
-  const rel = release_entry
+  const rel = apply_release
   invoke_handler = inv
   release_handler = rel
   current.invoke_handler = inv

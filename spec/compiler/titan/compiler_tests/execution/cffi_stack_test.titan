@@ -1,0 +1,114 @@
+-- Execution cases migrated from spec/coder/c_ffi_stack_objects_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _stack_126 = import "compiler_tests.execution.cffi_stack_126"
+local _stack_280 = import "compiler_tests.execution.cffi_stack_280"
+local _stack_486 = import "compiler_tests.execution.cffi_stack_486.titan"
+local _stack_701 = import "compiler_tests.execution.cffi_stack_701"
+local _stack_715 = import "compiler_tests.execution.cffi_stack_715"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_stack_test", nil)
+  chunk()
+end
+
+-- S0 c_ffi_stack_objects_spec.lua@126: automatic C object code generation emits exact zero-initialized declarations and distinct address rules
+function test_emits_exact_zero_initialized_declarations_and_distinct_address_rules(_: test.Context)
+  run([[
+local ffi_stack_objects = require "compiler_tests.execution.cffi_stack_126"
+local ok, err = pcall(function()
+assert(ffi_stack_objects.all_zero())
+assert(ffi_stack_objects.direct_fill() == 152)
+assert(ffi_stack_objects.pointer_fill() == 58)
+assert(ffi_stack_objects.indexed() == 26)
+assert(ffi_stack_objects.struct_copy() == 90)
+assert(ffi_stack_objects.anonymous_subobjects() == 1230)
+assert(ffi_stack_objects.anonymous_longjmp() == 42)
+end)
+assert(ok, err)
+]])
+  run([[
+local ffi_stack_objects = require "compiler_tests.execution.cffi_stack_126"
+local ok, err = pcall(function()
+ffi_stack_objects.out_of_range()
+end)
+assert(not ok, "expected an error")
+assert(string.find(tostring(err), "C index"), err)
+]])
+end
+
+-- S0 c_ffi_stack_objects_spec.lua@280: automatic C object code generation commits aggregate representations across longjmp boundaries
+function test_commits_aggregate_representations_across_longjmp_boundaries(_: test.Context)
+  run([[
+local ffi_stack_objects = require "compiler_tests.execution.cffi_stack_280"
+local ok, err = pcall(function()
+assert(ffi_stack_objects.direct_writes() == 12)
+assert(ffi_stack_objects.foreign_writes() == 149)
+assert(ffi_stack_objects.unsafe_foreign_write() == 138)
+assert(
+    ffi_stack_objects.variadic_foreign_writes() == 146)
+assert(
+    ffi_stack_objects.nested_unsafe_foreign_write() == 138)
+assert(ffi_stack_objects.nested() == 24)
+assert(ffi_stack_objects.catch_finally() == 36)
+assert(ffi_stack_objects.loop_edges() == 6)
+assert(ffi_stack_objects.defer_tail() == 61)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_stack_objects_spec.lua@486: automatic C object code generation retains aggregate out-arguments when ordinary Titan callees return or raise
+function test_retains_aggregate_out_arguments_when_ordinary_titan_callees_return_or(_: test.Context)
+  run([[
+local ffi_stack_objects = require "compiler_tests.execution.cffi_stack_486"
+local ok, err = pcall(function()
+local m = ffi_stack_objects
+local cases = {
+    { "tracked_write", m.tracked_write(), 43 },
+    { "explicit_address", m.explicit_address(), 43 },
+    { "call_only_write", m.call_only_write(), 43 },
+    { "raising_callee", m.raising_callee(), 63 },
+    { "expression_call", m.expression_call(), 41 },
+    { "array_out", m.array_out(), 12 },
+    { "method_call", m.method_call(), 101 },
+    { "value_call", m.value_call(), 43 },
+    { "named_call", m.named_call(), 43 },
+    { "immediate_call", m.immediate_call(), 43 },
+    { "before_region", m.before_region(true), 43 },
+    { "untracked", m.untracked(), 43 },
+}
+local wrong = {}
+for _, case in ipairs(cases) do
+    if case[2] ~= case[3] then
+        wrong[#wrong + 1] = case[1] .. "=" .. case[2]
+            .. " (expected " .. case[3] .. ")"
+    end
+end
+assert(#wrong == 0, table.concat(wrong, ", "))
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_stack_objects_spec.lua@701: automatic C object code generation retains every mutable C home across raising callees at -O2
+function test_retains_every_mutable_c_home_across_raising_callees_at_o2(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_stack_701"
+local ok, err = pcall(function()
+assert(test.run() == 0)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_stack_objects_spec.lua@715: automatic C object code generation builds a nested process-options, stdio-array, and tagged address shape
+function test_builds_a_nested_process_options_stdio_array_and_tagged_address_shape(_: test.Context)
+  run([[
+local ffi_stack_objects = require "compiler_tests.execution.cffi_stack_715"
+local ok, err = pcall(function()
+assert(ffi_stack_objects.shape() == 4)
+end)
+assert(ok, err)
+]])
+end

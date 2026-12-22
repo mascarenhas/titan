@@ -1,0 +1,29 @@
+-- S0 ffi_struct_literal_spec.lua@256: C struct literal code generation reads a fixed array member of a temporary by element
+foreign import "cffi_literal_1.h"
+            function element(): integer
+                return foreign sl_named {}.arr[2] as integer
+            end
+
+            function borrowed(): integer
+                return ffi.sl_first(foreign sl_named {}.arr) as integer
+            end
+
+            function pointer_member(target: foreign *int): integer
+                const copy = foreign sl_named { link = target }.link
+                copy[0] = 41
+                return target[0] as integer
+            end
+
+            -- The pointer stored in a by-value result names storage of its
+            -- own: it is read, passed as mutable and kept after the call.
+            function call_result_pointer(): integer
+                const kept: foreign *int = ffi.sl_make_named().link
+                ffi.sl_write(ffi.sl_make_named().link, 3)
+                return kept[0] as integer * 10 + ffi.sl_make_named().arr[2] as integer
+                    + ffi.sl_first(ffi.sl_make_named().arr) as integer * 0
+            end
+
+            function run_pointer(): integer
+                local cell = foreign int.new_array(1)
+                return pointer_member(cell)
+            end

@@ -1,0 +1,9 @@
+local p = import "compiler_tests.execution.named_args_provider"
+
+function run(): integer
+  const built = p.build { right = 2, left = 1 }
+  const direct = p.Pair { right = 4, left = 3 }
+  const _ = p.Empty {}
+  const _: p.Empty = {}
+  return built:code { bias = 4, multiplier = 3 } + direct.left * 10 + direct.right + p.zero {}
+end

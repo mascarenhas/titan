@@ -1,0 +1,55 @@
+-- S0 c_ffi_owned_types_spec.lua@799: source-written owned C type code generation uses owner descriptors for variadic parameters and flexible returns
+foreign import "cffi_owned_11.h"
+
+local type Item = owned *ffi_item
+local type Items = {Item}
+local type ByName = {string: Item}
+local type Transform = function (Item): (Item)
+
+local function sum(...: Item): integer
+    local total = 0
+    local i = 1
+    while i <= #... do
+        total = total + ffi.ffi_read(...[i])
+        i = i + 1
+    end
+    return total
+end
+
+local function emit(
+    first: Item,
+    second: Item
+): (...: Item)
+    return first, second
+end
+
+local function identity(item: Item): Item
+    return item
+end
+
+function exercise(): integer
+    const first: Item = foreign ffi_item.new()
+    const second: Item = foreign ffi_item.new()
+    ffi.ffi_write(first, 11)
+    ffi.ffi_write(second, 13)
+
+    const items: Items = { first, second }
+    const raw_items: value = items
+    const restored_items: Items = raw_items
+
+    const by_name: ByName = {}
+    by_name["second"] = second
+    const raw_by_name: value = by_name
+    const restored_by_name: ByName = raw_by_name
+
+    const transform: Transform = identity
+    const raw_transform: value = transform
+    const restored_transform: Transform = raw_transform
+
+    return sum(first, second)
+        + sum(emit(first, second))
+        + ffi.ffi_read(restored_items[1] as Item)
+        + ffi.ffi_read(
+            restored_by_name["second"] as Item)
+        + ffi.ffi_read(restored_transform(first))
+end

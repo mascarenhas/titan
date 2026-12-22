@@ -136,12 +136,10 @@ An idle `ssl.Connection` (including a lazy client or accepted connection before 
 
 ## Linking and scope
 
-When linking a standalone executable with `--static` against a system-OpenSSL Titan provider, pass the system OpenSSL flags at final link (bundled OpenSSL providers include OpenSSL objects in `titan.a` automatically):
+When linking a standalone executable with `--static` against a system-OpenSSL Titan provider, `titan.a` records `--export-lib` (`ssl`, `crypto`, `rt`) in its metadata so `titanc --static` supplies those OpenSSL link flags automatically. If OpenSSL lives in a non-standard directory, pass `-L` / `-l` or `--ldflag` directly on the `titanc` command line:
 
 ```sh
-TITAN_EXTRA_CPPFLAGS="$(pkg-config --cflags openssl)" \
-TITAN_EXTRA_LDFLAGS="$(pkg-config --libs openssl)" \
-  titanc --static -o out app.main
+titanc --static -o out -L /opt/openssl/lib app.main
 ```
 
 `ssl` does not expose mutual TLS, ALPN selection, certificate callbacks, session-cache or cipher configuration, key logging, or direct access to the wrapped `net.Connection`.

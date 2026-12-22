@@ -17,33 +17,112 @@ if [[ -e $output ]]; then
   exit 2
 fi
 mkdir -p "$output"
-env -u LUA_PATH -u LUA_CPATH -u LUA_PATH_5_5 -u LUA_CPATH_5_5 \
-  "$sdk/bin/lua" -E - "$root" "$output" <<'LUA'
-local root, output = ...
-local cdriver = require "c-parser.cdriver"
-local compiler_io = require "titan-compiler.io".new_sync()
-local argv = assert(cdriver.split_shell_words(os.getenv("CC") or "cc"))
-for _, flag in ipairs({"-c", "-fPIC", "-std=c99", "-Wall", "-Wextra", "-Werror"}) do
-  argv[#argv + 1] = flag
-end
-for _, name in ipairs({"TITAN_EXTRA_CPPFLAGS", "TITAN_EXTRA_CFLAGS"}) do
-  for _, flag in ipairs(assert(cdriver.split_shell_words(os.getenv(name) or ""))) do
-    argv[#argv + 1] = flag
+
+split_words() {
+  local -n target=$1
+  local text=$2
+  target=()
+  [[ -n $text ]] || return 0
+  local tokens_file="$output/.split-words.nul"
+  env -u LUA_PATH -u LUA_CPATH -u LUA_PATH_5_5 -u LUA_CPATH_5_5 \
+    "$sdk/bin/lua" -E - "$text" "$tokens_file" <<'LUA'
+local text, destination = ...
+assert(not text:find("\0", 1, true), "shell words contain a NUL byte")
+local words, word, started, mode, i, len = {}, {}, false, "plain", 1, #text
+while i <= len do
+  local ch = text:sub(i, i)
+  if mode == "plain" then
+    if ch:match("%s") then
+      if started then
+        words[#words + 1] = table.concat(word)
+        word, started = {}, false
+      end
+    elseif ch == "'" then
+      mode, started = "single", true
+    elseif ch == '"' then
+      mode, started = "double", true
+    elseif ch == "\\" then
+      i = i + 1
+      assert(i <= len, "trailing backslash in shell words")
+      word[#word + 1] = text:sub(i, i)
+      started = true
+    else
+      word[#word + 1] = ch
+      started = true
+    end
+  elseif mode == "single" then
+    if ch == "'" then mode = "plain" else word[#word + 1] = ch end
+  else
+    if ch == '"' then
+      mode = "plain"
+    elseif ch == "\\" then
+      local nextch = text:sub(i + 1, i + 1)
+      assert(nextch ~= "", "trailing backslash in double-quoted shell word")
+      if nextch == "$" or nextch == "`" or nextch == '"' or
+         nextch == "\\" or nextch == "\n" then
+        i = i + 1
+        if nextch ~= "\n" then word[#word + 1] = nextch end
+      else
+        word[#word + 1] = ch
+      end
+    else
+      word[#word + 1] = ch
+    end
   end
+  i = i + 1
 end
-argv[#argv + 1] = root .. "/spec/fixtures/stdlib/native/io_transfer_dup_failure.c"
-argv[#argv + 1] = "-o"
-argv[#argv + 1] = output .. "/io_transfer_dup_failure.o"
-local result = compiler_io:run(argv)
-assert(result.ok, result.output or result.diagnostic)
+assert(mode ~= "single", "unterminated single quote in shell words")
+assert(mode ~= "double", "unterminated double quote in shell words")
+if started then words[#words + 1] = table.concat(word) end
+local handle = assert(io.open(destination, "wb"))
+for _, item in ipairs(words) do assert(handle:write(item, "\0")) end
+assert(handle:close())
 LUA
+  mapfile -d '' -t target < "$tokens_file"
+  rm -f "$tokens_file"
+}
+
+cc_argv=()
+cppflags_argv=()
+cflags_argv=()
+ldflags_raw=()
+split_words cc_argv "${CC:-${TITAN_CLANG:-cc}}"
+split_words cppflags_argv "${TITAN_EXTRA_CPPFLAGS:-}"
+split_words cflags_argv "${TITAN_EXTRA_CFLAGS:-}"
+split_words ldflags_raw "${TITAN_EXTRA_LDFLAGS:-}"
+[[ ${#cc_argv[@]} -gt 0 ]] || { printf 'empty C compiler command\n' >&2; exit 1; }
+"${cc_argv[@]}" -c -fPIC -std=c99 -Wall -Wextra -Werror \
+  "${cppflags_argv[@]}" "${cflags_argv[@]}" \
+  "$root/spec/fixtures/stdlib/native/io_transfer_dup_failure.c" \
+  -o "$output/io_transfer_dup_failure.o"
+
+ldflag_argv=()
+expect_val=""
+for word in "${ldflags_raw[@]}"; do
+  if [[ -n $expect_val ]]; then
+    ldflag_argv+=("$word"); expect_val=""
+  elif [[ $word == -L || $word == -l || $word == --library-dir || $word == --link || $word == --ldflag ]]; then
+    ldflag_argv+=("$word"); expect_val=$word
+  elif [[ $word == -L* || $word == -l* || $word == --library-dir=* || $word == --link=* || $word == --ldflag=* ]]; then
+    ldflag_argv+=("$word")
+  else
+    ldflag_argv+=("--ldflag=$word")
+  fi
+done
+if [[ -n $expect_val ]]; then
+  printf 'missing argument for link flag: %s\n' "$expect_val" >&2
+  exit 1
+fi
+ldflag_argv+=("--ldflag=-Wl,--wrap=dup,--wrap=close")
+
 # Link-time wrapping keeps the fault injection inside this child executable and
 # preserves sanitizer runtime ordering without LD_PRELOAD.
 env -u LUA_PATH -u LUA_CPATH -u LUA_PATH_5_5 -u LUA_CPATH_5_5 \
-  TITAN_EXTRA_LDFLAGS="${TITAN_EXTRA_LDFLAGS:-} -Wl,--wrap=dup,--wrap=close" \
   TITAN_ROOT="$sdk" "$sdk/bin/titanc" \
   --tree "$root/spec/fixtures/stdlib/titan" --output "$output/native" \
-  --static io_transfer_failure_app -X "$output/io_transfer_dup_failure.o" \
+  --exe "$output/native/io_transfer_failure_app" \
+  --static "${ldflag_argv[@]}" io_transfer_failure_app \
+  -X "$output/io_transfer_dup_failure.o" \
   > "$output/build.log" 2>&1 || { cat "$output/build.log" >&2; exit 1; }
 executable="$output/native/io_transfer_failure_app"
 env -u TITAN_IO_DUP_FAILURE -u TITAN_IO_EXIT_PROBE \

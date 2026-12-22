@@ -1,0 +1,112 @@
+-- The checker is the sole owner of freshness. Neither a callable type nor an
+-- imported declaration conveys permission to retag an existing mutable Array.
+local record BuilderUse
+  const block: Scope
+  exposed: integer
+  candidate: types.Adjustment?
+end
+
+local record Linearity
+  const builders: {Binding:BuilderUse}
+  const results: {types.Callable:{integer:boolean}}
+  const consume: {types.Adjustment:boolean}
+end
+
+local function mutable_array(ty: types.Type): boolean
+  case ty when array(q) then case q when mutable() then return true end end
+  return false
+end
+
+local function State:freeze_relation(from: types.Type, to: types.Type): boolean
+  case from when array(q, item) then
+    case q when mutable() then
+      case to when array(target, element) then
+        case target when immutable() then return self:consistent(item, element) end
+      end
+    end
+  end
+  return false
+end
+
+local function Linearity:direct(expr: Expression): boolean
+  case expr.kind when call(plan) then
+    case plan.callee when direct(fn) then
+      const slots? = self.results[fn]
+      return slots ~= nil and slots[1] == true
+    end
+  end
+  return false
+end
+
+local function Linearity:fresh(expr: Expression): boolean
+  if not mutable_array(expr.ty) then return false end
+  case expr.kind when array() then return true end
+  return self:direct(expr)
+end
+
+local function Linearity:builder(expr: Expression): BuilderUse?
+  case expr.kind when read(place) then case place when binding(b) then return self.builders[b] end end
+  return nil
+end
+
+local function Frame:builder_use(binding: Binding, owner: CaptureContext?, write: boolean)
+  const lookup = self.state.linear.builders
+  const builder? = lookup[binding]
+  if not builder then return end
+  if write or self.lambda ~= owner or builder.candidate ~= nil then
+    -- Captures, rebindings, and *any* later read invalidate uniqueness.
+    if builder.candidate then self.state.linear.consume[builder.candidate] = nil end
+    lookup[binding] = nil
+  else builder.exposed = builder.exposed + 1 end
+end
+
+-- Only direct length/index operands are builder reads. A binding underneath a
+-- call, a cast or a nested operation has already escaped, even when its result
+-- subsequently forms such an operand.
+local function Linearity:allow_builder_read(expr: Expression)
+  const builder? = self:builder(expr)
+  if builder then builder.exposed = builder.exposed - 1 end
+end
+
+local function Frame:terminal(values: {Expression})
+  if #values ~= 1 then return end
+  case values[1].kind when adjust(input, plan) then
+    case plan when array_freeze() then
+      const builder? = self.state.linear:builder(input)
+      if builder and builder.block == self.current and builder.exposed == 1 then
+        builder.candidate = plan
+        self.state.linear.consume[plan] = true
+      end
+    end
+  end
+end
+
+local function Linearity:returned(expr: Expression?): boolean
+  if not expr then return false end
+  if self:fresh(expr) then return true end
+  const builder? = self:builder(expr)
+  return builder ~= nil and builder.exposed == 1
+end
+
+local function Linearity:function_results(fn: types.Callable, returns: {const {Expression}})
+  if #returns == 0 then return end
+  for i = 1, #fn.declared.results do
+    if mutable_array(fn.declared.results[i]) then
+      local fresh = true
+      for j = 1, #returns do
+        if not self:returned(returns[j][i]) then fresh = false; break end
+      end
+      if fresh then
+        if not self.results[fn] then self.results[fn] = {} end
+        self.results[fn][i] = true
+      end
+    end
+  end
+end
+
+local function State:linear_freeze(expr: Expression, to: types.Type): Expression?
+  if not self:freeze_relation(expr.ty, to) or not self.linear:direct(expr) then return nil end
+  const plan = types.Adjustment.array_freeze()
+  self.linear.consume[plan] = true
+  return Expression(to, expr.span, ExpressionKind.adjust(expr, plan))
+end

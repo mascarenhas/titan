@@ -1,0 +1,16 @@
+-- S0 c_ffi_allocation_constructors_spec.lua@386: constructor-selected C allocation code generation spills bare foreign function-pointer locals across caught errors
+foreign import "cffi_alloc_6.h"
+
+local function fail()
+    raise "expected"
+end
+
+function exercise(): integer
+    local cb: foreign function(int): int = nil
+    do
+        cb = ffi.ffi_step_value
+        fail()
+    catch
+    end
+    return cb(5) as integer
+end

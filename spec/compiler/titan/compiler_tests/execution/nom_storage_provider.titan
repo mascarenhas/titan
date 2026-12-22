@@ -1,0 +1,19 @@
+foreign import "nom_storage_ffi.h"
+
+record State
+  local const native: foreign ns_private_native
+  local const hidden: string
+  count: integer
+  label: string
+  local const tail: foreign long double
+end
+
+function make(): State
+  local native = foreign ns_private_native.new()
+  native.tag = 11
+  return State(native, "private", 40, "hi", 1.5)
+end
+
+function check(s: State): integer
+  return s.count + (s.native.tag as integer) + #s.label
+end

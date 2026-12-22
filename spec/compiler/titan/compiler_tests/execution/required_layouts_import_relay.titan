@@ -1,0 +1,5 @@
+-- Relays Box through an ordinary import.
+foreign import "source_layouts.h"
+local owner = import "compiler_tests.execution.required_layouts_box"
+
+function box(v: integer): owner.Box return owner.box(v) end

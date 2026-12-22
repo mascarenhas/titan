@@ -1,0 +1,15 @@
+-- Cross-module record constructor provider for record_constructors_spec.lua@250.
+
+record Item
+  local value: integer
+end
+
+function Item.new(input: integer): Item
+  return { value = input + 1 }
+end
+
+function Item:get(): integer
+  return self.value
+end
+
+type Alias = Item

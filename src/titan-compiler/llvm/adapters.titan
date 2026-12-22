@@ -1,0 +1,129 @@
+-- Compact structural witnesses for Clang. Named C types are looked up in
+-- the same ordered header TU; no source declarations or wrappers are emitted.
+local function convention_code(call: cmodel.CallConv): integer
+  case call
+  when c() then return 0
+  when stdcall() then return 1
+  when fastcall() then return 2
+  when vectorcall() then return 3
+  when win64() then return 4
+  when sysv64() then return 5
+  end
+end
+
+local function c_prototype(out: strings.StringWriter, proto: cmodel.Prototype, depth: integer)
+  if #proto.inputs > 65535 then raise Failure("LLVMAdapters", "C prototype has too many parameters") end
+  local attributes = convention_code(proto.convention)
+  for i = 1, #proto.attributes do
+    const item = proto.attributes[i]
+    if item == "no_caller_saved_registers" then attributes = attributes | 64
+    elseif item == "cmse_nonsecure_call" then attributes = attributes | 128
+    elseif #item == 10 and strings.sub(item,1,8) == "regparm(" and strings.sub(item,10) == ")" then
+      const count = strings.byte(item,9) - 48
+      if count < 0 or count > 6 then raise Failure("LLVMAdapters", "invalid register count") end
+      attributes = attributes | ((count + 1) << 3)
+    else raise Failure("LLVMAdapters", "unsupported C function ABI attribute: " .. item) end
+  end
+  out:write(strings.char(attributes, flag(proto.variadic)))
+  c_type(out, proto.result, depth + 1)
+  out:write(strings.pack("<I4", #proto.inputs))
+  for i = 1, #proto.inputs do c_type(out, proto.inputs[i], depth + 1) end
+end
+
+local function c_type(out: strings.StringWriter, ty: cmodel.CType, depth: integer)
+  if depth > 48 then raise Failure("LLVMAdapters", "C type nesting exceeds 48") end
+  case ty
+  when void_type() then out:write("\0")
+  when c_bool() then out:write("\1")
+  when plain_char(signed) then out:write(strings.char(10, flag(signed)))
+  when integer(rank, width, signed) then out:write(strings.pack("<BBI4B", 2, rank, width, flag(signed)))
+  when floating(format) then
+    case format
+    when f32() then out:write("\3\0")
+    when f64() then out:write("\3\1")
+    when long_double() then out:write("\3\2")
+    end
+  when pointer(target) then out:write("\4"); c_type(out, target, depth + 1)
+  when qualified(base, immutable, volatile) then
+    out:write(strings.char(5, flag(immutable), flag(volatile)))
+    c_type(out, base, depth + 1)
+  when array(item, count) then
+    if not count or count <= 0 or count > 0x7fffffff then raise Failure("LLVMAdapters", "invalid C array extent") end
+    out:write(strings.pack("<BI4", 6, count))
+    c_type(out, item, depth + 1)
+  when tag(origin, kind) then
+    out:write(strings.pack("<Bs4", 7, origin.name))
+    case kind
+    when c_struct() then out:write("\0")
+    when c_union() then out:write("\1")
+    when c_enum() then out:write("\2")
+    end
+  when typedef(origin) then out:write(strings.pack("<Bs4", 8, origin.name))
+  when function_type(proto) then out:write("\9"); c_prototype(out, proto, depth + 1)
+  end
+end
+
+local function c_adapter(out: strings.StringWriter, item: cmodel.Adapter)
+  const signature = strings.writer()
+  defer signature:close()
+  signature:write("\1")
+  case item
+  when forward(symbol, callee, proto, extras) then
+    if callee then
+      local direction = 0
+      case callee.namespace when macro() then direction = 4 end
+      out:write(strings.pack("<Bs4s4", direction, callee.name, symbol))
+    else out:write(strings.pack("<Bs4s4", 1, "", symbol)) end
+    c_prototype(signature, proto, 0)
+    signature:write(strings.pack("<I4", #extras))
+    for i = 1, #extras do c_type(signature, extras[i], 0) end
+  when reverse(symbol, implementation, proto, exposed) then
+    out:write(strings.pack("<Bs4s4", exposed and 3 or 2, symbol, implementation))
+    c_prototype(signature, proto, 0)
+    signature:write(strings.pack("<I4", 0))
+  end
+  out:write(strings.pack("<s4", signature:drain()))
+end
+
+local function has_anonymous_tag(ty: cmodel.CType, depth: integer): boolean
+  if depth > 48 then return false end
+  case ty
+  when tag(origin) then return #origin.name == 0 or strings.byte(origin.name, 1) == 64 or origin.scope ~= "file"
+  when qualified(base) then return has_anonymous_tag(base, depth + 1)
+  when pointer(target) then return has_anonymous_tag(target, depth + 1)
+  when array(item) then return has_anonymous_tag(item, depth + 1)
+  else return false end
+end
+
+local function Worker:clang_unit(job: Job): string
+  const accesses? = job.accesses
+  const total = #job.adapters + (accesses and #accesses or 0)
+  if total == 0 then return "" end
+  const tools?, environment? = self.tools, job.environment
+  if not tools or not environment then raise Failure("LLVMAdapters", "C adapters require a toolchain and environment") end
+  const unit = environment:unit(self.pack, tools)
+  if total > 65535 or #unit.arguments > 65535 then raise Failure("LLVMAdapters", "C unit count exceeds limit") end
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack("<s4s4s4I4", tools.clang, environment.module .. ".ffi.h", unit.source, #unit.arguments))
+  for i = 1, #unit.arguments do out:write(strings.pack("<s4", unit.arguments[i])) end
+  out:write(strings.pack("<I4", total))
+  for i = 1, #job.adapters do c_adapter(out, job.adapters[i]) end
+  if accesses then
+    for i = 1, #accesses do
+      const access = accesses[i]
+      const signature = strings.writer()
+      defer signature:close()
+      if has_anonymous_tag(access.result, 0) then
+        signature:write(strings.pack("<BI4", 0, 0))
+      else
+        signature:write(strings.pack("<BI4", 0, 1))
+        c_type(signature, access.result, 0)
+      end
+      out:write(strings.pack("<Bs4s4s4", access.address and 6 or 5, access.name, access.symbol, signature:drain()))
+    end
+  end
+  const bytes = out:drain()
+  if #bytes > 16 * 1024 * 1024 then raise Failure("LLVMAdapters", "C unit exceeds byte limit") end
+  return bytes
+end

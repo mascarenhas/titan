@@ -1,0 +1,35 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.named_args_mod"
+local _c = import "compiler_tests.execution.named_args_consumer"
+
+local const MOD = "compiler_tests.execution.named_args_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load(script, "named_args_test")
+  const _ = chunk()
+end
+
+function test_named_arguments_mapping_order_omissions_and_cross_module(_: test.Context)
+  test.assert(_m.mapping() == 5314)
+  test.assert(_m.lexical_order() == 123231)
+  test.assert(_m.receiver_order() == 1123732)
+  test.assert(_m.omissions() == 111119)
+  test.assert(_m.first_result_only() == 75)
+  test.assert(_c.run() == 1273)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    local payload = { x = 1, nested = { 2, 3 } }
+    assert(rawequal(m.echo_payload(payload), payload))
+    assert(m.echo_payload(payload).nested[2] == 3)
+  ]])
+end
+
+function test_named_arguments_gc_and_ffi_copyback(_: test.Context)
+  test.assert(_m.gc_arguments() == 42)
+  test.assert(_m.ffi_order() == 123231)
+  test.assert(_m.ffi_conversion() == 302.0)
+  test.assert(_m.ffi_defaults() == 22)
+  test.assert(_m.ffi_contextual_keywords() == 12)
+  test.assert(_m.ffi_copyback() == 42)
+end

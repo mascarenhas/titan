@@ -1,0 +1,983 @@
+-- Native migration regressions for Batch 6B:
+--   - spec/coder/build_scheduler_spec.lua: L816 (_stat_precise ctime_ns & hardlink identity),
+--     L1146, L1161, L1175, L1222 (output-tree locks in this process)
+--   - spec/coder/build_coordination_spec.lua: L282, L294, L302, L1012 (Unicode output tree,
+--     symlink convergence, two-domain ordering, substituted lock leaf refusal)
+local async = import "async"
+local fs = import "fs"
+local lua = import "lua"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local timer = import "timer"
+local exec = import "compiler_tests.execution.native_exec_support"
+local proc = import "compiler_tests.process_support"
+local build = import "titan-compiler.build"
+local backend = import "titan-compiler.backend"
+local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local record Cancelled end
+function Cancelled:cancelled(): boolean return true end
+local const cancelled_token = Cancelled()
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p.label
+  when external(_, code) then return code
+  end
+end
+
+local function dump_issues(issues: const {diagnostic.Issue}): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #issues do
+    if i > 1 then w:write("; ") end
+    w:write(issue_label(issues[i]))
+  end
+  return w:drain()
+end
+
+local function make_temp(tag: string): string
+  const probe = fs.tmpname()
+  fs.unlink(probe)
+  const dir = probe .. "-" .. tag
+  fs.mkdir(dir)
+  return dir
+end
+
+local function run_cmd(program: string, args: {string})
+  const child = os.spawn(program, args)
+  child.stdin:close()
+  const st = child:wait()
+  test.assert(st.code == 0 and st.signal_number == 0, program .. " failed")
+end
+
+local function rm_rf(dir: string)
+  run_cmd("rm", {"-rf", dir})
+end
+
+local function make_pack(): target.TargetPack
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  return target.TargetPack(spec, "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+local function make_tools(): build.Tools
+  const chain = target.Toolchain("cc", "", "", "ar", "", "", strings.rep("i", 32), nil)
+  return build.tools(make_pack(), chain, "", "")
+end
+
+-- L816: native _stat_precise reports missing ENOENT/code 2, integer nanosecond
+-- ctime changes after a restored-mtime rewrite, and shared hardlink dev/ino identity!
+function test_precise_stat_ctime_and_hardlink_identity(_: test.Context)
+  const root = make_temp("stat")
+  defer rm_rf(root)
+  const support: {string: value} = lua.require("titan")
+  const query_opt: (function(string, boolean): ({string: value}?, string?, integer?))? = support["_stat_precise"]
+  test.assert(query_opt ~= nil, "_stat_precise missing from titan runtime")
+  const query = query_opt as function(string, boolean): ({string: value}?, string?, integer?)
+
+  const absent?, absent_err?, absent_code? = query(path.join(root, "missing"), true)
+  test.assert(absent == nil, "missing file must return nil")
+  test.assert(absent_err ~= nil and strings.find(absent_err as string, "ENOENT") ~= nil)
+  test.assert(absent_code == 2)
+
+  const ref_file = path.join(root, "reference.txt")
+  const tgt_file = path.join(root, "target.txt")
+  const hard_file = path.join(root, "hard.txt")
+  fs.write_file(ref_file, "aaaa")
+  fs.write_file(tgt_file, "aaaa")
+  run_cmd("ln", {tgt_file, hard_file})
+  run_cmd("touch", {"-r", ref_file, tgt_file})
+
+  const before? = query(tgt_file, true)
+  const hard_obs? = query(hard_file, true)
+  const dir_obs? = query(root, true)
+  test.assert(before ~= nil and hard_obs ~= nil and dir_obs ~= nil)
+  const b = before as {string: value}
+  const h = hard_obs as {string: value}
+  const d = dir_obs as {string: value}
+  const d_kind: string = d["kind"]
+  const b_kind: string = b["kind"]
+  const b_size: integer = b["size"]
+  const b_mode: integer = b["mode"]
+  const b_mtime: integer = b["mtime_ns"]
+  const b_ctime: integer = b["ctime_ns"]
+  const b_dev: string = b["dev"]
+  const b_ino: string = b["ino"]
+  const h_dev: string = h["dev"]
+  const h_ino: string = h["ino"]
+  test.assert(d_kind == "directory" and b_kind == "file" and b_size == 4 and b_mode > 0)
+  test.assert(b_dev == h_dev and b_ino == h_ino, "hardlinks must share dev and ino")
+
+  timer.sleep(20)
+  fs.write_file(tgt_file, "bbbb")
+  run_cmd("touch", {"-r", ref_file, tgt_file})
+  const after? = query(tgt_file, true)
+  test.assert(after ~= nil)
+  const a = after as {string: value}
+  const a_mtime: integer = a["mtime_ns"]
+  const a_ctime: integer = a["ctime_ns"]
+  test.assert(a_mtime == b_mtime, "restored mtime should match before")
+  test.assert(a_ctime > b_ctime, "restored-mtime rewrite must advance integer nanosecond ctime_ns")
+end
+
+-- L1146, L1161, L1175, L1222 (build_scheduler) + L282, L294, L302, L1012 (build_coordination):
+-- Output-tree locks create missing dirs (including Unicode), converge symlink aliases,
+-- order external --exe & --output domains consistently, refuse non-dir / dangling / substituted
+-- lock leaves, cancel cleanly while waiting, and release on close without deleting .titan-build.lock!
+function test_output_locks_create_converge_order_and_reject_substitutes(_: test.Context)
+  const root = make_temp("locks")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+
+  -- L1146 + L282: creates nested missing dirs including Unicode name & leaves .titan-build.lock behind
+  const nested = path.join(root, "out/release/build Ω")
+  case tools:lock(nested, build.Product.objects(), active)
+  when ok(stage) then
+    const lock_info? = fs.lstat(path.join(nested, ".titan-build.lock"))
+    test.assert(lock_info ~= nil and (lock_info as fs.Stat).kind == "file")
+    -- Concurrent task with cancelled token fails with cancelled() while lock is held!
+    case tools:lock(nested, build.Product.objects(), cancelled_token)
+    when cancelled() then
+    else raise "expected cancelled while lock held" end
+    stage:close()
+    -- Lock file remains on disk after release!
+    const after_info? = fs.lstat(path.join(nested, ".titan-build.lock"))
+    test.assert(after_info ~= nil and (after_info as fs.Stat).kind == "file")
+  when failed(issues) then raise "nested lock failed: " .. dump_issues(issues)
+  when cancelled() then raise "cancelled" end
+
+  -- L294 + L302: physical symlink alias deduplication + two-domain external --exe ordering!
+  const phys = path.join(root, "phys")
+  const alias = path.join(root, "alias")
+  const ext = path.join(root, "external")
+  fs.mkdir(phys)
+  fs.mkdir(ext)
+  run_cmd("ln", {"-s", phys, alias})
+  -- Locking output=phys with exe inside alias deduplicates to one domain without self-deadlock!
+  case tools:lock(phys, build.Product.program(path.join(alias, "app"), false), active)
+  when ok(stage) then stage:close()
+  when failed(issues) then raise "alias dedup lock failed: " .. dump_issues(issues)
+  when cancelled() then raise "cancelled" end
+
+  -- Two distinct domains locked in opposite orders by concurrent tasks serialize cleanly!
+  local phase = 0
+  local done = false
+  case tools:lock(phys, build.Product.program(path.join(ext, "app"), false), active)
+  when ok(holder) then
+    const waiter = async.run<|nil, nil|>(function(): nil
+      case tools:lock(ext, build.Product.program(path.join(phys, "other"), false), active)
+      when ok(second) then
+        test.assert(phase == 1, "waiter acquired lock before holder released!")
+        second:close()
+        done = true
+      end
+      return nil
+    end)
+    timer.sleep(40)
+    phase = 1
+    holder:close()
+    case async.join(waiter) when failed(err) then err:raise() end
+    test.assert(done, "two-domain waiter failed")
+  else raise "holder lock failed" end
+
+  -- L1175: non-directory output, non-directory parent, and dangling symlink output paths rejected cleanly
+  const reg_file = path.join(root, "file")
+  fs.write_file(reg_file, "not a dir")
+  case tools:lock(reg_file, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "NotDirectory", "reg_file: " .. dump_issues(issues))
+  else raise "expected NotDirectory for regular file output dir" end
+
+  case tools:lock(path.join(reg_file, "out"), build.Product.objects(), active)
+  when failed(issues) then
+    const lbl = issue_label(issues[1])
+    test.assert(lbl == "BuildIO" or lbl == "NotDirectory", "reg_file/out: " .. dump_issues(issues))
+  else raise "expected failure for non-directory parent" end
+
+  const dangling = path.join(root, "dangling")
+  run_cmd("ln", {"-s", path.join(root, "absent"), dangling})
+  case tools:lock(dangling, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "BuildIO" or issue_label(issues[1]) == "NotDirectory")
+  else raise "expected failure on dangling symlink output dir" end
+
+  -- L1012: substituted .titan-build.lock (directory or symlink) rejected with OutputLock!
+  const sub_dir = path.join(root, "sub-dir")
+  fs.mkdir(sub_dir)
+  fs.mkdir(path.join(sub_dir, ".titan-build.lock"))
+  case tools:lock(sub_dir, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "OutputLock")
+  else raise "expected OutputLock for directory .titan-build.lock" end
+
+  const sub_sym = path.join(root, "sub-sym")
+  fs.mkdir(sub_sym)
+  run_cmd("ln", {"-s", reg_file, path.join(sub_sym, ".titan-build.lock")})
+  case tools:lock(sub_sym, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "OutputLock")
+  else raise "expected OutputLock for symlink .titan-build.lock" end
+end
+
+local record BoundaryCancel
+  const watch_file: string
+  const trigger_bytes: string
+  saw_mid: boolean
+end
+function BoundaryCancel:cancelled(): boolean
+  const cur = fs.read_file(self.watch_file)
+  if cur == self.trigger_bytes then
+    self.saw_mid = true
+    return true
+  end
+  return false
+end
+
+-- Batch 9A: multi-file publication rollback & link-cert invalidation (build_coordination L55/L71/L86/L96/L110),
+-- Darwin & Windows same-backend linker replacement invalidating final link cert (link_certification L1922),
+-- and Darwin standalone archive order without ELF --start-group (driver_spec L2888).
+local const opaque_link_vars: const {string} = {
+  "LIBRARY_PATH",
+  "COMPILER_PATH",
+  "LD_RUN_PATH",
+  "GCC_EXEC_PREFIX",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "DYLD_FALLBACK_LIBRARY_PATH",
+}
+
+function test_publication_rollback_darwin_windows_link_certs_and_archive_order(_: test.Context)
+  const saved_dsym? = os.getenv("TITAN_DSYMUTIL")
+  const saved_env: {string?} = {}
+  for i = 1, #opaque_link_vars do
+    const name = opaque_link_vars[i]
+    saved_env[i] = os.getenv(name)
+    os.unsetenv(name)
+  end
+  defer do
+    if saved_dsym ~= nil then os.setenv("TITAN_DSYMUTIL", saved_dsym) else os.unsetenv("TITAN_DSYMUTIL") end
+    for i = 1, #opaque_link_vars do
+      const prev? = saved_env[i]
+      if prev ~= nil then os.setenv(opaque_link_vars[i], prev) else os.unsetenv(opaque_link_vars[i]) end
+    end
+  end
+  const root = make_temp("pub9a")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+  const dummy_view = types.InterfaceSnapshot("mod", strings.rep("a", 32), {}, {}, {}, {}, {})
+
+  -- 1. build_coordination L55/L71/L86/L96/L110: atomic multi-file publish, rollback when a later
+  --    destination cannot be replaced (directory obstacle) or cancelled mid-commit, and duplicate collision!
+  const pub_dir = path.join(root, "pub")
+  fs.mkdir(pub_dir)
+  const comp_path = path.join(pub_dir, "mod.part1.o")
+  const main_path = path.join(pub_dir, "mod.o")
+  fs.write_file(comp_path, "old comp")
+  fs.write_file(main_path, "old main")
+
+  -- 1a. Duplicate output destination rejected before touching predecessor files (L110).
+  case tools:lock(pub_dir, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    const set1 = backend.ObjectSet(backend.ObjectFile("mod.o", "new main"), {})
+    case stage:object(dummy_view, set1, nil, false) when ok() then else raise "first object failed" end
+    const set2 = backend.ObjectSet(backend.ObjectFile("mod.o", "dup main"), {})
+    case stage:object(dummy_view, set2, nil, false)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputCollision")
+    else raise "expected OutputCollision for duplicate destination" end
+  else raise "lock failed" end
+  test.assert(fs.read_file(main_path) == "old main")
+
+  -- 1b. Rollback at commit boundary restores BOTH companion and primary to exact predecessor bytes (L96).
+  case tools:lock(pub_dir, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    const set = backend.ObjectSet(backend.ObjectFile("mod.o", "new main"),
+                                  {backend.ObjectFile("mod.part1.o", "new comp")})
+    case stage:object(dummy_view, set, nil, false) when ok() then else raise "object stage failed" end
+    const watch = BoundaryCancel(comp_path, "new comp", false)
+    case stage:publish(watch)
+    when cancelled() then test.assert(watch.saw_mid)
+    else raise "expected mid-commit cancellation" end
+  else raise "lock failed" end
+  test.assert(fs.read_file(comp_path) == "old comp")
+  test.assert(fs.read_file(main_path) == "old main")
+
+  -- 1c. Final destination unreplaceable (directory) restores earlier committed companion cleanly (L71).
+  const dir_obs = path.join(root, "pub-obs")
+  fs.mkdir(dir_obs)
+  fs.write_file(path.join(dir_obs, "mod.part1.o"), "old comp")
+  fs.mkdir(path.join(dir_obs, "mod.o"))
+  case tools:lock(dir_obs, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    const set = backend.ObjectSet(backend.ObjectFile("mod.o", "new main"),
+                                  {backend.ObjectFile("mod.part1.o", "new comp")})
+    case stage:object(dummy_view, set, nil, false) when ok() then else raise "object stage failed" end
+    case stage:publish(active)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputKind")
+    else raise "expected OutputKind when primary destination is directory" end
+  else raise "lock failed" end
+  test.assert(fs.read_file(path.join(dir_obs, "mod.part1.o")) == "old comp")
+
+  -- 2. link_certification L1922 (darwin & windows same-backend linker replacement) +
+  --    driver_spec L2888 (Darwin standalone archive order without ELF --start-group)!
+  const bin_dir = path.join(root, "fakebin")
+  const sdk_dir = path.join(root, "fakesdk")
+  fs.mkdir(bin_dir)
+  fs.mkdir(sdk_dir)
+  const argv_log = path.join(root, "clang-argv.txt")
+  const fake_cc = path.join(bin_dir, "clang")
+  const fake_ld = path.join(bin_dir, "ld")
+  const fake_dsym = path.join(bin_dir, "stub-dsymutil")
+  fs.write_file(fake_ld, "#!/bin/sh\n# ld v1\necho 'GNU ld 2.45'\n")
+  run_cmd("chmod", {"+x", fake_ld})
+  fs.write_file(fake_dsym, "#!/bin/sh\n# dsym v1\nif [ \"$1\" = '--version' ]; then echo 'dsymutil 23.1'; exit 0; fi\n" ..
+    "mkdir -p \"$2/Contents/Resources/DWARF\"\nprintf 'dwarf' > \"$2/Contents/Resources/DWARF/$3\"\n")
+  run_cmd("chmod", {"+x", fake_dsym})
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  fs.write_file(fake_cc, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'clang 23.1'; exit 0; fi\n" ..
+    "out=''\nprev=''\n: > '" .. argv_log .. "'\nfor a in \"$@\"; do\n" ..
+    "  printf '%s\\n' \"$a\" >> '" .. argv_log .. "'\n" ..
+    "  if [ \"$prev\" = '-o' ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\n" ..
+    "printf 'linked-image' > \"$out\"\nchmod +x \"$out\"\n")
+  run_cmd("chmod", {"+x", fake_cc})
+  const rt1 = path.join(sdk_dir, "libtitan.a")
+  const rt2 = path.join(sdk_dir, "liblua.a")
+  const prov1 = path.join(root, "one.a")
+  const obj1 = path.join(root, "main.o")
+  fs.write_file(rt1, "rt1")
+  fs.write_file(rt2, "rt2")
+  fs.write_file(prov1, "prov1")
+  fs.write_file(obj1, "obj1")
+  const rt_assets: const {target.Asset} = {
+    target.Asset("libtitan.a", sha256.digest("rt1")),
+    target.Asset("liblua.a", sha256.digest("rt2")),
+  }
+
+  for mode = 1, 2 do
+    const is_darwin = mode == 1
+    const sub = path.join(root, is_darwin and "cert-darwin" or "cert-windows")
+    fs.mkdir(sub)
+    const fmt = is_darwin and target.ObjectFormat.macho() or target.ObjectFormat.coff()
+    const lbl = is_darwin and target.SourceLabel.darwin() or target.SourceLabel.windows()
+    const triple = is_darwin and "arm64-apple-macosx14.0.0" or "x86_64-w64-windows-gnu"
+    const rt = target.RuntimeLayout("5.5.1", is_darwin and "darwin" or "ucrt", is_darwin and "darwin" or "windows",
+                                    is_darwin and "aapcs64" or "win64", "dwarf", is_darwin and "macho" or "coff", {}, {})
+    const sp = target.TargetSpec(lbl, triple, "generic", {}, "e-p:64:64", fmt, 64, 64, true, 3,
+                                 target.Profile.validation(), rt, strings.rep("d", 32))
+    const pk = target.TargetPack(sp, sdk_dir, "", {}, {}, {}, rt_assets, {}, {}, strings.rep("p", 32))
+    const ch = target.Toolchain(fake_cc, "", fake_ld, "ar", "", "", pk.build_key, nil)
+    const t = build.tools(pk, ch, "", "")
+    defer t:close()
+    const exe_out = path.join(sub, is_darwin and "app" or "app.exe")
+    const prod = build.Product.program(exe_out, false)
+    const key = sha256.digest("fixed-key")
+
+    -- Cold link writes .titan-links cert.
+    fs.write_file(fake_ld, "#!/bin/sh\n# ld v1\necho 'GNU ld 2.45'\n")
+    case t:lock(sub, prod, active)
+    when ok(st) then
+      defer st:close()
+      case st:link_reuse(prod, {"app"}, key, true, active)
+      when ok(reused) then test.assert(reused == nil, "cold reuse expected nil")
+      else raise "cold reuse check failed" end
+      case st:link(prod, {"app"}, {obj1}, active, nil, {}, nil, nil, false, {prov1})
+      when ok() then else raise "cold link failed" end
+      case st:publish(active) when ok() then else raise "cold publish failed" end
+    else raise "cold lock failed" end
+
+    -- Verify Darwin standalone archive order (L2888): main.o -> one.a -> libtitan.a -> liblua.a, NO --start-group!
+    if is_darwin then
+      const logged = fs.read_file(argv_log)
+      test.assert(strings.find(logged, "--start-group", 1, true) == nil, logged)
+      const p_obj? = strings.find(logged, obj1, 1, true)
+      const p_prov? = strings.find(logged, prov1, 1, true)
+      const p_rt1? = strings.find(logged, rt1, 1, true)
+      const p_rt2? = strings.find(logged, rt2, 1, true)
+      test.assert(p_obj and p_prov and p_rt1 and p_rt2, logged)
+      test.assert((p_obj as integer) < (p_prov as integer) and
+                  (p_prov as integer) < (p_rt1 as integer) and
+                  (p_rt1 as integer) < (p_rt2 as integer), logged)
+    end
+
+    -- Warm link hits cert when ld is unchanged!
+    case t:lock(sub, prod, active)
+    when ok(st) then
+      defer st:close()
+      case st:link_reuse(prod, {"app"}, key, true, active)
+      when ok(reused) then test.assert(reused ~= nil and #(reused as const {string}) == 1, "warm reuse expected hit")
+      else raise "warm reuse failed" end
+      case st:publish(active) when ok() then else raise "warm publish failed" end
+    else raise "warm lock failed" end
+
+    -- Mutating ld (same --version banner, different binary bytes) invalidates the final link cert on BOTH Darwin and Windows!
+    fs.write_file(fake_ld, "#!/bin/sh\n# ld v2 replaced\necho 'GNU ld 2.45'\n")
+    case t:lock(sub, prod, active)
+    when ok(st) then
+      defer st:close()
+      case st:link_reuse(prod, {"app"}, key, true, active)
+      when ok(reused) then test.assert(reused == nil, "replacing ld must invalidate link cert")
+      else raise "post-replace reuse check failed" end
+    else raise "post-replace lock failed" end
+  end
+
+  -- Sanity check resolver.filesystem() reads our logged file cleanly.
+  case resolver.filesystem():read(argv_log, 65536)
+  when ok(data) then test.assert(#data > 0)
+  else raise "filesystem read failed" end
+end
+
+-- Item 73 + spec/coder/link_certification_spec.lua:343:
+-- Verify Mach-O dsymutil execution (cwd = staged dir, leaf basename, TITAN_DSYMUTIL
+-- override and Clang-sibling fallback), atomic .dSYM directory publish/replace/rollback,
+-- and recursive TLC\1 directory companion certification (missing/modified/added/symlink/
+-- mode-changed members and dsymutil replacement invalidation).
+function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
+  const saved_dsym? = os.getenv("TITAN_DSYMUTIL")
+  const saved_env: {string?} = {}
+  for i = 1, #opaque_link_vars do
+    const name = opaque_link_vars[i]
+    saved_env[i] = os.getenv(name)
+    os.unsetenv(name)
+  end
+  defer do
+    if saved_dsym ~= nil then os.setenv("TITAN_DSYMUTIL", saved_dsym) else os.unsetenv("TITAN_DSYMUTIL") end
+    for i = 1, #opaque_link_vars do
+      const prev? = saved_env[i]
+      if prev ~= nil then os.setenv(opaque_link_vars[i], prev) else os.unsetenv(opaque_link_vars[i]) end
+    end
+  end
+
+  const root = make_temp("dsym73")
+  defer rm_rf(root)
+  const bin_dir = path.join(root, "fakebin")
+  const sdk_dir = path.join(root, "fakesdk")
+  const out_dir = path.join(root, "out")
+  fs.mkdir(bin_dir)
+  fs.mkdir(sdk_dir)
+  fs.mkdir(out_dir)
+
+  const fake_cc = path.join(bin_dir, "clang")
+  const fake_ar = path.join(bin_dir, "ar")
+  const fake_ld = path.join(bin_dir, "ld")
+  const fake_dsym = path.join(bin_dir, "custom-dsymutil")
+  const sibling_dsym = path.join(bin_dir, "dsymutil")
+  const dsym_log = path.join(root, "dsym-call.log")
+  const dsym_fail = path.join(root, "dsym-fail")
+  const dsym_empty = path.join(root, "dsym-empty")
+  const dsym_ver = path.join(root, "dsym-version")
+  fs.write_file(dsym_ver, "v1")
+
+  fs.write_file(fake_ld, "#!/bin/sh\necho 'GNU ld 2.45'\n")
+  fs.write_file(fake_ar, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'llvm-ar 23.1'; exit 0; fi\n" ..
+    "printf 'fake-archive' > \"$2\"\n")
+  fs.write_file(fake_cc, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'clang 23.1'; exit 0; fi\n" ..
+    "out=''\nprev=''\nfor a in \"$@\"; do\n" ..
+    "  if [ \"$prev\" = '-o' ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\n" ..
+    "printf 'macho-bin' > \"$out\"\nchmod +x \"$out\"\n")
+  const dsym_script = "#!/bin/sh\n" ..
+    "umask 022\n" ..
+    "if [ \"$1\" = '--version' ]; then echo 'dsymutil 23.1'; exit 0; fi\n" ..
+    "printf 'cwd=%s\\na1=%s\\na2=%s\\na3=%s\\n' \"$(pwd)\" \"$1\" \"$2\" \"$3\" > '" .. dsym_log .. "'\n" ..
+    "if [ -f '" .. dsym_fail .. "' ]; then echo 'dsymutil boom' >&2; exit 9; fi\n" ..
+    "if [ -f '" .. dsym_empty .. "' ]; then exit 0; fi\n" ..
+    "mkdir -p \"$2/Contents/Resources/DWARF\"\n" ..
+    "printf 'plist-%s' \"$(cat '" .. dsym_ver .. "')\" > \"$2/Contents/Info.plist\"\n" ..
+    "printf 'dwarf-%s-%s' \"$3\" \"$(cat '" .. dsym_ver .. "')\" > \"$2/Contents/Resources/DWARF/$3\"\n"
+  fs.write_file(fake_dsym, dsym_script)
+  fs.write_file(sibling_dsym, "#!/bin/sh\n" ..
+    "if [ \"$1\" = '--version' ]; then echo 'dsymutil 23.1'; exit 0; fi\n" ..
+    "printf 'sibling cwd=%s args=%s %s %s\\n' \"$(pwd)\" \"$1\" \"$2\" \"$3\" > '" .. dsym_log .. "'\n" ..
+    "mkdir -p \"$2/Contents/Resources/DWARF\"\n" ..
+    "printf 'sibling-dwarf-%s' \"$3\" > \"$2/Contents/Resources/DWARF/$3\"\n")
+  run_cmd("chmod", {"+x", fake_cc, fake_ar, fake_ld, fake_dsym, sibling_dsym})
+
+  const rt1 = path.join(sdk_dir, "libtitan.a")
+  const obj1 = path.join(root, "main.o")
+  fs.write_file(rt1, "rt1")
+  fs.write_file(obj1, "obj1")
+  const rt_assets: const {target.Asset} = {target.Asset("libtitan.a", sha256.digest("rt1"))}
+  const rt = target.RuntimeLayout("5.5.1", "darwin", "darwin", "aapcs64", "dwarf", "macho", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.darwin(), "arm64-apple-macosx14.0.0", "generic", {},
+                                 "e-p:64:64", target.ObjectFormat.macho(), 64, 64, true, 3,
+                                 target.Profile.validation(), rt, strings.rep("d", 32))
+  const pk = target.TargetPack(spec, sdk_dir, "", {}, {}, {}, rt_assets, {}, {}, strings.rep("p", 32))
+  const ch = target.Toolchain(fake_cc, "", fake_ld, fake_ar, "", "", pk.build_key, nil)
+  const tools = build.tools(pk, ch, "", "")
+  defer tools:close()
+
+  -- Name the executable `old` to prove staged `<dir>/new/old` never collides with `<dir>/old` backup!
+  const exe_out = path.join(out_dir, "old")
+  const dsym_out = exe_out .. ".dSYM"
+  const dwarf_file = path.join(dsym_out, "Contents/Resources/DWARF/old")
+  const plist_file = path.join(dsym_out, "Contents/Info.plist")
+  const prod = build.Product.program(exe_out, false)
+  const key = sha256.digest("dsym-prog-key")
+
+  -- 1. Cold link with TITAN_DSYMUTIL override creates `old` + `old.dSYM` using leaf basename and staged cwd.
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil)
+    else raise "cold dsym reuse failed" end
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when ok() then else raise "cold dsym link failed" end
+    case st:publish(active)
+    when ok(pubs) then
+      test.assert(#pubs == 1 and path.basename(pubs[1]) == "old")
+    else raise "cold dsym publish failed" end
+  else raise "cold dsym lock failed" end
+
+  const logged = fs.read_file(dsym_log)
+  test.assert(strings.find(logged, "/new\n", 1, true) ~= nil, logged)
+  test.assert(strings.find(logged, "a1=-o\na2=old.dSYM\na3=old\n", 1, true) ~= nil, logged)
+  test.assert(fs.read_file(dwarf_file) == "dwarf-old-v1")
+  test.assert(fs.read_file(plist_file) == "plist-v1")
+
+  -- 2. Warm hit validates complete .dSYM directory tree and returns only the primary executable path.
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r ~= nil and #(r as const {string}) == 1)
+    else raise "warm dsym reuse failed" end
+    case st:publish(active) when ok() then else raise "warm dsym publish failed" end
+  else raise "warm dsym lock failed" end
+
+  -- 3. Modifying a byte inside .dSYM invalidates the cert.
+  fs.write_file(dwarf_file, "corrupt")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "modified .dSYM member must miss cert")
+    else raise "modified dsym reuse check failed" end
+  else raise "lock failed" end
+
+  -- 4. Adding an extra file inside .dSYM invalidates the cert.
+  fs.write_file(dwarf_file, "dwarf-old-v1")
+  const extra_file = path.join(dsym_out, "extra.txt")
+  fs.write_file(extra_file, "junk")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "extra .dSYM member must miss cert")
+    else raise "extra dsym reuse check failed" end
+  else raise "lock failed" end
+  fs.unlink(extra_file)
+
+  -- 5. Changing ANY permission mode bit inside .dSYM (e.g. 644 -> 600, or root/subdir mode) invalidates the cert (B4).
+  run_cmd("chmod", {"600", plist_file})
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "file mode 644->600 inside .dSYM must miss cert")
+    else raise "mode dsym reuse check failed" end
+  else raise "lock failed" end
+  run_cmd("chmod", {"644", plist_file})
+  run_cmd("chmod", {"700", dsym_out})
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "root dir mode change on .dSYM must miss cert")
+    else raise "root mode dsym reuse check failed" end
+  else raise "lock failed" end
+  run_cmd("chmod", {"755", dsym_out})
+
+  -- 6. Replacing a member with a symlink invalidates the cert.
+  const plist_bak = path.join(root, "plist.bak")
+  fs.rename(plist_file, plist_bak)
+  run_cmd("ln", {"-s", plist_bak, plist_file})
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "symlink inside .dSYM must miss cert")
+    else raise "symlink dsym reuse check failed" end
+  else raise "lock failed" end
+  fs.unlink(plist_file)
+  fs.rename(plist_bak, plist_file)
+
+  -- 7. Deleting a member inside .dSYM invalidates the cert (link_certification_spec.lua:343).
+  fs.unlink(dwarf_file)
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "missing .dSYM member must miss cert")
+    else raise "missing dsym reuse check failed" end
+  else raise "lock failed" end
+
+  -- 8. Replacing an existing .dSYM directory atomically updates both binary and .dSYM contents.
+  fs.write_file(dsym_ver, "v2")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when ok() then else raise "relink dsym failed" end
+    case st:publish(active) when ok() then else raise "relink dsym publish failed" end
+  else raise "relink dsym lock failed" end
+  test.assert(fs.read_file(dwarf_file) == "dwarf-old-v2")
+  test.assert(fs.read_file(plist_file) == "plist-v2")
+
+  -- 9. Failing dsymutil (exit 9), omitting .dSYM, or creating an empty .dSYM dir missing Contents/Resources/DWARF/<leaf>
+  --    preserves prior `old` and `old.dSYM` with zero stage leftovers (B3).
+  fs.write_file(dsym_fail, "1")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "ToolOutput" or issue_label(issues[1]) == "LinkFailed")
+    else raise "expected LinkFailed when dsymutil fails" end
+  else raise "lock failed" end
+  fs.unlink(dsym_fail)
+  fs.write_file(dsym_empty, "1")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "LinkFailed")
+    else raise "expected LinkFailed when dsymutil omits bundle" end
+  else raise "lock failed" end
+  fs.unlink(dsym_empty)
+  const dsym_blank = path.join(bin_dir, "blank-dsymutil")
+  fs.write_file(dsym_blank, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'dsymutil 23.1'; exit 0; fi\nmkdir -p \"$2\"\n")
+  run_cmd("chmod", {"+x", dsym_blank})
+  os.setenv("TITAN_DSYMUTIL", dsym_blank)
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "LinkFailed")
+    else raise "expected LinkFailed when dsymutil leaves empty bundle" end
+  else raise "lock failed" end
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  test.assert(fs.read_file(dwarf_file) == "dwarf-old-v2")
+  const out_entries = fs.list(out_dir)
+  for i = 1, #out_entries do
+    test.assert(strings.find(out_entries[i], ".titan-stage-", 1, true) == nil, out_entries[i])
+  end
+
+  -- 10. Regular file obstacle at `old.dSYM` rejects publish with OutputKind and rolls back `old`.
+  rm_rf(dsym_out)
+  fs.write_file(dsym_out, "not-a-directory")
+  fs.write_file(exe_out, "prior-exe")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when ok() then else raise "link before obstacle failed" end
+    case st:publish(active)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputKind")
+    else raise "expected OutputKind when .dSYM destination is a regular file" end
+  else raise "obstacle lock failed" end
+  test.assert(fs.read_file(exe_out) == "prior-exe", "rollback must restore previous executable")
+  test.assert(fs.read_file(dsym_out) == "not-a-directory")
+  fs.unlink(dsym_out)
+
+  -- 11. Replacing dsymutil binary bytes (same --version banner) invalidates the cert.
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil)
+    else raise "re-seed dsym reuse failed" end
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when ok() then else raise "re-seed dsym link failed" end
+    case st:publish(active) when ok() then else raise "re-seed dsym publish failed" end
+  else raise "lock failed" end
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r ~= nil and #(r as const {string}) == 1, "re-seeded dsym must hit cert")
+    else raise "re-seed warm check failed" end
+  else raise "lock failed" end
+  fs.write_file(fake_dsym, dsym_script .. "# replaced\n")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "replacing dsymutil must miss cert")
+    else raise "dsymutil replace reuse check failed" end
+  else raise "lock failed" end
+
+  -- 12. Mach-O library links pkg.a + pkg.so + pkg.so.dSYM via Clang-sibling dsymutil fallback when TITAN_DSYMUTIL is unset.
+  os.unsetenv("TITAN_DSYMUTIL")
+  const lib_out = path.join(root, "libout")
+  fs.mkdir(lib_out)
+  const lib_prod = build.Product.library()
+  const lib_key = sha256.digest("dsym-lib-key")
+  const lib_dsym_dwarf = path.join(lib_out, "pkg.so.dSYM/Contents/Resources/DWARF/pkg.so")
+  case tools:lock(lib_out, lib_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(lib_prod, {"pkg"}, lib_key, true, active)
+    when ok(r) then test.assert(r == nil)
+    else raise "macho library cold reuse failed" end
+    case st:link(lib_prod, {"pkg"}, {obj1}, active, nil, {})
+    when ok() then else raise "macho library link failed" end
+    case st:publish(active) when ok() then else raise "macho library publish failed" end
+  else raise "macho library lock failed" end
+  test.assert(strings.find(fs.read_file(dsym_log), "sibling cwd=", 1, true) ~= nil)
+  test.assert(fs.read_file(lib_dsym_dwarf) == "sibling-dwarf-pkg.so")
+  case tools:lock(lib_out, lib_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(lib_prod, {"pkg"}, lib_key, true, active)
+    when ok(r) then test.assert(r ~= nil and #(r as const {string}) == 2)
+    else raise "macho library warm reuse failed" end
+  else raise "macho library warm lock failed" end
+  fs.unlink(lib_dsym_dwarf)
+  case tools:lock(lib_out, lib_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(lib_prod, {"pkg"}, lib_key, true, active)
+    when ok(r) then test.assert(r == nil, "missing pkg.so.dSYM member must miss cert")
+    else raise "macho library missing dsym check failed" end
+  else raise "macho library missing dsym lock failed" end
+
+  -- 13. B2: protect() on a descendant inside `.dSYM` refuses replacing the enclosing directory (both orders)
+  --     and refuses placing the output root inside `.dSYM`.
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  const prot_dir = path.join(root, "prot-out")
+  fs.mkdir(prot_dir)
+  const prot_exe = path.join(prot_dir, "app")
+  const prot_dsym = prot_exe .. ".dSYM"
+  const prot_keep = path.join(prot_dsym, "caller.titan")
+  fs.mkdir(prot_dsym)
+  fs.write_file(prot_keep, "keep-me")
+  const prot_prod = build.Product.program(prot_exe, false)
+  case tools:lock(prot_dir, prot_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:protect(prot_keep) when ok() then else raise "protect descendant failed" end
+    case st:link(prot_prod, {"app"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputCollision")
+    else raise "expected OutputCollision protecting .dSYM descendant" end
+  else raise "protect lock failed" end
+  test.assert(fs.read_file(prot_keep) == "keep-me")
+  case tools:lock(prot_dir, prot_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prot_prod, {"app"}, {obj1}, active, nil, {})
+    when ok() then else raise "reverse order link failed" end
+    case st:protect(prot_keep)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputCollision")
+    else raise "expected OutputCollision on late protect inside taken .dSYM" end
+  else raise "reverse order lock failed" end
+  test.assert(fs.read_file(prot_keep) == "keep-me")
+  const nested_root = path.join(root, "nested.dSYM/out")
+  const nested_exe = path.join(root, "nested")
+  const nested_prod = build.Product.program(nested_exe, false)
+  case tools:lock(nested_root, nested_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(nested_prod, {"nested"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputCollision")
+    else raise "expected OutputCollision when output root lies inside .dSYM" end
+  else raise "nested lock failed" end
+
+  -- 14. B5: switching TITAN_DSYMUTIL between link_reuse and link still executes the pinned first tool.
+  const pin_dir = path.join(root, "pin-out")
+  fs.mkdir(pin_dir)
+  const pin_exe = path.join(pin_dir, "pin")
+  const pin_prod = build.Product.program(pin_exe, false)
+  const pin_key = sha256.digest("dsym-pin-key")
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  case tools:lock(pin_dir, pin_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(pin_prod, {"pin"}, pin_key, true, active)
+    when ok(r) then test.assert(r == nil)
+    else raise "pin reuse failed" end
+    os.setenv("TITAN_DSYMUTIL", sibling_dsym)
+    case st:link(pin_prod, {"pin"}, {obj1}, active, nil, {})
+    when ok() then else raise "pin link failed" end
+    case st:publish(active) when ok() then else raise "pin publish failed" end
+  else raise "pin lock failed" end
+  test.assert(fs.lstat(path.join(pin_exe .. ".dSYM", "Contents/Info.plist")) ~= nil,
+              "must execute pinned fake_dsym, not switched sibling_dsym")
+
+  -- 15. B3: leading-dash Mach-O leaf `-dash` invokes dsymutil with `./-dash` and `./-dash.dSYM`.
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  const dash_dir = path.join(root, "dash-out")
+  fs.mkdir(dash_dir)
+  const dash_exe = path.join(dash_dir, "-dash")
+  const dash_prod = build.Product.program(dash_exe, false)
+  case tools:lock(dash_dir, dash_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(dash_prod, {"dash"}, {obj1}, active, nil, {})
+    when ok() then else raise "leading-dash link failed" end
+    case st:publish(active) when ok() then else raise "leading-dash publish failed" end
+  else raise "leading-dash lock failed" end
+  const dash_log = fs.read_file(dsym_log)
+  test.assert(strings.find(dash_log, "a1=-o\na2=./-dash.dSYM\na3=./-dash\n", 1, true) ~= nil, dash_log)
+  test.assert(fs.read_file(path.join(dash_exe .. ".dSYM", "Contents/Resources/DWARF/-dash")) == "dwarf-./-dash-v2")
+end
+
+-- Item 99: missing destination parent directories are created only during
+-- Transaction:publish (never during plan_target/object/compile_c), rollback
+-- removes newly-created empty directories, and non-directory ancestors fail cleanly.
+function test_deferred_stage_directories_and_clean_rollback(_: test.Context)
+  const root = make_temp("defer99")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+  const view = types.InterfaceSnapshot("sub.mod", strings.rep("a", 32), {}, {}, {}, {}, {})
+
+  -- 1. Staging nested output creates no subdirectory; closing without publish leaves output clean.
+  const out = path.join(root, "out")
+  fs.mkdir(out)
+  case tools:lock(out, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    const set = backend.ObjectSet(backend.ObjectFile("sub/deep/mod.o", "nested-bytes"), {})
+    case stage:object(view, set, nil, false)
+    when ok() then else raise "deferred object stage failed" end
+    test.assert(fs.lstat(path.join(out, "sub")) == nil, "plan_target eagerly created sub/ before publish")
+  else raise "lock failed" end
+  test.assert(fs.lstat(path.join(out, "sub")) == nil, "aborted build leaked empty sub/")
+  const after_abort = fs.list(out)
+  for i = 1, #after_abort do
+    test.assert(strings.sub(after_abort[i], 1, 13) ~= ".titan-stage-", "leaked staging dir: " .. after_abort[i])
+  end
+
+  -- 2. Real CLI regressions via native_exec_support.titanc_bin() / process_support.spawn_capture:
+  --    (a) overlapping -I out --output out with #include <sub/hdr.h> succeeds on clean build #1,
+  --        build #2 (which may re-record the newly created sub/), and warm build #3;
+  --    (b) failing build leaves no empty sub/ directory;
+  --    (c) failing --c-source compile leaves no empty .native/ directory;
+  --    (d) nested output beneath a regular file fails with NotDirectory.
+  const cli = exec.titanc_bin()
+  const cli_src = path.join(root, "cli-src")
+  const cli_sys = path.join(root, "cli-sys")
+  const cli_out = path.join(root, "cli-out")
+  const cli_fail = path.join(root, "cli-fail")
+  const cli_cfail = path.join(root, "cli-cfail")
+  const cli_nest = path.join(root, "cli-nest")
+  fs.mkdir(cli_src)
+  fs.mkdir(path.join(cli_src, "a"))
+  fs.mkdir(path.join(cli_src, "sub"))
+  fs.mkdir(path.join(cli_src, "nest"))
+  fs.mkdir(path.join(cli_src, "nest/inner"))
+  fs.mkdir(cli_sys)
+  fs.mkdir(path.join(cli_sys, "sub"))
+  fs.mkdir(cli_out)
+  fs.mkdir(cli_fail)
+  fs.mkdir(cli_cfail)
+  fs.mkdir(cli_nest)
+  fs.write_file(path.join(cli_sys, "sub/hdr.h"), "int helper_val(void);\n")
+  fs.write_file(path.join(cli_src, "a/inc.h"), "#include <sub/hdr.h>\n")
+  fs.write_file(path.join(cli_src, "a/mod.titan"), "foreign import \"inc.h\"\nfunction get(): integer return 1 end\n")
+  fs.write_file(path.join(cli_src, "sub/mod.titan"), "function val(): integer return 2 end\n")
+  fs.write_file(path.join(cli_src, "bad.titan"), "function broken(): integer return \"nope\" end\n")
+  fs.write_file(path.join(cli_src, "ok.titan"), "function ok(): integer return 1 end\n")
+  fs.write_file(path.join(cli_src, "nest/inner/mod.titan"), "function v(): integer return 7 end\n")
+  const bad_c = path.join(cli_src, "bad.c")
+  fs.write_file(bad_c, "#error fail_collect_c\n")
+
+  const b1 = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "-I", path.join(cli_src, "a"), "-I", cli_out, "-I", cli_sys,
+    "-o", cli_out, "--incremental", "-c", "a.mod", "sub.mod",
+  })
+  test.assert(b1.code == 0 and b1.signal_number == 0, "clean CLI build #1 failed:\n" .. b1.stderr)
+  test.assert(fs.lstat(path.join(cli_out, "a/mod.o")) ~= nil)
+  test.assert(fs.lstat(path.join(cli_out, "sub/mod.o")) ~= nil)
+
+  const b2 = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "-I", path.join(cli_src, "a"), "-I", cli_out, "-I", cli_sys,
+    "-o", cli_out, "--incremental", "-c", "a.mod", "sub.mod",
+  })
+  test.assert(b2.code == 0 and b2.signal_number == 0, "CLI build #2 failed:\n" .. b2.stderr)
+  test.assert(fs.lstat(path.join(cli_out, "a/mod.o")) ~= nil)
+  test.assert(fs.lstat(path.join(cli_out, "sub/mod.o")) ~= nil)
+
+  const b3 = proc.spawn_capture(cli, {
+    "-v", "-t", cli_src, "-I", path.join(cli_src, "a"), "-I", cli_out, "-I", cli_sys,
+    "-o", cli_out, "--incremental", "-c", "a.mod", "sub.mod",
+  })
+  test.assert(b3.code == 0 and b3.signal_number == 0, "warm CLI build #3 failed:\n" .. b3.stderr)
+  test.assert(strings.find(b3.stderr, "reused a.mod", 1, true) ~= nil, b3.stderr)
+  test.assert(strings.find(b3.stderr, "reused sub.mod", 1, true) ~= nil, b3.stderr)
+
+  const r_fail = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "-o", cli_fail, "-c", "sub.mod", "bad",
+  })
+  test.assert(r_fail.code ~= 0 and r_fail.signal_number == 0, "expected failing build")
+  test.assert(strings.find(r_fail.stderr, "type error", 1, true) ~= nil, r_fail.stderr)
+  test.assert(fs.lstat(path.join(cli_fail, "sub")) == nil, "failed build leaked empty sub/")
+
+  const r_cfail = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "--c-source", bad_c, "-o", cli_cfail, "-c", "ok",
+  })
+  test.assert(r_cfail.code ~= 0 and r_cfail.signal_number == 0, "expected failing --c-source build")
+  test.assert(strings.find(r_cfail.stderr, "fail_collect_c", 1, true) ~= nil, r_cfail.stderr)
+  test.assert(fs.lstat(path.join(cli_cfail, ".native")) == nil, "failed --c-source leaked empty .native/")
+
+  fs.write_file(path.join(cli_nest, "nest"), "not a directory")
+  const r_nest = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "-o", cli_nest, "-c", "nest.inner.mod",
+  })
+  test.assert(r_nest.code ~= 0 and r_nest.signal_number == 0, "expected NotDirectory for nest.inner.mod")
+  test.assert(strings.find(r_nest.stderr, "expected output directory", 1, true) ~= nil, r_nest.stderr)
+
+  -- 3. Mid-publish failure after installing into a newly-created nested directory removes it on rollback.
+  const rb_out = path.join(root, "rb-out")
+  fs.mkdir(rb_out)
+  fs.mkdir(path.join(rb_out, "block.o"))
+  case tools:lock(rb_out, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    case stage:object(view, backend.ObjectSet(backend.ObjectFile("sub/deep/mod.o", "nested-bytes"), {}), nil, false)
+    when ok() then else raise "rollback first object failed" end
+    case stage:object(view, backend.ObjectSet(backend.ObjectFile("block.o", "blocked"), {}), nil, false)
+    when ok() then else raise "rollback second object failed" end
+    test.assert(fs.lstat(path.join(rb_out, "sub")) == nil, "sub/ existed before publish")
+    case stage:publish(active)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputKind", dump_issues(issues))
+    else raise "expected OutputKind when block.o is a directory" end
+  else raise "rollback lock failed" end
+  test.assert(fs.lstat(path.join(rb_out, "sub")) == nil, "rollback left empty sub/ behind")
+
+  -- 4. Existing regular-file ancestor still fails cleanly with NotDirectory.
+  const nd_out = path.join(root, "nd-out")
+  fs.mkdir(nd_out)
+  fs.write_file(path.join(nd_out, "reg"), "not a directory")
+  case tools:lock(nd_out, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    case stage:object(view, backend.ObjectSet(backend.ObjectFile("reg/deep/mod.o", "bytes"), {}), nil, false)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "NotDirectory", dump_issues(issues))
+    else raise "expected NotDirectory for regular-file ancestor" end
+  else raise "nd lock failed" end
+
+  -- 5. Clean publish creates nested directories and installs the object atomically.
+  case tools:lock(out, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    case stage:object(view, backend.ObjectSet(backend.ObjectFile("sub/deep/mod.o", "nested-bytes"), {}), nil, false)
+    when ok() then else raise "clean object stage failed" end
+    test.assert(fs.lstat(path.join(out, "sub")) == nil, "sub/ existed before publish")
+    case stage:publish(active)
+    when ok() then else raise "clean publish failed" end
+  else raise "clean lock failed" end
+  test.assert(fs.read_file(path.join(out, "sub/deep/mod.o")) == "nested-bytes")
+end

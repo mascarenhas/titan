@@ -1,0 +1,70 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.native_opt_mod"
+local _c = import "compiler_tests.execution.native_opt_consumer"
+
+local const MOD = "compiler_tests.execution.native_opt_mod"
+local const CONS = "compiler_tests.execution.native_opt_consumer"
+
+function test_native_optional_storage_wide_precise_variadic_catch_interface_and_provider(_: test.Context)
+  test.assert(_m.exercise_precise())
+  test.assert(_m.exercise_variadic_immediate())
+  test.assert(_m.exercise_catch())
+  test.assert(_c.exercise())
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local c = require("]] .. CONS .. [[")
+
+    -- L31
+    local w = m.make_wide()
+    assert(m.exact_wide(w))
+    assert(not pcall(function() return w.item end))
+    assert(not pcall(function() w.item = "wrong" end))
+    assert(m.exact_wide(w))
+    assert(m.clear_wide(w) and w.item == nil)
+    w.item = 42
+    assert(w.item == 42)
+    assert(m.replace_wide(w))
+    assert(m.pick(nil, nil) == nil)
+    assert(m.pick(nil, 42) == 42)
+    assert(m.pick(7, 42) == 7)
+    assert(m.pick(0, 42) == 0)
+
+    -- L91, L117
+    assert(m.exercise_precise())
+    assert(m.exercise_variadic_immediate())
+
+    -- L137
+    assert(m.identity(nil) == nil)
+    assert(m.identity(42) == 42)
+    assert(not pcall(m.identity, -1))
+    local box = m.make_box()
+    assert(not pcall(m.assign_wide, box))
+    assert(box.item == "unchanged")
+
+    -- L161
+    assert(m.exercise_catch())
+    assert(m.fits(nil) and m.fits(42))
+    assert(m.widen(nil) == nil and m.widen(42) == 42)
+    assert(not pcall(m.widen, -1))
+    assert(not pcall(m.force_wide, nil))
+
+    -- L193
+    local wide, optional = m.make_wide_source(), m.make_opt_source()
+    for _, req in ipairs({
+      function() return m.wide_view(wide) end,
+      function() return m.optional_view(optional) end,
+    }) do
+      local ok, err = pcall(req)
+      assert(not ok and tostring(err):find("C scalar is outside its Titan carrier range", 1, true), tostring(err))
+      collectgarbage("collect")
+      assert(m.exact_sources(wide, optional))
+    end
+    local small, present, absent = m.small_views()
+    assert(small.item == 42 and present.item == 17 and absent.item == nil)
+
+    -- L236
+    assert(c.exercise())
+  ]], "native_opt_test")
+  const _ = chunk()
+end

@@ -136,8 +136,8 @@ zero values.
 Direct calls lower as a compiler intrinsic across three passes without calling
 the exported entry or boxing the argument into `value`:
 
-1. **Checker recognition (`titan-compiler/checker/calls.lua`).** Inside
-   `generic_instantiate_direct_call`, `is_keep_alive_callee` marks
+1. **Checker recognition (`src/titan-compiler/checker/calls.titan`).** Inside
+   direct call elaboration, `gc.keep_alive` is recognized and marked
    `node._keep_alive_intrinsic = true` when the callee is an `Ast.ExpVar`
    resolving to `Type.ModuleMember` `titan.gc.keep_alive` (or `Ast.TopLevelFunc`
    `keep_alive` within `titan.gc` itself) outside a `foreign function` body
@@ -148,7 +148,7 @@ the exported entry or boxing the argument into `value`:
    unions, C function pointers, and `foreign void`; a zero-result call passed
    as `v` fails ordinary value demand, while surplus positional arguments
    evaluate for effect and are discarded).
-2. **Generic lowering (`titan-compiler/checker/lowering.lua`).** Because no
+2. **Generic lowering (`src/titan-compiler/lower/expressions.titan`).** Because no
    erased entry is called, `keep_alive_argument_signature` peels generic
    ingress (`generic_peel_generic_ingress`) on argument 1 and lowers it against
    `types.erase(ingress._type)` instead of the erased signature's `value`
@@ -157,10 +157,8 @@ the exported entry or boxing the argument into `value`:
    to `gc.keep_alive<|integer|>` (positional or named) transports without
    reinstating a strict `integer` guard, whereas a written cast (`raw as
    integer`) still checks its operand.
-3. **Code generation (`titan-compiler/coder/calls.lua`).** `lower_call` routes
-   marked calls to `code_keep_alive`, which evaluates arguments through the
-   ordinary native-call input helpers (`named_ordered_call_args` or
-   `coder._codeadjustedfixed` with `coder._stabilize_input_code`), preserving
+3. **Code generation (`src/titan-compiler/physical.titan`, `llvm/body.titan`).**
+   Lowers `keep_alive` directly by evaluating arguments in source order (preserving
    positional, named, surplus, and raising-argument order. It then pins the
    statement's slot depth (`ctx.pin_stmt_slots = true`) so statement-scoped
    temporary reuse cannot reclaim its borrowed slot, emits `(void)(<name>);`,
@@ -174,7 +172,8 @@ the exported entry or boxing the argument into `value`:
 In the standard library, `titan/uv` (`stream_owners.titan`, `udp.titan`, and
 `uv.native.titan`) pairs `const` bindings with `gc.keep_alive` after callback
 delivery so retired request buffers and strings stay rooted across reentrant
-callbacks. `spec/coder/gc_keep_alive_spec.lua` verifies the generated C (no C
+callbacks. Compiler tests verify the lowered IR/LLVM output (no external C
+
 call or `value` boxing, borrowed-slot field rooting, `-O2` reentrant liveness,
 evaluation order, generic ingress, and type admission and rejections), and
 `spec/stdlib/titan/gc/tests.titan` covers public behavior on native and browser

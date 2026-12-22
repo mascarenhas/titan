@@ -1,0 +1,8 @@
+-- Provider for map_metamethods@1037: default entries let main test state link consumer cleanly;
+-- the test itself clears entries inside a fresh lua.new() state before installing metatables.
+registry: {value: value} = { ["answer"] = 42 }
+integers: {integer: value} = { [1] = 41, [2] = 42 }
+maybe_registry: ({value: value})? = ({ ["answer"] = 42 } as {value: value})
+maybe_integers: ({integer: value})? = ({ [1] = 41, [2] = 42 } as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = (function (n: integer): integer return n + 1 end)

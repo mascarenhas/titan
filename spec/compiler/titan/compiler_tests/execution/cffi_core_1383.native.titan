@@ -1,0 +1,8 @@
+-- S0 c_ffi_spec.lua@1383: C FFI code generation executes real POSIX signal disposition macro values
+foreign import "signal.h"
+
+function signal_dispositions_differ(): boolean
+    const default_handler = ffi.SIG_DFL
+    const ignored_handler = ffi.SIG_IGN
+    return default_handler ~= ignored_handler
+end

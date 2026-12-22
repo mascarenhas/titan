@@ -1,0 +1,37 @@
+-- Portable ABI 3 FFI raw-box capture tests for closures_spec.lua@1151, @1242, @1275.
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.closures_ffi_mod"
+
+function test_closures_foreign_pointer_and_typedef_raw_boxes(_: test.Context)
+  -- @1151
+  const fp = _m.make_ptr_box(1)
+  test.assert(fp(0) == true)
+  test.assert(fp(1) == false)
+  test.assert(fp(1) == true)
+
+  -- @1242
+  const num = _m.make_size_box()
+  test.assert(num() == false)
+  test.assert(num() == true)
+  test.assert(num() == false)
+  test.assert(num() == true)
+
+  -- @1275 (generational GC churn over size_t raw box)
+  const fn = lua.load([[
+    local m = require "compiler_tests.execution.closures_ffi_mod"
+    collectgarbage("generational")
+    local fns = {}
+    for i = 1, 40 do fns[i] = m.make_strlen_box("abcd") end
+    collectgarbage()
+    for i = 1, 40 do assert(fns[i]("hi") == false) end
+    collectgarbage()
+    for i = 1, 40 do assert(fns[i]("yo") == true) end
+    collectgarbage("collect")
+    for i = 1, 40 do assert(fns[i]("") == false) end
+    collectgarbage()
+    for i = 1, 40 do assert(fns[i]("") == true) end
+  ]], "=closures_ffi_test", nil)
+  const _ = fn()
+end

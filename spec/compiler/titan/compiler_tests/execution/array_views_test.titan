@@ -1,0 +1,30 @@
+local views = import "compiler_tests.execution.array_views_mod"
+local test = import "test"
+
+function test_pointer_typedefs_fill_uncounted_views(_: test.Context)
+  test.assert(views.startup(true) == 9)
+  test.assert(views.startup(false) == -1)
+  test.assert(views.untyped() == 3)
+  test.assert(views.nested() == 2)
+end
+
+function test_views_test_and_select_as_pointers(_: test.Context)
+  test.assert(views.either(true) == 1)
+  test.assert(views.either(false) == 7)
+  test.assert(views.both(true) == 1)
+  test.assert(views.both(false) == nil)
+end
+
+function test_views_convert_offset_capture_and_box(_: test.Context)
+  test.assert(views.offset() == 3)
+  test.assert(views.captured() == 4)
+  test.assert(views.boxed() == 1)
+  test.assert(views.through_tvalue() == 2)
+end
+
+function test_values_test_as_views(_: test.Context)
+  test.assert(views.is_view(views.view_value()))
+  test.assert(views.is_view(nil))
+  test.assert(not views.is_view(42))
+  test.assert(not views.is_view("x"))
+end

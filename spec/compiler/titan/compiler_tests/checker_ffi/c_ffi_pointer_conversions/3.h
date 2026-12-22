@@ -1,0 +1,20 @@
+typedef struct ffi_source { int source; } ffi_source;
+typedef struct ffi_target { int target; } ffi_target;
+typedef void (*ffi_callback)(void);
+typedef void (*ffi_accept_fn)(ffi_target *value);
+extern void ffi_take(ffi_target *value);
+extern void ffi_take_named(ffi_target *value);
+extern void ffi_take_volatile(volatile ffi_target *value);
+extern void ffi_take_callback(ffi_callback value);
+typedef struct ffi_holder {
+    ffi_target *pointer;
+} ffi_holder;
+extern void ffi_variadic_target(ffi_target *value, ...);
+typedef ffi_target *ffi_target_ptr;
+typedef ffi_target_ptr (*ffi_next_fn)(ffi_target *state);
+extern volatile ffi_source *ffi_volatile_source(void);
+extern void ffi_take_pointer_pointer(ffi_target **value);
+extern const ffi_source **ffi_const_nested(void);
+extern ffi_source ffi_make_source(void);
+extern ffi_source ffi_sources[2];
+extern void ffi_variadic(int tag, ...);

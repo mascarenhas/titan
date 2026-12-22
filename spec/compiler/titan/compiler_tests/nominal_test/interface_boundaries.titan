@@ -1,0 +1,241 @@
+local const item_prelude = [[interface Item function get(): integer end
+record Concrete end
+function Concrete:get(): integer return 1 end
+]]
+
+local function wrapped(expr: checker.Expression, concrete: string, interface_type: string): boolean
+  return wraps(boundary(expr), concrete, interface_type)
+end
+
+-- An Option boundary around the witness: absence policy, whether the
+-- target is an Option, and the type of the adjusted value.
+local function optional_wrapper(expr: checker.Expression): (string, boolean, string)
+  const plan, input = boundary(expr)
+  case plan when optional(absent, target_optional, inner) then
+    test.assert(wraps(inner, "test.Buffer", "test.Reader"))
+    case absent
+    when keep_nil() then return "keep_nil", target_optional, input:display()
+    when require_present() then return "require_present", target_optional, input:display()
+    else raise "unexpected absence policy" end
+  else raise "missing Option boundary at " .. expr.span:text() end
+end
+
+local function argument(expr: checker.Expression, index: integer): checker.Expression
+  case expr.kind when call(plan) then return plan.actuals[index].expr
+  else raise "missing call at " .. expr.span:text() end
+end
+
+local function evaluated(stmt: checker.Statement): checker.Expression
+  case stmt.kind when evaluate(expr) then return expr
+  else raise "missing call statement" end
+end
+
+function test_implicit_sinks(_: test.Context)
+  const module = program([[interface Reader function read(index: integer): string end
+record Buffer end
+function Buffer:read(index: integer): string return "buffer" end
+function accept(reader: Reader): Reader return reader end
+function convert(buffer: Buffer, optional: Buffer?): Reader
+  local direct: Reader = buffer
+  local wrapped: Reader? = buffer
+  local forced: Reader = optional
+  local mapped: Reader? = optional
+  accept(buffer)
+  return buffer
+end]])
+  const reader = witness(module, "test.Buffer", "test.Reader")
+  test.assert(#module.witnesses == 1 and method(reader, "read").direct)
+  test.assert(wrapped(initialized(statement(module, "convert", 1)), "test.Buffer", "test.Reader"))
+  const expected = {{"keep_nil", "test.Buffer"}, {"require_present", "test.Buffer?"}, {"keep_nil", "test.Buffer?"}}
+  for i = 1, 3 do
+    const absent, target_optional, input = optional_wrapper(initialized(statement(module, "convert", i + 1)))
+    test.assert(absent == expected[i][1] and input == expected[i][2] and target_optional == (i ~= 2))
+  end
+  test.assert(wrapped(argument(evaluated(statement(module, "convert", 5)), 1), "test.Buffer", "test.Reader"))
+  test.assert(wrapped(returned(module, "convert"), "test.Buffer", "test.Reader"))
+end
+
+function test_typed_sinks(_: test.Context)
+  const module = program(item_prelude .. [[record Holder item: Item end
+union Box some(Item) end
+function named(item: Item) end
+module_item: Item = Concrete.new()
+function sinks(concrete: Concrete)
+  local current: Item = concrete
+  current = concrete
+  local holder: Holder = Holder.new(concrete)
+  local array: {Item} = { concrete }
+  local map: {Item : Item} = { [concrete] = concrete }
+  local box: Box = Box.some(concrete)
+  named{ item = concrete }
+end
+function step(state: Item, control: Item): Item? return nil end
+function iterate(concrete: Concrete) for item: Item in step, concrete, concrete do end end]])
+  const sinks: {checker.Expression} = {}
+  const initializer = module.initializer.statements
+  case initializer[#initializer].kind when assign(_, values) then sinks[#sinks + 1] = values[1]
+  else raise "missing module initializer" end
+  sinks[#sinks + 1] = initialized(statement(module, "sinks", 1))
+  case statement(module, "sinks", 2).kind when assign(_, values) then sinks[#sinks + 1] = values[1]
+  else raise "missing assignment" end
+  sinks[#sinks + 1] = argument(initialized(statement(module, "sinks", 3)), 1)
+  case initialized(statement(module, "sinks", 4)).kind when array(items) then sinks[#sinks + 1] = items[1]
+  else raise "missing Array constructor" end
+  case initialized(statement(module, "sinks", 5)).kind when map(entries) then
+    sinks[#sinks + 1] = entries[1].key
+    sinks[#sinks + 1] = entries[1].item
+  else raise "missing Map constructor" end
+  sinks[#sinks + 1] = argument(initialized(statement(module, "sinks", 6)), 1)
+  sinks[#sinks + 1] = argument(evaluated(statement(module, "sinks", 7)), 1)
+  test.assert(#sinks == 9)
+  for i = 1, #sinks do test.assert(wrapped(sinks[i], "test.Concrete", "test.Item"), sinks[i].span:text()) end
+  case statement(module, "iterate", 1).kind when iterate(plan) then
+    test.assert(wraps(plan.state, "test.Concrete", "test.Item") and wraps(plan.initial, "test.Concrete", "test.Item"))
+  else raise "missing generic for" end
+end
+
+function test_explicit_casts(_: test.Context)
+  const module = program([[interface Reader function read(): string end
+record Buffer end
+function Buffer:read(): string return "buffer" end
+record Other end
+function casts(buffer: Buffer, reader: Reader, optional: Reader?, dynamic: value): boolean
+  local built: Reader = buffer as Reader
+  local concrete: Buffer = reader as Buffer
+  local forced: Buffer = optional as Buffer
+  local other: Other = reader as Other
+  local exact: Reader = dynamic as Reader
+  local is_buffer = reader is Buffer
+  local optional_is_buffer = optional is Buffer
+  return buffer is Reader
+end]])
+  const value = function(i: integer): checker.Expression return initialized(statement(module, "casts", i)) end
+  test.assert(wrapped(value(1), "test.Buffer", "test.Reader"))
+  -- A downcast tests the concrete identity; it never forces an absent Option.
+  const downcasts = {{"test.Reader", "test.Buffer"}, {"test.Reader?", "test.Buffer"}, {"test.Reader", "test.Other"}}
+  for i = 1, 3 do
+    const plan, input = boundary(value(i + 1))
+    case plan when unwrap(concrete) then
+      test.assert(input:display() == downcasts[i][1] and concrete:display() == downcasts[i][2])
+    else raise "missing downcast" end
+  end
+  case value(5).kind when convert(_, conversion) then
+    case conversion when dynamic(target) then test.assert(target:display() == "test.Reader") else raise "not a dynamic check" end
+  else raise "missing dynamic cast" end
+  const inputs = {"test.Reader", "test.Reader?"}
+  for i = 1, 2 do
+    case value(i + 5).kind when type_test(input, target, plan) then
+      case plan when unwrap() then test.assert(input.ty:display() == inputs[i] and target:display() == "test.Buffer")
+      else raise "downcast test allocated a wrapper" end
+    else raise "missing downcast test" end
+  end
+  case returned(module, "casts").kind when type_test(_, target, plan) then
+    test.assert(target:display() == "test.Reader" and wraps(plan, "test.Buffer", "test.Reader"))
+  else raise "missing implementation test" end
+  rejects_with("interface Reader function read(): string end record Empty end function invalid(item: Empty): boolean return item is Reader end",
+               "type error: record 'test.Empty' does not implement interface 'test.Reader': method 'read' is missing")
+end
+
+function test_dynamic_interface_checks(_: test.Context)
+  const prelude = "interface Left function get(): integer end interface Right function get(): integer end "
+  const module = program(prelude .. [[function dynamic(value_: value, optional: Left?): boolean
+  local left: Left? = value_ as Left?
+  local forced: Left = optional as Left
+  return value_ is Left
+end]])
+  test.assert(#module.witnesses == 0)
+  case initialized(statement(module, "dynamic", 1)).kind when convert(_, conversion) then
+    case conversion when dynamic(target) then test.assert(target:display() == "test.Left?") else raise "not a dynamic Option check" end
+  else raise "missing dynamic cast" end
+  case initialized(statement(module, "dynamic", 2)).kind when convert(_, conversion) then
+    case conversion when present() then else raise "not an Option force" end
+  else raise "missing forced cast" end
+  case returned(module, "dynamic").kind when type_test(_, _, plan) then
+    case step(plan) when dynamic(target) then test.assert(target:display() == "test.Left") else raise "not an exact test" end
+  else raise "missing dynamic test" end
+  rejects_with(prelude .. "function invalid(left: Left): Right return left as Right end",
+               "type error: cannot cast 'test.Left' to 'test.Right'")
+end
+
+function test_method_order_and_names(_: test.Context)
+  const module = program([[interface Pair function reset() function put(x: integer, y: string): string end
+function use(pair: Pair, optional: Pair?): string
+  pair:reset()
+  local named: string = pair:put{ y = "second", x = 1 }
+  local forced: string = optional:put(2, "value")
+  local bound: function (integer, string): string = pair:put
+  return named
+end]])
+  const _, methods = interface_entry(module, "Pair")
+  const calls = {evaluated(statement(module, "use", 1)), initialized(statement(module, "use", 2)),
+                 initialized(statement(module, "use", 3))}
+  const targets = {methods[1], methods[2], methods[2]}
+  for i = 1, 3 do
+    case calls[i].kind when call(plan) then
+      case plan.callee when direct(fn) then test.assert(fn == targets[i]) else raise "not an Interface slot call" end
+      if i == 2 then
+        -- Named arguments are evaluated as written and delivered by name.
+        case plan.slots[1] when take(actual) then test.assert(actual == 2) else raise "x not taken" end
+        case plan.slots[2] when take(actual) then test.assert(actual == 1) else raise "y not taken" end
+      elseif i == 3 then
+        const receiver? = plan.receiver
+        if not receiver then raise "missing receiver" end
+        case receiver.kind when convert(_, conversion) then
+          case conversion when present() then else raise "receiver not forced" end
+        else raise "optional receiver not forced" end
+      end
+    else raise "missing method call" end
+  end
+  case initialized(statement(module, "use", 4)).kind when bound_method(_, fn) then test.assert(fn == methods[2])
+  else raise "missing bound Interface method" end
+  rejects_with("interface Required function use(input: integer) end function missing(required: Required) required:use{} end",
+               "type error: parameter 'input' of type integer cannot be omitted because it does not accept nil")
+end
+
+function test_open_run_conversions(_: test.Context)
+  const module = program(item_prelude .. [[function produce(item: Concrete): (...: Concrete) return item end
+function consume(...: Item) end
+function collect(item: Concrete): {Item}
+  consume(produce(item))
+  local values: {Item} = { produce(item) }
+  return values
+end]])
+  const runs = {argument(evaluated(statement(module, "collect", 1)), 1)}
+  case initialized(statement(module, "collect", 2)).kind when array(items) then runs[2] = items[1]
+  else raise "missing Array constructor" end
+  for i = 1, 2 do
+    case runs[i].kind when expand(_, slots, tail) then
+      if not tail then raise "missing open run" end
+      test.assert(#slots == 0 and wraps(tail.element.adjustment, "test.Concrete", "test.Item"))
+    else raise "open run lost its element witness" end
+  end
+end
+
+function test_scalar_interface_conversions(_: test.Context)
+  rejects_with(item_prelude .. "function bad_array(values: {Concrete}): {Item} return values end",
+               "type error: types in return do not match, expected { test.Item } but found { test.Concrete }")
+  rejects_with(item_prelude .. "function make(): Concrete return Concrete.new() end function bad_function() local producer: function (): Item = make end",
+               "type error: types in declaration of local variable producer do not match, " ..
+               "expected function (): test.Item but found function (): test.Concrete")
+  rejects_with("interface Item function get(): integer end record Concrete end function bad_reverse(item: Item): Concrete return item end",
+               "type error: types in return do not match, expected test.Concrete but found test.Item")
+end
+
+function test_written_option_casts(_: test.Context)
+  const casts = {{"Concrete?", "Item"}, {"Concrete", "Item?"}, {"Concrete?", "Item?"}, {"Item", "Concrete?"}, {"Item?", "Concrete?"}}
+  for i = 1, #casts do
+    const from, to = casts[i][1], casts[i][2]
+    rejects_with(item_prelude .. "function cast(item: " .. from .. "): " .. to .. " return item as " .. to .. " end",
+                 "type error: cannot cast 'test." .. from .. "' to 'test." .. to .. "'")
+  end
+  const module = program(item_prelude .. [[function accepted(item: Item?, dynamic: value): Item
+  local exact: Item? = dynamic as Item?
+  return item as Item
+end]])
+  case initialized(statement(module, "accepted", 1)).kind when convert(_, conversion) then
+    case conversion when dynamic(target) then test.assert(target:display() == "test.Item?") else raise "not a dynamic check" end
+  else raise "missing dynamic cast" end
+  case returned(module, "accepted").kind when convert(_, conversion) then
+    case conversion when present() then else raise "not an Option force" end
+  else raise "missing forced cast" end
+end

@@ -43,8 +43,12 @@ results are stable under repeated normalization.
 ## Tests
 
 `spec/support/path_cases.lua` is the shared fixed corpus for both grammars and
-asserts the three Go differences explicitly. `spec/path_spec.lua` runs it
-against the Lua helper. `spec/stdlib/titan/path/tests.titan` runs the matching
+asserts the three Go differences explicitly. `scripts/check_path_grammar.mjs`
+runs `spec/stdlib/titan/path/tests.titan` (mirroring
+`spec/support/path_cases.lua`) against `titan/path.titan`, and
+`spec/compiler/titan/compiler_tests/path_surface_test.native.titan` verifies
+the `titan/path.titan` export surface. `spec/stdlib/titan/path/tests.titan`
+also runs the matching
 native cases against the compiled standard module on each target: root, drive,
 UNC, device namespace, dot-component, separator, split and variadic-join
 behavior. The module's place in the standard provider is described in

@@ -1,0 +1,329 @@
+local function Frame:is_ffi(receiver: syntax.Expr): boolean
+  case receiver.kind
+  when name(name) then return name.text == "ffi" and self:lookup("ffi") == nil
+  else return false
+  end
+end
+
+-- A C function is called directly. The second result says the name is a C
+-- object holding a function pointer, which the caller reads and calls through.
+local function Frame:ffi_target(name: syntax.Identifier): (Callee?, boolean)
+  const probe? = self.state.probe
+  if probe and probe:matches(name.span) then
+    self:ffi_members(probe)
+    return nil, false
+  end
+  const question = cmodel.Query.value_name(name.text, name.span)
+  const decl? = self.state:question(question)
+  if not decl then return nil, false end
+  if is_type(decl) then
+    self.state:problem(name.span, "MissingMember", "member '" .. name.text .. "' not found inside module 'ffi'")
+    return nil, false
+  end
+  case cmodel.normalized(decl.ty)
+  when function_type(proto) then
+    const adapter = cmodel.Adapter.forward(self.state:bridge_name(), decl.origin, proto, {})
+    return Callee.foreign(adapter, nil), false
+  end
+  if c_prototype(decl.ty) then return nil, true end
+  self.state:problem(name.span, "NotCallable", "'ffi." .. name.text .. "' is not a function")
+  return nil, false
+end
+
+local function Frame:ffi_members(probe: Probe)
+  const unit? = self.state.c
+  if not unit or not unit.answer then return end
+  probe.lookup = Lookup.dot()
+  const declarations = unit.answer.declarations
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    if not is_type(decl) then
+      const name = decl.origin.name
+      probe.items[#probe.items + 1] = Suggestion(name, SuggestionKind.foreign_decl(),
+          name .. ": " .. types.Type.foreign(decl.ty):display(), "ffi", 0, i, nil)
+    end
+  end
+end
+
+-- Both aliases name the same storage, even for a typed Titan sink. A by-value
+-- temporary is handled separately and can only lend a read-only call address.
+-- `context` names the sink for diagnostics; without one the address is only
+-- probed. `call_scoped` marks an argument that lives only until its call returns.
+-- Only a written cast takes the mutable address of a field, an element or a
+-- C variable; an implicit one lends a whole local object.
+local function State:c_address(expr: Expression, target: cmodel.CType, context: string?,
+                               call_scoped: boolean?, explicit: boolean?): Expression?
+  case cmodel.normalized(target)
+  when pointer(pointee) then
+    const raw? = as_foreign(expr.ty)
+    if not raw or c_prototype(raw) then return nil end
+    const target_base, target_const, target_volatile = cmodel.normalized(pointee)
+    const base = cmodel.normalized(raw)
+    if not target_base:same(base) and not (c_void(target_base) and not c_element(base)) then
+      -- A mutable local C object lends its address to an unrelated object
+      -- pointer as a written cast of that address would.
+      case expr.kind when read(place) then case place when binding(binding) then
+        const natural = cmodel.CType.pointer(cmodel.CType.qualified(base, target_const, target_volatile))
+        if not binding.is_const and not c_element(base) and pointer_conversion(natural, target, false) then
+          const address? = self:c_address(expr, natural, context, call_scoped, explicit)
+          if address then
+            return Expression(types.Type.foreign(target), expr.span, ExpressionKind.convert(address, types.Conversion.foreign(target)))
+          end
+        end
+      end end
+      return nil
+    end
+    if temporary_origin(expr) then
+      -- A written cast to a mutable pointer asks for the temporary's own
+      -- address, which a C rvalue does not have.
+      if explicit and not target_const then
+        self:problem(expr.span, "TemporaryCAddress", "cannot take a mutable C address of non-addressable expression of type '" ..
+                     expr.ty:display() .. "'")
+      elseif context then self:check_temporary(expr, target, call_scoped == true, context) end
+      return nil
+    end
+    case expr.kind
+    when read(place) then
+      local declared = raw
+      case place
+      when binding(binding) then
+        if binding.is_const and not target_const then
+          case base
+          when tag(_, kind) then
+            case kind when c_enum() then return nil end
+            self:check_c_storage(expr, expr.span, context and " in " .. context or "")
+          else
+            -- A const scalar or pointer binding has no mutable address to lend.
+            if context then
+              self:problem(expr.span, "ConstAddress", "cannot take a mutable C address of non-addressable expression of type '" ..
+                           expr.ty:display() .. "' in " .. context)
+            end
+            return nil
+          end
+        end
+        declared = as_foreign(binding.ty)
+      when c_field(receiver, field) then
+        if field.bit_width or not (target_const or explicit) then return nil end
+        if not target_const then self:check_c_receiver(receiver, expr.span, context and " in " .. context or "") end
+        declared = field.ty
+      when c_index(receiver, _, element, bounds) then
+        if not (target_const or explicit) then return nil end
+        if not target_const then
+          case bounds
+          when fixed() then self:check_c_storage(receiver, expr.span, context and " in " .. context or "")
+          when flexible() then self:check_c_storage(receiver, expr.span, context and " in " .. context or "")
+          end
+        end
+        declared = element
+      when c_value(decl) then
+        if not (target_const or explicit) then return nil end
+        case decl.category when lvalue(readonly) then
+          if c_object_readonly(decl.ty, readonly) and not target_const then return nil end
+        else return nil end
+        declared = decl.ty
+      else return nil end
+      const _, immutable, volatile = cmodel.normalized(declared)
+      if (immutable and not target_const) or (volatile and not target_volatile) then return nil end
+      case place when binding(binding) then
+        if not target_const then self:take_address(binding, expr.span) end
+        return Expression(types.Type.foreign(target), expr.span, ExpressionKind.address(binding))
+      end
+      return Expression(types.Type.foreign(target), expr.span, ExpressionKind.c_address(place))
+    end
+  end
+  return nil
+end
+
+local function State:c_reference(expr: Expression, ty: cmodel.CType): Expression?
+  const item? = pointer_item(ty)
+  const raw? = as_foreign(expr.ty)
+  case expr.kind when read(place) then
+    case place when c_field(_, member) then if member.bit_width then return nil end end
+  end
+  if raw and item then
+    const base, immutable = cmodel.normalized(item)
+    if immutable and not c_element(raw) and (base:same(unqualified(raw)) or c_void(base)) then
+      return Expression(types.Type.foreign(ty), expr.span, ExpressionKind.c_reference(expr))
+    end
+  end
+  return nil
+end
+
+local function State:c_actual(expr: Expression, ty: cmodel.CType, context: string): Actual?
+  return self:actual(expr, types.Type.foreign(unqualified(ty)), expr.span, context, true)
+end
+
+local function Frame:c_argument(arg: syntax.Expr, ty: cmodel.CType, context: string): Actual?
+  const expr? = self:expression(arg, 1, types.Type.foreign(unqualified(ty)))
+  if not expr then return nil end
+  return self.state:c_actual(expr, ty, context)
+end
+
+-- An array argument decays to a pointer to its first element (C11 6.3.2.1),
+-- which is const when the array is read-only inline storage. An uncounted
+-- view is a pointer: a const binding of one does not make its elements const.
+local function State:decayed(expr: Expression, storage: cmodel.CType): cmodel.CType
+  case cmodel.normalized(storage) when array(item, count) then
+    case expr.ty when foreign() then
+      if (count ~= nil or self:flexible(expr) ~= nil) and self:c_storage_fault(expr, "") and not c_qualifiers(item) then
+        return cmodel.CType.pointer(cmodel.CType.qualified(item, true, false))
+      end
+    end
+    return cmodel.CType.pointer(item)
+  end
+  return storage
+end
+
+-- Preserve pre-promotion type evidence. Clang performs default promotions
+-- for the destination, never the compiler host. An array argument still
+-- decays to a pointer to its first element.
+local function State:variadic_type(expr: Expression, ty: types.Type, span: source.Span): cmodel.CType?
+  case ty
+  when foreign(raw) then return self:decayed(expr, raw)
+  when owned(storage) then return self:decayed(expr, storage)
+  when integer() then return self:c_builtin("lua_Integer", span)
+  when string() then
+    const char? = self:c_builtin("char", span)
+    if not char then return nil end
+    return cmodel.CType.pointer(cmodel.CType.qualified(char, true, false))
+  when float() then return cmodel.CType.floating(cmodel.FloatKind.f64())
+  when boolean() then return cmodel.CType.c_bool()
+  else self:problem(span, "InvalidVararg", "invalid C variadic argument of type " .. ty:display())
+  end
+  return nil
+end
+
+-- A final producer may fill many finite C slots, but an open Titan run
+-- cannot be promoted according to a variadic C prototype.
+local function Frame:c_positional(proto: cmodel.Prototype, subject: string, args: const {syntax.Expr},
+                                  opener: source.Span, actuals: {Actual}, slots: {Slot}): (const {cmodel.CType})?
+  const inputs: {types.Type} = {}
+  const fixed, n = #proto.inputs, #args
+  for i = 1, fixed do inputs[i] = types.Type.foreign(unqualified(proto.inputs[i])) end
+  const given? = self:values(args, fixed, inputs, false, nil, nil, proto.variadic)
+  if not given then return nil end
+  if proto.variadic and given.expansion and given.expansion.dynamic then
+    self.state:problem(args[n].span, "OpenCVararg", "cannot pass a runtime-open Titan result sequence to a foreign (C) variadic function")
+    return nil
+  end
+  const surplus = not proto.variadic and n > fixed and not (n == fixed + 1 and is_run(args[n]))
+  if #given.types < fixed or surplus then
+    const supplied = surplus and n or #given.types
+    self.state:problem(opener, "CArity", subject .. " called with " .. supplied .. " arguments but expects " ..
+                       fixed .. ".\n" .. types.Type.foreign(c_pointer_type(proto)):display())
+    return nil
+  end
+  const extras: {cmodel.CType} = {}
+  for i = 1, #given.types do
+    const producer = i > n and n or i
+    const expr = given.expressions[producer]
+    const context = "argument " .. i .. " of call to " .. subject
+    local ty? = proto.inputs[i]
+    if not ty then
+      ty = self.state:variadic_type(expr, given.types[i], expr.span)
+      if not ty then return nil end
+      extras[i - fixed] = ty
+    end
+    if given.expansion and i >= n then
+      self.state:adjust_slot(given, i, types.Type.foreign(unqualified(ty)), context, true)
+    else
+      const actual? = self.state:c_actual(expr, ty, context)
+      if not actual then return nil end
+      actuals[i] = actual
+    end
+    slots[i] = Slot.take(producer, i - producer + 1)
+  end
+  if not given:finish(self.state, nil, nil) then return nil end
+  if given.expansion then actuals[n] = Actual(given.expressions[n], types.Conversion.identity()) end
+  return extras as const {cmodel.CType}
+end
+
+local function Frame:c_named(proto: cmodel.Prototype, name: string, args: const {syntax.NamedArgument},
+                             opener: source.Span, actuals: {Actual}, slots: {Slot})
+  const labels: {string: integer} = {}
+  -- An old-style C99 declaration has an open tail with no fixed parameters;
+  -- (void) is the distinct, known-empty prototype.
+  local unavailable = proto.variadic and #proto.inputs == 0
+  for i = 1, #proto.inputs do
+    const label? = proto.names[i]
+    if not label or label == "" or labels[label] then unavailable = true; break end
+    if label ~= "_" then labels[label] = i end
+  end
+  if unavailable then
+    self:invalid_named(args, opener, "NamedTarget", "parameter names are unavailable for foreign function '" .. name ..
+                       "' because its prototypes do not provide one complete unambiguous list")
+    return
+  end
+  if proto.variadic then
+    self:invalid_named(args, opener, "NamedVariadic", "named arguments are not supported for variadic function '" .. name .. "'")
+    return
+  end
+  const used: {integer: boolean} = {}
+  for i = 1, #args do
+    const field = args[i]
+    const label = field.name.text
+    const index? = labels[label]
+    if not index then
+      self.state:problem(field.name.span, "UnknownArgument", "function '" .. name .. "' has no parameter named '" ..
+                         label .. "'" .. available_parameters(proto.names))
+    elseif used[index] then
+      self.state:problem(field.name.span, "DuplicateArgument", "named argument '" .. label .. "' is supplied more than once")
+    else
+      used[index] = true
+      const actual? = self:c_argument(field.expression, proto.inputs[index],
+                                      "named argument '" .. label .. "' of function '" .. name .. "'")
+      if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) end
+    end
+  end
+  for i = 1, #proto.inputs do
+    if not used[i] then
+      const ty = types.Type.foreign(proto.inputs[i])
+      const omitted? = conversion(nil_type, ty)
+      if omitted then slots[i] = Slot.omitted(omitted)
+      else self.state:problem(opener, "MissingArgument", "parameter '" .. proto.names[i] .. "' of type " ..
+                              ty:display() .. " cannot be omitted because it does not accept nil") end
+    end
+  end
+end
+
+local function Frame:c_call(span: source.Span, callee: Callee, proto: cmodel.Prototype, name: string,
+                            args: const {syntax.Expr}, named: (const {syntax.NamedArgument})?,
+                            opener: source.Span, demand: integer): Expression?
+  if not self.raw and not self.state:c_carriers(cmodel.CType.function_type(proto), opener) then return nil end
+  const actuals: {Actual}, slots: {Slot} = {}, {}
+  if named then
+    case callee
+    when foreign(_, pointer) then
+      local declared = false
+      if pointer then case pointer.kind when function_address() then declared = true end end
+      if pointer and not declared then self:indirect_named(named, opener); return nil end
+    end
+    self:c_named(proto, name, named, opener, actuals, slots)
+  else
+    local subject = "function '" .. name .. "'"
+    case callee when foreign(_, pointer) then
+      if pointer then
+        case pointer.kind when function_address() then else subject = "function pointer '" .. name .. "'" end
+      end
+    end
+    const extras? = self:c_positional(proto, subject, args, opener, actuals, slots)
+    if not extras then return nil end
+    if #extras > 0 then
+      case callee
+      when foreign(adapter, pointer) then
+        case adapter
+        when forward(symbol, origin) then
+          callee = Callee.foreign(cmodel.Adapter.forward(symbol, origin, proto, extras), pointer)
+        end
+      end
+    end
+  end
+  const outputs = c_results(proto)
+  if demand > 0 and #outputs == 0 then
+    self.state:problem(opener, "NoResults", "a function returning no values cannot be used as a value")
+    return nil
+  end
+  const results = ResultPlan(outputs, nil, Demand.finite(demand), demand)
+  const plan = CallPlan(callee, nil, actuals as const {Actual}, slots as const {Slot}, results)
+  return Expression(outputs[1] or nil_type, span, ExpressionKind.call(plan))
+end

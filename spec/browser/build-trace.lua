@@ -1,16 +1,17 @@
 -- Build only: the same staged gate is consumed by Node and all page engines.
+-- Zero legacy titan-compiler/*.lua dependencies; uses installed ABI 3 titanc,
+-- scripts/check_browser_gate.lua, and pure-Lua TTRC\1 table rewriting.
 local lfs = require "lfs"
-local process = require "titan-compiler.process"
-local path = require "titan-compiler.path"
 local repository = assert(lfs.currentdir())
 local output = assert(arg[1], "usage: lua -E spec/browser/build-trace.lua OUTPUT")
 assert(not arg[2], "build-trace.lua accepts exactly one output directory")
-if not path.is_absolute(output) then output = path.join(repository, output) end
+if not output:match("^/") and not output:match("^%a:[/\\]") then
+  output = repository .. "/" .. output
+end
 local prefix = assert(os.getenv("TITAN_ROOT") or os.getenv("PREFIX"), "TITAN_ROOT or PREFIX is required")
-local fixture = path.join(repository, "spec/fixtures/browser_trace")
--- Each image uses only reviewed imports (scripts/browser_imports.lua).
-local checks = dofile(path.join(repository, "scripts/browser_stdlib.lua"))
-local strategy = require("titan-compiler.io").new_sync()
+local lua_bin = os.getenv("TITAN_LUA") or (prefix .. "/bin/lua")
+local node_bin = os.getenv("TITAN_NODE") or "node"
+local fixture = repository .. "/spec/fixtures/browser_trace"
 
 local cases = {
   "test_direct_locations", "test_selected_contributor_locations",
@@ -25,29 +26,104 @@ local cases = {
   "test_recursion_beyond_ten", "test_recursion_near_capacity",
   "test_recursion_capacity_truncation", "test_mixed_recursion_headroom",
   "test_mixed_recursion_overflow", "test_pcall_recursion_overflow",
-  -- Post-suspension traces in async Tasks (titan#334, tasks.browser.titan).
   "test_task_trace_after_turn", "test_task_trace_after_timer",
   "test_task_trace_after_request", "test_task_trace_after_channel",
   "test_delivered_handler_trace", "test_task_error_raise_handoff",
   "test_task_rethrow_and_fresh_raise_across_await", "test_task_coroutine_append",
   "test_task_cleanup_trace_during_cancellation",
 }
--- Cases with their own rows rather than one row per case; the gate's
--- JavaScript calls the targets test_task_entry_targets publishes.
 local special = { "test_host_capture_ready", "test_host_capture_failed", "test_host_lua_fallback_capacity",
   "test_degraded_map", "test_degraded_lua_capacity", "test_missing_symbols", "test_task_entry_targets" }
+
+local function q(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+local function dirname(p)
+  return p:match("^(.*)[/\\][^/\\]+$") or "."
+end
+
 local function mkdir(directory)
   if lfs.attributes(directory, "mode") == "directory" then return end
-  local parent = path.dirname(directory)
-  if parent ~= directory and parent ~= "." then mkdir(parent) end
+  local parent = dirname(directory)
+  if parent ~= directory and parent ~= "." and parent ~= "" then mkdir(parent) end
   assert(lfs.mkdir(directory))
 end
+
 local function read(file)
-  local handle = assert(io.open(file, "rb")); local bytes = assert(handle:read("a")); assert(handle:close()); return bytes
+  local handle = assert(io.open(file, "rb"))
+  local bytes = assert(handle:read("a"))
+  assert(handle:close())
+  return bytes
 end
+
 local function write(file, bytes)
-  mkdir(path.dirname(file)); local handle = assert(io.open(file, "wb")); assert(handle:write(bytes)); assert(handle:close())
+  mkdir(dirname(file))
+  local handle = assert(io.open(file, "wb"))
+  assert(handle:write(bytes))
+  assert(handle:close())
 end
+
+local function run_argv(argv, extra_env)
+  local env_prefix, unsets = {}, {}
+  if extra_env then
+    for k, v in pairs(extra_env) do
+      if v == false then unsets[#unsets + 1] = k
+      else env_prefix[#env_prefix + 1] = k .. "=" .. q(v) end
+    end
+  end
+  local cmd_parts = {}
+  for _, a in ipairs(argv) do cmd_parts[#cmd_parts + 1] = q(a) end
+  local prefix_str = ""
+  if #unsets > 0 then prefix_str = "unset " .. table.concat(unsets, " ") .. "; " end
+  if #env_prefix > 0 then prefix_str = prefix_str .. table.concat(env_prefix, " ") .. " " end
+  local ok, _, code = os.execute(prefix_str .. table.concat(cmd_parts, " "))
+  if not ok then
+    error("command failed (" .. tostring(code) .. "): " .. table.concat(cmd_parts, " "), 0)
+  end
+end
+
+local function gunzip_file(gz_path)
+  local out_path = gz_path .. ".raw.tmp"
+  run_argv({node_bin, "-e",
+    "const fs=require('node:fs'),z=require('node:zlib');" ..
+    "fs.writeFileSync(process.argv[2],z.gunzipSync(fs.readFileSync(process.argv[1])))",
+    gz_path, out_path})
+  local bytes = read(out_path)
+  os.remove(out_path)
+  return bytes
+end
+
+-- Clear all function names from a valid TTRC\1 table while retaining source
+-- basenames, ranges, segments, and declaring-source indices intact.
+local function strip_ttrc_function_names(ttrc)
+  assert(ttrc:sub(1, 8) == "TTRC\1\0\0\0", "invalid TTRC magic")
+  local key = ttrc:sub(9, 72)
+  local imports, count, segments, basenames, texts_size = string.unpack("<I4I4I4I4I4", ttrc, 73)
+  local pos = 93
+  local numbers_len = count * 8
+  local numbers = ttrc:sub(pos, pos + numbers_len - 1); pos = pos + numbers_len
+  local pcs_len = segments * 4
+  local pcs = ttrc:sub(pos, pos + pcs_len - 1); pos = pos + pcs_len
+  local lines_len = segments * 4
+  local lines = ttrc:sub(pos, pos + lines_len - 1); pos = pos + lines_len
+  local offsets_count = basenames + imports + count + 1
+  local base_offsets = ttrc:sub(pos, pos + basenames * 4 - 1)
+  local base_texts_len = string.unpack("<I4", ttrc, pos + basenames * 4)
+  pos = pos + offsets_count * 4
+  local sources_len = segments * 2
+  local sources = ttrc:sub(pos, pos + sources_len - 1); pos = pos + sources_len
+  local declared_len = count * 2
+  local declared = ttrc:sub(pos, pos + declared_len - 1); pos = pos + declared_len
+  local texts = ttrc:sub(pos, pos + texts_size - 1)
+  assert(#texts == texts_size, "truncated TTRC texts")
+  local fn_offsets = string.rep(string.pack("<I4", base_texts_len), imports + count + 1)
+  return "TTRC\1\0\0\0" .. key ..
+    string.pack("<I4I4I4I4I4", imports, count, segments, basenames, base_texts_len) ..
+    numbers .. pcs .. lines .. base_offsets .. fn_offsets .. sources .. declared ..
+    texts:sub(1, base_texts_len)
+end
+
 local function json(value)
   if type(value) == "string" then
     return '"' .. value:gsub('[%z\1-\31\\"]', function(c)
@@ -61,73 +137,48 @@ local function json(value)
   end
   error("unsupported manifest value")
 end
+
 local all = {}; for _, name in ipairs(cases) do all[#all + 1] = "trace_cases." .. name end
 for _, name in ipairs(special) do all[#all + 1] = "trace_cases." .. name end
 table.sort(all)
 mkdir(output)
--- The installation profile decides what a program image's trace may show
--- (D21/D28). The gate builds and reports it; it never selects it.
 local profile = os.getenv("TITAN_BUILD_PROFILE") or "production"
 assert(profile == "production" or profile == "validation",
   "TITAN_BUILD_PROFILE must be production or validation")
 
-local root = path.join(output, "images")
+local root = output .. "/images"
 mkdir(root)
 for _, target in ipairs({{name="runtime", owner="trace_cases", testing=true},
                          {name="uncaught", owner="trace_uncaught"},
-                         -- Without --no-uv-bootstrap: main runs as the async
-                         -- bootstrap Task (titan#334, D14).
                          {name="async", owner="trace_async", bootstrap=true}}) do
-  -- LUA_INIT runs the *installed* compiler's ordinary CLI. The link purpose
-  -- distinguishes a test image from a program image. Discovery checks
-  -- checked cases, never a source-text approximation.
-  local init = path.join(root, "profile-" .. target.name .. ".lua")
-  local expected = {}; for _, name in ipairs(all) do expected[#expected + 1] = string.format("%q", name) end
-  write(init, string.format([[
-package.path = %q .. ";" .. %q .. ";" .. package.path
-local driver = require "titan-compiler.driver"
-driver.browser_link_options = {purpose=%q}
-local runner = require "titan-compiler.test_runner"
-local discover = runner.discover
-runner.discover = function(...)
-  local found, modules = discover(...)
-  local expected = {%s}
-  assert(#found == #expected, "trace fixture discovered " .. #found .. " cases; expected " .. #expected)
-  for index, name in ipairs(expected) do
-    assert(found[index].full_name == name, "missing trace fixture case " .. name)
-  end
-  io.stdout:write("TRACE-DISCOVERED " .. #found .. " native cases\n")
-  return found, modules
-end
-]], path.join(prefix, "share/lua/5.5/?.lua"), path.join(prefix, "share/lua/5.5/?/init.lua"),
-    target.testing and "test" or "program", table.concat(expected, ",")))
-  local image = path.join(root, target.name .. ".mjs")
+  local image = root .. "/" .. target.name .. ".mjs"
   local argv = {prefix .. "/bin/titanc", "-q", "--incremental", "--target", "browser",
-    "--tree", fixture, "--output", path.join(root, "objects"),
-    "--exe", image, "--c-source", path.join(fixture, "trace_support.c")}
+    "--tree", fixture, "-I", fixture, "--output", root .. "/objects/" .. target.name,
+    "--exe", image, "--c-source", fixture .. "/trace_support.c"}
   if not target.bootstrap then argv[#argv + 1] = "--no-uv-bootstrap" end
   if target.testing then argv[#argv + 1] = "--test" end
   argv[#argv + 1] = target.owner
-  local result = process.capture(argv, {env = {
-    TITAN_ROOT=prefix, TITAN_TARGET="", TITAN_PATH_0_6="",
-    TITAN_EXTRA_CPPFLAGS="", TITAN_EXTRA_CFLAGS="", TITAN_EXTRA_LDFLAGS="",
-    LUA_INIT_5_5="@" .. init, LUA_INIT="", CCACHE_DISABLE="1",
-  }})
-  io.stdout:write(result.output or result.diagnostic or ""); io.stdout:flush()
-  assert(result.ok, "trace fixture build failed: " .. image .. " (" .. tostring(result.status) .. ")")
+  run_argv(argv, {
+    TITAN_ROOT = prefix,
+    TITAN_TARGET = false,
+    TITAN_PATH = false,
+    TITAN_BROWSER_SDK = prefix .. "/lib/titan-browser/0.7",
+    TITAN_PATH_0_7 = prefix .. "/lib/titan-browser/0.7",
+    CCACHE_DISABLE = "1",
+  })
   assert(lfs.attributes(image, "mode") == "file", "missing built image " .. image)
-  assert(checks.check_file_imports(strategy, image, {"entry", "fixture:trace"}))
+  run_argv({lua_bin, "-E", repository .. "/scripts/check_browser_gate.lua",
+    "imports", "entry,fixture:trace", root .. "/" .. target.name .. ".wasm"})
   io.stdout:write("TRACE-IMAGE " .. image .. " nativeCases=" .. (target.testing and #all or 0) .. "\n")
 end
 
--- trace_support.c's host imports, which the runner passes on (--imports).
 local manifest = {profile=profile, imports="fixture-imports.mjs", cases={}, degradedCases={}}
-write(path.join(output, manifest.imports),
-  read(path.join(repository, "spec/fixtures/browser_runtime/fixture-imports.mjs")))
+write(output .. "/" .. manifest.imports,
+  read(repository .. "/spec/fixtures/browser_runtime/fixture-imports.mjs"))
 local function row(list, name, image, test_name, count, kind, status, stderr, program)
   local args = {}
   if type(test_name) == "string" then test_name = {test_name} end
-  for _, name in ipairs(test_name or {}) do args[#args + 1] = "--filter=^trace_cases%." .. name .. "$" end
+  for _, item in ipairs(test_name or {}) do args[#args + 1] = "--filter=^trace_cases%." .. item .. "$" end
   list[#list + 1] = {name=name, image=image, args=args, program=program == true,
     kind=kind or "returned", status=status or 0, testCount=count, stderrContains=stderr or {}}
 end
@@ -140,18 +191,12 @@ for _, host in ipairs({"limit_small", "limit_absent", "limit_accessor", "prepare
     host == "prepare_accessor" and "test_host_capture_failed" or "test_host_capture_ready", 1)
 end
 row(manifest.cases, "host_lua_fallback_capacity", "images/runtime.mjs", "test_host_lua_fallback_capacity", 1)
--- A program image reports the original error and its cleanup exactly. Its
--- Titan frames are the profile's business: production inlining may drop
--- them, and the JS gate then requires the survivors to be an ordered
--- subsequence of the exact frames (D28).
 local uncaught = {"trace-uncaught-original", "TRACE uncaught cleanup=1"}
 if profile == "validation" then
   table.insert(uncaught, 2, "trace_uncaught.uncaught_middle")
   table.insert(uncaught, 2, "trace_uncaught.uncaught_leaf")
 end
 row(manifest.cases, "uncaught", "images/uncaught.mjs", nil, 0, "failed", 1, uncaught, true)
--- A main Task that fails after a resume: stderr has only the uncaught-Task
--- report, whose trace run() also returns (D14).
 local async_report = {"uncaught error in async Task: trace-async-original\nstack traceback:\n"}
 if profile == "validation" then
   async_report[#async_report + 1] = "trace_async.async_middle"
@@ -159,32 +204,29 @@ if profile == "validation" then
 end
 row(manifest.cases, "async_uncaught", "images/async.mjs", nil, 0, "failed", 1, async_report, true)
 row(manifest.cases, "task_entries", "images/runtime.mjs", "test_task_entry_targets", 1)
-local map = read(path.join(root, "runtime.wasm.map"))
-local trace = read(path.join(root, "runtime.wasm.trace"))
-assert(trace:sub(1, 4) == "TTRC", "runtime image lacks its trace table")
--- Variant directories hold no map: the runtime reads only the table.
+
+local map = read(root .. "/runtime.wasm.map")
+local gz_bytes = read(root .. "/runtime.wasm.trace.gz")
+assert(gz_bytes:sub(1, 2) == "\31\139", "runtime image lacks its gzip trace table")
+local trace = gunzip_file(root .. "/runtime.wasm.trace.gz")
+
 for _, variant in ipairs({"missing", "malformed", "truncated", "wrong_image", "foreign_image",
     "missing_symbols"}) do
-  local directory = path.join(root, variant)
+  local directory = root .. "/" .. variant
   mkdir(directory)
-  for _, ext in ipairs({"mjs", "wasm"}) do write(path.join(directory, "runtime." .. ext), read(path.join(root, "runtime." .. ext))) end
+  for _, ext in ipairs({"mjs", "wasm"}) do write(directory .. "/runtime." .. ext, read(root .. "/runtime." .. ext)) end
   local changed
   if variant == "malformed" then
-    -- The image's own map under the table's name.
     changed = map
   elseif variant == "truncated" then changed = trace:sub(1, -2)
   elseif variant == "wrong_image" then
     changed = trace:sub(1, 8) .. (trace:sub(9, 9) == "0" and "1" or "0") .. trace:sub(10)
   elseif variant == "foreign_image" then
-    -- A complete, valid table from another link.
-    changed = read(path.join(root, "async.wasm.trace"))
+    changed = read(root .. "/async.wasm.trace.gz")
   elseif variant == "missing_symbols" then
-    local unnamed = map:gsub('("x_titan_function_names"%s*:%s*%[)(.-)(%])', function(before, names, after)
-      return before .. names:gsub('"[^"]*"', "null") .. after
-    end, 1)
-    changed = assert(require("titan-compiler.browsertrace").trace_table(unnamed))
+    changed = strip_ttrc_function_names(trace)
   end
-  local destination = path.join(directory, "runtime.wasm.trace")
+  local destination = directory .. "/runtime.wasm.trace.gz"
   if changed then write(destination, changed)
   elseif lfs.attributes(destination) then assert(os.remove(destination)) end
   if variant == "missing_symbols" then
@@ -204,9 +246,9 @@ local function rows(values)
   end
   return "[\n" .. table.concat(encoded, ",\n") .. "\n]"
 end
-write(path.join(output, "manifest.json"), '{"profile":' .. json(manifest.profile) ..
+write(output .. "/manifest.json", '{"profile":' .. json(manifest.profile) ..
   ',"imports":' .. json(manifest.imports) ..
   ',"cases":' .. rows(manifest.cases) .. ',"degradedCases":' .. rows(manifest.degradedCases) .. '}\n')
-write(path.join(output, "trace.test.mjs"), read(path.join(repository, "spec/browser/trace.test.mjs")))
+write(output .. "/trace.test.mjs", read(repository .. "/spec/browser/trace.test.mjs"))
 io.stdout:write(string.format("TRACE-GATE %s cases=%d degradedCases=%d nativeCases=%d\n",
   output, #manifest.cases, #manifest.degradedCases, #all))

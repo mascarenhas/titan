@@ -1,0 +1,366 @@
+local async = import "async"
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local uv = import "uv"
+local host_os = import "titanc_host_os"
+local resolver = import "titan-compiler.resolver"
+
+function host_target(): string?
+  return host_os.name()
+end
+
+function is_windows(): boolean
+  return host_os.name() == "windows"
+end
+
+function stderr_is_tty(): boolean
+  return os.stderr:is_tty()
+catch
+  return false
+end
+
+local function signal_exit_code(name: string): integer
+  if name == "hup" then return 129 end
+  if name == "term" then return 143 end
+  return 130
+end
+
+-- Install oneshot signal watchers for graceful linker kill, stage cleanup, and
+-- TTY restoration. Call finish() on every exit path so the loop never hangs.
+function open_interrupt_guard(): (function(): boolean, function(): integer?, function())
+  local names: const {string} = {"hup", "int", "term"}
+  if is_windows() then names = {"int"} end
+  local triggered: integer? = nil
+  local closed = false
+  const tasks: {async.Task<|nil, nil|>} = {}
+  for i = 1, #names do
+    const sig = names[i]
+    tasks[i] = async.run<|nil, nil|>(function(): nil
+      const received = os.wait_signal(sig)
+      if not closed and triggered == nil then triggered = signal_exit_code(received) end
+      return nil
+    catch
+      if not (error is async.OperationError) then raise end
+      return nil
+    end)
+  end
+  const cancelled = function(): boolean return triggered ~= nil end
+  const code = function(): integer? return triggered end
+  const finish = function()
+    if closed then return end
+    closed = true
+    for i = 1, #tasks do tasks[i]:cancel() end
+    for i = 1, #tasks do drain_task(tasks[i]) end
+  end
+  return cancelled, code, finish
+end
+
+-- Query live terminal width via a private /dev/tty descriptor on Unix so fd 2
+-- stays inherited and blocking for child processes and final messages.
+function open_terminal_width(): ((function(): integer?)?, (function())?)
+  if is_windows() then return nil, nil end
+  const open_req = uv.fs_t()
+  const fd = uv.fs_open(nil, open_req, "/dev/tty", uv.FS_O_RDONLY or 0, 0)
+  uv.fs_req_cleanup(open_req)
+  if fd < 0 then return nil, nil end
+  const tty = uv.tty_t()
+  const status = uv.tty_init(async.current_loop(), tty, fd, 1)
+  if status < 0 then
+    const close_req = uv.fs_t()
+    uv.fs_close(nil, close_req, fd)
+    uv.fs_req_cleanup(close_req)
+    return nil, nil
+  end
+  uv.unref(tty:as_handle_t())
+  local closed = false
+  const probe = function(): integer?
+    if closed then return nil end
+    const rc, width, _ = uv.tty_get_winsize(tty)
+    if rc == 0 and width > 0 then return width end
+    return nil
+  end
+  const finish = function()
+    if closed then return end
+    closed = true
+    uv.close(tty:as_handle_t())
+  end
+  return probe, finish
+catch
+  return nil, nil
+end
+
+function exe_dir(): string?
+  return path.dirname(os.exepath())
+end
+
+function root(): string
+  const exe = os.exepath()
+  const physical = fs.realpath(exe)
+  return path.dirname(path.dirname(physical))
+catch
+  return path.dirname(path.dirname(os.exepath()))
+end
+
+local function has_parent_component(value: string): boolean
+  const slashed = path.to_slash(value)
+  return slashed == ".." or strings.sub(slashed, 1, 3) == "../" or
+         strings.sub(slashed, -3) == "/.." or strings.find(slashed, "/../") ~= nil
+end
+
+-- Match titan_path.c:titan_path_push_root: join relative values to cwd without
+-- premature lexical collapse, resolve via realpath only when a '..' component
+-- is present (falling back lexically on realpath failure), and preserve
+-- ordinary symlink spellings otherwise.
+function compiler_root(override: string?): (string?, string?)
+  if override and #override > 0 then
+    local raw = override
+    if not path.is_absolute(override) then raw = os.cwd() .. path.separator .. override end
+    if has_parent_component(raw) then
+      return fs.realpath(raw), nil
+    catch
+    end
+    return path.normalize(raw), nil
+  end
+  const physical = fs.realpath(os.exepath())
+  return path.dirname(path.dirname(physical)), nil
+catch
+  if error is async.OperationError then return nil, (error as async.OperationError).message end
+  if error is string then return nil, error as string end
+  return nil, "cannot determine compiler root"
+end
+
+-- Match clean `clang -E -x c -v` Linux search order when TITAN_SYSTEM_INCLUDES
+-- is unset and the selected pack carries no sysroot.
+local const linux_system_dirs: const {string} = {
+  "/usr/local/include",
+  "/usr/include/x86_64-linux-gnu",
+  "/usr/include",
+}
+
+local function is_directory(files: resolver.Files, dir: string): boolean
+  case files:inspect(dir)
+  when ok(entry) then
+    case entry when directory() then return true end
+  end
+  return false
+end
+
+local function drain_task(task: async.Task<|nil, nil|>)
+  if task:status():has_finished() then return end
+  local remove: (function (): ())?
+  defer do if remove then remove() end end
+  async.await_cleanup<|nil, nil|>(function (resolve, _, _)
+    remove = task:add_terminal_listener(function (_: async.TaskStatus<|nil, nil|>) resolve(nil) end)
+    if task:status():has_finished() then resolve(nil) end
+  end)
+end
+
+local const browser_ambient_env: const {string} = {
+  "CCC_OVERRIDE_OPTIONS",
+  "CPATH",
+  "C_INCLUDE_PATH",
+  "CPLUS_INCLUDE_PATH",
+  "OBJC_INCLUDE_PATH",
+  "OBJCPLUS_INCLUDE_PATH",
+  "LIBRARY_PATH",
+  "COMPILER_PATH",
+}
+
+local function probe_stdout_path(program: string, args: {string}, browser: boolean?): string
+  const spawn = function(): os.Process
+    if not browser then return os.spawn(program, args) end
+    const present: {string} = {}
+    for i = 1, #browser_ambient_env do
+      const name = browser_ambient_env[i]
+      if os.getenv(name) ~= nil then present[#present + 1] = name end
+    end
+    if #present == 0 then return os.spawn(program, args) end
+    if path.separator == "/" then
+      local env_ok = false
+      do
+        const st? = fs.stat("/usr/bin/env")
+        env_ok = st ~= nil and st.kind == "file"
+      catch
+      end
+      if env_ok then
+        const wrapped: {string} = {}
+        for i = 1, #present do
+          wrapped[#wrapped + 1] = "-u"
+          wrapped[#wrapped + 1] = present[i]
+        end
+        wrapped[#wrapped + 1] = program
+        for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+        return os.spawn("/usr/bin/env", wrapped)
+      end
+    end
+    const opts: {os.SpawnOption} = {}
+    for i = 1, #present do opts[#opts + 1] = os.with_env(present[i], "") end
+    return os.spawn(program, args, ...opts)
+  end
+  const child = spawn()
+  defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  child.stdin:close()
+  const stdout, stderr = child.stdout, child.stderr
+  defer stdout:close()
+  defer stderr:close()
+  const drain_err = async.run<|nil, nil|>(function(): nil
+    for _ in stderr:read do end
+    return nil
+  end)
+  defer do
+    drain_err:cancel()
+    drain_task(drain_err)
+  end
+  const out = strings.writer()
+  defer out:close()
+  local size = 0
+  for chunk in stdout:read do
+    size = size + #chunk
+    if size > 4096 then
+      if child:is_running() then child:kill("kill") end
+      return ""
+    end
+    out:write(chunk)
+  end
+  drain_task(drain_err)
+  const status = child:wait()
+  if status.code ~= 0 or status.signal_number ~= 0 then return "" end
+  local dir = out:drain()
+  while #dir > 0 do
+    const last = strings.byte(dir, #dir)
+    if last == 10 or last == 13 then dir = strings.sub(dir, 1, #dir - 1) else break end
+  end
+  if #dir == 0 or not path.is_absolute(dir) then return "" end
+  return dir
+catch
+  if not (error is async.OperationError) then raise end
+  return ""
+end
+
+function default_system_includes(files: resolver.Files, target_label: string,
+                                 cc: string, resources: string): (const {string})?
+  if target_label == "linux" then
+    if not is_directory(files, "/usr/include") then return nil end
+    const found: {string} = {}
+    for i = 1, #linux_system_dirs do
+      const dir = linux_system_dirs[i]
+      if is_directory(files, dir) then found[#found + 1] = dir end
+    end
+    return found as const {string}
+  end
+  if target_label == "darwin" then
+    local sdk = os.getenv("SDKROOT") or ""
+    if #sdk == 0 or not path.is_absolute(sdk) then
+      sdk = probe_stdout_path("xcrun", {"--show-sdk-path"}, false)
+    end
+    if #sdk == 0 then sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" end
+    const inc = path.join(sdk, "usr", "include")
+    if is_directory(files, inc) then return {inc} end
+    return nil
+  end
+  if target_label == "windows" then
+    const mingw? = os.getenv("MINGW_PREFIX")
+    if mingw and #mingw > 0 and path.is_absolute(mingw) then
+      const inc = path.join(mingw, "include")
+      if is_directory(files, inc) then return {inc} end
+    end
+    if #cc > 0 and path.is_absolute(cc) then
+      const inc = path.join(path.dirname(path.dirname(cc)), "include")
+      if is_directory(files, inc) then return {inc} end
+    end
+    if #resources > 0 and path.is_absolute(resources) then
+      const inc = path.join(path.dirname(path.dirname(path.dirname(resources))), "include")
+      if is_directory(files, inc) then return {inc} end
+    end
+    const fallback = "C:/msys64/clang64/include"
+    if is_directory(files, fallback) then return {fallback} end
+    return nil
+  end
+  return nil
+end
+
+-- Host-local native link search directories (e.g. keg-only Homebrew OpenSSL on
+-- macOS arm64) without embedding machine paths in portable metadata or packs.
+function default_library_dirs(files: resolver.Files, target_label: string): const {string}
+  if target_label ~= "darwin" then return {} end
+  const found: {string} = {}
+  const seen: {string: boolean} = {}
+  const add = function(dir: string)
+    if #dir == 0 or not path.is_absolute(dir) or seen[dir] then return end
+    if is_directory(files, dir) then
+      seen[dir] = true
+      found[#found + 1] = dir
+    end
+  end
+  const prefix? = os.getenv("OPENSSL_PREFIX")
+  if prefix and #prefix > 0 then add(path.join(prefix, "lib")) end
+  const pkg = os.getenv("OPENSSL_PKG_CONFIG") or "pkg-config"
+  add(probe_stdout_path(pkg, {"--variable=libdir", "openssl"}, false))
+  const brew = probe_stdout_path("brew", {"--prefix", "openssl@3"}, false)
+  if #brew > 0 then add(path.join(brew, "lib")) end
+  add("/opt/homebrew/opt/openssl@3/lib")
+  add("/usr/local/opt/openssl@3/lib")
+  return found as const {string}
+end
+
+local function is_regular_file(file: string, require_exec: boolean): boolean
+  const st? = fs.stat(file)
+  if not st or st.kind ~= "file" then return false end
+  return not require_exec or is_windows() or (st.mode & 73) ~= 0
+catch
+  return false
+end
+
+local function is_wasi_34_version(text: string): boolean
+  local start = 1
+  const n = #text
+  while start <= n do
+    const b = strings.byte(text, start)
+    if b == 9 or b == 10 or b == 11 or b == 12 or b == 13 or b == 32 then
+      start = start + 1
+    else
+      break
+    end
+  end
+  const trimmed = start > 1 and strings.sub(text, start) or text
+  if strings.sub(trimmed, 1, 3) == "34." then return true end
+  return trimmed == "34" or strings.sub(trimmed, 1, 3) == "34\n" or strings.sub(trimmed, 1, 3) == "34\r"
+end
+
+function wasi_sdk_from_path(files: resolver.Files): string?
+  const raw_path? = os.getenv("PATH")
+  if not raw_path or #raw_path == 0 then return nil end
+  const win = is_windows()
+  const sep = win and 59 or 58
+  const cc_name = win and "clang.exe" or "clang"
+  const n = #raw_path
+  local first = 1
+  while first <= n do
+    local last = first
+    while last <= n and strings.byte(raw_path, last) ~= sep do last = last + 1 end
+    const entry = strings.sub(raw_path, first, last - 1)
+    first = last + 1
+    if #entry > 0 and is_regular_file(path.join(entry, cc_name), true) then
+      const abs_entry = path.is_absolute(entry) and entry or path.join(os.cwd(), entry)
+      const norm_entry = path.normalize(abs_entry)
+      const sdk_root = path.normalize(path.join(abs_entry, ".."))
+      const version_file = path.join(sdk_root, "VERSION")
+      if sdk_root ~= norm_entry and is_regular_file(version_file, false) then
+        case files:read(version_file, 4096)
+        when ok(text) then
+          if is_wasi_34_version(text) then return sdk_root end
+        end
+      end
+    end
+  end
+  return nil
+end
+
+function clang_resources(cc: string, browser: boolean?): string
+  const first = probe_stdout_path(cc, {"-print-resource-dir"}, browser)
+  if #first > 0 then return first end
+  if cc == "clang" then return probe_stdout_path("cc", {"-print-resource-dir"}, browser) end
+  return ""
+end

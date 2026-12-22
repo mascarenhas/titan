@@ -1,0 +1,842 @@
+foreign import "ffi_values.h"
+foreign import "lobject.h"
+foreign import "lauxlib.h"
+foreign import "ffi_tvalue_out.h"
+foreign type FixtureSample = Sample
+foreign type LocalSharedPtr = SharedSamplePtr
+foreign type LocalSharedArr = SharedSampleArr
+
+local foreign function identity(x: int): int return x end
+
+local foreign function scoped(token:titan_scope_token, n:int):int
+  local result:int = 0
+  in token do
+    result = n + 1
+    if result == 3 then raise "handled" end
+    if result == 5 then return 55 end
+  catch
+    return 33
+  else
+    return -1
+  end
+  return result
+end
+
+function publish(n: integer): integer
+  local scope = foreign titan_scope.new()
+  in scope do
+    return ffi.invoke_scoped(scoped, scope.token, n) as integer
+  end
+end
+
+function old_token(): integer return ffi.try_expired(scoped) as integer end
+
+function heap_publish(n: integer): integer
+  local scope: owned *titan_scope = foreign titan_scope.new()
+  in scope do
+    return ffi.invoke_scoped(scoped, scope.token, n) as integer
+  end
+end
+
+function pp_access(): integer
+  local cell = ffi.selected()
+  cell[0] = 13
+  local first = ffi.SELECTED
+  local last = ffi.CALCULATED
+  return first as integer * 100 + last as integer
+end
+
+function constant_address(first: integer): integer
+  local items = foreign Sample.new_array(2)
+  items[1].value = first
+  return ffi.pointed(items[1].value) as integer
+end
+
+local foreign function raw_roundtrip(p: *int): int
+  const erased = p as *void
+  const restored = erased as *int
+  const view = restored as const *int
+  return view[0]
+end
+
+function pointer_roundtrip(n: integer): integer
+  local items = foreign int.new_array(2)
+  items[0] = n
+  local p: foreign *int = items
+  const erased = p as foreign *void
+  const restored = erased as foreign *int
+  const view = restored as foreign const *int
+  return view[0] as integer + raw_roundtrip(restored) as integer
+end
+
+local foreign function ordinary(x: int, y: int): int
+  if x then return (x * 3 / y) + (x % y) end
+  return 0
+end
+function c_integer(x: integer, y: integer): integer return ordinary(x, y) as integer end
+local foreign function accept(_: const *char): int return 17 end
+local foreign function repack(p: Packed): Packed return p end
+
+local foreign function indexed(items: *int, i: int): int return items[i] end
+
+function buffer_call(text: string, next: function(): string): integer
+  local fixed = foreign int.new_array(2)
+  fixed[0] = 9
+  local result = ffi.from_views(text .. "x", next(), fixed)
+  return result as integer + indexed(fixed, 0) as integer
+end
+
+function nested_buffers(index: integer, next: function(): integer): integer
+  local cells = foreign Sample.new_array(2)
+  cells[index].value = next()
+  cells[0].elements[1] = 32
+  return cells[index].value as integer + cells[0].elements[1] as integer
+end
+
+local record TailOwner
+  local const fixed: foreign Sample
+  local const numbers: foreign *int
+  local const empty: foreign *int
+  local const more: foreign *int
+  const label: string
+end
+
+function fused(n: integer, step: function(): string): integer
+  const owner = TailOwner {
+    more = foreign int.new_array(0),
+    numbers = foreign int.new_array(n),
+    label = step(),
+    fixed = foreign Sample.new(),
+    empty = foreign int.new_array(0),
+  }
+  if owner.more == owner.empty or owner.empty == nil then return -1 end
+  owner.fixed.value = 21
+  owner.numbers[0] = 19
+  return owner.fixed.value as integer + owner.numbers[0] as integer + #owner.label
+end
+
+local union Bundle
+  packed(fixed: foreign Fixed, numbers: foreign *Batch)
+  idle()
+end
+
+function tail_part(n: integer, step: function(): string): integer
+  const owner = Bundle.packed { numbers = foreign Batch.new(n), fixed = foreign int.new_array(3) }
+  case owner
+  when packed(fixed, batch) then
+    batch.n = n
+    const data: foreign *double = batch.data
+    data[n - 1] = 37.0
+    const label = step()
+    return fixed[2] as integer + batch.n as integer + (data[n - 1] as float) as integer + #label
+  else return -1 end
+end
+
+record Projection
+  const sample: foreign Sample
+  const bits: foreign Bits
+  const unsigned: foreign unsigned long long
+  const extra: foreign long double
+end
+
+function projected(): Projection
+  const result = Projection {
+    sample = foreign Sample.new(), bits = foreign Bits.new(),
+    unsigned = ffi.large_unsigned(), extra = 1.25 as foreign long double,
+  }
+  result.sample.value = 39
+  result.sample.elements[1] = 23
+  result.bits.code = 6
+  result.bits.bias = -5
+  return result
+end
+
+record Wide
+  item: (foreign unsigned long long)?
+  precise: (foreign long double)?
+end
+
+interface WideView
+  item: (foreign unsigned long long)?
+end
+
+record WideSource
+  const item: (foreign unsigned long long)?
+end
+
+function wide_view(large: boolean): WideView
+  if large then return WideSource(ffi.large_unsigned()) end
+  return WideSource(45)
+end
+
+function read_wide(view: WideView): integer
+  return (view.item as foreign unsigned long long) as integer
+end
+
+local union MaybeWide
+  some((foreign unsigned long long)?)
+end
+
+function wide_identity(x: (foreign unsigned long long)?): (foreign unsigned long long)? return x end
+local function real_identity(x: (foreign long double)?): (foreign long double)? return x end
+function wide_make(): Wide
+  return Wide(wide_identity(ffi.large_unsigned()), real_identity(ffi.precise()))
+end
+
+function wide_exact(w: Wide): boolean
+  const x? = wide_identity(w.item)
+  local y: (foreign unsigned long long)? = nil
+  y = x
+  if x ~= y or not y or y is integer? then return false end
+  if (w.precise as foreign long double) ~= ffi.precise() then return false end
+  case MaybeWide.some(y)
+  when some(v) then return (v as foreign unsigned long long) == ffi.large_unsigned()
+  end
+end
+
+function wide_pick(x: (foreign unsigned long long)?, y: (foreign unsigned long long)?): (foreign unsigned long long)?
+  return x or y
+end
+
+function wide_force(x: (foreign unsigned long long)?): foreign unsigned long long return x end
+function wide_same(a: (foreign unsigned long long)?, b: (foreign unsigned long long)?): boolean return a == b end
+function wide_real(a: (foreign long double)?, b: (foreign long double)?): boolean return a == b end
+function optional_bool(x: (foreign bool)?): boolean return not not x end
+function wide_from(x: integer?): (foreign unsigned long long)? return x end
+function wide_fits(x: (foreign unsigned long long)?): boolean return x is integer? end
+function boxed_byte(x: value): boolean return x is foreign unsigned char end
+function boxed_single(x: value): boolean return x is foreign float end
+function boxed_pointer(x: value): boolean return x is foreign *int end
+
+function wide_echo(...: (foreign unsigned long long)?): (...: (foreign unsigned long long)?) return ... end
+function wide_tail(): boolean
+  local a: (foreign unsigned long long)?, b: (foreign unsigned long long)? = wide_echo(ffi.large_unsigned())
+  local c: (foreign unsigned long long)?, d: (foreign unsigned long long)? =
+    (function(): (...: (foreign unsigned long long)?) return ffi.large_unsigned() end)()
+  return (a as foreign unsigned long long) == ffi.large_unsigned() and
+         (c as foreign unsigned long long) == ffi.large_unsigned() and not b and not d
+end
+
+function wide_protect(): boolean
+  local saved: (foreign unsigned long long)? = nil
+  do
+    saved = ffi.large_unsigned()
+    raise "recover"
+  catch
+    return not wide_fits(saved) and wide_force(saved) == ffi.large_unsigned()
+  end
+  return false
+end
+
+function missing_pointer(raw: value): boolean return (raw as foreign const *unsigned char) == nil end
+
+function bare_ptr_entry(_: foreign *void): integer return 1 end
+function bare_ptr_cb(): function (foreign *void): integer
+  return function (_: foreign *void): integer return 7 end
+end
+function strict_call_ptr(f: function (foreign int): foreign int): integer return f(3) as integer end
+
+function alias_bytes(): owned Byte[]
+  local bytes: owned Byte[] = foreign Byte.new_array(2)
+  bytes[1] = 93
+  return bytes
+end
+
+function raw_bytes(): owned unsigned char[]
+  local bytes: owned unsigned char[] = foreign unsigned char.new_array(2)
+  bytes[1] = 93
+  return bytes
+end
+
+record Packet
+  const fixed: foreign Fixed
+  const data: owned Byte[]
+end
+
+function packet(): Packet
+  const p = Packet { data = alias_bytes(), fixed = foreign int.new_array(3) }
+  p.fixed[0] = -2
+  p.fixed[2] = 13
+  return p
+end
+
+function packet_value(p: Packet): integer
+  return p.fixed[0] as integer + p.fixed[1] as integer + p.fixed[2] as integer + p.data[1] as integer
+end
+
+function heap_buffers(n: integer, collect: function()): integer
+  local items: owned Sample[] = foreign Sample.new_array(n)
+  items[0].elements[2] = 63
+  collect()
+  return items[0].elements[2] as integer + #items
+end
+
+function heap_alias_buffers(n: integer): integer
+  local items: owned FixtureSample[] = foreign FixtureSample.new_array(n)
+  items[0].elements[1] = 19
+  return items[0].elements[1] as integer + #items
+end
+
+record OptionalPtrRec
+  const ptr: (foreign *void)?
+end
+
+function optional_ptr_roundtrip(): integer
+  const empty = OptionalPtrRec(nil)
+  if empty.ptr ~= nil then return -1 end
+  const cell: owned *int = foreign int.new()
+  cell[0] = 41
+  const full = OptionalPtrRec(cell as foreign *void)
+  const p? = full.ptr
+  if p == nil then return -2 end
+  return (p as foreign *int)[0] as integer
+end
+
+function capture_ullong_opt(): function (): boolean
+  local optional: (foreign unsigned long long)? = ffi.large_unsigned()
+  return function (): boolean
+    if optional ~= nil then
+      const ok = (optional as foreign unsigned long long) == ffi.large_unsigned()
+      optional = nil
+      return ok
+    end
+    return false
+  end
+end
+
+function capture_copy_ullong(): function (): boolean
+  const wide: foreign unsigned long long = ffi.large_unsigned()
+  return function (): boolean return wide == ffi.large_unsigned() end
+end
+
+function capture_copy_opt_ullong(): function (): boolean
+  const opt: (foreign unsigned long long)? = ffi.large_unsigned()
+  return function (): boolean return opt ~= nil end
+end
+
+function mk_copy_int(): function (): integer
+  const n: foreign int = 5
+  return function (): integer return n as integer end
+end
+
+function mk_cell_int(): function (): integer
+  local n: foreign int = 5
+  return function (): integer n = n + 1; return n as integer end
+end
+
+record PtrFieldRec
+  p: foreign *int
+  o: (foreign *int)?
+end
+
+function make_ptr_rec(): PtrFieldRec
+  return PtrFieldRec(nil, nil)
+end
+
+function tvalue_option_test(v: value): boolean
+  return v is (foreign TValue)?
+end
+
+foreign function public_raw_trace(state: *lua_State): int
+  return ffi.luaL_error(state, "raw-pub")
+end
+
+local foreign function private_raw_trace(state: *lua_State): int
+  return ffi.luaL_error(state, "raw-priv")
+end
+
+function foreign_trace_names(): (string, string)
+  local pub_tb, priv_tb = "", ""
+  do
+    const _ = public_raw_trace(L)
+  catch
+    pub_tb = traceback
+  end
+  do
+    const _ = private_raw_trace(L)
+  catch
+    priv_tb = traceback
+  end
+  return pub_tb, priv_tb
+end
+
+local union CaseStruct
+  data(foreign Sample)
+end
+
+local union CaseFixed
+  data(foreign Fixed)
+end
+
+function borrowed_case_all(): integer
+  local total = 0
+  -- (a) direct field write s.value = 37
+  const c1 = CaseStruct.data(foreign Sample.new())
+  case c1 when data(s) then s.value = 37 end
+  case c1 when data(s) then total = total + s.value as integer end
+  -- (b1) guarded do...catch out-pointer call
+  const c2 = CaseStruct.data(foreign Sample.new())
+  case c2 when data(s) then do ffi.set_sample(s) catch return -1 end end
+  case c2 when data(s) then total = total + s.value as integer end
+  -- (b2) mutation before guarded follow-up read
+  const c3 = CaseStruct.data(foreign Sample.new())
+  case c3 when data(s) then ffi.set_sample(s); do if s.value ~= 37 then return -2 end catch return -3 end end
+  case c3 when data(s) then total = total + s.value as integer end
+  -- (b3) deferred out-pointer call
+  const c4 = CaseStruct.data(foreign Sample.new())
+  case c4 when data(s) then defer ffi.set_sample(s) end
+  case c4 when data(s) then total = total + s.value as integer end
+  -- (c) field out-address ffi.set_int(s.value as foreign *int)
+  const c5 = CaseStruct.data(foreign Sample.new())
+  case c5 when data(s) then ffi.set_int(s.value as foreign *int) end
+  case c5 when data(s) then total = total + s.value as integer end
+  -- (d) nested fixed-array field write s.elements[1] = 37
+  const c6 = CaseStruct.data(foreign Sample.new())
+  case c6 when data(s) then s.elements[1] = 37 end
+  case c6 when data(s) then total = total + s.elements[1] as integer end
+  -- fixed array direct element write, direct decay, and guarded decay
+  const a1 = CaseFixed.data(foreign int.new_array(3))
+  case a1 when data(s) then s[0] = 37 end
+  case a1 when data(s) then total = total + s[0] as integer end
+  const a2 = CaseFixed.data(foreign int.new_array(3))
+  case a2 when data(s) then ffi.set_int(s) end
+  case a2 when data(s) then total = total + s[0] as integer end
+  const a3 = CaseFixed.data(foreign int.new_array(3))
+  case a3 when data(s) then do ffi.set_int(s) catch return -4 end end
+  case a3 when data(s) then total = total + s[0] as integer end
+  return total
+end
+
+function callback(n: integer): integer
+  return ffi.invoke_now(identity, n) as integer
+end
+
+function character(n: integer): integer
+  return ffi.next_signed(n) as integer + ffi.read_now(accept) as integer
+end
+
+function packed(n: integer): integer
+  local p = foreign Packed { count=n, tag=9 }
+  local q = ffi.invoke_packed(repack, p)
+  return q.count as integer + q.tag as integer
+end
+
+function aggregate(): integer
+  local p = foreign Pair { x=3, d=2.5 }
+  local copy = p
+  p.x = 4
+  local q = ffi.combine { plus=true, p=p, n=1 }
+  return ffi.pair_snapshot(copy,q) as integer
+end
+
+function nested(): integer
+  local x = foreign Large { p=foreign Pair { d=0.25, x=31 } }
+  local before = x.p
+  x.p.x = 42
+  local after = ffi.rotate(x)
+  return before.x as integer * 100 + after.p.x as integer
+end
+
+function packed_output(): integer
+  local home: foreign int = 0
+  local q = ffi.change(foreign Packed {tag=7,count=12},home,home)
+  return q.tag as integer * 100 + q.count as integer + home as integer
+end
+
+function indirect(): integer
+  local fp = ffi.callback_address()
+  local out = fp(foreign Pair {x=13, d=4.0}, -3, true)
+  return out.x as integer
+end
+
+function promoted(): integer
+  local p = foreign Packed { count=52, tag=9 }
+  return ffi.promoted(123, -11 as foreign Small, 2.5 as foreign Real, p) as integer
+end
+
+function alias(): integer
+  local n: foreign int = 0
+  local same = ffi.same_address(n,n)
+  return same as integer * 100 + n as integer
+end
+
+function aliased_raise(): integer
+  local home: foreign int = 0
+  do ffi.write_then_jump(home, home) catch return home as integer end
+  return 0
+end
+
+function bits(): integer
+  local data = foreign Bits { code=6, bias=-3, tag=7 }
+  data.code = 5
+  return ffi.bits_snapshot(data) as integer + data.bias as integer
+end
+
+function narrow(n: integer): integer
+  local x: foreign Small = n
+  return x as integer
+end
+
+function narrow_real(n: float): float
+  local x: foreign Real = n
+  return x as float
+end
+
+function high(): integer return ffi.large_unsigned() as integer end
+
+function single_round(n: integer): float return (n as foreign float) as float end
+
+function checked(n: foreign double): foreign int return n as foreign int end
+
+function checked_float(n: foreign double): foreign float return n as foreign float end
+
+function wrap(n: foreign long): foreign Small return n as foreign Small end
+
+local foreign function narrow_raw(x: double): int return x as int end
+
+function raw_float(x: float): integer return narrow_raw(x) as integer end
+
+function missing(): integer
+  local fn = ffi.no_callback()
+  return fn(1) as integer
+end
+
+local function fresh_c_int(n: integer): (foreign int)?
+  return n as foreign int
+end
+
+function shift_c_opt(): integer
+  local a: (foreign int)?, b: (foreign int)?, c: (foreign int)?
+  for i = 1, 6 do
+    const next? = fresh_c_int(i)
+    if next ~= nil then a, b, c = next, a, b end
+  end
+  if a == nil or b == nil or c == nil then return 88 end
+  return (a as integer) * 20 + (b as integer) * 2 + (c as integer)
+end
+
+local function make_pair(n: integer): foreign Pair
+  return foreign Pair { x = n as foreign int, d = n * 0.5 }
+end
+
+function shift_c_pair(): integer
+  local a = make_pair(0)
+  local b = make_pair(0)
+  local c = make_pair(0)
+  for i = 1, 6 do
+    const next = make_pair(i)
+    a, b, c = next, a, b
+  end
+  a, b = b, a
+  a, b = b, a
+  return (a.x as integer) * 20 + (b.x as integer) * 2 + (c.x as integer)
+end
+
+local record GapInline
+  first: foreign Pair
+  const gap: integer
+  second: foreign Pair
+end
+
+function inline_gap(): integer
+  const box = GapInline {
+    first = foreign Pair.new(),
+    gap = 7,
+    second = foreign Pair.new(),
+  }
+  box.first.x = 12
+  box.second.x = 18
+  return box.first.x as integer + box.gap + box.second.x as integer
+end
+
+function bad_nested_projection(): {value}
+  const elems: {integer} = {1, 2, 3, 4, 5}
+  const sample: {value} = {elems, 39}
+  const bits: {integer} = {6, -5, 1}
+  return {sample, bits, -1, "0x1.4p+0"}
+end
+
+function rvalue_macro_index(i: integer): integer
+  return ffi.SAMPLE_MACRO.elements[i] as integer + ffi.SAMPLE_MACRO.value as integer
+end
+
+function rvalue_macro_const_ref(): integer
+  return ffi.pointed(ffi.SAMPLE_MACRO.elements[2]) as integer
+end
+
+function tvalue_out_anchor_named(): integer
+  local raw: foreign TValue = nil
+  ffi.reset_tvalue_out_finalized {}
+  ffi.write_tvalue_out { out = raw, state = L }
+  ffi.collect_now { state = L }
+  if (ffi.get_tvalue_out_finalized {} as integer) ~= 0 then return -1 end
+  if (ffi.is_tvalue_udata { value = raw } as integer) == 0 then return -2 end
+  return 1
+end
+
+function tvalue_out_anchor_cast(): integer
+  local raw: foreign TValue = nil
+  ffi.reset_tvalue_out_finalized {}
+  ffi.write_tvalue_out(L, raw as foreign *void)
+  ffi.collect_now(L)
+  if (ffi.get_tvalue_out_finalized() as integer) ~= 0 then return -1 end
+  if (ffi.is_tvalue_udata(raw) as integer) == 0 then return -2 end
+  return 1
+end
+
+function tvalue_out_anchor_catch(): integer
+  local raw: foreign TValue = nil
+  ffi.reset_tvalue_out_finalized {}
+  do
+    ffi.write_tvalue_out_and_raise { out = raw, state = L }
+  catch
+    ffi.collect_now(L)
+    if (ffi.get_tvalue_out_finalized() as integer) ~= 0 then return -1 end
+    if (ffi.is_tvalue_udata(raw) as integer) == 0 then return -2 end
+    return 42
+  end
+  return -3
+end
+
+function tvalue_out_finalized_count(): integer
+  return ffi.get_tvalue_out_finalized() as integer
+end
+
+function auto_fam_ok(): integer
+  local pkt = foreign FlexPacket.new(4)
+  pkt.tag = 5
+  pkt.items[0] = 10
+  pkt.items[3] = 27
+  return pkt.tag as integer + pkt.items[0] as integer + pkt.items[3] as integer + #pkt.items
+end
+
+function auto_fam_oob(index: integer): integer
+  local pkt = foreign FlexPacket.new(2)
+  return pkt.items[index] as integer
+end
+
+function owned_fam_ok(n: integer): integer
+  local pkt: owned *FlexPacket = foreign FlexPacket.new(n)
+  pkt.tag = 3
+  pkt.items[0] = 11
+  pkt.items[n - 1] = 29
+  return pkt.tag as integer + pkt.items[0] as integer + pkt.items[n - 1] as integer + #pkt.items
+end
+
+function owned_fam_oob(n: integer, index: integer): integer
+  local pkt: owned *FlexPacket = foreign FlexPacket.new(n)
+  return pkt.items[index] as integer
+end
+
+local foreign function raw_auto_fam(): int
+  local pkt = foreign FlexPacket.new(3)
+  pkt.tag = 2
+  pkt.items[2] = 40
+  return pkt.tag + pkt.items[2]
+end
+
+function call_raw_auto_fam(): integer
+  return raw_auto_fam() as integer
+end
+
+function anon_objects_ok(): integer
+  return ffi.anon_enum_object as integer + ffi.anon_struct_object.number as integer
+end
+
+function callable_is_void_ptr(v: value): boolean
+  const f: function (): () = v
+  return f is foreign *void
+end
+
+function shared_ptr_make(): value
+  local p: owned LocalSharedPtr = foreign Sample.new()
+  p.value = 51
+  return p
+end
+
+function shared_arr_make(): value
+  local a: owned LocalSharedArr = foreign Sample.new_array(2)
+  a[1].value = 53
+  return a
+end
+
+function c_bool_strict(v: value): integer
+  const b: foreign bool = v
+  return ffi.c_bool_as_int(b) as integer
+end
+
+function c_bool_dynamic(v: value): integer
+  return ffi.c_bool_as_int(v as foreign bool) as integer
+end
+
+function c_bool_is(v: value): boolean
+  return v is foreign bool
+end
+
+function c_bool_param(b: foreign bool): integer
+  return ffi.c_bool_as_int(b) as integer
+end
+
+function c_bool_lua_call(f: function (): foreign bool): integer
+  return ffi.c_bool_as_int(f()) as integer
+end
+
+c_bool_global: foreign bool = false
+
+function c_bool_read_global(): integer
+  return ffi.c_bool_as_int(c_bool_global) as integer
+end
+
+local foreign function raw_u128_truth(x: FfiU128): int
+  if x then return 1 end
+  return 0
+end
+
+function u128_ops_ok(): boolean
+  const a = ffi.u128_make(0x20000000000001, 1)
+  const b = ffi.u128_make(0, 5)
+  const hi_only = ffi.u128_make(1, 0)
+  const zero = ffi.u128_make(0, 0)
+  const sum = a + b
+  const shifted = (hi_only >> (64 as foreign int)) as integer
+  const rev_shl = ((2 as foreign int) << ffi.u128_make(0, 3)) as integer
+  const rev_shr = ((96 as foreign unsigned long long) >> ffi.i128_make(0, 3)) as integer
+  const neg_one = ffi.i128_make(-1, -1)
+  const pos_one = ffi.i128_make(0, 1)
+  const neg_dbl = (-pos_one) as foreign double
+  const single_round_dbl = a as foreign double
+  const exact_half_flt = ffi.u128_make(0x8000008000000001, 0) as foreign float
+  local hi_titan_truth, zero_titan_truth = false, false
+  if hi_only then hi_titan_truth = true end
+  if zero then zero_titan_truth = true end
+  return shifted == 1 and rev_shl == 16 and rev_shr == 12
+         and sum > a and not (b > a) and (neg_one < pos_one)
+         and (hi_only as foreign bool) and not (zero as foreign bool)
+         and raw_u128_truth(hi_only) == 1 and raw_u128_truth(zero) == 0
+         and hi_titan_truth and zero_titan_truth
+         and neg_dbl == -1.0 and single_round_dbl == 0x1.0000000000001p+117
+         and exact_half_flt == 0x1.000002p+127
+end
+
+function u128_float_overflow(): float
+  return ffi.u128_make(-1, -1) as foreign float
+end
+
+function c_bool_make_array(): {foreign bool}
+  const items: {foreign bool} = { true, false }
+  return items
+end
+
+function c_bool_read_array(items: {foreign bool}, i: integer): string
+  const item? = items[i]
+  if item == nil then return "absent" end
+  if item then return "true" end
+  return "false"
+end
+
+function c_bool_make_map(): {string: foreign bool}
+  const entries: {string: foreign bool} = {}
+  entries["yes"] = true
+  entries["no"] = false
+  return entries
+end
+
+function c_bool_literal_map(): {string: foreign bool}
+  const yes: foreign bool = true
+  return { ["yes"] = yes, ["no"] = not yes }
+end
+
+function c_bool_read_map(entries: {string: foreign bool}, key: string): string
+  const item? = entries[key]
+  if item == nil then return "absent" end
+  if item then return "true" end
+  return "false"
+end
+
+local function view_first_cbool<|T|>(items: {T}): T
+  return items[1]
+end
+
+function c_bool_view_value(flag: boolean): value
+  const items: {foreign bool} = { flag }
+  return view_first_cbool<|value|>(items)
+end
+
+function c_bool_erased_array(): {value}
+  const yes: foreign bool = true
+  const no: foreign bool = false
+  return { yes, no }
+end
+
+local function make_const_pair(a: integer): foreign ConstPair
+  return ffi.const_pair_make(a as foreign int, 5)
+end
+
+local function score_const_pair(p: foreign ConstPair): integer
+  return ffi.const_pair_score(p) as integer
+end
+
+local function plural_const_pairs(a: integer, b: integer): (integer, foreign ConstPair, foreign ConstPair)
+  return a + b, ffi.const_pair_make(a as foreign int, 1), ffi.const_pair_make(b as foreign int, 2)
+end
+
+function indirect_aggregate_ok(): integer
+  const f1: function (integer): foreign ConstPair = make_const_pair
+  const f2: function (foreign ConstPair): integer = score_const_pair
+  const f3: function (integer, integer): (integer, foreign ConstPair, foreign ConstPair) = plural_const_pairs
+  const adj: function (integer, integer): (value, foreign ConstPair, foreign ConstPair) = plural_const_pairs
+  const single = f2(f1(3))
+  const s1, p1, p2 = f3(4, 6)
+  const s2, q1, q2 = adj(2, 7)
+  return single + s1 + (ffi.const_pair_score(p1) as integer) + (ffi.const_pair_score(p2) as integer)
+         + (s2 as integer) + (ffi.const_pair_score(q1) as integer) + (ffi.const_pair_score(q2) as integer)
+end
+
+c_bool_opt_global: (foreign bool)? = nil
+local priv_bool_opt_global: (foreign bool)? = nil
+c_int_opt_global: (foreign int)? = nil
+c_double_opt_global: (foreign double)? = nil
+c_float_global: foreign float = 0.0
+c_double_global: foreign double = 0.0
+c_ldbl_global: foreign long double = 0.0
+
+function set_bool_opt_global(v: (foreign bool)?) c_bool_opt_global = v end
+function read_bool_opt_global(): string
+  const v? = c_bool_opt_global
+  if v == nil then return "nil" end
+  if v then return "yes" end
+  return "no"
+end
+
+function priv_bool_opt_roundtrip(): string
+  local out = ""
+  priv_bool_opt_global = false
+  out = out .. (priv_bool_opt_global == nil and "nil" or priv_bool_opt_global and "yes" or "no") .. ","
+  priv_bool_opt_global = true
+  out = out .. (priv_bool_opt_global == nil and "nil" or priv_bool_opt_global and "yes" or "no") .. ","
+  priv_bool_opt_global = nil
+  out = out .. (priv_bool_opt_global == nil and "nil" or priv_bool_opt_global and "yes" or "no")
+  return out
+end
+
+function set_int_opt_global(v: (foreign int)?) c_int_opt_global = v end
+function read_int_opt_global(): integer
+  const v? = c_int_opt_global
+  if v == nil then return -1 end
+  return v as integer
+end
+
+function set_float_globals(v: float, opt: (foreign double)?)
+  c_float_global = v as foreign float
+  c_double_global = v as foreign double
+  c_ldbl_global = v as foreign long double
+  c_double_opt_global = opt
+end
+
+function read_float_globals(): (float, float, float, float)
+  const opt? = c_double_opt_global
+  const ov = opt == nil and -1.0 or (opt as float)
+  return c_float_global as float, c_double_global as float, c_ldbl_global as float, ov
+end
+
+function main(_: {string}): integer return 37 end

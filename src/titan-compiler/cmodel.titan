@@ -1,0 +1,771 @@
+--- Detached C declarations. A tag reference ends recursion through C records;
+-- a tag and a typedef with the same spelling retain distinct origins.
+local path = import "path"
+local strings = import "string"
+local diagnostic = import "titan-compiler.diagnostic"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local targets = import "titan-compiler.target"
+
+--- A source-module typedef is an ordered declaration, not an include path
+-- or an unrestricted fragment of C. Its owner survives direct-source reuse.
+record TypeDef
+  const name: string
+  const base: CType
+  const module: string
+end
+
+--- origin is the physical source file owning this directive, not a lookup key.
+record Header
+  const origin: string
+  const spelling: string
+  const quoted: boolean
+  const typedef_decl: TypeDef?
+end
+
+--- key identifies the ordered logical root map, including each package role
+-- and its target ABI. It never includes the physical paths below.
+record Environment
+  const module: string
+  const headers: const {Header}
+  const defines: const {string}
+  const include_roots: const {string}
+  const key: string
+end
+
+--- One ordered C unit for both declaration queries and the final adapter TU.
+-- roles are logical identities, roots are the files' physical search roots.
+record Unit
+  const source: string
+  const arguments: const {string}
+  const roots: const {string}
+  const roles: const {string}
+end
+
+record InvalidUnit
+  const message: string
+end
+
+local const c_identifier = strings.compile_regex("^[A-Za-z_][A-Za-z_0-9]*$")
+local const integer_bases: const {string} = {"signed char", "short", "int", "long", "long long", "__int128"}
+
+local function identifier(name: string): string
+  if not c_identifier:match(name) then raise InvalidUnit("invalid C typedef identifier") end
+  return name
+end
+
+local function convention_prefix(convention: CallConv): string
+  case convention
+  when c() then return ""
+  when stdcall() then return "__attribute__((stdcall)) "
+  when fastcall() then return "__attribute__((fastcall)) "
+  when vectorcall() then return "__attribute__((vectorcall)) "
+  when win64() then return "__attribute__((ms_abi)) "
+  when sysv64() then return "__attribute__((sysv_abi)) "
+  end
+end
+
+-- Print only checked type names and fixed declarators. Always parenthesize
+-- a pointer that binds to a function or array; preserve qualifiers at the
+-- exact pointer level rather than moving them to the pointee.
+local function declarator(ty: CType, name: string, qualifiers: string, depth: integer): string
+  if depth > 48 then raise InvalidUnit("C typedef nesting exceeds 48") end
+  local head = ""
+  local shield = false
+  case ty
+  when void_type() then head = "void"
+  when c_bool() then head = "_Bool"
+  when plain_char() then head = "char"
+  when integer(rank, _, signed) then
+    if rank < 1 or rank > #integer_bases then raise InvalidUnit("unsupported C integer rank") end
+    head = integer_bases[rank]
+    if not signed then head = rank == 1 and "unsigned char" or "unsigned " .. head end
+  when floating(format) then
+    case format
+    when f32() then head = "float"
+    when f64() then head = "double"
+    when long_double() then head = "long double" end
+  when typedef(origin) then
+    head = identifier(origin.name)
+    shield = true
+  when tag(origin, kind) then
+    case kind
+    when c_struct() then head = "struct "
+    when c_union() then head = "union "
+    when c_enum() then head = "enum " end
+    head = head .. identifier(origin.name)
+    shield = true
+  when qualified(inner, immutable, volatile) then
+    if immutable then qualifiers = qualifiers .. "const " end
+    if volatile then qualifiers = qualifiers .. "volatile " end
+    return declarator(inner, name, qualifiers, depth + 1)
+  when pointer(pointee) then
+    local next = "*" .. qualifiers .. name
+    case pointee
+    when array() then next = "(" .. next .. ")"
+    when function_type() then next = "(" .. next .. ")"
+    end
+    return declarator(pointee, next, "", depth + 1)
+  when array(item, n) then
+    if n and n <= 0 then raise InvalidUnit("invalid C array typedef extent") end
+    return declarator(item, name .. "[" .. (n and ("" .. n) or "") .. "]", qualifiers, depth + 1)
+  when function_type(proto) then
+    const params = strings.writer()
+    defer params:close()
+    if #proto.inputs == 0 and not proto.variadic then params:write("void") end
+    for i = 1, #proto.inputs do
+      if i ~= 1 then params:write(", ") end
+      params:write(declarator(proto.inputs[i], "", "", depth + 1))
+    end
+    if proto.variadic and #proto.inputs > 0 then params:write(", ...") end
+    const fn = convention_prefix(proto.convention) .. name .. "(" .. params:drain() .. ")"
+    return declarator(proto.result, fn, qualifiers, depth + 1)
+  end
+  if shield and #name > 0 and strings.byte(name, 1) == 40 then
+    head = "__typeof__(" .. head .. ")"
+  end
+  return qualifiers .. head .. " " .. name
+end
+
+local function include_root(directory: string, role: string, flag: string,
+                            args: {string}, roots: {string}, roles: {string})
+  args[#args + 1] = flag
+  args[#args + 1] = directory
+  roots[#roots + 1] = directory
+  roles[#roles + 1] = role
+end
+
+local function search(pack: targets.TargetPack, tools: targets.Toolchain, args: {string},
+                      roots: {string}, roles: {string})
+  -- The resource directory's C headers use #include_next to reach the
+  -- matching libc. -nostdinc prevents any implicit host search.
+  local first_system = #pack.includes + 1
+  for i = 1, #pack.includes do
+    const dir = pack.includes[i]
+    if pack.sysroot ~= "" and strings.sub(dir, 1, #pack.sysroot) == pack.sysroot then
+      const sep = strings.sub(dir, #pack.sysroot + 1, #pack.sysroot + 1)
+      if sep == "/" or sep == "\\" then first_system = i; break end
+    end
+    include_root(dir, "pack:" .. i, "-isystem", args, roots, roles)
+  end
+  if tools.resource_dir ~= "" then
+    include_root(path.join(tools.resource_dir, "include"), "resource:1", "-isystem", args, roots, roles)
+  end
+  for i = first_system, #pack.includes do
+    include_root(pack.includes[i], "pack:" .. i, "-isystem", args, roots, roles)
+  end
+  if pack.sysroot ~= "" or not tools.system_includes then return end
+  case pack.spec.source_label when browser() then return end
+  for i = 1, #tools.system_includes do
+    include_root(tools.system_includes[i], "system:" .. i, "-isystem", args, roots, roles)
+  end
+end
+
+local function defines(args: {string}, values: const {string})
+  for i = 1, #values do args[#args + 1] = "-D" .. values[i] end
+end
+
+local function system_key(abi_key: string, includes: (const {string})?): string
+  const hash = sha256.Context()
+  const tag = "titan-cmodel-system/1\0"
+  hash:write(tag, 1, #tag)
+  hash:write(abi_key, 1, #abi_key)
+  if includes then
+    for i = 1, #includes do
+      const item = strings.pack("<s4", includes[i])
+      hash:write(item, 1, #item)
+    end
+  end
+  return hash:finish()
+end
+
+function Environment:unit(pack: targets.TargetPack, tools: targets.Toolchain): Unit
+  if #self.key ~= 32 then raise InvalidUnit("expected a 32-byte root map key") end
+  const spec = pack.spec
+  if #spec.abi_key ~= 32 then raise InvalidUnit("expected a 32-byte target ABI key") end
+  const args = {"-nostdinc", "-resource-dir", tools.resource_dir}
+  if pack.sysroot ~= "" then args[#args + 1] = "--sysroot=" .. pack.sysroot end
+  if spec.cpu ~= "generic" then
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = "-target-cpu"
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = spec.cpu
+  end
+  for i = 1, #spec.features do
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = "-target-feature"
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = spec.features[i]
+  end
+  case spec.profile
+  when validation() then args[#args + 1] = "-O0"
+  when production() then args[#args + 1] = "-O2"
+  end
+  case spec.object_format when elf() then args[#args + 1] = "-fPIC" end
+  defines(args, pack.defines)
+  defines(args, self.defines)
+  const roots: {string}, roles: {string} = {}, {}
+  for i = 1, #self.include_roots do
+    include_root(self.include_roots[i], "include:" .. i, "-I", args, roots, roles)
+  end
+  search(pack, tools, args, roots, roles)
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #self.headers do
+    const header = self.headers[i]
+    const name = header.spelling
+    if strings.find(name, ">") or strings.find(name, "\n") or strings.find(name, "\r") or
+       strings.find(name, "\0") then raise InvalidUnit("invalid C header spelling") end
+    if header.typedef_decl then
+      const alias = header.typedef_decl
+      out:write("typedef " .. declarator(alias.base, identifier(alias.name), "", 0) .. ";\n")
+    elseif header.quoted then
+      const absolute = path.is_absolute(name)
+      const candidate = absolute and name or path.join(path.dirname(header.origin), name)
+      if strings.find(candidate, '"') or strings.find(candidate, "\n") or
+         strings.find(candidate, "\r") or strings.find(candidate, "\0") then
+        raise InvalidUnit("invalid quoted C header path")
+      end
+      roots[#roots + 1] = path.dirname(candidate)
+      roles[#roles + 1] = "source:" .. i
+      -- The directive owner's quote directory precedes the shared -I search.
+      if not absolute then out:write('#if __has_include("' .. candidate .. '")\n') end
+      out:write('#include "' .. candidate .. '"\n')
+      if not absolute then out:write("#else\n#include <" .. name .. ">\n#endif\n") end
+    else out:write("#include <" .. name .. ">\n") end
+  end
+  -- A header beside a nested module may include its package's siblings.
+  -- These are origin anchors only, not additional Clang search directories.
+  -- Prefer an explicit role whenever one already covers the resolved file.
+  local depth = 0
+  for i = 1, #self.module do
+    if strings.byte(self.module,i) == 46 then depth = depth + 1 end
+  end
+  if depth > 0 then
+    const anchored: {string:boolean} = {}
+    for i = 1, #roots do anchored[roots[i]] = true end
+    const last = #roots
+    for i = 1, last do
+      if strings.sub(roles[i],1,7) == "source:" then
+        local dir = roots[i]
+        for k = 1, depth do
+          const parent = path.dirname(dir)
+          if parent == dir or path.dirname(parent) == parent then break end
+          if not anchored[parent] then
+            roots[#roots + 1] = parent
+            roles[#roles + 1] = roles[i] .. ":parent:" .. k
+            anchored[parent] = true
+          end
+          dir = parent
+        end
+      end
+    end
+  end
+  local sys_key: string?
+  for i = 1, #roles do
+    const role = roles[i]
+    if strings.sub(role, 1, 5) == "pack:" or strings.sub(role, 1, 9) == "resource:" then
+      roles[i] = spec.abi_key .. role
+    elseif strings.sub(role, 1, 7) == "system:" then
+      if not sys_key then sys_key = system_key(spec.abi_key, tools.system_includes) end
+      roles[i] = sys_key .. role
+    else roles[i] = self.key .. role end
+  end
+  return Unit(out:drain(), args as const {string}, roots as const {string}, roles as const {string})
+end
+
+union Namespace
+  ordinary()
+  tag()
+  macro()
+end
+
+record Origin
+  const root: string
+  const relative_path: string
+  const namespace: Namespace
+  const scope: string
+  const name: string
+end
+
+union TagKind
+  c_struct()
+  c_union()
+  c_enum()
+end
+
+union FloatKind
+  f32()
+  f64()
+  long_double()
+end
+
+union CallConv
+  c()
+  stdcall()
+  fastcall()
+  vectorcall()
+  win64()
+  sysv64()
+end
+
+--- These two compiler-known objects are identified by the owning target
+-- pack's canonical scope header, never by spelling alone.
+union Builtin
+  scope_storage()
+  scope_token()
+end
+
+--- Compatible integer selected by destination Clang for a completed enum.
+-- This is representation evidence, not the enum's nominal identity.
+record CInteger
+  const rank: integer
+  const bits: integer
+  const signed: boolean
+end
+
+function CInteger:ty(): CType
+  if self.rank == 0 then return CType.c_bool() end
+  return CType.integer(self.rank, self.bits, self.signed)
+end
+
+union CType
+  void_type()
+  c_bool()
+  integer(rank: integer, bits: integer, signed: boolean)
+  floating(format: FloatKind)
+  pointer(pointee: CType)
+  qualified(base: CType, is_const: boolean, is_volatile: boolean)
+  array(element: CType, count: integer?)
+  tag(origin: Origin, kind: TagKind, complete: boolean, builtin: Builtin?, enum_carrier: CInteger?)
+  typedef(origin: Origin, base: CType)
+  function_type(Prototype)
+  plain_char(signed: boolean)
+end
+
+record Prototype
+  const inputs: const {CType}
+  const names: const {string}
+  const result: CType
+  -- In C99 the zero-fixed case denotes f() with default promotions.
+  const variadic: boolean
+  const convention: CallConv
+  const attributes: const {string}
+end
+
+--- Ordinal is the zero-based physical Clang FieldDecl index in this parent.
+-- The final step names the promoted leaf. Anonymous hops have nil names.
+record FieldStep
+  const ordinal: integer
+  const name: string?
+  const bit_offset: integer
+  const owner_union: boolean
+end
+
+record CField
+  const name: string
+  const ty: CType
+  const bit_offset: integer
+  const bit_width: integer?
+  const alignment: integer
+  const is_flexible: boolean
+  const path: const {FieldStep}
+  const alias: Macro?
+end
+
+function CField.new(name: string, ty: CType, bit_offset: integer, bit_width: integer?, alignment: integer,
+                    is_flexible: boolean, path: (const {FieldStep})?, alias: Macro?): CField
+  return {name = name, ty = ty, bit_offset = bit_offset, bit_width = bit_width, alignment = alignment,
+          is_flexible = is_flexible, path = path or {}, alias = alias}
+end
+
+union BlockedFieldKind
+  unsupported()
+  missing_segment(segment: string, owner: CType)
+  non_aggregate(segment: string, owner: CType)
+  incomplete_owner(segment: string, owner: CType)
+end
+
+record BlockedField
+  const name: string
+  const expansion: string
+  const kind: BlockedFieldKind
+end
+
+record CRecordLayout
+  const size: integer
+  const alignment: integer
+  const fields: const {CField}
+  const blocked: const {BlockedField}
+end
+
+function CRecordLayout.new(size: integer, alignment: integer, fields: const {CField},
+                           blocked: (const {BlockedField})?): CRecordLayout
+  return {size = size, alignment = alignment, fields = fields, blocked = blocked or {}}
+end
+
+--- The physical prefix excludes appended dotted preprocessor projections.
+function CRecordLayout:physical_count(): integer
+  local count = #self.fields
+  while count > 0 and self.fields[count].alias do count = count - 1 end
+  return count
+end
+
+--- Return the active object-like macro blocking a field name, if any.
+function CRecordLayout:blocked_field(name: string): BlockedField?
+  for i = 1, #self.blocked do
+    if self.blocked[i].name == name then return self.blocked[i] end
+  end
+  return nil
+end
+
+--- The preprocessor-visible alias wins over a same-spelling physical member,
+-- while a blocked active object-like macro suppresses physical fallback.
+function CRecordLayout:lookup(name: string): CField?
+  if self:blocked_field(name) then return nil end
+  for i = #self.fields, 1, -1 do
+    if self.fields[i].name == name then return self.fields[i] end
+  end
+  return nil
+end
+
+union CValue
+  constant()
+  lvalue(readonly: boolean)
+  rvalue()
+  function_decl()
+end
+
+record Macro
+  const origin: Origin
+  const digest: string
+end
+
+record Declaration
+  const origin: Origin
+  const ty: CType
+  const layout: CRecordLayout?
+  const constant_bits: string?
+  const category: CValue?
+  const macro: Macro?
+  const enum_owner: CType?
+end
+
+record Query
+  const name: string
+  const namespace: Namespace
+  const span: source.Span
+  const type_only: boolean
+  const value_only: boolean
+end
+
+function Query.new(name: string, namespace: Namespace, span: source.Span): Query
+  return { name = name, namespace = namespace, span = span, type_only = false, value_only = false }
+end
+
+--- Resolve a foreign type, preferring an ordinary typedef over a file-scope
+-- tag. The declaration retains the namespace actually chosen by Clang.
+function Query.type_name(name: string, span: source.Span): Query
+  return { name = name, namespace = Namespace.ordinary(), span = span, type_only = true, value_only = false }
+end
+
+--- Look up the preprocessor-visible value: an object macro takes precedence
+-- over the ordinary declaration it shadows. A typedef-only spelling has
+-- category=nil and remains distinguishable from a missing declaration.
+function Query.value_name(name: string, span: source.Span): Query
+  return { name = name, namespace = Namespace.ordinary(), span = span, type_only = false, value_only = true }
+end
+
+record Observation
+  const candidate: string
+  const resolved: string?
+  const digest: string?
+end
+
+record Answer
+  const declarations: const {Declaration}
+  const observations: const {Observation}
+end
+
+interface Queries
+  function destination(): targets.TargetSpec
+  function resolve(target: targets.TargetSpec, environment: Environment,
+                   questions: const {Query}, cancel: diagnostic.Cancel): diagnostic.Result<|Answer|>
+  function close()
+end
+
+union Adapter
+  forward(symbol: string, callee: Origin?, prototype: Prototype, extras: const {CType})
+  reverse(symbol: string, implementation: string, prototype: Prototype, public: boolean?)
+end
+
+local function same_namespace(a: Namespace, b: Namespace): boolean
+  case a
+  when ordinary() then case b when ordinary() then return true end
+  when tag() then case b when tag() then return true end
+  when macro() then case b when macro() then return true end
+  end
+  return false
+end
+
+local function same_origin(a: Origin, b: Origin): boolean
+  return a.root == b.root and a.relative_path == b.relative_path and
+         a.name == b.name and a.scope == b.scope and same_namespace(a.namespace, b.namespace)
+end
+
+local function same_tag(a: TagKind, b: TagKind): boolean
+  case a
+  when c_struct() then case b when c_struct() then return true end
+  when c_union() then case b when c_union() then return true end
+  when c_enum() then case b when c_enum() then return true end
+  end
+  return false
+end
+
+local function same_float(a: FloatKind, b: FloatKind): boolean
+  case a
+  when f32() then case b when f32() then return true end
+  when f64() then case b when f64() then return true end
+  when long_double() then case b when long_double() then return true end
+  end
+  return false
+end
+
+local function same_convention(a: CallConv, b: CallConv): boolean
+  case a
+  when c() then case b when c() then return true end
+  when stdcall() then case b when stdcall() then return true end
+  when fastcall() then case b when fastcall() then return true end
+  when vectorcall() then case b when vectorcall() then return true end
+  when win64() then case b when win64() then return true end
+  when sysv64() then case b when sysv64() then return true end
+  end
+  return false
+end
+
+-- Only prototypes branch; scalar, pointer and array comparisons need no memo
+-- allocation unless they reach a function. Equal subgraphs may be shared on
+-- just one side, so key by the pair rather than by either prototype alone.
+local type Compared = {Prototype: {Prototype: boolean}}
+
+local function same_prototype(a: Prototype, b: Prototype, memo: Compared?): boolean
+  if a == b or (memo and memo[a] and memo[a][b]) then return true end
+  if a.variadic ~= b.variadic or #a.inputs ~= #b.inputs or #a.attributes ~= #b.attributes or
+     not same_convention(a.convention, b.convention) then
+    return false
+  end
+  for i = 1, #a.attributes do
+    if a.attributes[i] ~= b.attributes[i] then return false end
+  end
+  const seen: Compared = memo or {}
+  if not same_type(a.result, b.result, seen) then return false end
+  for i = 1, #a.inputs do
+    if not same_type(a.inputs[i], b.inputs[i], seen) then return false end
+  end
+  if not seen[a] then seen[a] = {} end
+  seen[a][b] = true
+  return true
+end
+
+-- Encode each component separately. A role cannot collide with part of a
+-- user spelling, and a copied body never shares the owner's entry symbol.
+local function component(name: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #name do
+    const b = strings.byte(name, i)
+    out:write(strings.format("%02x", b))
+  end
+  return out:drain()
+end
+
+--- Native entrypoint spelling shared by public Titan and C declarations.
+-- Private helper copies retain their independent consumer-local identities.
+function public_entry(owner: string, name: string): string
+  const module = strings.gsub(owner, "[.-]", function (_: string): string return "_" end)
+  return module .. "_\226\132\179_" .. name .. "_titan"
+end
+
+function raw_entry(owner: string, name: string): string
+  return "titan_raw_" .. component(owner) .. "_" .. component(name)
+end
+
+function raw_body(owner: string, name: string, consumer: string): string
+  const suffix = component(owner) .. "_" .. component(name)
+  if owner == consumer then return "titan_impl_" .. suffix end
+  return "titan_copy_" .. component(consumer) .. "_" .. suffix
+end
+
+function bridge_name(module: string, ordinal: integer): string
+  return "titan_call_" .. component(module) .. "_" .. ordinal
+end
+
+--- Strip aliases, returning the base and its const and volatile qualifiers.
+-- Do not move qualifiers across a pointer.
+function normalized(ty: CType): (CType, boolean, boolean)
+  local immutable, volatile = false, false
+  while true do
+    case ty
+    when typedef(_, base) then ty = base
+    when qualified(base, c, v) then
+      immutable, volatile = immutable or c, volatile or v
+      ty = base
+    else return ty, immutable, volatile
+    end
+  end
+end
+
+local function same_builtin(a: Builtin?, b: Builtin?): boolean
+  if not a or not b then return a == b end
+  case a
+  when scope_storage() then case b when scope_storage() then return true end
+  when scope_token() then case b when scope_token() then return true end
+  end
+  return false
+end
+
+local function same_type(left: CType, other: CType, memo: Compared?): boolean
+  if left == other then return true end
+  const a, ac, av = normalized(left)
+  const b, bc, bv = normalized(other)
+  if ac ~= bc or av ~= bv then return false end
+  case a
+  when void_type() then case b when void_type() then return true end
+  when c_bool() then case b when c_bool() then return true end
+  when plain_char(signed) then case b when plain_char(other_sign) then return signed == other_sign end
+  when integer(rank, bits, signed) then
+    case b when integer(r, n, s) then return rank == r and bits == n and signed == s end
+  when floating(format) then
+    case b when floating(f) then return same_float(format, f) end
+  when pointer(pointee) then
+    case b when pointer(p) then return same_type(pointee, p, memo) end
+  when array(element, count) then
+    case b when array(e, n) then return count == n and same_type(element, e, memo) end
+  when tag(origin, kind, _, builtin, carrier) then
+    case b
+    when tag(o, k, _, marker, other_carrier) then
+      if carrier and other_carrier and (carrier.rank ~= other_carrier.rank or carrier.bits ~= other_carrier.bits or
+          carrier.signed ~= other_carrier.signed) then return false end
+      return same_tag(kind, k) and same_origin(origin, o) and same_builtin(builtin, marker)
+    end
+  when function_type(proto) then
+    case b when function_type(p) then return same_prototype(proto, p, memo) end
+  end
+  return false
+end
+
+local function compatible_prototype(a: Prototype, b: Prototype, memo: Compared?): boolean
+  if a == b or (memo and memo[a] and memo[a][b]) then return true end
+  if a.variadic ~= b.variadic or #a.inputs ~= #b.inputs or #a.attributes ~= #b.attributes or
+     not same_convention(a.convention, b.convention) then
+    return false
+  end
+  for i = 1, #a.attributes do
+    if a.attributes[i] ~= b.attributes[i] then return false end
+  end
+  const seen: Compared = memo or {}
+  if not compatible_type(a.result, b.result, seen) then return false end
+  for i = 1, #a.inputs do
+    const left_param = normalized(a.inputs[i])
+    const right_param = normalized(b.inputs[i])
+    if not compatible_type(left_param, right_param, seen) then return false end
+  end
+  if not seen[a] then seen[a] = {} end
+  seen[a][b] = true
+  return true
+end
+
+local function compatible_type(left: CType, other: CType, memo: Compared?): boolean
+  if left == other then return true end
+  const a, ac, av = normalized(left)
+  const b, bc, bv = normalized(other)
+  if ac ~= bc or av ~= bv then return false end
+  case a
+  when pointer(pointee) then
+    case b when pointer(p) then return compatible_type(pointee, p, memo) end
+  when array(element, count) then
+    case b when array(e, n) then return (count == nil or n == nil or count == n) and compatible_type(element, e, memo) end
+  when function_type(proto) then
+    case b when function_type(p) then return compatible_prototype(proto, p, memo) end
+  else return same_type(a, b, memo)
+  end
+  return false
+end
+
+--- Exact normalized type identity, not assignment or call compatibility.
+-- Completing a tag does not change its identity. Prototype names are not types.
+function CType:same(other: CType): boolean
+  return same_type(self, other, nil)
+end
+
+--- C11 6.2.7 type compatibility for function-pointer conversions and equality,
+-- preserving prototype calling conventions and ABI attributes while ignoring
+-- top-level parameter qualifiers and matching unknown/known array extents.
+function CType:compatible(other: CType): boolean
+  return compatible_type(self, other, nil)
+end
+
+function strip_outer_qualifiers(ty: CType): CType
+  while true do
+    case ty
+    when qualified(base) then ty = base
+    else return ty
+    end
+  end
+end
+
+--- Look up a layout declared specifically for the C typedef `origin`.
+function find_typedef_layout(declarations: const {Declaration}, origin: Origin): CRecordLayout?
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const layout? = decl.layout
+    if layout then
+      case strip_outer_qualifiers(decl.ty)
+      when typedef(decl_origin) then
+        if same_origin(origin, decl_origin) then return layout end
+      end
+    end
+  end
+  return nil
+end
+
+--- Resolve the C record layout for `ty` from `declarations`, preserving
+-- typedef-level `__attribute__((aligned(N)))` overrides along the typedef chain
+-- while never letting a custom-aligned typedef substitute for a bare tag.
+function find_layout(declarations: const {Declaration}, ty: CType): CRecordLayout?
+  const base = normalized(ty)
+  local current = strip_outer_qualifiers(ty)
+  while true do
+    case current
+    when typedef(origin, inner) then
+      const found? = find_typedef_layout(declarations, origin)
+      if found then return found end
+      current = strip_outer_qualifiers(inner)
+    else break
+    end
+  end
+  local fallback: CRecordLayout? = nil
+  local ambiguous = false
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const layout? = decl.layout
+    if layout then
+      const decl_ty = strip_outer_qualifiers(decl.ty)
+      case decl_ty
+      when tag() then if base:same(decl_ty) then return layout end
+      else
+        if base:same(normalized(decl_ty)) then
+          if layout.size % layout.alignment ~= 0 then
+            ambiguous = true
+          elseif not fallback then
+            fallback = layout
+          elseif fallback.alignment ~= layout.alignment then
+            ambiguous = true
+          end
+        end
+      end
+    end
+  end
+  if ambiguous then return nil end
+  return fallback
+end

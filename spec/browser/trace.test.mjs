@@ -193,24 +193,20 @@ async function executeRow(context, row, degraded, recordCost, profile) {
     return undefined;
   }
   function checkTrace(label, trace, missingSymbols) {
-    let currentStateTrace = trace;
     if (label === "nested_outer") {
-      // Only these parent-runner frames are absent from the capturing state's
-      // names table. D15 requires their exact raw fallbacks, not a blanket
-      // exception for nested traces or arbitrary mangled function names. The
-      // generated runner numbers the sorted cases, so adding a case before
-      // test_nested_capture or anywhere in the list moves these (and the
-      // matching pair in trace_support.c).
-      const parentLines = new Set();
-      for (const [line, symbol] of [[113, "titan_test_runner_ℳ_run_test_28_titan"],
-                                    [239, "titan_test_runner_ℳ_main_titan"]]) {
-        parentLines.add(exact(trace, "trace_cases__test_runner.titan", line, symbol));
-        context.assert(frameCount(trace, ": in " + symbol) === 1,
-          "nested trace duplicated/omitted parent raw fallback " + symbol);
+      for (const symbol of ["titan.test.execute", "titan.test.run"]) {
+        const suffix = ": in " + symbol;
+        const hits = trace.split("\n").filter(line => line.endsWith(suffix));
+        context.assert(hits.length === 1,
+          "nested trace duplicated/omitted parent runner frame " + symbol);
+        const re = webkit
+          ? new RegExp("^test\\.titan: in " + symbol.replace(/\./g, "\\.") + "$")
+          : new RegExp("^test\\.titan:[1-9][0-9]*: in " + symbol.replace(/\./g, "\\.") + "$");
+        context.assert(re.test(hits[0]),
+          "unexpected parent runner frame on " + context.engine + ": " + hits[0]);
       }
-      currentStateTrace = trace.split("\n").filter(line => !parentLines.has(line)).join("\n");
     }
-    context.assert(!/titanentry|_titan|wasm-function|\b0x[0-9a-f]|:0: in|dynCall_|trace_support\.c:/.test(currentStateTrace),
+    context.assert(!/titanentry|_titan|wasm-function|\b0x[0-9a-f]|:0: in|dynCall_|trace_support\.c:/.test(trace),
       "trace exposed internal/false location: " + label + "\n" + trace);
     for (const line of trace.split("\n")) {
       const match = /^([^:\n]+\.titan)(?::([0-9]+))?: in /.exec(line);
@@ -425,15 +421,18 @@ async function executeRow(context, row, degraded, recordCost, profile) {
     try {
       await instance.initialize();
       context.assert(controls, "trace fixture did not publish its test-owned observations");
+      await controls.traceReady();
       const metadata = controls.metadata();
-      context.assert(metadata && metadata.state === (degraded ? "degraded" : "ready"), "missing/wrong eager trace readiness");
+      context.assert(metadata && metadata.state === (degraded ? "degraded" : "ready"), "wrong trace readiness");
       context.assert(degraded ? typeof metadata.reason === "string" : metadata.reason === null, "invalid readiness reason");
       context.assert(warnings + occurrences(stderr, "Titan browser trace: ") === (degraded ? 1 : 0), "map load did not warn exactly once per degraded instance");
       if (recordCost && !degraded) {
         const wasm = await context.bytes(row.image.replace(/\.mjs$/, ".wasm"));
-        const table = await context.bytes(row.image.replace(/\.mjs$/, ".wasm.trace"));
+        const table = await context.bytes(row.image.replace(/\.mjs$/, ".wasm.trace.gz"));
+        const rawLength = table[0] === 0x1f && table[1] === 0x8b
+          ? new DataView(table.buffer, table.byteOffset + table.length - 4, 4).getUint32(0, true) : table.length;
         context.assert(Number.isFinite(metadata.loadMilliseconds) && metadata.loadMilliseconds >= 0 &&
-          Number.isSafeInteger(metadata.traceBytes) && metadata.traceBytes === table.length &&
+          Number.isSafeInteger(metadata.traceBytes) && metadata.traceBytes === rawLength &&
           Number.isSafeInteger(metadata.indexBytes) && metadata.indexBytes > 0, "invalid trace cost metadata");
         emit({traceCost: {wasmBytes: wasm.length, traceBytes: table.length, traceToWasmRatio: table.length / wasm.length,
           loadMilliseconds: metadata.loadMilliseconds, retainedIndexBytes: metadata.indexBytes}});

@@ -1,0 +1,14 @@
+foreign import "os_stdio_nonblock_probe.h"
+
+function main(args: {string}): integer
+  const child: string = args[1]
+  const mode: string = args[2]
+  if mode == "nonblocking" then
+    return ffi.run_stdio_nonblock_probe(child, 1) as integer
+  elseif mode == "exit-meta" then
+    return ffi.run_stdio_nonblock_probe(child, 2) as integer
+  elseif mode == "exit-write" then
+    return ffi.run_stdio_nonblock_probe(child, 3) as integer
+  end
+  return ffi.run_stdio_nonblock_probe(child, 0) as integer
+end

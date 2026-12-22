@@ -1,0 +1,14 @@
+-- S0 c_ffi_spec.lua@1700: C FFI code generation executes foreign module-variable initializers in declaration order
+foreign import "limits.h"
+foreign import "cffi_module_initializers.h"
+const maximum: integer = ffi.LLONG_MAX as integer
+const macro: integer = ffi.INITIALIZER_MACRO
+const enumeration: integer = ffi.INITIALIZER_ENUM
+native_value: integer = ffi.initializer_value
+const field: integer = ffi.initializer_object.number
+const indexed: integer = ffi.initializer_array[1]
+const first: integer = ffi.initializer_mark(1)
+second: integer = (ffi.initializer_pointer(2))
+const trace: integer = ffi.initializer_read_trace()
+local storage = foreign int.new_array(ffi.initializer_count())
+function count(): integer return #storage end

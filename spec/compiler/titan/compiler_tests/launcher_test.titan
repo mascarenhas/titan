@@ -1,0 +1,18 @@
+local test = import "test"
+local backend = import "titan-compiler.backend"
+local llvm = import "titan-compiler.llvm.titan"
+
+-- The runtime uses strcmp binary search, while the installation pass uses
+-- the original dependency-first list, including submodules from one bundle.
+function test_linked_catalog_order(_: test.Context)
+  const modules: const {backend.Module} = {
+    backend.Module("pkg.z", "bundle.so"), backend.Module("pkg.a", "bundle.so"),
+    backend.Module("pkg", nil), backend.Module("a_lib", "lib.so"), backend.Module("app", nil),
+  }
+  const order = llvm.catalog_order(modules)
+  const expected = {"a_lib", "app", "pkg", "pkg.a", "pkg.z"}
+  test.assert(#order == #modules)
+  for i = 1, #order do test.assert(modules[order[i]].name == expected[i]) end
+  test.assert(modules[order[3]].provider == nil and modules[order[5]].provider == "bundle.so")
+  test.assert(modules[1].name == "pkg.z" and modules[5].name == "app")
+end

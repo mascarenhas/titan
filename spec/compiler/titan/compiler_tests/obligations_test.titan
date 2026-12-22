@@ -1,0 +1,75 @@
+local test = import "test"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+
+local record Cancel
+  const stop: boolean
+end
+function Cancel:cancelled(): boolean return self.stop end
+local const active = Cancel(false)
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, label, message) then raise label .. ": " .. message
+    end
+  end
+end
+
+local function graph(root: string, files: {string: string}): resolver.Graph
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {}, "e-p:64:64",
+      target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("k", 32))
+  const host = resolver.memory(files)
+  const policy = resolver.Options(nil, "sdk", true)
+  return ok(resolver.resolve(host, {"src"}, spec, analysis.Request({root}, {}), nil, active, nil, policy))
+end
+
+function test_read_only_fallback_stops_at_public_boundary(_: test.Context)
+  const files = {
+    ["src/root.titan"] = [[local y = import 'z' local x = import 'a' local h = import 'helper']],
+    ["src/helper.titan"] = [[local a = import 'a']],
+    ["sdk/a.titan"] = [[local private = import 'nested.titan']],
+    ["sdk/nested.titan"] = [[local function hidden(): integer return 3 end]],
+    ["sdk/z.titan"] = "",
+  }
+  const source = graph("root", files)
+  test.assert(#source:diagnostics() == 0)
+  const library = ok(source:obligations({"root"}, true, active))
+  const needs = library:for_module("root")
+  test.assert(#needs == 2 and needs[1] == "a" and needs[2] == "z")
+  test.assert(library:check_only("a") and library:check_only("nested") and not library:check_only("helper"))
+  const root = ok(source:snapshot(1):checked("root"))
+  const ir = ok(lower.build(root, active, needs))
+  test.assert(#root:declared_interface().obligations == 0 and #ir.declared.obligations == 2)
+  const application = ok(source:obligations({"root"}, false, active))
+  test.assert(not application:check_only("a") and #application:for_module("root") == 0)
+  case source:obligations({"root"}, true, Cancel(true))
+  when cancelled() then
+  else raise "cancelled closure was published" end
+end
+
+function test_library_does_not_acquire_installed_privilege(_: test.Context)
+  const files = { ["src/root.titan"] = [[local d = import "dep.titan" function f(): integer return d.secret() end]],
+                  ["sdk/dep.titan"] = "local function secret(): integer return 17 end" }
+  const source = graph("root", files)
+  test.assert(#source:diagnostics() == 0 and not ok(source:obligations({"root"}, false, active)):check_only("dep"))
+  case source:obligations({"root"}, true, active)
+  when failed(issues) then
+    case issues[1].reason when external(_, code) then test.assert(code == "InstalledCollaboration")
+    else raise "unexpected collaboration diagnostic" end
+  else raise "installed private member escaped its package" end
+  const explicit = graph("dep", files)
+  test.assert(#explicit.ordered == 0 and #explicit:diagnostics() == 1)
+  files["src/dep.titan"] = files["sdk/dep.titan"]
+  const checkout = graph("root", files)
+  test.assert(not ok(checkout:obligations({"root"}, true, active)):check_only("dep"))
+end

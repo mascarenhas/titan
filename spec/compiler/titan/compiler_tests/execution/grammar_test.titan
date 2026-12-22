@@ -1,0 +1,33 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.grammar_mod"
+
+local const MOD = "compiler_tests.execution.grammar_mod"
+
+function test_grammar_semantics_module_members_marker_typedefs_and_spreads(_: test.Context)
+  test.assert(_m.marker_same())
+  test.assert(_m.marker_direct())
+  test.assert(_m.marker_generic())
+  test.assert(_m.calculate_typedef_alloc() == 15)
+  test.assert(_m.catch_adjusted_spread() == 23)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    -- L11
+    assert(m.exercise_members() == 8)
+    assert(m.exercise_members() == 9)
+    -- L28, L39
+    assert(m.marker_same())
+    assert(m.marker_direct())
+    assert(m.marker_generic())
+    -- L65
+    assert(m.calculate_typedef_alloc() == 15)
+    -- L79
+    assert(m.spread_first() == 117)
+    assert(m.spread_second(2, 5, 8) == 5)
+    assert(m.spread_second(2) == nil)
+    assert(m.spread_tail_count(2, 5, 8) == 4)
+    -- L105
+    assert(m.catch_adjusted_spread() == 23)
+  ]], "grammar_test")
+  const _ = chunk()
+end

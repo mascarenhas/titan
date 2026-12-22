@@ -1,0 +1,83 @@
+record Box
+  factor: integer
+end
+
+function pick(a: integer?, b: boolean): integer
+  local score = 0
+  if not a then score = score + 1 else score = score + (a as integer) end
+  if not b then score = score + 10 end
+  return score
+end
+
+function Box:add(a: integer?, b: boolean): integer
+  local score = self.factor
+  if not a then score = score + 1 else score = score + (a as integer) end
+  if not b then score = score + 10 end
+  return score
+end
+
+function run_direct_pad(): integer
+  const box = Box(5)
+  return pick() + pick(2, true) + box:add() + box:add(3, true)
+end
+
+function target_fc(a: integer?, b: boolean): integer
+  if not a and not b then return 42 else return 0 end
+end
+
+function call_exact(): integer
+  const f: function (integer?, boolean): integer = target_fc
+  return f()
+end
+
+function call_generic(f: function (integer?, boolean): integer): integer
+  return f()
+end
+
+function second_val(first: value, following: value): value
+  return following
+end
+
+function exercise_hidden_nil(): boolean
+  const fixed: function (value): value = second_val
+  const tailed: function (value, ...: value): value = second_val
+  return fixed("a") == nil and
+    tailed("a") == nil and
+    tailed("a", "b") == "b" and
+    tailed("a", "b", "ignored") == "b"
+end
+
+function spread_short(...: integer): integer
+  return pick(...)
+end
+
+function target_var(a: integer?, b: boolean, ...: integer): integer
+  local score = 0
+  if not a then score = score + 1 else score = score + (a as integer) end
+  if not b then score = score + 10 end
+  if #... > 0 then score = score + #... * 100 + ...[1] end
+  return score
+end
+
+function spread_borrowed(...: integer): integer
+  return target_var(...)
+end
+
+function target_boxed(a: value, ...: value): integer
+  if a ~= 3 then return -1 end
+  const boxed: value = #... as value
+  if boxed ~= #... then return -2 end
+  return #...
+end
+
+function spread_coerced(...: integer): integer
+  return target_boxed(...)
+end
+
+function entry_pad(a: integer?, b: boolean): integer
+  return pick(a, b)
+end
+
+function need_int(x: integer): integer
+  return x
+end

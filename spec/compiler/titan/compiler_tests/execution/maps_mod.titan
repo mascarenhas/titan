@@ -1,0 +1,1053 @@
+--- Map execution fixture: Lua wrong-type mutation, key coercion, and full
+-- 8x8 key/value type combination matrix for declare, assign, and index.
+-- Migrated from spec/coder/coder_spec.lua (L3919, L4083 x3, L4089).
+
+record Point
+  x: integer
+  y: integer
+end
+
+function array_one(): {integer} return {10, 20} end
+function array_two(): {integer} return {} end
+
+function bump_foo(m: {string: integer}): {string: integer}
+  m["foo"] = m["foo"] + 10
+  return m
+end
+
+function coerce_key_int_to_float(): string
+  const a: {float: string} = {}
+  a[1] = "foo"
+  return a[1.0]
+end
+
+function coerce_key_float_to_int(): string
+  const a: {float: string} = {}
+  a[1.0] = "foo"
+  return a[1]
+end
+
+function dec_1_1(k1: value, k2: value, v1: value, v2: value): {value: value}
+  const m: {value: value} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_1_1(k1: value, k2: value, v1: value, v2: value): {value: value}
+  const m: {value: value} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_1_1(k1: value, k2: value, v1: value, v2: value): value
+  const m: {value: value} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_1_2(k1: value, k2: value, _v1: boolean, _v2: boolean): {value: boolean}
+  const m: {value: boolean} = {[k1] = true, [k2] = false}
+  return m
+end
+function asg_1_2(k1: value, k2: value, _v1: boolean, _v2: boolean): {value: boolean}
+  const m: {value: boolean} = {}
+  m[k1] = true
+  m[k2] = false
+  return m
+end
+function idx_1_2(k1: value, k2: value, _v1: boolean, _v2: boolean): boolean
+  const m: {value: boolean} = {}
+  m[k1] = true
+  m[k2] = false
+  return m[k1]
+end
+function dec_1_3(k1: value, k2: value, _v1: integer, _v2: integer): {value: integer}
+  const m: {value: integer} = {[k1] = 1984, [k2] = 2112}
+  return m
+end
+function asg_1_3(k1: value, k2: value, _v1: integer, _v2: integer): {value: integer}
+  const m: {value: integer} = {}
+  m[k1] = 1984
+  m[k2] = 2112
+  return m
+end
+function idx_1_3(k1: value, k2: value, _v1: integer, _v2: integer): integer
+  const m: {value: integer} = {}
+  m[k1] = 1984
+  m[k2] = 2112
+  return m[k1]
+end
+function dec_1_4(k1: value, k2: value, _v1: float, _v2: float): {value: float}
+  const m: {value: float} = {[k1] = 2.5, [k2] = 3.14}
+  return m
+end
+function asg_1_4(k1: value, k2: value, _v1: float, _v2: float): {value: float}
+  const m: {value: float} = {}
+  m[k1] = 2.5
+  m[k2] = 3.14
+  return m
+end
+function idx_1_4(k1: value, k2: value, _v1: float, _v2: float): float
+  const m: {value: float} = {}
+  m[k1] = 2.5
+  m[k2] = 3.14
+  return m[k1]
+end
+function dec_1_5(k1: value, k2: value, _v1: string, _v2: string): {value: string}
+  const m: {value: string} = {[k1] = "hello", [k2] = "world"}
+  return m
+end
+function asg_1_5(k1: value, k2: value, _v1: string, _v2: string): {value: string}
+  const m: {value: string} = {}
+  m[k1] = "hello"
+  m[k2] = "world"
+  return m
+end
+function idx_1_5(k1: value, k2: value, _v1: string, _v2: string): string
+  const m: {value: string} = {}
+  m[k1] = "hello"
+  m[k2] = "world"
+  return m[k1]
+end
+function dec_1_6(k1: value, k2: value, v1: {integer}, v2: {integer}): {value: {integer}}
+  const m: {value: {integer}} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_1_6(k1: value, k2: value, v1: {integer}, v2: {integer}): {value: {integer}}
+  const m: {value: {integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_1_6(k1: value, k2: value, v1: {integer}, v2: {integer}): {integer}
+  const m: {value: {integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_1_7(k1: value, k2: value, v1: {string:integer}, v2: {string:integer}): {value: {string:integer}}
+  const m: {value: {string:integer}} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_1_7(k1: value, k2: value, v1: {string:integer}, v2: {string:integer}): {value: {string:integer}}
+  const m: {value: {string:integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_1_7(k1: value, k2: value, v1: {string:integer}, v2: {string:integer}): {string:integer}
+  const m: {value: {string:integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_1_8(k1: value, k2: value, v1: Point, v2: Point): {value: Point}
+  const m: {value: Point} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_1_8(k1: value, k2: value, v1: Point, v2: Point): {value: Point}
+  const m: {value: Point} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_1_8(k1: value, k2: value, v1: Point, v2: Point): Point
+  const m: {value: Point} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_2_1(_k1: boolean, _k2: boolean, v1: value, v2: value): {boolean: value}
+  const m: {boolean: value} = {[true] = v1, [false] = v2}
+  return m
+end
+function asg_2_1(_k1: boolean, _k2: boolean, v1: value, v2: value): {boolean: value}
+  const m: {boolean: value} = {}
+  m[true] = v1
+  m[false] = v2
+  return m
+end
+function idx_2_1(_k1: boolean, _k2: boolean, v1: value, v2: value): value
+  const m: {boolean: value} = {}
+  m[true] = v1
+  m[false] = v2
+  return m[true]
+end
+function dec_2_2(_k1: boolean, _k2: boolean, _v1: boolean, _v2: boolean): {boolean: boolean}
+  const m: {boolean: boolean} = {[true] = true, [false] = false}
+  return m
+end
+function asg_2_2(_k1: boolean, _k2: boolean, _v1: boolean, _v2: boolean): {boolean: boolean}
+  const m: {boolean: boolean} = {}
+  m[true] = true
+  m[false] = false
+  return m
+end
+function idx_2_2(_k1: boolean, _k2: boolean, _v1: boolean, _v2: boolean): boolean
+  const m: {boolean: boolean} = {}
+  m[true] = true
+  m[false] = false
+  return m[true]
+end
+function dec_2_3(_k1: boolean, _k2: boolean, _v1: integer, _v2: integer): {boolean: integer}
+  const m: {boolean: integer} = {[true] = 1984, [false] = 2112}
+  return m
+end
+function asg_2_3(_k1: boolean, _k2: boolean, _v1: integer, _v2: integer): {boolean: integer}
+  const m: {boolean: integer} = {}
+  m[true] = 1984
+  m[false] = 2112
+  return m
+end
+function idx_2_3(_k1: boolean, _k2: boolean, _v1: integer, _v2: integer): integer
+  const m: {boolean: integer} = {}
+  m[true] = 1984
+  m[false] = 2112
+  return m[true]
+end
+function dec_2_4(_k1: boolean, _k2: boolean, _v1: float, _v2: float): {boolean: float}
+  const m: {boolean: float} = {[true] = 2.5, [false] = 3.14}
+  return m
+end
+function asg_2_4(_k1: boolean, _k2: boolean, _v1: float, _v2: float): {boolean: float}
+  const m: {boolean: float} = {}
+  m[true] = 2.5
+  m[false] = 3.14
+  return m
+end
+function idx_2_4(_k1: boolean, _k2: boolean, _v1: float, _v2: float): float
+  const m: {boolean: float} = {}
+  m[true] = 2.5
+  m[false] = 3.14
+  return m[true]
+end
+function dec_2_5(_k1: boolean, _k2: boolean, _v1: string, _v2: string): {boolean: string}
+  const m: {boolean: string} = {[true] = "hello", [false] = "world"}
+  return m
+end
+function asg_2_5(_k1: boolean, _k2: boolean, _v1: string, _v2: string): {boolean: string}
+  const m: {boolean: string} = {}
+  m[true] = "hello"
+  m[false] = "world"
+  return m
+end
+function idx_2_5(_k1: boolean, _k2: boolean, _v1: string, _v2: string): string
+  const m: {boolean: string} = {}
+  m[true] = "hello"
+  m[false] = "world"
+  return m[true]
+end
+function dec_2_6(_k1: boolean, _k2: boolean, v1: {integer}, v2: {integer}): {boolean: {integer}}
+  const m: {boolean: {integer}} = {[true] = v1, [false] = v2}
+  return m
+end
+function asg_2_6(_k1: boolean, _k2: boolean, v1: {integer}, v2: {integer}): {boolean: {integer}}
+  const m: {boolean: {integer}} = {}
+  m[true] = v1
+  m[false] = v2
+  return m
+end
+function idx_2_6(_k1: boolean, _k2: boolean, v1: {integer}, v2: {integer}): {integer}
+  const m: {boolean: {integer}} = {}
+  m[true] = v1
+  m[false] = v2
+  return m[true]
+end
+function dec_2_7(_k1: boolean, _k2: boolean, v1: {string:integer}, v2: {string:integer}): {boolean: {string:integer}}
+  const m: {boolean: {string:integer}} = {[true] = v1, [false] = v2}
+  return m
+end
+function asg_2_7(_k1: boolean, _k2: boolean, v1: {string:integer}, v2: {string:integer}): {boolean: {string:integer}}
+  const m: {boolean: {string:integer}} = {}
+  m[true] = v1
+  m[false] = v2
+  return m
+end
+function idx_2_7(_k1: boolean, _k2: boolean, v1: {string:integer}, v2: {string:integer}): {string:integer}
+  const m: {boolean: {string:integer}} = {}
+  m[true] = v1
+  m[false] = v2
+  return m[true]
+end
+function dec_2_8(_k1: boolean, _k2: boolean, v1: Point, v2: Point): {boolean: Point}
+  const m: {boolean: Point} = {[true] = v1, [false] = v2}
+  return m
+end
+function asg_2_8(_k1: boolean, _k2: boolean, v1: Point, v2: Point): {boolean: Point}
+  const m: {boolean: Point} = {}
+  m[true] = v1
+  m[false] = v2
+  return m
+end
+function idx_2_8(_k1: boolean, _k2: boolean, v1: Point, v2: Point): Point
+  const m: {boolean: Point} = {}
+  m[true] = v1
+  m[false] = v2
+  return m[true]
+end
+function dec_3_1(_k1: integer, _k2: integer, v1: value, v2: value): {integer: value}
+  const m: {integer: value} = {[1984] = v1, [2112] = v2}
+  return m
+end
+function asg_3_1(_k1: integer, _k2: integer, v1: value, v2: value): {integer: value}
+  const m: {integer: value} = {}
+  m[1984] = v1
+  m[2112] = v2
+  return m
+end
+function idx_3_1(_k1: integer, _k2: integer, v1: value, v2: value): value
+  const m: {integer: value} = {}
+  m[1984] = v1
+  m[2112] = v2
+  return m[1984]
+end
+function dec_3_2(_k1: integer, _k2: integer, _v1: boolean, _v2: boolean): {integer: boolean}
+  const m: {integer: boolean} = {[1984] = true, [2112] = false}
+  return m
+end
+function asg_3_2(_k1: integer, _k2: integer, _v1: boolean, _v2: boolean): {integer: boolean}
+  const m: {integer: boolean} = {}
+  m[1984] = true
+  m[2112] = false
+  return m
+end
+function idx_3_2(_k1: integer, _k2: integer, _v1: boolean, _v2: boolean): boolean
+  const m: {integer: boolean} = {}
+  m[1984] = true
+  m[2112] = false
+  return m[1984]
+end
+function dec_3_3(_k1: integer, _k2: integer, _v1: integer, _v2: integer): {integer: integer}
+  const m: {integer: integer} = {[1984] = 1984, [2112] = 2112}
+  return m
+end
+function asg_3_3(_k1: integer, _k2: integer, _v1: integer, _v2: integer): {integer: integer}
+  const m: {integer: integer} = {}
+  m[1984] = 1984
+  m[2112] = 2112
+  return m
+end
+function idx_3_3(_k1: integer, _k2: integer, _v1: integer, _v2: integer): integer
+  const m: {integer: integer} = {}
+  m[1984] = 1984
+  m[2112] = 2112
+  return m[1984]
+end
+function dec_3_4(_k1: integer, _k2: integer, _v1: float, _v2: float): {integer: float}
+  const m: {integer: float} = {[1984] = 2.5, [2112] = 3.14}
+  return m
+end
+function asg_3_4(_k1: integer, _k2: integer, _v1: float, _v2: float): {integer: float}
+  const m: {integer: float} = {}
+  m[1984] = 2.5
+  m[2112] = 3.14
+  return m
+end
+function idx_3_4(_k1: integer, _k2: integer, _v1: float, _v2: float): float
+  const m: {integer: float} = {}
+  m[1984] = 2.5
+  m[2112] = 3.14
+  return m[1984]
+end
+function dec_3_5(_k1: integer, _k2: integer, _v1: string, _v2: string): {integer: string}
+  const m: {integer: string} = {[1984] = "hello", [2112] = "world"}
+  return m
+end
+function asg_3_5(_k1: integer, _k2: integer, _v1: string, _v2: string): {integer: string}
+  const m: {integer: string} = {}
+  m[1984] = "hello"
+  m[2112] = "world"
+  return m
+end
+function idx_3_5(_k1: integer, _k2: integer, _v1: string, _v2: string): string
+  const m: {integer: string} = {}
+  m[1984] = "hello"
+  m[2112] = "world"
+  return m[1984]
+end
+function dec_3_6(_k1: integer, _k2: integer, v1: {integer}, v2: {integer}): {integer: {integer}}
+  const m: {integer: {integer}} = {[1984] = v1, [2112] = v2}
+  return m
+end
+function asg_3_6(_k1: integer, _k2: integer, v1: {integer}, v2: {integer}): {integer: {integer}}
+  const m: {integer: {integer}} = {}
+  m[1984] = v1
+  m[2112] = v2
+  return m
+end
+function idx_3_6(_k1: integer, _k2: integer, v1: {integer}, v2: {integer}): {integer}
+  const m: {integer: {integer}} = {}
+  m[1984] = v1
+  m[2112] = v2
+  return m[1984]
+end
+function dec_3_7(_k1: integer, _k2: integer, v1: {string:integer}, v2: {string:integer}): {integer: {string:integer}}
+  const m: {integer: {string:integer}} = {[1984] = v1, [2112] = v2}
+  return m
+end
+function asg_3_7(_k1: integer, _k2: integer, v1: {string:integer}, v2: {string:integer}): {integer: {string:integer}}
+  const m: {integer: {string:integer}} = {}
+  m[1984] = v1
+  m[2112] = v2
+  return m
+end
+function idx_3_7(_k1: integer, _k2: integer, v1: {string:integer}, v2: {string:integer}): {string:integer}
+  const m: {integer: {string:integer}} = {}
+  m[1984] = v1
+  m[2112] = v2
+  return m[1984]
+end
+function dec_3_8(_k1: integer, _k2: integer, v1: Point, v2: Point): {integer: Point}
+  const m: {integer: Point} = {[1984] = v1, [2112] = v2}
+  return m
+end
+function asg_3_8(_k1: integer, _k2: integer, v1: Point, v2: Point): {integer: Point}
+  const m: {integer: Point} = {}
+  m[1984] = v1
+  m[2112] = v2
+  return m
+end
+function idx_3_8(_k1: integer, _k2: integer, v1: Point, v2: Point): Point
+  const m: {integer: Point} = {}
+  m[1984] = v1
+  m[2112] = v2
+  return m[1984]
+end
+function dec_4_1(_k1: float, _k2: float, v1: value, v2: value): {float: value}
+  const m: {float: value} = {[2.5] = v1, [3.14] = v2}
+  return m
+end
+function asg_4_1(_k1: float, _k2: float, v1: value, v2: value): {float: value}
+  const m: {float: value} = {}
+  m[2.5] = v1
+  m[3.14] = v2
+  return m
+end
+function idx_4_1(_k1: float, _k2: float, v1: value, v2: value): value
+  const m: {float: value} = {}
+  m[2.5] = v1
+  m[3.14] = v2
+  return m[2.5]
+end
+function dec_4_2(_k1: float, _k2: float, _v1: boolean, _v2: boolean): {float: boolean}
+  const m: {float: boolean} = {[2.5] = true, [3.14] = false}
+  return m
+end
+function asg_4_2(_k1: float, _k2: float, _v1: boolean, _v2: boolean): {float: boolean}
+  const m: {float: boolean} = {}
+  m[2.5] = true
+  m[3.14] = false
+  return m
+end
+function idx_4_2(_k1: float, _k2: float, _v1: boolean, _v2: boolean): boolean
+  const m: {float: boolean} = {}
+  m[2.5] = true
+  m[3.14] = false
+  return m[2.5]
+end
+function dec_4_3(_k1: float, _k2: float, _v1: integer, _v2: integer): {float: integer}
+  const m: {float: integer} = {[2.5] = 1984, [3.14] = 2112}
+  return m
+end
+function asg_4_3(_k1: float, _k2: float, _v1: integer, _v2: integer): {float: integer}
+  const m: {float: integer} = {}
+  m[2.5] = 1984
+  m[3.14] = 2112
+  return m
+end
+function idx_4_3(_k1: float, _k2: float, _v1: integer, _v2: integer): integer
+  const m: {float: integer} = {}
+  m[2.5] = 1984
+  m[3.14] = 2112
+  return m[2.5]
+end
+function dec_4_4(_k1: float, _k2: float, _v1: float, _v2: float): {float: float}
+  const m: {float: float} = {[2.5] = 2.5, [3.14] = 3.14}
+  return m
+end
+function asg_4_4(_k1: float, _k2: float, _v1: float, _v2: float): {float: float}
+  const m: {float: float} = {}
+  m[2.5] = 2.5
+  m[3.14] = 3.14
+  return m
+end
+function idx_4_4(_k1: float, _k2: float, _v1: float, _v2: float): float
+  const m: {float: float} = {}
+  m[2.5] = 2.5
+  m[3.14] = 3.14
+  return m[2.5]
+end
+function dec_4_5(_k1: float, _k2: float, _v1: string, _v2: string): {float: string}
+  const m: {float: string} = {[2.5] = "hello", [3.14] = "world"}
+  return m
+end
+function asg_4_5(_k1: float, _k2: float, _v1: string, _v2: string): {float: string}
+  const m: {float: string} = {}
+  m[2.5] = "hello"
+  m[3.14] = "world"
+  return m
+end
+function idx_4_5(_k1: float, _k2: float, _v1: string, _v2: string): string
+  const m: {float: string} = {}
+  m[2.5] = "hello"
+  m[3.14] = "world"
+  return m[2.5]
+end
+function dec_4_6(_k1: float, _k2: float, v1: {integer}, v2: {integer}): {float: {integer}}
+  const m: {float: {integer}} = {[2.5] = v1, [3.14] = v2}
+  return m
+end
+function asg_4_6(_k1: float, _k2: float, v1: {integer}, v2: {integer}): {float: {integer}}
+  const m: {float: {integer}} = {}
+  m[2.5] = v1
+  m[3.14] = v2
+  return m
+end
+function idx_4_6(_k1: float, _k2: float, v1: {integer}, v2: {integer}): {integer}
+  const m: {float: {integer}} = {}
+  m[2.5] = v1
+  m[3.14] = v2
+  return m[2.5]
+end
+function dec_4_7(_k1: float, _k2: float, v1: {string:integer}, v2: {string:integer}): {float: {string:integer}}
+  const m: {float: {string:integer}} = {[2.5] = v1, [3.14] = v2}
+  return m
+end
+function asg_4_7(_k1: float, _k2: float, v1: {string:integer}, v2: {string:integer}): {float: {string:integer}}
+  const m: {float: {string:integer}} = {}
+  m[2.5] = v1
+  m[3.14] = v2
+  return m
+end
+function idx_4_7(_k1: float, _k2: float, v1: {string:integer}, v2: {string:integer}): {string:integer}
+  const m: {float: {string:integer}} = {}
+  m[2.5] = v1
+  m[3.14] = v2
+  return m[2.5]
+end
+function dec_4_8(_k1: float, _k2: float, v1: Point, v2: Point): {float: Point}
+  const m: {float: Point} = {[2.5] = v1, [3.14] = v2}
+  return m
+end
+function asg_4_8(_k1: float, _k2: float, v1: Point, v2: Point): {float: Point}
+  const m: {float: Point} = {}
+  m[2.5] = v1
+  m[3.14] = v2
+  return m
+end
+function idx_4_8(_k1: float, _k2: float, v1: Point, v2: Point): Point
+  const m: {float: Point} = {}
+  m[2.5] = v1
+  m[3.14] = v2
+  return m[2.5]
+end
+function dec_5_1(_k1: string, _k2: string, v1: value, v2: value): {string: value}
+  const m: {string: value} = {["hello"] = v1, ["world"] = v2}
+  return m
+end
+function asg_5_1(_k1: string, _k2: string, v1: value, v2: value): {string: value}
+  const m: {string: value} = {}
+  m["hello"] = v1
+  m["world"] = v2
+  return m
+end
+function idx_5_1(_k1: string, _k2: string, v1: value, v2: value): value
+  const m: {string: value} = {}
+  m["hello"] = v1
+  m["world"] = v2
+  return m["hello"]
+end
+function dec_5_2(_k1: string, _k2: string, _v1: boolean, _v2: boolean): {string: boolean}
+  const m: {string: boolean} = {["hello"] = true, ["world"] = false}
+  return m
+end
+function asg_5_2(_k1: string, _k2: string, _v1: boolean, _v2: boolean): {string: boolean}
+  const m: {string: boolean} = {}
+  m["hello"] = true
+  m["world"] = false
+  return m
+end
+function idx_5_2(_k1: string, _k2: string, _v1: boolean, _v2: boolean): boolean
+  const m: {string: boolean} = {}
+  m["hello"] = true
+  m["world"] = false
+  return m["hello"]
+end
+function dec_5_3(_k1: string, _k2: string, _v1: integer, _v2: integer): {string: integer}
+  const m: {string: integer} = {["hello"] = 1984, ["world"] = 2112}
+  return m
+end
+function asg_5_3(_k1: string, _k2: string, _v1: integer, _v2: integer): {string: integer}
+  const m: {string: integer} = {}
+  m["hello"] = 1984
+  m["world"] = 2112
+  return m
+end
+function idx_5_3(_k1: string, _k2: string, _v1: integer, _v2: integer): integer
+  const m: {string: integer} = {}
+  m["hello"] = 1984
+  m["world"] = 2112
+  return m["hello"]
+end
+function dec_5_4(_k1: string, _k2: string, _v1: float, _v2: float): {string: float}
+  const m: {string: float} = {["hello"] = 2.5, ["world"] = 3.14}
+  return m
+end
+function asg_5_4(_k1: string, _k2: string, _v1: float, _v2: float): {string: float}
+  const m: {string: float} = {}
+  m["hello"] = 2.5
+  m["world"] = 3.14
+  return m
+end
+function idx_5_4(_k1: string, _k2: string, _v1: float, _v2: float): float
+  const m: {string: float} = {}
+  m["hello"] = 2.5
+  m["world"] = 3.14
+  return m["hello"]
+end
+function dec_5_5(_k1: string, _k2: string, _v1: string, _v2: string): {string: string}
+  const m: {string: string} = {["hello"] = "hello", ["world"] = "world"}
+  return m
+end
+function asg_5_5(_k1: string, _k2: string, _v1: string, _v2: string): {string: string}
+  const m: {string: string} = {}
+  m["hello"] = "hello"
+  m["world"] = "world"
+  return m
+end
+function idx_5_5(_k1: string, _k2: string, _v1: string, _v2: string): string
+  const m: {string: string} = {}
+  m["hello"] = "hello"
+  m["world"] = "world"
+  return m["hello"]
+end
+function dec_5_6(_k1: string, _k2: string, v1: {integer}, v2: {integer}): {string: {integer}}
+  const m: {string: {integer}} = {["hello"] = v1, ["world"] = v2}
+  return m
+end
+function asg_5_6(_k1: string, _k2: string, v1: {integer}, v2: {integer}): {string: {integer}}
+  const m: {string: {integer}} = {}
+  m["hello"] = v1
+  m["world"] = v2
+  return m
+end
+function idx_5_6(_k1: string, _k2: string, v1: {integer}, v2: {integer}): {integer}
+  const m: {string: {integer}} = {}
+  m["hello"] = v1
+  m["world"] = v2
+  return m["hello"]
+end
+function dec_5_7(_k1: string, _k2: string, v1: {string:integer}, v2: {string:integer}): {string: {string:integer}}
+  const m: {string: {string:integer}} = {["hello"] = v1, ["world"] = v2}
+  return m
+end
+function asg_5_7(_k1: string, _k2: string, v1: {string:integer}, v2: {string:integer}): {string: {string:integer}}
+  const m: {string: {string:integer}} = {}
+  m["hello"] = v1
+  m["world"] = v2
+  return m
+end
+function idx_5_7(_k1: string, _k2: string, v1: {string:integer}, v2: {string:integer}): {string:integer}
+  const m: {string: {string:integer}} = {}
+  m["hello"] = v1
+  m["world"] = v2
+  return m["hello"]
+end
+function dec_5_8(_k1: string, _k2: string, v1: Point, v2: Point): {string: Point}
+  const m: {string: Point} = {["hello"] = v1, ["world"] = v2}
+  return m
+end
+function asg_5_8(_k1: string, _k2: string, v1: Point, v2: Point): {string: Point}
+  const m: {string: Point} = {}
+  m["hello"] = v1
+  m["world"] = v2
+  return m
+end
+function idx_5_8(_k1: string, _k2: string, v1: Point, v2: Point): Point
+  const m: {string: Point} = {}
+  m["hello"] = v1
+  m["world"] = v2
+  return m["hello"]
+end
+function dec_6_1(k1: {integer}, k2: {integer}, v1: value, v2: value): {{integer}: value}
+  const m: {{integer}: value} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_6_1(k1: {integer}, k2: {integer}, v1: value, v2: value): {{integer}: value}
+  const m: {{integer}: value} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_6_1(k1: {integer}, k2: {integer}, v1: value, v2: value): value
+  const m: {{integer}: value} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_6_2(k1: {integer}, k2: {integer}, _v1: boolean, _v2: boolean): {{integer}: boolean}
+  const m: {{integer}: boolean} = {[k1] = true, [k2] = false}
+  return m
+end
+function asg_6_2(k1: {integer}, k2: {integer}, _v1: boolean, _v2: boolean): {{integer}: boolean}
+  const m: {{integer}: boolean} = {}
+  m[k1] = true
+  m[k2] = false
+  return m
+end
+function idx_6_2(k1: {integer}, k2: {integer}, _v1: boolean, _v2: boolean): boolean
+  const m: {{integer}: boolean} = {}
+  m[k1] = true
+  m[k2] = false
+  return m[k1]
+end
+function dec_6_3(k1: {integer}, k2: {integer}, _v1: integer, _v2: integer): {{integer}: integer}
+  const m: {{integer}: integer} = {[k1] = 1984, [k2] = 2112}
+  return m
+end
+function asg_6_3(k1: {integer}, k2: {integer}, _v1: integer, _v2: integer): {{integer}: integer}
+  const m: {{integer}: integer} = {}
+  m[k1] = 1984
+  m[k2] = 2112
+  return m
+end
+function idx_6_3(k1: {integer}, k2: {integer}, _v1: integer, _v2: integer): integer
+  const m: {{integer}: integer} = {}
+  m[k1] = 1984
+  m[k2] = 2112
+  return m[k1]
+end
+function dec_6_4(k1: {integer}, k2: {integer}, _v1: float, _v2: float): {{integer}: float}
+  const m: {{integer}: float} = {[k1] = 2.5, [k2] = 3.14}
+  return m
+end
+function asg_6_4(k1: {integer}, k2: {integer}, _v1: float, _v2: float): {{integer}: float}
+  const m: {{integer}: float} = {}
+  m[k1] = 2.5
+  m[k2] = 3.14
+  return m
+end
+function idx_6_4(k1: {integer}, k2: {integer}, _v1: float, _v2: float): float
+  const m: {{integer}: float} = {}
+  m[k1] = 2.5
+  m[k2] = 3.14
+  return m[k1]
+end
+function dec_6_5(k1: {integer}, k2: {integer}, _v1: string, _v2: string): {{integer}: string}
+  const m: {{integer}: string} = {[k1] = "hello", [k2] = "world"}
+  return m
+end
+function asg_6_5(k1: {integer}, k2: {integer}, _v1: string, _v2: string): {{integer}: string}
+  const m: {{integer}: string} = {}
+  m[k1] = "hello"
+  m[k2] = "world"
+  return m
+end
+function idx_6_5(k1: {integer}, k2: {integer}, _v1: string, _v2: string): string
+  const m: {{integer}: string} = {}
+  m[k1] = "hello"
+  m[k2] = "world"
+  return m[k1]
+end
+function dec_6_6(k1: {integer}, k2: {integer}, v1: {integer}, v2: {integer}): {{integer}: {integer}}
+  const m: {{integer}: {integer}} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_6_6(k1: {integer}, k2: {integer}, v1: {integer}, v2: {integer}): {{integer}: {integer}}
+  const m: {{integer}: {integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_6_6(k1: {integer}, k2: {integer}, v1: {integer}, v2: {integer}): {integer}
+  const m: {{integer}: {integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_6_7(k1: {integer}, k2: {integer}, v1: {string:integer}, v2: {string:integer}): {{integer}: {string:integer}}
+  const m: {{integer}: {string:integer}} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_6_7(k1: {integer}, k2: {integer}, v1: {string:integer}, v2: {string:integer}): {{integer}: {string:integer}}
+  const m: {{integer}: {string:integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_6_7(k1: {integer}, k2: {integer}, v1: {string:integer}, v2: {string:integer}): {string:integer}
+  const m: {{integer}: {string:integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_6_8(k1: {integer}, k2: {integer}, v1: Point, v2: Point): {{integer}: Point}
+  const m: {{integer}: Point} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_6_8(k1: {integer}, k2: {integer}, v1: Point, v2: Point): {{integer}: Point}
+  const m: {{integer}: Point} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_6_8(k1: {integer}, k2: {integer}, v1: Point, v2: Point): Point
+  const m: {{integer}: Point} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_7_1(k1: {string:integer}, k2: {string:integer}, v1: value, v2: value): {{string:integer}: value}
+  const m: {{string:integer}: value} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_7_1(k1: {string:integer}, k2: {string:integer}, v1: value, v2: value): {{string:integer}: value}
+  const m: {{string:integer}: value} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_7_1(k1: {string:integer}, k2: {string:integer}, v1: value, v2: value): value
+  const m: {{string:integer}: value} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_7_2(k1: {string:integer}, k2: {string:integer}, _v1: boolean, _v2: boolean): {{string:integer}: boolean}
+  const m: {{string:integer}: boolean} = {[k1] = true, [k2] = false}
+  return m
+end
+function asg_7_2(k1: {string:integer}, k2: {string:integer}, _v1: boolean, _v2: boolean): {{string:integer}: boolean}
+  const m: {{string:integer}: boolean} = {}
+  m[k1] = true
+  m[k2] = false
+  return m
+end
+function idx_7_2(k1: {string:integer}, k2: {string:integer}, _v1: boolean, _v2: boolean): boolean
+  const m: {{string:integer}: boolean} = {}
+  m[k1] = true
+  m[k2] = false
+  return m[k1]
+end
+function dec_7_3(k1: {string:integer}, k2: {string:integer}, _v1: integer, _v2: integer): {{string:integer}: integer}
+  const m: {{string:integer}: integer} = {[k1] = 1984, [k2] = 2112}
+  return m
+end
+function asg_7_3(k1: {string:integer}, k2: {string:integer}, _v1: integer, _v2: integer): {{string:integer}: integer}
+  const m: {{string:integer}: integer} = {}
+  m[k1] = 1984
+  m[k2] = 2112
+  return m
+end
+function idx_7_3(k1: {string:integer}, k2: {string:integer}, _v1: integer, _v2: integer): integer
+  const m: {{string:integer}: integer} = {}
+  m[k1] = 1984
+  m[k2] = 2112
+  return m[k1]
+end
+function dec_7_4(k1: {string:integer}, k2: {string:integer}, _v1: float, _v2: float): {{string:integer}: float}
+  const m: {{string:integer}: float} = {[k1] = 2.5, [k2] = 3.14}
+  return m
+end
+function asg_7_4(k1: {string:integer}, k2: {string:integer}, _v1: float, _v2: float): {{string:integer}: float}
+  const m: {{string:integer}: float} = {}
+  m[k1] = 2.5
+  m[k2] = 3.14
+  return m
+end
+function idx_7_4(k1: {string:integer}, k2: {string:integer}, _v1: float, _v2: float): float
+  const m: {{string:integer}: float} = {}
+  m[k1] = 2.5
+  m[k2] = 3.14
+  return m[k1]
+end
+function dec_7_5(k1: {string:integer}, k2: {string:integer}, _v1: string, _v2: string): {{string:integer}: string}
+  const m: {{string:integer}: string} = {[k1] = "hello", [k2] = "world"}
+  return m
+end
+function asg_7_5(k1: {string:integer}, k2: {string:integer}, _v1: string, _v2: string): {{string:integer}: string}
+  const m: {{string:integer}: string} = {}
+  m[k1] = "hello"
+  m[k2] = "world"
+  return m
+end
+function idx_7_5(k1: {string:integer}, k2: {string:integer}, _v1: string, _v2: string): string
+  const m: {{string:integer}: string} = {}
+  m[k1] = "hello"
+  m[k2] = "world"
+  return m[k1]
+end
+function dec_7_6(k1: {string:integer}, k2: {string:integer}, v1: {integer}, v2: {integer}): {{string:integer}: {integer}}
+  const m: {{string:integer}: {integer}} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_7_6(k1: {string:integer}, k2: {string:integer}, v1: {integer}, v2: {integer}): {{string:integer}: {integer}}
+  const m: {{string:integer}: {integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_7_6(k1: {string:integer}, k2: {string:integer}, v1: {integer}, v2: {integer}): {integer}
+  const m: {{string:integer}: {integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_7_7(k1: {string:integer}, k2: {string:integer}, v1: {string:integer}, v2: {string:integer}): {{string:integer}: {string:integer}}
+  const m: {{string:integer}: {string:integer}} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_7_7(k1: {string:integer}, k2: {string:integer}, v1: {string:integer}, v2: {string:integer}): {{string:integer}: {string:integer}}
+  const m: {{string:integer}: {string:integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_7_7(k1: {string:integer}, k2: {string:integer}, v1: {string:integer}, v2: {string:integer}): {string:integer}
+  const m: {{string:integer}: {string:integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_7_8(k1: {string:integer}, k2: {string:integer}, v1: Point, v2: Point): {{string:integer}: Point}
+  const m: {{string:integer}: Point} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_7_8(k1: {string:integer}, k2: {string:integer}, v1: Point, v2: Point): {{string:integer}: Point}
+  const m: {{string:integer}: Point} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_7_8(k1: {string:integer}, k2: {string:integer}, v1: Point, v2: Point): Point
+  const m: {{string:integer}: Point} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_8_1(k1: Point, k2: Point, v1: value, v2: value): {Point: value}
+  const m: {Point: value} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_8_1(k1: Point, k2: Point, v1: value, v2: value): {Point: value}
+  const m: {Point: value} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_8_1(k1: Point, k2: Point, v1: value, v2: value): value
+  const m: {Point: value} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_8_2(k1: Point, k2: Point, _v1: boolean, _v2: boolean): {Point: boolean}
+  const m: {Point: boolean} = {[k1] = true, [k2] = false}
+  return m
+end
+function asg_8_2(k1: Point, k2: Point, _v1: boolean, _v2: boolean): {Point: boolean}
+  const m: {Point: boolean} = {}
+  m[k1] = true
+  m[k2] = false
+  return m
+end
+function idx_8_2(k1: Point, k2: Point, _v1: boolean, _v2: boolean): boolean
+  const m: {Point: boolean} = {}
+  m[k1] = true
+  m[k2] = false
+  return m[k1]
+end
+function dec_8_3(k1: Point, k2: Point, _v1: integer, _v2: integer): {Point: integer}
+  const m: {Point: integer} = {[k1] = 1984, [k2] = 2112}
+  return m
+end
+function asg_8_3(k1: Point, k2: Point, _v1: integer, _v2: integer): {Point: integer}
+  const m: {Point: integer} = {}
+  m[k1] = 1984
+  m[k2] = 2112
+  return m
+end
+function idx_8_3(k1: Point, k2: Point, _v1: integer, _v2: integer): integer
+  const m: {Point: integer} = {}
+  m[k1] = 1984
+  m[k2] = 2112
+  return m[k1]
+end
+function dec_8_4(k1: Point, k2: Point, _v1: float, _v2: float): {Point: float}
+  const m: {Point: float} = {[k1] = 2.5, [k2] = 3.14}
+  return m
+end
+function asg_8_4(k1: Point, k2: Point, _v1: float, _v2: float): {Point: float}
+  const m: {Point: float} = {}
+  m[k1] = 2.5
+  m[k2] = 3.14
+  return m
+end
+function idx_8_4(k1: Point, k2: Point, _v1: float, _v2: float): float
+  const m: {Point: float} = {}
+  m[k1] = 2.5
+  m[k2] = 3.14
+  return m[k1]
+end
+function dec_8_5(k1: Point, k2: Point, _v1: string, _v2: string): {Point: string}
+  const m: {Point: string} = {[k1] = "hello", [k2] = "world"}
+  return m
+end
+function asg_8_5(k1: Point, k2: Point, _v1: string, _v2: string): {Point: string}
+  const m: {Point: string} = {}
+  m[k1] = "hello"
+  m[k2] = "world"
+  return m
+end
+function idx_8_5(k1: Point, k2: Point, _v1: string, _v2: string): string
+  const m: {Point: string} = {}
+  m[k1] = "hello"
+  m[k2] = "world"
+  return m[k1]
+end
+function dec_8_6(k1: Point, k2: Point, v1: {integer}, v2: {integer}): {Point: {integer}}
+  const m: {Point: {integer}} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_8_6(k1: Point, k2: Point, v1: {integer}, v2: {integer}): {Point: {integer}}
+  const m: {Point: {integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_8_6(k1: Point, k2: Point, v1: {integer}, v2: {integer}): {integer}
+  const m: {Point: {integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_8_7(k1: Point, k2: Point, v1: {string:integer}, v2: {string:integer}): {Point: {string:integer}}
+  const m: {Point: {string:integer}} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_8_7(k1: Point, k2: Point, v1: {string:integer}, v2: {string:integer}): {Point: {string:integer}}
+  const m: {Point: {string:integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_8_7(k1: Point, k2: Point, v1: {string:integer}, v2: {string:integer}): {string:integer}
+  const m: {Point: {string:integer}} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end
+function dec_8_8(k1: Point, k2: Point, v1: Point, v2: Point): {Point: Point}
+  const m: {Point: Point} = {[k1] = v1, [k2] = v2}
+  return m
+end
+function asg_8_8(k1: Point, k2: Point, v1: Point, v2: Point): {Point: Point}
+  const m: {Point: Point} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m
+end
+function idx_8_8(k1: Point, k2: Point, v1: Point, v2: Point): Point
+  const m: {Point: Point} = {}
+  m[k1] = v1
+  m[k2] = v2
+  return m[k1]
+end

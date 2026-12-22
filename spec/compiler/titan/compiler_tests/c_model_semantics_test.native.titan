@@ -1,0 +1,859 @@
+-- Native ABI 3 verification for Batch 6C Part 1:
+--   - spec/csemantics_spec.lua (TPK1 target profiles, unsigned plain char,
+--     C integer promotions, usual arithmetic conversions across LP64 Linux /
+--     ILP32 Browser / synthetic 16-bit int checked on inferred expression types,
+--     full boundary/suffix/base/wrap/crossing integer macros, array decay,
+--     qualifier-symmetric pointer rules, TTMD-recovered lua_State callbacks,
+--     non-literal mixed Titan/C operands, aggregate equality refusal, and
+--     excluded Titan operators // and ^)
+--   - spec/cdeclarator_spec.lua (retained cmodel.Environment:unit() declarator
+--     rendering including anonymous aggregate typedefs & old-style () vs (void)
+--     round-tripped through live libclang TCQ5 + InvalidUnit rejections)
+--   - spec/foreign_alias_headers_spec.lua (SourceRecord inherited_headers
+--     restore at both hops of a 3-module transitive source import, exact
+--     module/header origins, and automatic <lua.h> prelude)
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local checker = import "titan-compiler.checker"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local parser = import "titan-compiler.parser"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local proc = import "compiler_tests.process_support"
+
+local record Cancel end
+function Cancel:cancelled(): boolean return false end
+local const running = Cancel()
+
+local function trim_right(s: string): string
+  local n = #s
+  while n > 0 do
+    const b = strings.byte(s, n)
+    if b == 10 or b == 13 or b == 32 or b == 9 then n = n - 1 else break end
+  end
+  return strings.sub(s, 1, n)
+end
+
+local function clang_resources(): string
+  const explicit? = os.getenv("TITAN_CLANG_RESOURCES")
+  if explicit and #explicit > 0 then return explicit end
+  const res = proc.spawn_capture(proc.clang_bin(), {"-print-resource-dir"}, proc.clean_env({}), ".")
+  test.assert(res.code == 0, "clang -print-resource-dir failed:\n" .. res.stderr)
+  return trim_right(res.stdout)
+end
+
+local function issue_msg(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(prob) then return prob:format()
+  when external(_, _, msg) then return msg
+  end
+end
+
+local function ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise issue_msg(issues[1])
+  end
+end
+
+local function load_pack(sdk: string, browser: boolean): target.TargetPack
+  const sub = browser and "titan-browser" or "titan"
+  const dir = path.join(sdk, "lib", sub, "0.7")
+  return ok(target.load(fs.read_file(path.join(dir, "target.tpk")), dir))
+end
+
+local function make_tools(sdk: string, browser: boolean): target.Toolchain
+  const worker? = os.getenv("TITAN_QUERY_WORKER")
+  const qbin = (worker and #worker > 0) and worker or path.join(sdk, "libexec", "titan", "0.7", "query")
+  local sys: const {string} = {}
+  if not browser then sys = {"/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include"} end
+  return target.Toolchain(proc.clang_bin(), qbin, "", "", "", clang_resources(), "23.1.7", sys)
+end
+
+local function mk_span(name: string): source.Span
+  const file = source.SourceFile("q.titan", "/q.titan", name, 1)
+  return source.Span(file, 1, #name + 1)
+end
+
+local function q_val(name: string): c.Query return c.Query.value_name(name, mk_span(name)) end
+local function q_type(name: string): c.Query return c.Query.type_name(name, mk_span(name)) end
+
+local function parse_mod(name: string, filepath: string, text: string): syntax.ModuleSyntax
+  const file = source.SourceFile(name .. ".titan", filepath, text, 1)
+  const tree = ok(parser.parse_request(file, running))
+  return ok(checker.assemble(name, {tree}))
+end
+
+local function check_ok(spec: target.TargetSpec, client: c.Queries, cfg: checker.ForeignConfig,
+                        name: string, filepath: string, text: string,
+                        imports: const {checker.Imported}): checker.CheckedModule
+  const tree = parse_mod(name, filepath, text)
+  const res = ok(checker.check(tree, imports, spec, client, running, cfg))
+  if #res.issues > 0 then
+    raise "unexpected check failure in " .. name .. ":\n" .. issue_msg(res.issues[1])
+  end
+  const mod? = res.checked
+  test.assert(mod ~= nil)
+  return mod
+end
+
+local function check_fail(spec: target.TargetSpec, client: c.Queries, cfg: checker.ForeignConfig,
+                          name: string, filepath: string, text: string,
+                          imports: const {checker.Imported}, needle: string)
+  test.assert(#needle > 0, "check_fail requires a discriminating substring")
+  const tree = parse_mod(name, filepath, text)
+  const res = ok(checker.check(tree, imports, spec, client, running, cfg))
+  test.assert(res.checked == nil and #res.issues > 0, "expected check failure containing: " .. needle)
+  const msg = issue_msg(res.issues[1])
+  test.assert(strings.find(msg, needle) ~= nil,
+    "expected diagnostic containing '" .. needle .. "', got:\n" .. msg)
+end
+
+-- Inspect the checker's actual inferred expression type from `local r = <expr>`
+-- (not the written return signature!).
+local function find_inferred_ty(mod: checker.CheckedModule, fn_name: string): types.Type
+  for i = 1, #mod.functions do
+    const fn = mod.functions[i]
+    if fn.symbol.name == fn_name then
+      case fn.body.statements[1].kind
+      when bind(_, values) then return values[1].ty
+      else raise fn_name .. " first statement was not a local binding" end
+    end
+  end
+  raise "function not found: " .. fn_name
+end
+
+local function find_inferred_c(mod: checker.CheckedModule, fn_name: string): c.CType
+  case find_inferred_ty(mod, fn_name)
+  when foreign(raw) then return raw
+  else raise fn_name .. " inferred expression was not a foreign C type" end
+end
+
+local function assert_not_typedef(ty: c.CType, label: string)
+  case ty when typedef() then raise label .. " retained typedef identity instead of dropping it" end
+end
+
+-- Build a synthetic TPK1 manifest to test target.load structural & cryptographic rejections.
+local function pack_text(w: strings.StringWriter, s: string)
+  w:write(strings.pack("<I4", #s))
+  w:write(s)
+end
+
+local function make_tpk(facts: string, settings: string, bad_abi: boolean, bad_build: boolean): string
+  const abi_key = bad_abi and strings.rep("\0", 32) or sha256.digest(facts)
+  const bh = sha256.Context()
+  bh:write(abi_key, 1, #abi_key)
+  bh:write(settings, 1, #settings)
+  const build_key = bad_build and strings.rep("\1", 32) or bh:finish()
+  const out = strings.writer()
+  defer out:close()
+  out:write("TPK\1")
+  out:write(abi_key)
+  out:write(build_key)
+  out:write(strings.pack("<I4", #facts))
+  out:write(facts)
+  out:write(strings.pack("<I4", #settings))
+  out:write(settings)
+  return out:drain()
+end
+
+local function expect_tpk_fail(bytes: string, root: string, needle: string)
+  test.assert(#needle > 0)
+  case target.load(bytes, root)
+  when ok(_) then raise "target.load unexpectedly accepted malformed pack (" .. needle .. ")"
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    const msg = issue_msg(issues[1])
+    test.assert(strings.find(msg, needle) ~= nil,
+      "expected target.load error containing '" .. needle .. "', got: " .. msg)
+  end
+end
+
+-- 1. TPK1 TargetPack metadata round-trip, synthetic unsigned-char target, & rejection matrix
+--    (spec/csemantics_spec.lua L223, L306, L353, L374, L379, L415, L484, L509, L527, L545).
+function test_tpk_target_profile_validation_and_scalars(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const linux = load_pack(sdk, false)
+  const browser = load_pack(sdk, true)
+
+  -- LP64 Linux vs ILP32 Browser exact target traits
+  test.assert(linux.spec.pointer_bits == 64 and linux.spec.long_bits == 64 and linux.spec.little_endian)
+  test.assert(browser.spec.pointer_bits == 32 and browser.spec.long_bits == 32 and browser.spec.little_endian)
+  test.assert(linux.spec.abi_key ~= browser.spec.abi_key)
+
+  const check_scalars = function(p: target.TargetPack)
+    const rl = p.spec.runtime_layout
+    const li? = rl:scalar("lua_Integer")
+    const ln? = rl:scalar("lua_Number")
+    const ci? = rl:scalar("int")
+    const cl? = rl:scalar("long")
+    const cs? = rl:scalar("size_t")
+    const cp? = rl:scalar("ptrdiff_t")
+    const ch? = rl:scalar("char")
+    test.assert(li ~= nil and li.bits == 64 and li.signed == true)
+    test.assert(ln ~= nil and ln.bits == 64 and ln.signed == nil)
+    test.assert(ci ~= nil and ci.bits == 32 and ci.signed == true)
+    test.assert(cl ~= nil and cl.bits == p.spec.long_bits and cl.signed == true)
+    test.assert(cs ~= nil and cs.bits == p.spec.pointer_bits and cs.signed == false)
+    test.assert(cp ~= nil and cp.bits == p.spec.pointer_bits and cp.signed == true)
+    test.assert(ch ~= nil and ch.bits == 8 and ch.signed == true)
+    test.assert(rl:structure("TValue") ~= nil and rl:structure("UValue") ~= nil and
+                rl:structure("lua_State") ~= nil and rl:structure("TitanRuntimeModule") ~= nil)
+  end
+  check_scalars(linux)
+  check_scalars(browser)
+
+  -- L509: synthetic target with unsigned plain char (like AArch64 Linux)
+  const u_scalars: {target.Scalar} = {}
+  for i = 1, #linux.spec.runtime_layout.scalars do
+    const s = linux.spec.runtime_layout.scalars[i]
+    if s.name == "char" then u_scalars[i] = target.Scalar("char", 8, 1, 1, false)
+    else u_scalars[i] = s end
+  end
+  const rl_uchar = target.RuntimeLayout(linux.spec.runtime_layout.lua_config, linux.spec.runtime_layout.crt,
+    linux.spec.runtime_layout.os_minimum, linux.spec.runtime_layout.call_abi,
+    linux.spec.runtime_layout.unwind_abi, linux.spec.runtime_layout.loader_abi,
+    u_scalars as const {target.Scalar}, linux.spec.runtime_layout.records)
+  const uch? = rl_uchar:scalar("char")
+  test.assert(uch ~= nil and uch.bits == 8 and uch.signed == false)
+  const u_target = target.TargetSpec(linux.spec.source_label, linux.spec.triple, linux.spec.cpu,
+    linux.spec.features, linux.spec.data_layout, linux.spec.object_format,
+    linux.spec.pointer_bits, linux.spec.long_bits, linux.spec.little_endian,
+    linux.spec.abi_revision, linux.spec.profile, rl_uchar, linux.spec.abi_key)
+  const cfg = checker.ForeignConfig({}, {}, linux.spec.abi_key)
+  const client = clang.open(linux, make_tools(sdk, false))
+  defer client:close()
+  const text = "function char_id(x: foreign char) local r = x end"
+  const um = check_ok(u_target, client, cfg, "uch", "uch.titan", text, {})
+  const sm = check_ok(linux.spec, client, cfg, "sch", "sch.titan", text, {})
+  test.assert(find_inferred_c(um, "char_id"):same(c.CType.plain_char(false)))
+  test.assert(find_inferred_c(sm, "char_id"):same(c.CType.plain_char(true)))
+
+  -- Load raw Linux target.tpk bytes to test forged keys, trailing bytes, bad magic, and tampered facts/settings
+  const ldir = path.join(sdk, "lib", "titan", "0.7")
+  const raw = fs.read_file(path.join(ldir, "target.tpk"))
+  const facts_len: integer = strings.unpack("<I4", raw, 69)
+  const facts = strings.sub(raw, 73, 72 + facts_len)
+  const set_len: integer = strings.unpack("<I4", raw, 73 + facts_len)
+  const settings = strings.sub(raw, 77 + facts_len, 76 + facts_len + set_len)
+
+  expect_tpk_fail("BAD\1" .. strings.sub(raw, 5), ldir, "unsupported target pack format")
+  expect_tpk_fail(make_tpk(facts, settings, true, false), ldir, "target compatibility key mismatch")
+  expect_tpk_fail(make_tpk(facts, settings, false, true), ldir, "target build key mismatch")
+  expect_tpk_fail(raw .. "\0", ldir, "trailing target pack data")
+
+  -- Tamper ABI version 3 -> 2 inside facts with recomputed valid keys
+  const bad_abi_facts = strings.pack("<I4", 2) .. strings.sub(facts, 5)
+  expect_tpk_fail(make_tpk(bad_abi_facts, settings, false, false), ldir, "expected target ABI 3")
+
+  -- Inconsistent target (linux + 32-bit pointers) and missing scalar facts
+  const bad_facts_w = strings.writer()
+  defer bad_facts_w:close()
+  bad_facts_w:write(strings.pack("<I4", 3))
+  pack_text(bad_facts_w, "linux")
+  pack_text(bad_facts_w, "x86-64")
+  bad_facts_w:write(strings.pack("<I4", 0))
+  pack_text(bad_facts_w, "5.5.1"); pack_text(bad_facts_w, "glibc"); pack_text(bad_facts_w, "linux")
+  pack_text(bad_facts_w, "sysv64"); pack_text(bad_facts_w, "dwarf"); pack_text(bad_facts_w, "elf")
+  pack_text(bad_facts_w, "x86_64-unknown-linux-gnu"); pack_text(bad_facts_w, "elf"); pack_text(bad_facts_w, "e-p:64:64")
+  bad_facts_w:write(strings.pack("<BBB", 32, 64, 1))
+  bad_facts_w:write(strings.pack("<I4I4", 0, 0))
+  expect_tpk_fail(make_tpk(bad_facts_w:drain(), settings, false, false), ldir, "inconsistent or unsupported target")
+
+  -- Valid target triple/widths but zero scalars -> inconsistent target scalar facts
+  const empty_sc = strings.writer()
+  defer empty_sc:close()
+  empty_sc:write(strings.pack("<I4", 3))
+  pack_text(empty_sc, "linux"); pack_text(empty_sc, "x86-64"); empty_sc:write(strings.pack("<I4", 0))
+  pack_text(empty_sc, "5.5.1"); pack_text(empty_sc, "glibc"); pack_text(empty_sc, "linux")
+  pack_text(empty_sc, "sysv64"); pack_text(empty_sc, "dwarf"); pack_text(empty_sc, "elf")
+  pack_text(empty_sc, "x86_64-unknown-linux-gnu"); pack_text(empty_sc, "elf"); pack_text(empty_sc, "e-p:64:64")
+  empty_sc:write(strings.pack("<BBB", 64, 64, 1))
+  empty_sc:write(strings.pack("<I4I4", 0, 0))
+  expect_tpk_fail(make_tpk(empty_sc:drain(), settings, false, false), ldir, "inconsistent target scalar facts")
+
+  -- Bad profile name & path traversal inside settings
+  const bad_prof = strings.writer()
+  defer bad_prof:close()
+  pack_text(bad_prof, "debug-unknown")
+  expect_tpk_fail(make_tpk(facts, bad_prof:drain(), false, false), ldir, "invalid target profile")
+
+  const bad_rel = strings.writer()
+  defer bad_rel:close()
+  pack_text(bad_rel, "production")
+  pack_text(bad_rel, "id")
+  pack_text(bad_rel, "../escape")
+  expect_tpk_fail(make_tpk(facts, bad_rel:drain(), false, false), ldir, "canonical pack-relative path")
+end
+
+-- 2. C integer promotions, usual arithmetic conversions (LP64 vs ILP32 vs synthetic 16-bit int),
+--    boundary/wrap/crossing integer macros, array decay, qualifier-symmetric pointer rules,
+--    TTMD-recovered lua_State callbacks, non-literal mixed Titan/C operands, aggregate equality
+--    refusal, and excluded Titan operators (spec/csemantics_spec.lua L604..L1111; L900 & L941
+--    unrelated object-pointer == held pending Item 46).
+function test_c_promotions_usual_conversions_decay_pointers_and_operators(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const linux = load_pack(sdk, false)
+  const browser = load_pack(sdk, true)
+  const lclient = clang.open(linux, make_tools(sdk, false))
+  defer lclient:close()
+  const bclient = clang.open(browser, make_tools(sdk, true))
+  defer bclient:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  fs.write_file(path.join(work, "sem_a.h"), [[
+#include <limits.h>
+#include <lua.h>
+typedef short my_short;
+typedef int my_int;
+typedef unsigned short my_ushort;
+struct Opaque;
+struct SameTag { int x; };
+struct OtherState;
+struct AggOp { int v; };
+extern signed char v_sc;
+extern unsigned char v_uc;
+extern short v_sh;
+extern unsigned short v_ush;
+extern char v_ch;
+extern _Bool v_bool;
+extern my_short v_my_sh;
+extern my_int v_my_int;
+extern int v_i;
+extern unsigned int v_ui;
+extern long v_l;
+extern unsigned long v_ul;
+extern float v_f;
+extern double v_d;
+extern long double v_ld;
+extern int arr4[4];
+extern int arr_unsized[];
+extern int *p_int;
+extern const int *p_cint;
+extern volatile int *p_vint;
+extern double *p_dbl;
+extern void *p_void;
+extern const void *p_cvoid;
+extern struct Opaque *p_opaque;
+extern struct SameTag *p_tag_a;
+extern struct AggOp s_agg;
+extern int (*fp_a)(int);
+extern int (*fp_b)(int);
+extern double (*fp_other)(int);
+extern int (*fp_lua)(struct lua_State *);
+extern void (*fp_other_state)(struct OtherState *);
+
+/* Full L716, L759, L780, L802, L825 boundary, suffix, base, wrap, crossing & short-circuit macros */
+#define M_D17 17
+#define M_O17 021
+#define M_X17 0x11
+#define M_D17U 17U
+#define M_O17U 021U
+#define M_X17U 0x11U
+#define M_D17L 17L
+#define M_D17UL 17UL
+#define M_D17LL 17LL
+#define M_D17ULL 17ULL
+#define M_DEC_2G 2147483648
+#define M_HEX_2G 0x80000000
+#define M_OCT_4G 037777777777
+#define M_UMAX_LIT 4294967295U
+#define M_UMAX_COMP (0x7fffffff * 2U + 1U)
+#define M_UL_4G 4294967296UL
+#define M_LL_MAX 9223372036854775807LL
+#define M_ULL_MAX 18446744073709551615ULL
+#define M_HEX_64 0x100000000
+#define M_SHIFTED ((1U + 02L) << 0x3ULL)
+#define M_CROSSED (0xffffffffU + 1L)
+#define M_WRAPPED (0xffffffffU + 1U)
+#define M_SHORT_OR (1 || (1 / 0))
+#define M_SHORT_AND (0 && (1 / 0))
+#define M_SHORT_COND1 (1 ? 7 : (1 / 0))
+#define M_SHORT_COND2 (0 ? (1 / 0) : 9U)
+#define M_DIV_ZERO (1 && (1 / 0))
+]])
+  fs.write_file(path.join(work, "sem_b.h"), [[
+struct SameTag { int x; };
+struct OtherState;
+extern struct SameTag *p_tag_b;
+extern void (*fp_other_state_b)(struct OtherState *);
+]])
+
+  const lcfg = checker.ForeignConfig({work}, {}, linux.spec.abi_key)
+  const bcfg = checker.ForeignConfig({work}, {}, browser.spec.abi_key)
+  const src_path = path.join(work, "sem.titan")
+
+  -- Inspect the checker's ACTUAL inferred expression types via `local r = <expr>` (no return coercion!)
+  const mod_lp64 = check_ok(linux.spec, lclient, lcfg, "sem_lp64", src_path, [[
+foreign import "sem_a.h"
+function p_sc() local r = -ffi.v_sc end
+function p_uc() local r = -ffi.v_uc end
+function p_sh() local r = ~ffi.v_sh end
+function p_ush() local r = ~ffi.v_ush end
+function p_ch() local r = -ffi.v_ch end
+function p_bool() local r = -ffi.v_bool end
+function p_td_drop() local r = -ffi.v_my_sh end
+function c_i_ui() local r = ffi.v_i + ffi.v_ui end
+function c_l_ui() local r = ffi.v_l + ffi.v_ui end
+function c_l_ul() local r = ffi.v_l + ffi.v_ul end
+function c_f_i() local r = ffi.v_f + ffi.v_i end
+function c_f_d() local r = ffi.v_f + ffi.v_d end
+function c_d_ld() local r = ffi.v_d + ffi.v_ld end
+function c_td_arith() local r = ffi.v_my_int + ffi.v_my_int end
+function c_sh_l() local r = ffi.v_sh << ffi.v_ul end
+function c_sh_ul() local r = ffi.v_ul << ffi.v_sh end
+function c_mix_int(n: integer) local r = ffi.v_uc + n end
+function c_mix_flt(x: float) local r = ffi.v_f * x end
+function c_xor() local r = ffi.v_ui ~ ffi.v_ui end
+function c_decay() local r = ffi.arr4 + 1 end
+function c_decay_rev() local r = 1 + ffi.arr4 end
+function c_pdiff() local r = ffi.p_int - ffi.p_cint end
+function c_pdiff_sym() local r = ffi.p_cint - ffi.p_vint end
+function c_peq(): boolean
+  return (ffi.p_int == ffi.p_cint) and (ffi.p_cint == ffi.p_int) and
+         (ffi.p_int < ffi.p_cint) and (ffi.p_cint < ffi.p_int) and
+         (ffi.p_cint ~= nil) and
+         (ffi.p_int == ffi.p_cvoid) and (ffi.p_void == ffi.p_dbl) and
+         (ffi.fp_a == ffi.fp_b) and (ffi.fp_a == nil) and (nil == ffi.fp_a)
+end
+function get_lua_cb(): foreign function (*lua_State): int return ffi.fp_lua end
+function get_other_cb(): foreign function (*OtherState): void return ffi.fp_other_state end
+]], {})
+
+  const i32 = c.CType.integer(3, 32, true)
+  const u32 = c.CType.integer(3, 32, false)
+  const i64l = c.CType.integer(4, 64, true)
+  const u64l = c.CType.integer(4, 64, false)
+  const i64ll = c.CType.integer(5, 64, true)
+  const u64ll = c.CType.integer(5, 64, false)
+  const f32 = c.CType.floating(c.FloatKind.f32())
+  const f64 = c.CType.floating(c.FloatKind.f64())
+  const fld = c.CType.floating(c.FloatKind.long_double())
+
+  const int_fns: const {string} = {"p_sc", "p_uc", "p_sh", "p_ush", "p_ch", "p_bool", "p_td_drop", "c_td_arith", "c_sh_l"}
+  for i = 1, #int_fns do
+    const fname = int_fns[i]
+    const ty = find_inferred_c(mod_lp64, fname)
+    test.assert(ty:same(i32), fname .. " did not infer plain int")
+    assert_not_typedef(ty, fname)
+  end
+  test.assert(find_inferred_c(mod_lp64, "c_i_ui"):same(u32))
+  test.assert(find_inferred_c(mod_lp64, "c_l_ui"):same(i64l))
+  test.assert(find_inferred_c(mod_lp64, "c_l_ul"):same(u64l))
+  test.assert(find_inferred_c(mod_lp64, "c_f_i"):same(f32))
+  test.assert(find_inferred_c(mod_lp64, "c_f_d"):same(f64))
+  test.assert(find_inferred_c(mod_lp64, "c_d_ld"):same(fld))
+  test.assert(find_inferred_c(mod_lp64, "c_sh_ul"):same(u64l))
+  -- L1034: non-literal Titan integer/float variables mixed with C operands
+  test.assert(find_inferred_c(mod_lp64, "c_mix_int"):same(i64ll))
+  test.assert(find_inferred_c(mod_lp64, "c_mix_flt"):same(f64))
+  test.assert(find_inferred_c(mod_lp64, "c_xor"):same(u32))
+  -- L850 & L1065: array decay -> *int, pointer difference in Titan code -> Titan integer
+  test.assert(find_inferred_c(mod_lp64, "c_decay"):same(c.CType.pointer(i32)))
+  test.assert(find_inferred_c(mod_lp64, "c_decay_rev"):same(c.CType.pointer(i32)))
+  case find_inferred_ty(mod_lp64, "c_pdiff") when integer() then else raise "c_pdiff must infer Titan integer" end
+  case find_inferred_ty(mod_lp64, "c_pdiff_sym") when integer() then else raise "c_pdiff_sym must infer Titan integer" end
+
+  -- L999: serialize & decode mod_lp64 through TTMD and verify recovered lua_State callback matches
+  -- while recovered OtherState callback from another header does NOT match!
+  const pub_bytes = ok(metadata.encode_public(mod_lp64:declared_interface(), linux.spec))
+  const rec_view = ok(metadata.read_public(pub_bytes, "sem_lp64", linux.spec, metadata.reader(), running))
+  const _ = check_ok(linux.spec, lclient, lcfg, "sem_rec_lua", path.join(work, "sem_rec_lua.titan"), [[
+local prev = import "sem_lp64"
+foreign import "sem_a.h"
+function same_lua(): boolean
+  return prev.get_lua_cb() == ffi.fp_lua
+end
+]], {checker.Imported.public(rec_view)})
+  check_fail(linux.spec, lclient, lcfg, "sem_rec_other_bad", path.join(work, "sem_rec_other.titan"), [[
+local prev = import "sem_lp64"
+foreign import "sem_b.h"
+function bad_other(): boolean
+  return prev.get_other_cb() == ffi.fp_other_state_b
+end
+]], {checker.Imported.public(rec_view)}, "imported C declaration 'foreign OtherState' from module 'sem_lp64' is not visible")
+
+  -- L656: on Browser ILP32 (long is 32-bit), long + unsigned int infers unsigned long (not signed long!)
+  const mod_ilp32 = check_ok(browser.spec, bclient, bcfg, "sem_ilp32", src_path, [[
+foreign import "sem_a.h"
+function c_l_ui_ilp32() local r = ffi.v_l + ffi.v_ui end
+]], {})
+  test.assert(find_inferred_c(mod_ilp32, "c_l_ui_ilp32"):same(c.CType.integer(4, 32, false)))
+  check_fail(browser.spec, bclient, bcfg, "sem_ilp32_bad", src_path, [[
+foreign import "sem_a.h"
+function bad(): foreign long return ffi.v_l + ffi.v_ui end
+]], {}, "expected foreign long but found foreign unsigned long")
+
+  -- L616: synthetic 16-bit int TargetSpec promotes 16-bit unsigned short to unsigned int (verified via inferred ty + check_fail!)
+  const rl16_scalars: {target.Scalar} = {}
+  for i = 1, #linux.spec.runtime_layout.scalars do
+    const s = linux.spec.runtime_layout.scalars[i]
+    if s.name == "int" then rl16_scalars[i] = target.Scalar("int", 16, 2, 3, true)
+    elseif s.name == "unsigned int" then rl16_scalars[i] = target.Scalar("unsigned int", 16, 2, 3, false)
+    else rl16_scalars[i] = s end
+  end
+  const rl16 = target.RuntimeLayout(linux.spec.runtime_layout.lua_config, linux.spec.runtime_layout.crt,
+    linux.spec.runtime_layout.os_minimum, linux.spec.runtime_layout.call_abi,
+    linux.spec.runtime_layout.unwind_abi, linux.spec.runtime_layout.loader_abi,
+    rl16_scalars as const {target.Scalar}, linux.spec.runtime_layout.records)
+  const spec16 = target.TargetSpec(linux.spec.source_label, linux.spec.triple, linux.spec.cpu,
+    linux.spec.features, linux.spec.data_layout, linux.spec.object_format,
+    linux.spec.pointer_bits, linux.spec.long_bits, linux.spec.little_endian,
+    linux.spec.abi_revision, linux.spec.profile, rl16, linux.spec.abi_key)
+  const mod_16 = check_ok(spec16, lclient, lcfg, "sem_16", src_path, [[
+foreign import "sem_a.h"
+function p_ush16() local r = -ffi.v_ush end
+]], {})
+  test.assert(find_inferred_c(mod_16, "p_ush16"):same(c.CType.integer(3, 16, false)))
+  check_fail(spec16, lclient, lcfg, "sem_16_bad", src_path, [[
+foreign import "sem_a.h"
+function bad(): foreign int return -ffi.v_ush end
+]], {}, "expected foreign int but found foreign unsigned int")
+
+  -- L716, L759, L780, L802, L825: real boundary/suffix/base transitions, crossing, unsigned wrap, & short-circuiting
+  const env_m_l = c.Environment("mac_l", {c.Header(src_path, "sem_a.h", true)}, {}, {work}, strings.rep("L", 32))
+  const env_m_b = c.Environment("mac_b", {c.Header(src_path, "sem_a.h", true)}, {}, {work}, strings.rep("B", 32))
+  const qs: const {c.Query} = {
+    q_val("M_D17"), q_val("M_O17"), q_val("M_X17"), q_val("M_D17U"), q_val("M_O17U"), q_val("M_X17U"),
+    q_val("M_D17L"), q_val("M_D17UL"), q_val("M_D17LL"), q_val("M_D17ULL"),
+    q_val("M_DEC_2G"), q_val("M_HEX_2G"), q_val("M_OCT_4G"), q_val("M_UMAX_LIT"), q_val("M_UMAX_COMP"),
+    q_val("M_UL_4G"), q_val("M_LL_MAX"), q_val("M_ULL_MAX"), q_val("M_HEX_64"),
+    q_val("M_SHIFTED"), q_val("M_CROSSED"), q_val("M_WRAPPED"),
+    q_val("M_SHORT_OR"), q_val("M_SHORT_AND"), q_val("M_SHORT_COND1"), q_val("M_SHORT_COND2"),
+  }
+  const ml = ok(lclient:resolve(linux.spec, env_m_l, qs, running)).declarations
+  const mb = ok(bclient:resolve(browser.spec, env_m_b, qs, running)).declarations
+  for i = 1, 3 do test.assert(ml[i].ty:same(i32) and ml[i].constant_bits == strings.pack("<i4", 17)) end
+  for i = 4, 6 do test.assert(ml[i].ty:same(u32) and ml[i].constant_bits == strings.pack("<I4", 17)) end
+  test.assert(ml[7].ty:same(i64l) and ml[8].ty:same(u64l) and ml[9].ty:same(i64ll) and ml[10].ty:same(u64ll))
+  -- Exact boundary transitions: 2147483648 -> long, 0x80000000 -> uint, 037777777777 -> uint
+  test.assert(ml[11].ty:same(i64l) and ml[11].constant_bits == strings.pack("<i8", 2147483648))
+  test.assert(ml[12].ty:same(u32) and ml[12].constant_bits == strings.pack("<I4", 0x80000000))
+  test.assert(ml[13].ty:same(u32) and ml[13].constant_bits == strings.pack("<I4", 0xffffffff))
+  test.assert(ml[14].ty:same(u32) and ml[14].constant_bits == strings.pack("<I4", 0xffffffff))
+  test.assert(ml[15].ty:same(u32) and ml[15].constant_bits == strings.pack("<I4", 0xffffffff))
+  test.assert(ml[16].ty:same(u64l) and ml[16].constant_bits == strings.pack("<I8", 4294967296))
+  test.assert(ml[17].ty:same(i64ll) and ml[17].constant_bits == strings.pack("<i8", 9223372036854775807))
+  test.assert(ml[18].ty:same(u64ll) and ml[18].constant_bits == strings.pack("<i8", -1))
+  -- Target-width transition: 0x100000000 is long (rank 4) on LP64 vs long long (rank 5) on ILP32
+  test.assert(ml[19].ty:same(i64l), "LP64 0x100000000 must be long")
+  test.assert(mb[19].ty:same(i64ll), "ILP32 0x100000000 must be long long")
+  -- Compound shift, 32->64 crossing, and 32-bit unsigned wrap to 0
+  test.assert(ml[20].ty:same(i64l) and ml[20].constant_bits == strings.pack("<i8", 24))
+  test.assert(ml[21].ty:same(i64l) and ml[21].constant_bits == strings.pack("<i8", 4294967296))
+  test.assert(ml[22].ty:same(u32) and ml[22].constant_bits == strings.pack("<I4", 0))
+  -- Short-circuiting evaluates to exact compile-time constants while active 1 && (1 / 0) produces NO constant_bits
+  test.assert(ml[23].constant_bits == strings.pack("<i4", 1) and
+              ml[24].constant_bits == strings.pack("<i4", 0) and
+              ml[25].constant_bits == strings.pack("<i4", 7) and
+              ml[26].ty:same(u32) and ml[26].constant_bits == strings.pack("<I4", 9))
+  const dz = ok(lclient:resolve(linux.spec, env_m_l, {q_val("M_DIV_ZERO")}, running)).declarations[1]
+  test.assert(dz.constant_bits == nil, "M_DIV_ZERO must not produce a compile-time integer constant")
+
+  -- L841, L863, L921, L973, L1097, L1111: pointer/array/aggregate/operator rejections
+  -- (Unrelated object-pointer == in L900/L941 is held pending Item 46; nominal tags tested on < and -)
+  check_fail(linux.spec, lclient, lcfg, "bad_void_arith", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void + 1 end\n', {}, "pointer arithmetic requires a complete")
+  check_fail(linux.spec, lclient, lcfg, "bad_fn_arith", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.fp_a + 1 end\n', {}, "pointer arithmetic requires a complete")
+  check_fail(linux.spec, lclient, lcfg, "bad_inc_arith", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque + 1 end\n', {}, "definition is incomplete")
+  check_fail(linux.spec, lclient, lcfg, "bad_void_lt", src_path,
+    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.p_int < ffi.p_void end\n', {}, "pointer ordering requires qualification")
+  check_fail(linux.spec, lclient, lcfg, "bad_pdiff_void", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void - ffi.p_cvoid end\n', {}, "pointer subtraction requires compatible complete")
+  check_fail(linux.spec, lclient, lcfg, "bad_pdiff_inc", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque - ffi.p_opaque end\n', {}, "definition is incomplete")
+  check_fail(linux.spec, lclient, lcfg, "bad_pdiff_unrel", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_int - ffi.p_dbl end\n', {}, "pointer subtraction requires compatible complete")
+  const m_tag_a = check_ok(linux.spec, lclient, lcfg, "mod_tag_a", path.join(work, "mod_tag_a.titan"),
+    'foreign import "sem_a.h"\nfunction get_a(): foreign *SameTag return ffi.p_tag_a end\n', {})
+  check_fail(linux.spec, lclient, lcfg, "bad_nom_tags_lt", path.join(work, "mod_tag_b.titan"),
+    'local a = import "mod_tag_a.titan"\nforeign import "sem_b.h"\nfunction f(): boolean return a.get_a() < ffi.p_tag_b end\n',
+    {checker.Imported.source(m_tag_a:declared_interface(), {}, {}, {}, {})}, "pointer ordering requires qualification")
+  check_fail(linux.spec, lclient, lcfg, "bad_nom_tags_sub", path.join(work, "mod_tag_b.titan"),
+    'local a = import "mod_tag_a.titan"\nforeign import "sem_b.h"\nfunction f() local _ = a.get_a() - ffi.p_tag_b end\n',
+    {checker.Imported.source(m_tag_a:declared_interface(), {}, {}, {}, {})}, "pointer subtraction requires compatible complete")
+  check_fail(linux.spec, lclient, lcfg, "bad_fp_mismatch", src_path,
+    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.fp_a == ffi.fp_other end\n', {}, "only matching function pointers support equality")
+  check_fail(linux.spec, lclient, lcfg, "bad_agg_eq", src_path,
+    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.s_agg == ffi.s_agg end\n', {},
+    "requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers")
+  check_fail(linux.spec, lclient, lcfg, "bad_idiv_excluded", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.v_i // ffi.v_i end\n', {}, "instead of a number")
+  check_fail(linux.spec, lclient, lcfg, "bad_pow_excluded", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.v_i ^ ffi.v_i end\n', {}, "instead of a number")
+  check_fail(linux.spec, lclient, lcfg, "bad_unsized_local", src_path,
+    'foreign import "sem_a.h"\nfunction f() local x: foreign int[] end\n', {}, "no known extent")
+end
+
+-- 3. Retained cmodel declarator rendering (spec/cdeclarator_spec.lua incl. L97 anonymous aggregate
+--    typedef & L338 old-style () vs (void)) round-tripped through live libclang TCQ5 +
+--    spec/foreign_alias_headers_spec.lua (L38, L60 double-hop SourceRecord restore, L106).
+function test_c_declarators_and_foreign_alias_headers(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const linux = load_pack(sdk, false)
+  const tools = make_tools(sdk, false)
+  const client = clang.open(linux, tools)
+  defer client:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+
+  fs.write_file(path.join(work, "decl_base.h"), [[
+typedef unsigned long base_word;
+typedef struct { int anon_x; } Anonymous;
+struct tag_s { int a; };
+union tag_u { int a; };
+enum tag_e { TE_A = 1 };
+]])
+  const i32 = c.CType.integer(3, 32, true)
+  const u64 = c.CType.integer(4, 64, false)
+  const f64 = c.CType.floating(c.FloatKind.f64())
+  const td_base = c.CType.typedef(c.Origin("m", "decl_base.h", c.Namespace.ordinary(), "file", "base_word"), u64)
+  const anon_tag = c.CType.tag(c.Origin("m", "decl_base.h", c.Namespace.tag(), "file", ""), c.TagKind.c_struct(), true)
+  const td_anon = c.CType.typedef(c.Origin("m", "decl_base.h", c.Namespace.ordinary(), "file", "Anonymous"), anon_tag)
+  const st_t = c.CType.tag(c.Origin("m", "decl_base.h", c.Namespace.tag(), "file", "tag_s"), c.TagKind.c_struct(), true)
+  const un_t = c.CType.tag(c.Origin("m", "decl_base.h", c.Namespace.tag(), "file", "tag_u"), c.TagKind.c_union(), true)
+  const en_t = c.CType.tag(c.Origin("m", "decl_base.h", c.Namespace.tag(), "file", "tag_e"), c.TagKind.c_enum(), true)
+  const q_ci = c.CType.qualified(i32, true, false)
+  const q_cvi = c.CType.qualified(i32, true, true)
+  const p_ci = c.CType.pointer(q_ci)
+  const cp_ci = c.CType.qualified(p_ci, true, false)
+  const arr4 = c.CType.array(i32, 4)
+  const arr_u = c.CType.array(i32, nil)
+  const arr23 = c.CType.array(c.CType.array(i32, 3), 2)
+  const ptr_to_arr = c.CType.pointer(arr4)
+  const arr_of_ptr = c.CType.array(c.CType.pointer(i32), 4)
+  const nested_ap = c.CType.array(c.CType.pointer(c.CType.array(c.CType.pointer(i32), 3)), 2)
+  const fn_zero = c.CType.function_type(c.Prototype({}, {}, i32, false, c.CallConv.c(), {}))
+  const fn_old = c.CType.function_type(c.Prototype({}, {}, i32, true, c.CallConv.c(), {}))
+  const fnptr_v = c.CType.pointer(c.CType.function_type(c.Prototype({c.CType.pointer(c.CType.qualified(c.CType.plain_char(true), true, false))},
+    {""}, i32, true, c.CallConv.c(), {})))
+  const fn_ret_q = c.CType.pointer(c.CType.function_type(c.Prototype({td_base}, {""}, q_ci, false, c.CallConv.c(), {})))
+  const cb_arr = c.CType.array(c.CType.pointer(c.CType.function_type(c.Prototype({i32}, {""}, i32, false, c.CallConv.c(), {}))), 3)
+  const cb_ret_ptr = c.CType.pointer(c.CType.function_type(c.Prototype({i32}, {""}, c.CType.pointer(i32), false, c.CallConv.c(), {})))
+  const cb_ret_cb = c.CType.pointer(c.CType.function_type(c.Prototype({i32}, {""},
+    c.CType.pointer(c.CType.function_type(c.Prototype({f64}, {""}, i32, false, c.CallConv.c(), {}))),
+    false, c.CallConv.c(), {})))
+
+  const hdrs: const {c.Header} = {
+    c.Header(path.join(work, "u.titan"), "decl_base.h", true),
+    c.Header(path.join(work, "u.titan"), "D_PRIM", false, c.TypeDef("D_PRIM", c.CType.c_bool(), "u")),
+    c.Header(path.join(work, "u.titan"), "D_TD", false, c.TypeDef("D_TD", td_base, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ANON", false, c.TypeDef("D_ANON", td_anon, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ST", false, c.TypeDef("D_ST", st_t, "u")),
+    c.Header(path.join(work, "u.titan"), "D_UN", false, c.TypeDef("D_UN", un_t, "u")),
+    c.Header(path.join(work, "u.titan"), "D_EN", false, c.TypeDef("D_EN", en_t, "u")),
+    c.Header(path.join(work, "u.titan"), "D_Q", false, c.TypeDef("D_Q", cp_ci, "u")),
+    c.Header(path.join(work, "u.titan"), "D_CV", false, c.TypeDef("D_CV", q_cvi, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ARR4", false, c.TypeDef("D_ARR4", arr4, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ARRU", false, c.TypeDef("D_ARRU", arr_u, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ARR23", false, c.TypeDef("D_ARR23", arr23, "u")),
+    c.Header(path.join(work, "u.titan"), "D_P2A", false, c.TypeDef("D_P2A", ptr_to_arr, "u")),
+    c.Header(path.join(work, "u.titan"), "D_A2P", false, c.TypeDef("D_A2P", arr_of_ptr, "u")),
+    c.Header(path.join(work, "u.titan"), "D_NEST", false, c.TypeDef("D_NEST", nested_ap, "u")),
+    c.Header(path.join(work, "u.titan"), "D_FN0", false, c.TypeDef("D_FN0", fn_zero, "u")),
+    c.Header(path.join(work, "u.titan"), "D_OLD", false, c.TypeDef("D_OLD", fn_old, "u")),
+    c.Header(path.join(work, "u.titan"), "D_FNV", false, c.TypeDef("D_FNV", fnptr_v, "u")),
+    c.Header(path.join(work, "u.titan"), "D_FNQ", false, c.TypeDef("D_FNQ", fn_ret_q, "u")),
+    c.Header(path.join(work, "u.titan"), "D_CBARR", false, c.TypeDef("D_CBARR", cb_arr, "u")),
+    c.Header(path.join(work, "u.titan"), "D_CBPTR", false, c.TypeDef("D_CBPTR", cb_ret_ptr, "u")),
+    c.Header(path.join(work, "u.titan"), "D_CBCB", false, c.TypeDef("D_CBCB", cb_ret_cb, "u")),
+  }
+  const env = c.Environment("decl_mod", hdrs, {}, {work}, strings.rep("M", 32))
+  const unit = env:unit(linux, tools)
+  test.assert(strings.find(unit.source, "typedef _Bool D_PRIM;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef base_word D_TD;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef Anonymous D_ANON;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef struct tag_s D_ST;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef union tag_u D_UN;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef enum tag_e D_EN;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef const int *const D_Q;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef int (*D_P2A)[4];") ~= nil)
+  test.assert(strings.find(unit.source, "typedef int *D_A2P[4];") ~= nil)
+  test.assert(strings.find(unit.source, "typedef int D_FN0(void);") ~= nil)
+  test.assert(strings.find(unit.source, "typedef int D_OLD();") ~= nil)
+  test.assert(strings.find(unit.source, "typedef const int (*D_FNQ)(base_word );") ~= nil)
+
+  -- Round-trip ALL 21 rendered declarators through live libclang TCQ5!
+  const ans = ok(client:resolve(linux.spec, env, {
+    q_type("D_PRIM"), q_type("D_TD"), q_type("D_ANON"), q_type("D_ST"), q_type("D_UN"), q_type("D_EN"),
+    q_type("D_Q"), q_type("D_CV"), q_type("D_ARR4"), q_type("D_ARRU"), q_type("D_ARR23"),
+    q_type("D_P2A"), q_type("D_A2P"), q_type("D_NEST"), q_type("D_FN0"), q_type("D_OLD"), q_type("D_FNV"),
+    q_type("D_FNQ"), q_type("D_CBARR"), q_type("D_CBPTR"), q_type("D_CBCB"),
+  }, running)).declarations
+  test.assert(c.normalized(ans[1].ty):same(c.CType.c_bool()))
+  test.assert(c.normalized(ans[2].ty):same(u64))
+  test.assert(ans[3].layout ~= nil and ans[3].layout:lookup("anon_x") ~= nil)
+  test.assert(c.normalized(ans[9].ty):same(arr4))
+  test.assert(c.normalized(ans[10].ty):same(arr_u))
+  test.assert(c.normalized(ans[11].ty):same(arr23))
+  test.assert(c.normalized(ans[12].ty):same(ptr_to_arr))
+  test.assert(c.normalized(ans[13].ty):same(arr_of_ptr))
+  test.assert(c.normalized(ans[14].ty):same(nested_ap))
+  test.assert(c.normalized(ans[15].ty):same(fn_zero))
+  test.assert(c.normalized(ans[16].ty):same(fn_old))
+  test.assert(c.normalized(ans[17].ty):same(fnptr_v))
+  test.assert(c.normalized(ans[19].ty):same(cb_arr))
+  test.assert(c.normalized(ans[20].ty):same(cb_ret_ptr))
+  test.assert(c.normalized(ans[21].ty):same(cb_ret_cb))
+
+  -- InvalidUnit checks on declarator: bad identifier, non-positive array extent, bad rank, depth > 48
+  const expect_invalid_unit = function(td: c.TypeDef, needle: string)
+    const bad = c.Environment("bad_u", {c.Header(path.join(work, "u.titan"), td.name, false, td)}, {}, {}, strings.rep("X", 32))
+    local caught = false
+    do
+      const _ = bad:unit(linux, tools)
+    catch
+      if error is c.InvalidUnit then
+        test.assert(strings.find((error as c.InvalidUnit).message, needle) ~= nil)
+        caught = true
+      else raise end
+    end
+    test.assert(caught, "expected InvalidUnit: " .. needle)
+  end
+  expect_invalid_unit(c.TypeDef("1bad", i32, "u"), "invalid C typedef identifier")
+  expect_invalid_unit(c.TypeDef("ZERO", c.CType.array(i32, 0), "u"), "invalid C array typedef extent")
+  expect_invalid_unit(c.TypeDef("RANK", c.CType.integer(99, 32, true), "u"), "unsupported C integer rank")
+  local deep: c.CType = i32
+  for _ = 1, 52 do deep = c.CType.pointer(deep) end
+  expect_invalid_unit(c.TypeDef("DEEP", deep, "u"), "nesting exceeds 48")
+
+  const obj_hash = sha256.digest("obj-bytes")
+  const reload_source = function(m: checker.CheckedModule): checker.Imported
+    const v = m:declared_interface()
+    const env_m? = m.environment
+    test.assert(env_m ~= nil)
+    const pt = ok(metadata.encode_public(v, linux.spec))
+    const pub = ok(metadata.read_public(pt, v.name, linux.spec, metadata.reader(), running))
+    const dig = sha256.digest(pt)
+    const rec = metadata.SourceRecord(v.name, strings.rep("R", 32), {}, {}, {}, {}, {},
+                                      metadata.test_functions(pub), nil, env_m.headers)
+    const bytes = ok(metadata.encode_source(rec, linux.spec, dig, obj_hash, pub))
+    const cold = ok(metadata.read_source(bytes, v.name, linux.spec, dig, obj_hash,
+                                         metadata.reader(), running, pub))
+    const hdrs_out? = cold.inherited_headers
+    test.assert(hdrs_out ~= nil and #hdrs_out == #env_m.headers)
+    return checker.Imported.source(pub, {}, hdrs_out, {}, {})
+  end
+
+  -- foreign_alias_headers_spec L38: full encode/read public+source round-trip of inherited_headers
+  const cfg = checker.ForeignConfig({work}, {}, linux.spec.abi_key)
+  const prov = check_ok(linux.spec, client, cfg, "foreign_alias_cached", path.join(work, "fac.titan"), [[
+foreign type Word = unsigned long
+foreign type WordPointer = *Word
+]], {})
+  test.assert(prov.environment ~= nil and #prov.environment.headers == 2)
+  const _ = check_ok(linux.spec, client, cfg, "foreign_alias_cached_consumer", path.join(work, "facc.titan"), [[
+local provider = import "foreign_alias_cached.titan"
+local function read(p: foreign WordPointer): integer
+  return p[0] as integer
+end
+]], {reload_source(prov)})
+
+  -- foreign_alias_headers_spec L60: 3-module transitive source import with FULL encode/read
+  -- restoration at BOTH hops (`reload_source(m_origin)` AND `reload_source(m_middle)`) and
+  -- exact module:scope_origin.item vs raw_scope.h origin assertions!
+  fs.write_file(path.join(work, "raw_scope.h"), "struct restored_raw { int member; };\n")
+  const m_origin = check_ok(linux.spec, client, cfg, "scope_origin.item", path.join(work, "origin.titan"), [[
+foreign import "raw_scope.h"
+foreign type Item = restored_raw
+foreign type Pointer = *restored_raw
+foreign type Array = restored_raw[]
+]], {})
+  const m_middle = check_ok(linux.spec, client, cfg, "scope_bridge.middle", path.join(work, "middle.titan"), [[
+local src = import "scope_origin.item.titan"
+]], {reload_source(m_origin)})
+  const m_consumer = check_ok(linux.spec, client, cfg, "scope_user.consumer", path.join(work, "consumer.titan"), [[
+local middle = import "scope_bridge.middle.titan"
+function f(a: owned *Item, b: owned Pointer, c_arr: owned Array): integer
+  return (a[0].member + b[0].member + c_arr[0].member) as integer
+end
+]], {reload_source(m_middle)})
+  const c_exps = m_consumer:declared_interface().exports
+  case c_exps[1]
+  when func(sym) then
+    case sym.declared.inputs[1]
+    when owned(ptr_it) then
+      case ptr_it when pointer(it) then
+        case it when typedef(orig) then
+          test.assert(orig.root == "module:scope_origin.item" and orig.name == "Item",
+            "expected module:scope_origin.item / Item, got " .. orig.root .. " / " .. orig.name)
+        else raise "Item lost typedef origin" end
+      else raise "param 1 not pointer" end
+    else raise "param 1 not owned" end
+    case sym.declared.inputs[2]
+    when owned(p_td) then
+      case c.normalized(p_td) when pointer(raw) then
+        case raw when tag(orig) then test.assert(orig.relative_path == "raw_scope.h" and orig.name == "restored_raw")
+        else raise "Pointer lost raw tag origin" end
+      else raise "param 2 not pointer" end
+    else raise "param 2 not owned" end
+    case sym.declared.inputs[3]
+    when owned(a_td) then
+      case c.normalized(a_td) when array(raw) then
+        case raw when tag(orig) then test.assert(orig.relative_path == "raw_scope.h" and orig.name == "restored_raw")
+        else raise "Array lost raw tag origin" end
+      else raise "param 3 not array" end
+    else raise "param 3 not owned" end
+  else raise "missing consumer function" end
+
+  -- foreign_alias_headers_spec L106: foreign type naming lua_State automatically prepends <lua.h> before typedef
+  const m_lua = check_ok(linux.spec, client, cfg, "foreign_alias_state", path.join(work, "fas.titan"), [[
+foreign type StateCallback = function (*lua_State): int
+]], {})
+  test.assert(m_lua.environment ~= nil)
+  const lua_unit = m_lua.environment:unit(linux, tools)
+  const inc_pos? = strings.find(lua_unit.source, "#include <lua.h>")
+  const td_pos? = strings.find(lua_unit.source, "typedef int (*StateCallback)(lua_State *);")
+  test.assert(inc_pos ~= nil and td_pos ~= nil and inc_pos < td_pos,
+    "expected #include <lua.h> before StateCallback typedef:\n" .. lua_unit.source)
+  const cb_ans = ok(client:resolve(linux.spec, m_lua.environment, {q_type("StateCallback")}, running))
+  test.assert(#cb_ans.declarations == 1)
+
+  -- Item 45 #6 (cdeclarator_spec.lua L487-L650): live libclang TCQ5 re-parse of __typeof__-shielded
+  -- typedefs and tags beside active function-like shadowing macros!
+  fs.write_file(path.join(work, "shadow_macro.h"), [[
+typedef struct cui_box { int width; } cui_box;
+struct shadow_stat { int code; };
+union shadow_cell { int tag; };
+typedef enum shadow_color { SC_RED = 1 } shadow_color;
+#define cui_box(x) (invalid_cui_box_macro_expansion + (x))
+#define shadow_stat(x) (invalid_shadow_stat_macro_expansion + (x))
+#define shadow_cell(x) (invalid_shadow_cell_macro_expansion + (x))
+#define shadow_color(x) (invalid_shadow_color_macro_expansion + (x))
+]])
+  const m_shadow = check_ok(linux.spec, client, cfg, "shadow_decl_mod", path.join(work, "shadow_decl.titan"), [[
+foreign import "shadow_macro.h"
+foreign type Maker = function (int, int): cui_box
+foreign type StatReader = function (): shadow_stat
+foreign type CellReader = function (): shadow_cell
+foreign type ColorReader = function (): shadow_color
+foreign type Relay = function (Maker): cui_box
+foreign type Factory = function (): function (int): cui_box
+]], {})
+  test.assert(m_shadow.environment ~= nil)
+  const sh_unit = m_shadow.environment:unit(linux, tools)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(cui_box) (*Maker)(int , int );") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(struct shadow_stat) (*StatReader)(void);") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(union shadow_cell) (*CellReader)(void);") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(shadow_color) (*ColorReader)(void);") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(cui_box) (*(*Factory)(void))(int );") ~= nil, sh_unit.source)
+  const sh_ans = ok(client:resolve(linux.spec, m_shadow.environment, {
+    q_type("Maker"), q_type("StatReader"), q_type("CellReader"),
+    q_type("ColorReader"), q_type("Relay"), q_type("Factory"),
+  }, running)).declarations
+  test.assert(#sh_ans == 6)
+end

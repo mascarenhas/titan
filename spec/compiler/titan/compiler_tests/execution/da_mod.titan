@@ -1,0 +1,370 @@
+foreign import "da_ffi_runtime.h"
+
+-- L110: multi-return destructuring, mixed lists, closures, and all Titan types
+record Box
+  const n: integer
+end
+union Tag
+  none()
+  some(integer)
+end
+interface Named
+  n: integer
+end
+
+local function next_u64(rng: integer): (integer, float)
+  const next_state = rng * 3 + 1
+  return next_state, (next_state as float) / 4.0
+end
+
+function prng_sum(seed: integer, steps: integer): (integer, float)
+  local rng = seed
+  local u: float
+  local acc = 0.0
+  for _ = 1, steps do
+    rng, u = next_u64(rng)
+    acc = acc + u
+  end
+  return rng, acc
+end
+
+function mixed_boxed(): (integer, integer?, string?)
+  local n: integer, p: integer?, s: string?
+  const before_p? = p
+  const before_s? = s
+  if before_p ~= nil or before_s ~= nil then
+    raise "expected nil siblings"
+  end
+  n = 10
+  const bump = function (): integer
+    n = n + 5
+    p = (p or 0) + 2
+    s = (s or "x") .. "!"
+    return n
+  end
+  const _ = bump()
+  const _ = bump()
+  return n, p, s
+end
+
+function generic_da<|T|>(flag: boolean, a: T, b: T): T
+  local chosen: T
+  if flag then chosen = a else chosen = b end
+  return chosen
+end
+
+function diverse_types(flag: boolean): (integer, string, integer, integer, integer)
+  local b: boolean
+  local s: string
+  local arr: {integer}
+  local mp: {string: integer}
+  local fn: function (): integer
+  local rec: Box
+  local u: Tag
+  local iface: Named
+  if flag then
+    b = true
+    s = "yes"
+    arr = {1, 2, 3}
+    mp = {["k"] = 7}
+    fn = function (): integer return 11 end
+    rec = Box(13)
+    u = Tag.some(17)
+    iface = rec
+  else
+    b = false
+    s = "no"
+    arr = {4}
+    mp = {["k"] = 8}
+    fn = function (): integer return 12 end
+    rec = Box(14)
+    u = Tag.none()
+    iface = rec
+  end
+  local tag_n: integer
+  case u
+  when some(v) then tag_n = v
+  when none() then tag_n = 0
+  end
+  const g = generic_da<|integer|>(flag, 100, 200)
+  return (b and 1 or 0) + #arr + (mp["k"] or 0), s, fn(), iface.n + tag_n, g
+end
+
+-- L220: clears reused GC slots and survives longjmp before first GC assignment under full GC
+record Node
+  const label: string
+end
+
+local function make_str(collect: function (): (), prefix: string, n: integer): string
+  collect()
+  return prefix .. (n == 1 and "one" or "two")
+end
+
+local function may_fail(collect: function (): (), should_fail: boolean): string
+  collect()
+  if should_fail then raise "boom" end
+  return "ok"
+end
+
+function reuse_slots(collect: function (): ()): string
+  local out = ""
+  do
+    const prior = make_str(collect, "stale-", 1)
+    out = prior
+  end
+  do
+    local fresh: string
+    local arr: {string}
+    local node: Node
+    fresh = make_str(collect, "fresh-", 2)
+    arr = {fresh}
+    node = Node(arr[1])
+    out = out .. "|" .. node.label
+  end
+  for i = 1, 5 do
+    local loop_s: string
+    loop_s = make_str(collect, "iter-", i % 2)
+    if i == 5 then out = out .. "|" .. loop_s end
+  end
+  return out
+end
+
+function recover_before_assign(collect: function (): (), fail_first: boolean): (string, integer, integer, integer)
+  local s: string
+  local arr: {integer}
+  local node: Node
+  local fn: function (): integer
+  do
+    s = may_fail(collect, fail_first)
+    arr = {1, 2}
+    node = Node(s)
+    fn = function (): integer return #s end
+  catch
+    collect()
+    s = "fallback"
+    arr = {9}
+    node = Node("caught")
+    fn = function (): integer return 99 end
+  end
+  return s, #arr, #node.label, fn()
+end
+
+-- L290: defer-tail boxed/GC locals in repeat and repeat ... catch ... until
+local function maybe_step(attempt: integer): integer
+  if attempt == 1 then raise "retry" end
+  return attempt * 10
+end
+
+function repeat_defer_boxed(collect: function (): ()): (integer, string, integer)
+  local log = 0
+  local captured_init: (function (): integer)? = nil
+  local captured_da: (function (): string)? = nil
+  local final_n = 0
+  repeat
+    defer log = log + 1
+    local init_boxed = 5
+    local da_boxed: string
+    local da_gc: string
+    collect()
+    da_boxed = "hi"
+    da_gc = "done"
+    captured_init = function (): integer
+      init_boxed = init_boxed + 1
+      return init_boxed
+    end
+    captured_da = function (): string
+      da_boxed = da_boxed .. "!"
+      return da_boxed
+    end
+    final_n = init_boxed + #da_gc
+  until init_boxed == 5 and #da_boxed == 2 and #da_gc == 4
+  const f1 = captured_init
+  const f2 = captured_da
+  const v1 = f1 and f1() or 0
+  const v2 = f2 and f2() or ""
+  return log + final_n, v2, v1
+end
+
+function repeat_catch_loop(): (integer, integer)
+  local attempts = 0
+  local x: integer
+  repeat
+    attempts = attempts + 1
+    x = maybe_step(attempts)
+  catch
+    x = -1
+  until x > 0
+  return attempts, x
+end
+
+function repeat_catch_break(mode: integer): integer
+  local x: integer
+  repeat
+    if mode == 1 then
+      x = 11
+      break
+    end
+    raise "to catch"
+  catch
+    x = 22
+    break
+  until false
+  return x
+end
+
+-- L364: assignable C structs, COwned longjmp recovery, and foreign nullable pointers
+local function step_fail(fail: boolean): owned *da_pair
+  if fail then raise "fail owned" end
+  const o: owned *da_pair = foreign da_pair.new()
+  o.x = 7
+  o.y = 8
+  return o
+end
+
+function c_struct_and_owned(collect: function (): (), fail: boolean): (integer, integer)
+  local pair: foreign da_pair
+  local owner: owned *da_pair
+  do
+    owner = step_fail(fail)
+    pair = ffi.da_make(owner.x, owner.y)
+    ffi.da_bump(pair)
+  catch
+    collect()
+    owner = foreign da_pair.new()
+    owner.x = 3
+    owner.y = 4
+    pair = ffi.da_make(1, 2)
+  end
+  return (pair.x as integer) + (pair.y as integer), (owner.x as integer) + (owner.y as integer)
+end
+
+foreign function null_ptr_preserved(): int
+  local p: *int
+  if p == nil then return 1 end
+  return 0
+end
+
+function check_foreign_ptr(): integer
+  return null_ptr_preserved() as integer
+end
+
+-- L417: dead repeat until conditions and raising-defer-overridden breaks
+function dead_until_break(): integer
+  repeat
+    break
+    local n: integer
+  until n > 0
+  return 1
+end
+
+function dead_until_branch(c: boolean): integer
+  repeat
+    if c then break else break end
+    local n: integer
+  until n > 0
+  return 2
+end
+
+function dead_until_defer(): integer
+  local ran = 0
+  repeat
+    defer ran = ran + 1
+    break
+    local n: integer
+  until n > 0
+  return ran
+end
+
+function dead_until_before_break(c: boolean): integer
+  repeat
+    local n: integer
+    if c then break else break end
+    const dead_read = n + 1
+  until dead_read > 0
+  return 4
+end
+
+foreign function foreign_dead_until(): int
+  repeat
+    break
+    const n: int = 1
+  until n > 0
+  return 3
+end
+
+function run_foreign_dead_until(): integer
+  return foreign_dead_until() as integer
+end
+
+function dead_until_nested_in_try(): integer
+  do
+    repeat break until false
+  catch
+    return -1
+  end
+  return 42
+end
+
+function dead_until_nested_in_try_spill(flag: boolean): integer
+  local x = 1
+  do
+    repeat
+      x = 2
+      if flag then raise "boom" end
+      break
+    until false
+  catch
+    return x
+  end
+  return x + 40
+end
+
+function overridden_defer_break(b: boolean): integer
+  local x: integer
+  while true do
+    if b then
+      defer do raise "stop" end
+      break
+    end
+    x = 1
+    break
+  end
+  return x
+end
+
+function overridden_repeat_defer_break(b: boolean): integer
+  local x: integer
+  while true do
+    if b then
+      defer do repeat raise "stop" until true end
+      break
+    end
+    x = 1
+    break
+  end
+  return x
+end
+
+function overridden_repeat_in_try(b: boolean): integer
+  local x: integer
+  while true do
+    do
+      defer do repeat raise "stop" until true end
+      if b then break end
+    catch
+      x = 2
+      break
+    end
+    x = 1
+    break
+  end
+  return x
+end
+
+function assignable_const_ptr_target(): integer
+  local s: foreign da_p2c
+  local bf: foreign da_bf
+  s = ffi.da_make_p2c()
+  bf = ffi.da_make_bf()
+  return (s.p[0] as integer) + (s.v as integer) + (bf.v as integer)
+end

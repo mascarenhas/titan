@@ -1,0 +1,191 @@
+-- The callable adapter beneath a frozen use-site adjustment.
+local function adapter_of(expr: checker.Expression): types.CallableAdapter
+  case expr.kind when adjust(_, plan) then
+    case plan when callable(adapter) then return adapter end
+  end
+  raise "missing callable adapter in " .. shape(expr)
+end
+
+function test_finite_callable_edge(_: test.Context)
+  const module = program([[local function actual(x: integer)
+end
+
+function probe()
+  local adjusted: function (integer, value): value = actual
+end]])
+  const value = values_of(statement(module, "probe", 1))[1]
+  same(shapes(statement(module, "probe", 1)),
+       "adjust callable(slot1:identity,ignore2->fill_nil1)(test.actual) : function (integer, value): value")
+  const adapter = adapter_of(value)
+  test.assert(adapter.source:same(find_fn(module, "actual").symbol.declared), "the source is the declaration")
+  test.assert(types.Type.callable(adapter.target):same(value.ty), "the target is the sink")
+  same(value.span:text(), "actual", "the edge keeps its source location")
+end
+
+function test_fixed_and_open_result_edges(_: test.Context)
+  const module = program([[local function fixed_actual(x: integer): string
+  return "fixed"
+end
+
+local function open_actual(x: integer): (...: string)
+  return "open", "tail"
+end
+
+function probe()
+  local fixed: function (integer, value): string = fixed_actual
+  local open: function (integer, value): (...: string) = open_actual
+end]])
+  same(shapes(statement(module, "probe", 1)), "adjust callable(slot1:identity,ignore2->slot1:identity)" ..
+       "(test.fixed_actual) : function (integer, value): string")
+  same(shapes(statement(module, "probe", 2)), "adjust callable(slot1:identity,ignore2->tail:identity)" ..
+       "(test.open_actual) : function (integer, value): (...: string)")
+end
+
+function test_ordinary_sinks(_: test.Context)
+  const module = program([[local function source(x: integer): integer
+  return x
+end
+
+record Holder
+  callback: function (value): value;
+end
+
+module_callback: function (value): value =
+  function(v) return v end
+module_adjusted_lambda: function (value): value =
+  function(v: integer) return v end
+
+local function take(callback: function (value): value)
+end
+
+function returned(): function (value): value
+  return source
+end
+
+function sinks()
+  local contextual: function (value): value =
+    function(v) return v end
+  local source_lambda: function (integer): integer =
+    function(v) return v end
+  local adjusted_lambda: function (value): value = source_lambda
+  local declared: function (value): value = source
+  module_callback = source
+  declared = source
+  take(source)
+  take { callback = source }
+  local holder = Holder.new(source)
+  holder.callback = source
+  local array: {function (value): value} = {source}
+  local map: {string: function (value): value} = {["x"] = source}
+end]])
+  const view = "adjust callable(slot1:strict(integer)->slot1:wrap(value))"
+  const init? = module.initializer
+  test.assert(init ~= nil, "module initializer")
+  -- A contextual lambda takes the sink's signature and needs no adapter.
+  same(shapes(init.statements[1]), "lambda function (value): value : function (value): value")
+  same(shapes(init.statements[2]), "adjust callable(slot1:strict(integer)->slot1:identity)" ..
+       "(lambda function (integer): value) : function (value): value")
+  same(shapes(statement(module, "returned", 1)), view .. "(test.source) : function (value): value")
+  same(shapes(statement(module, "sinks", 1)), "lambda function (value): value : function (value): value")
+  same(shapes(statement(module, "sinks", 3)), view .. "(source_lambda) : function (value): value")
+  for i = 4, 6 do same(shapes(statement(module, "sinks", i)), view .. "(test.source) : function (value): value") end
+  for i = 7, 8 do
+    same(shapes(statement(module, "sinks", i)), "[call take(" .. view .. "(test.source)) slots[take1.1] -> () finite 0 lua 0] : nil")
+  end
+  same(shapes(statement(module, "sinks", 9)),
+       "[call Holder.new(" .. view .. "(test.source)) slots[take1.1] -> (test.Holder) finite 1 lua 1] : test.Holder")
+  same(shapes(statement(module, "sinks", 10)), view .. "(test.source) : function (value): value")
+  same(shapes(statement(module, "sinks", 11)), "{" .. view .. "(test.source)} : { function (value): value }")
+  same(shapes(statement(module, "sinks", 12)),
+       "{[\"x\"]=" .. view .. "(test.source)} : { string : function (value): value }")
+end
+
+function test_exact_predicate_and_dynamic_views(_: test.Context)
+  const module = program([[local function actual(x: integer): integer
+  return x
+end
+
+function probe(v: value)
+  local exact: function (integer): integer = actual
+  local written = actual as function (integer, value): value
+  local predicate = actual is function (integer, value): value
+  local dynamic: function (integer): integer = v
+end]])
+  same(shapes(statement(module, "probe", 1)), "test.actual : function (integer): integer")
+  same(shapes(statement(module, "probe", 2)), "adjust callable(slot1:identity,ignore2->slot1:wrap(value))" ..
+       "(test.actual) : function (integer, value): value")
+  -- A predicate classifies the relation but builds no adapter.
+  same(shapes(statement(module, "probe", 3)), "is function (integer, value): value by " ..
+       "callable(slot1:identity,ignore2->slot1:wrap(value))(test.actual) : boolean")
+  same(shapes(statement(module, "probe", 4)), "strict(function (integer): integer)(v) : function (integer): integer")
+end
+
+function test_open_and_nested_adapters(_: test.Context)
+  const module = program([[local function actual(x: integer): integer
+  return x
+end
+
+function produce(): (...: function (integer): integer)
+  return actual
+end
+
+function collect(): {function (integer, value): value}
+  return {produce()}
+end
+
+function open_return():
+  (...: function (integer, value): value)
+  return produce()
+end
+
+local function consume(
+  ...: function (integer, value): value
+)
+end
+
+function forward(...: function (integer): integer)
+  consume(...)
+end
+
+local function accepts_wide(
+  callback: function (integer, integer): ()
+)
+end
+
+function nested(
+  callback: function (integer): ()
+)
+  local adjusted:
+    function (function (integer): ()): () = accepts_wide
+end]])
+  const run = "tail@1 callable(slot1:identity,ignore2->slot1:wrap(value)):function (integer, value): value"
+  const produced = "[call produce() slots[] -> (;...function (integer): integer) open 0 lua -1]"
+  same(shapes(statement(module, "collect", 1)), "{expand(" .. produced .. ";;" .. run .. ")} : { function (integer, value): value }")
+  same(shape(returned(module, "open_return")), "expand(" .. produced .. ";;" .. run .. ")")
+  same(shapes(statement(module, "forward", 1)), "[call consume(expand(spread(...:function (integer): integer);;" ..
+       run .. ")) slots[] rest[;open1] -> () finite 0 lua 0] : nil")
+  same(shapes(statement(module, "nested", 1)), "adjust callable(slot1:callable(slot1:identity,ignore2->)->)" ..
+       "(test.accepts_wide) : function (function (integer): ()): ()")
+end
+
+function test_interface_result_fill(_: test.Context)
+  const module = program([[interface Callback
+  function invoke(): value
+end
+
+record Concrete
+end
+
+function Concrete:invoke()
+end
+
+function wrap(concrete: Concrete): Callback
+  return concrete
+end]])
+  same(shapes(statement(module, "wrap", 1)), "adjust wrapper(test.Callback)(concrete) : test.Callback")
+  test.assert(#module.witnesses == 1 and #module.witnesses[1].methods == 1, "one witness method")
+  const mapping = module.witnesses[1].methods[1]
+  const adapter? = mapping.adapter
+  test.assert(adapter ~= nil and not mapping.direct, "an adapted slot")
+  same(schedule(adapter), "->fill_nil1", "the same nil-filled result action as a callable view")
+end

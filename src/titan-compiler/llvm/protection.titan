@@ -1,0 +1,742 @@
+-- One caller-owned activation survives every protected callback and nonlocal
+-- return. Native spills occupy aligned 8-byte cells (the largest scalar ABI
+-- carrier); traced homes occupy Lua stack slots, addressed only by byte offset.
+-- The environment stores only the module, closure, root base, exit route,
+-- fixed results, pending-action selectors, then the nontraced stable locals.
+local record Outline
+  const region: tir.Region
+  const entry: tir.Block
+  const body: Function
+  const cleanup: Function?
+  const selector: integer
+  const exits: {tir.Edge}
+  const ids: {tir.Block: integer}
+  arms: (const {tir.Resume})?
+end
+
+local record Publication
+  const slot: integer
+  const saved: integer
+end
+
+local record Activation
+  const ir: tir.Func
+  const raw: boolean
+  const alignment: integer
+  const results: const {integer}
+  const regions: {tir.Region: Outline}
+  const cleanups: {tir.Block: Outline}
+  const actions: {tir.Action: integer}
+  const slots: {tir.Home: integer}
+  const locals: {tir.Home: integer}
+  const size: integer
+  const depth: integer
+  const adopted: boolean
+  const publications: {tir.Def: Publication}
+end
+
+local function check_escape(failure: tir.ExitEdge?, abandon: tir.Edge?, span: source.Span)
+  if failure then
+    const sink = failure.continuation.target:body()
+    case sink.terminator
+    when propagate(payload, trace) then
+      if #sink.instructions ~= 0 or #sink.parameters ~= 2 or payload ~= sink.parameters[1] or
+         trace ~= sink.parameters[2] or failure.continuation.arguments[1] ~= failure.produced[1] or
+         failure.continuation.arguments[2] ~= failure.produced[2] then raise located(span, "nontrivial error transfer") end
+    else raise located(span, "unprotected error route") end
+  end
+  if abandon then
+    const sink = abandon.target:body()
+    case sink.terminator
+    when unwind() then
+      if #sink.instructions ~= 0 or #sink.parameters ~= 0 then raise located(span, "nontrivial unwind transfer") end
+    else raise located(span, "unprotected abandonment route") end
+  end
+end
+
+local function Image:result_alignment(ty: types.Type): integer
+  case abi.parameter(ty)
+  when i32() then return 4
+  when i64() then return self.spec.runtime_layout:scalar("lua_Integer").alignment
+  when f64() then return self.spec.runtime_layout:scalar("lua_Number").alignment
+  else return self.pointer_bytes end
+end
+
+-- An opaque pointer carrier may denote a by-value C snapshot or a native
+-- numeric Option, whose complete bytes belong in the caller's destination.
+local function Image:aggregate_result(ty: types.Type): CObject?
+  case ty
+  when option() then
+    const layout? = self:native_option(ty)
+    if layout then return layout.extent end
+  when foreign(ct) then
+    case abi.parameter(ty)
+    when pointer() then
+      const object = self:c_object(ct)
+      if object.memory == void then return object end
+    end
+  end
+  return nil
+end
+
+local function Image:is_snapshot(ty: types.Type): boolean
+  const object? = self:aggregate_result(ty)
+  if object then return object.size > 0 end
+  case abi.parameter(ty) when boxed() then return true end
+  return false
+end
+
+local function Image:result_slot(ty: types.Type): integer
+  const object? = self:aggregate_result(ty)
+  if object then return self:storage(object.size, object.align) end
+  const carrier = abi.parameter(ty)
+  case carrier when boxed() then return self:snapshot() end
+  const rep = self:carrier(carrier)
+  local size = 8
+  if rep == ptr then size = self.pointer_bytes elseif rep == i32 then size = 4 end
+  return self:storage(size, self:result_alignment(ty))
+end
+
+local function Image:load_result(address: integer, ty: types.Type): integer
+  if self:aggregate_result(ty) then return address end
+  const carrier = abi.parameter(ty)
+  case carrier when boxed() then return address end
+  return self:load(address, self:carrier(carrier), self:result_alignment(ty))
+end
+
+local function Image:store_result(state: integer, address: integer, ty: types.Type, value: integer)
+  const object? = self:aggregate_result(ty)
+  if object then self:copy_bytes(address, value, object.size); return end
+  case abi.parameter(ty)
+  when boxed() then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, address, value})
+  else self:store(address, value, self:result_alignment(ty)) end
+end
+
+-- A closed pack reserves its exact fixed suffix, not 200 values per call.
+-- Dynamic producers are bounded at the point of materialization.
+local function capacities(ir: tir.Func): {tir.Home: integer}
+  const extents: {tir.Home: integer} = {}
+  const grow = function(home: tir.Home, width: integer)
+    const prev? = extents[home]
+    if not prev or width > prev then extents[home] = width end
+  end
+  const prepare = function(output: tir.Flex?)
+    if output then grow(output.home, output.want < 0 and 200 or output.want) end
+  end
+  for i = 1, #ir.blocks do
+    const body = ir.blocks[i]:body()
+    if body.inline_frame then prepare(body.inline_frame.output) end
+    case body.terminator
+    when invoke(op) then
+      case op
+      when pack(home, fixed, rest) then grow(home, rest and 200 or #fixed)
+      when indirect(_, _, _, _, input, output, raw_tail) then
+        prepare(output)
+        if input and raw_tail then grow(input, 200) end
+      when native_call(symbol) then
+        if symbol.erased.flex then
+          const code = body.instructions
+          case code[#code].op when tail_results(output) then prepare(output) end
+        end
+      end
+    end
+  end
+  return extents
+end
+
+-- Assign stack indices to non-recovery root_slots via forward may-be-active
+-- bitset interference so sequential dead temporaries and disjoint block locals
+-- share the same Lua stack slots rather than growing frame depth linearly.
+local function assign_root_slots(ir: tir.Func, slots: {tir.Home: integer}, depth: integer): integer
+  const fixed: {tir.Home: boolean} = {}
+  for i = 1, #ir.regions do
+    const live? = ir.regions[i]:live_homes()
+    if live then
+      for j = 1, #live do fixed[live[j]] = true end
+    end
+  end
+  for i = 1, #ir.blocks do
+    const body = ir.blocks[i]:body()
+    for j = 1, #body.instructions do
+      case body.instructions[j].op
+      when load(home) then fixed[home] = true
+      when pin_begin(home) then fixed[home] = true
+      when pin_end(home) then fixed[home] = true
+      when save_exit(_, action) then
+        case action
+        when return_saved(values, tail) then
+          for k = 1, #values do fixed[values[k]] = true end
+          if tail then fixed[tail] = true end
+        when propagate(payload, trace) then fixed[payload], fixed[trace] = true, true
+        end
+      end
+    end
+  end
+  const cands: {tir.Home} = {}
+  const cand_id: {tir.Home: integer} = {}
+  for i = 1, #ir.homes do
+    const home = ir.homes[i]
+    case home.kind
+    when root_slot() then
+      if fixed[home] then slots[home], depth = depth, depth + 1
+      else
+        const id = #cands + 1
+        cands[id], cand_id[home] = home, id
+      end
+    end
+  end
+  const m = #cands
+  if m == 0 then return depth end
+  if m == 1 then slots[cands[1]] = depth; return depth + 1 end
+  const words = (m + 59) // 60
+  const nblocks = #ir.blocks
+  const block_id: {tir.Block: integer} = {}
+  const preds: {{integer}} = {}
+  for i = 1, nblocks do
+    block_id[ir.blocks[i]] = i
+    preds[i] = {}
+  end
+  for i = 1, nblocks do
+    ir.blocks[i]:body().terminator:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+      const target? = block_id[edge.target]
+      if target then preds[target][#preds[target] + 1] = i end
+    end)
+  end
+  const active_in: {{integer}}, active_out: {{integer}} = {}, {}
+  for i = 1, nblocks do
+    const ain: {integer}, aout: {integer} = {}, {}
+    for w = 1, words do ain[w], aout[w] = 0, 0 end
+    active_in[i], active_out[i] = ain, aout
+  end
+  const tmp: {integer} = {}
+  for w = 1, words do tmp[w] = 0 end
+  local changed = true
+  while changed do
+    changed = false
+    for i = 1, nblocks do
+      const ain = active_in[i]
+      const ps = preds[i]
+      for w = 1, words do
+        local acc = ain[w]
+        for j = 1, #ps do acc = acc | active_out[ps[j]][w] end
+        ain[w], tmp[w] = acc, acc
+      end
+      const code = ir.blocks[i]:body().instructions
+      for j = 1, #code do
+        case code[j].op
+        when root_publish(home) then
+          const id? = cand_id[home]
+          if id then
+            const w = (id - 1) // 60 + 1
+            tmp[w] = tmp[w] | (1 << ((id - 1) % 60))
+          end
+        when root_clear(home) then
+          const id? = cand_id[home]
+          if id then
+            const w = (id - 1) // 60 + 1
+            tmp[w] = tmp[w] & ~(1 << ((id - 1) % 60))
+          end
+        end
+      end
+      const aout = active_out[i]
+      for w = 1, words do
+        if aout[w] ~= tmp[w] then aout[w], changed = tmp[w], true end
+      end
+    end
+  end
+  const adj: {{integer}} = {}
+  for i = 1, m do
+    const row: {integer} = {}
+    for w = 1, words do row[w] = 0 end
+    adj[i] = row
+  end
+  for i = 1, nblocks do
+    const ain = active_in[i]
+    for w = 1, words do tmp[w] = ain[w] end
+    const code = ir.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when root_publish(home) then
+        const id? = cand_id[home]
+        if id then
+          const row = adj[id]
+          for w = 1, words do row[w] = row[w] | tmp[w] end
+          const w = (id - 1) // 60 + 1
+          tmp[w] = tmp[w] | (1 << ((id - 1) % 60))
+        end
+      when root_clear(home) then
+        const id? = cand_id[home]
+        if id then
+          const row = adj[id]
+          for w = 1, words do row[w] = row[w] | tmp[w] end
+          const w = (id - 1) // 60 + 1
+          tmp[w] = tmp[w] & ~(1 << ((id - 1) % 60))
+        end
+      end
+    end
+  end
+  for i = 1, m do
+    const row = adj[i]
+    const iw = (i - 1) // 60 + 1
+    const ibit = 1 << ((i - 1) % 60)
+    row[iw] = row[iw] & ~ibit
+    for w = 1, words do
+      const bits = row[w]
+      if bits ~= 0 then
+        const base = (w - 1) * 60
+        for b = 0, 59 do
+          const other = base + b + 1
+          if other > m then break end
+          if (bits & (1 << b)) ~= 0 then adj[other][iw] = adj[other][iw] | ibit end
+        end
+      end
+    end
+  end
+  const color: {integer} = {}
+  local used_colors = 0
+  for i = 1, m do
+    const row = adj[i]
+    const taken: {integer: boolean} = {}
+    for w = 1, words do
+      const bits = row[w]
+      if bits ~= 0 then
+        const base = (w - 1) * 60
+        for b = 0, 59 do
+          const other = base + b + 1
+          if other >= i then break end
+          if (bits & (1 << b)) ~= 0 then taken[color[other]] = true end
+        end
+      end
+    end
+    local pick = 0
+    while taken[pick] do pick = pick + 1 end
+    color[i] = pick
+    slots[cands[i]] = depth + pick
+    if pick + 1 > used_colors then used_colors = pick + 1 end
+  end
+  return depth + used_colors
+end
+
+local function activation(image: Image, ir: tir.Func, fn: Function): Activation
+  const shape = ir.symbol.erased
+  local start = (shape.vararg or shape.flex) and 64 or 32
+  case ir.role when adopt() then start = 40 end
+  const result_offsets: {integer} = {}
+  local align = 8
+  if #ir.regions > 0 then
+    for i = 1, #shape.results do
+      const ty = shape.results[i]
+      const aggregate? = image:aggregate_result(ty)
+      local size = 8
+      if aggregate then
+        if aggregate.align > align then align = aggregate.align end
+        start = (start + aggregate.align - 1) & -aggregate.align
+        size = aggregate.size
+      else
+        case abi.parameter(ty) when boxed() then size = image.spec.runtime_layout:structure("TValue").size end
+      end
+      result_offsets[i] = start
+      start = (start + size + 7) & -8
+    end
+  end
+  local bytes = start + #ir.regions * 8
+  -- Scratch Map/record slot, and (only for protected functions) two landing
+  -- roots and the three interned keys required by titan_protect_snapshot.
+  local depth = #ir.regions > 0 and 6 or 1
+  const slots: {tir.Home: integer}, locals: {tir.Home: integer} = {}, {}
+  local raw, adopted = false, false
+  case ir.role when raw() then raw = true when adopt() then adopted = true end
+  depth = assign_root_slots(ir, slots, depth)
+  local extents: {tir.Home: integer}?
+  for i = 1, #ir.homes do
+    const home = ir.homes[i]
+    case home.kind
+    when root_slot() then
+    when external() then
+    when cell() then slots[home], depth = depth, depth + 1
+    when tail_roots(capacity) then slots[home], depth = depth, depth + capacity
+    when tail_backing() then
+      if not extents then extents = capacities(ir) end
+      const alignment = image:tail_alignment(home.ty)
+      if alignment > align then align = alignment end
+      bytes = (bytes + alignment - 1) & -alignment
+      locals[home] = bytes
+      bytes = bytes + image:tail_size(home.ty, extents[home] or 200)
+      if bytes > wire_limit then raise located(home.span, "tail storage exceeds frame limit") end
+    when stable_local(flexible) then
+      local size, alignment = 8, 8
+      case home.ty
+      when option() then
+        const layout = image:native_option(home.ty)
+        size, alignment = layout.extent.size, layout.extent.align
+      when foreign(ct) then
+        if flexible ~= nil then
+          size, alignment = image:fam_extent(ct, flexible, home.span)
+        else
+          const object = image:c_object(ct)
+          size, alignment = object.size, object.align
+        end
+      end
+      if alignment > align then align = alignment end
+      bytes = (bytes + alignment - 1) & -alignment
+      locals[home], bytes = bytes, bytes + size
+      if bytes > wire_limit then raise located(home.span, "native local storage exceeds frame limit") end
+    else raise located(home.span, "unsupported frame home") end
+  end
+  -- Preserve the exact publication address and original token across both
+  -- protected callbacks. Each live guard requires two increasing TBC slots.
+  const publications: {tir.Def: Publication} = {}
+  const sites: {tir.Region: tir.ExitEdge} = {}
+  for i = 1, #ir.blocks do
+    case ir.blocks[i]:body().terminator
+    when invoke(op, normal) then case op
+      when scope_publish() then
+        case normal.continuation.target:body().terminator
+        when invoke(protect) then case protect when protect(region) then sites[region] = normal end
+        end
+      end
+    end
+  end
+  for i = 1, #ir.regions do
+    const edge? = sites[ir.regions[i]]
+    if edge then
+      const snapshot = edge.produced[1]
+      const token = image:c_object(c_type_of(snapshot.ty))
+      if token.align > align then align = token.align end
+      bytes = (bytes + align - 1) & -align
+      const place = Publication(depth, bytes)
+      publications[snapshot] = place
+      publications[edge.continuation.target:body().parameters[1]] = place
+      depth, bytes = depth + 2, bytes + 8 + token.size
+    end
+  end
+  if #ir.regions == 0 and bytes == start then bytes = 0 end
+  const frame = Activation(ir, raw, align, result_offsets as const {integer}, {}, {}, {}, slots, locals,
+                           bytes, depth, adopted, publications)
+  if #ir.regions == 0 then return frame end
+  const entries: {tir.Region: tir.Block} = {}
+  for i = 1, #ir.blocks do
+    case ir.blocks[i]:body().terminator
+    when invoke(op) then case op when protect(region, entry) then entries[region] = entry end
+    end
+  end
+  const flags = uwtable | noinline | nomerge | no_tail
+  local extra = #ir.regions
+  for i = 1, #ir.regions do
+    const region = ir.regions[i]
+    const stem = fn.name .. "__protected_"
+    const child = image:declare(stem .. i, internal, void, {ptr, ptr}, flags)
+    local cleanup: Function?
+    if region.cleanup then
+      extra = extra + 1
+      cleanup = image:declare(stem .. extra, internal, void, {ptr, ptr}, flags)
+    end
+    const outline = Outline(region, entries[region], child, cleanup, start + (i - 1) * 8, {}, {}, nil)
+    frame.regions[region] = outline
+    if region.cleanup then frame.cleanups[region.cleanup] = outline end
+  end
+  local ordinal = 0
+  for i = 1, #ir.blocks do
+    const body = ir.blocks[i]:body()
+    case body.terminator
+    when leave(region, edge) then
+      const plan = frame.regions[region]
+      if not plan.ids[edge.target] then
+        plan.exits[#plan.exits + 1] = edge
+        plan.ids[edge.target] = #plan.exits
+      end
+    when dispatch(region, arms) then frame.regions[region].arms = arms
+    end
+    for j = 1, #body.instructions do
+      case body.instructions[j].op
+      when save_exit(_, action) then
+        if frame.actions[action] == nil then
+          case action
+          when unwind() then frame.actions[action] = 0
+          else ordinal = ordinal + 1; frame.actions[action] = ordinal end
+        end
+      end
+    end
+  end
+  return frame
+end
+
+local function Activation:flow(image: Image, fn: Function, entry: tir.Block, display: string,
+                               outline: Outline?, is_cleanup: boolean): Flow
+  const scope = image:subprogram(fn, entry.span, display)
+  local owner: tir.Def?
+  if not self.raw then owner = self.ir.entry:body().parameters[2] end
+  return Flow(image, fn, {}, {}, {}, {}, {}, {}, owner, scope,
+              self.slots, 0, 0, self.depth > 1, self, outline, is_cleanup, 0, nil)
+end
+
+local function Flow:cleanup_site(block: tir.Block): Outline?
+  const plan? = self.frame.cleanups[block]
+  if self.is_cleanup and self.outline == plan then return nil end
+  return plan
+end
+
+local function Flow:offset(index: integer): integer
+  if index == 0 then return self.base end
+  const size = self.image.spec.runtime_layout:structure("StackValue").size
+  return self.image:binary(add, self.base, self.image:size(index * size))
+end
+
+-- A protected callback cannot directly use the enclosing function's SSA
+-- parameters. The caller owns descriptor backing through this entire frame.
+local function Flow:tail_parameter(first: integer, offset: integer)
+  const image, params = self.image, self.frame.ir.entry:body().parameters
+  if self.outline then
+    self.values[params[first]] = image:pointer(self.environment,offset)
+    self.values[params[first+1]] = image:load(image:offset(self.environment,offset+8),i32,4)
+  else
+    image:store(image:offset(self.environment,offset),self.values[params[first]],image.pointer_bytes)
+    image:store(image:offset(self.environment,offset+8),self.values[params[first+1]],4)
+  end
+end
+
+local function Flow:open_frame()
+  const frame, image = self.frame, self.image
+  const params = frame.ir.entry:body().parameters
+  if frame.raw then
+    if frame.size > 0 then self.environment = image:storage(frame.size, frame.alignment) end
+    for i = 1, #params do
+      const param = params[i]
+      self.values[param] = image:load_c(self.values[param], image:c_object(c_type_of(param.ty)), nil)
+    end
+  elseif self.outline then
+    self.state = image:parameter(self.fn, 0)
+    self.environment = image:parameter(self.fn, 1)
+    self.values[params[1]] = self.state
+    self.values[params[2]] = image:pointer(self.environment, 0)
+    self.values[params[3]] = image:pointer(self.environment, 8)
+    self.base = image:load(image:offset(self.environment, 16), image.size_type, image.pointer_bytes)
+    if frame.adopted then self.values[params[4]] = image:pointer(self.environment, 32) end
+  else
+    self.state = self.values[params[1]]
+    if self.reserve then
+      local entry_try = frame.adopted
+      if not entry_try then
+        const entry_body = frame.ir.entry:body()
+        if #entry_body.instructions == 0 then
+          case entry_body.terminator
+          when invoke(op) then
+            case op when protect(region) then if not region.cleanup then entry_try = true end end
+          end
+        end
+      end
+      if not entry_try then image:helper(abi.Helper.gc_poll(), {self.state}) end
+      self.base = image:helper(abi.Helper.values_open(), {self.state, image:int(frame.depth)})
+    end
+    if frame.size > 0 then self.environment = image:storage(frame.size, frame.alignment) end
+    if #frame.ir.regions > 0 then
+      image:store(self.environment, self.values[params[2]], image.pointer_bytes)
+      if frame.adopted then image:store(image:offset(self.environment, 32), self.values[params[4]], image.pointer_bytes) end
+      image:store(image:offset(self.environment, 8), self.values[params[3]], image.pointer_bytes)
+      image:store(image:offset(self.environment, 16), self.base, image.pointer_bytes)
+      image:helper(abi.Helper.recovery_keys(), {self.state, self:offset(3)})
+    end
+  end
+  if #frame.ir.regions > 0 then
+    const symbol = frame.ir.symbol
+    const sig = symbol.erased
+    if sig.vararg then self:tail_parameter(4 + #sig.inputs + flag(symbol.receiver ~= nil),32) end
+    if sig.flex then self:tail_parameter(#params - 1,48) end
+  end
+end
+
+local function Flow:local_address(home: tir.Home): integer
+  case home.kind
+  when external(ordinal) then return self.image:pointer(self:adoption_environment(), ordinal * self.image.pointer_bytes)
+  end
+  return self.image:offset(self.environment, self.frame.locals[home])
+end
+
+local function Flow:read_home(home: tir.Home): integer
+  const slot? = self.slots[home]
+  if slot then
+    const source_value = self:slot(slot)
+    case abi.parameter(home.ty)
+    when boxed() then return self.image:copy(self.state, source_value)
+    else return self.image:unbox(home.ty, source_value) end
+  end
+  const address = self:local_address(home)
+  case home.ty
+  when foreign(ct) then return self.image:load_c(address, self.image:c_object(ct), nil)
+  when option() then return self.image:load_c(address, self.image:native_option(home.ty).extent, nil)
+  end
+  return self.image:load_result(address, home.ty)
+end
+
+local function Flow:selector(plan: Outline): integer
+  return self.image:offset(self.environment, plan.selector)
+end
+
+local function Flow:route(): integer
+  return self.image:offset(self.environment, 24)
+end
+
+local function Flow:result(index: integer): integer
+  return self.image:offset(self.environment, self.frame.results[index])
+end
+
+-- Returns from a catch-only body cross the callback boundary in the shared
+-- activation. No collecting operation intervenes between return and rooting.
+local function Flow:finish(values: const {integer})
+  const image = self.image
+  const results = self.frame.ir.symbol.erased.results
+  if self.frame.raw then
+    if #values > 0 then image:store_c(image:parameter(self.fn, 0), image:c_object(c_type_of(results[1])), values[1], nil) end
+    image:ret()
+  elseif self.frame.adopted then
+    if #values > 0 then
+      const destination = image:pointer(self:adoption_environment(), 0)
+      image:store_c(destination, image:c_object(c_type_of(results[1])), values[1], nil)
+    end
+    if self.outline then
+      image:store(self:route(), image:int(0), 4)
+      image:ret()
+    else self:leave_adoption(1) end
+  elseif self.outline then
+    for i = 1, #values do image:store_result(self.state, self:result(i), results[i], values[i]) end
+    image:store(self:route(), image:int(0), 4)
+    image:ret()
+  else
+    const params = self.frame.ir.entry:body().parameters
+    const first = self.fn.result == void and 1 or 2
+    for i = first, #values do
+      const last = #params - (self.frame.ir.symbol.erased.flex and 2 or 0)
+      image:store_result(self.state, self.values[params[last - #values + i]], results[i], values[i])
+    end
+    if self.base ~= 0 then
+      image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, self.base})
+    end
+    if self.fn.result == void then image:ret() else image:ret(values[1]) end
+  end
+end
+
+local function Flow:success(plan: Outline)
+  const image = self.image
+  const route = image:load(self:route(), i32, 4)
+  for i = 1, #plan.exits do
+    const next = image:block(self.fn)
+    const target = self:edge(image.current, plan.exits[i], true, plan.entry.span)
+    image:branch(image:binary(eq, route, image:int(i)), target, next)
+    image:position(next)
+  end
+  image:location(self.body_scope, plan.entry.span)
+  if self.outline then image:ret()
+  elseif plan.cleanup then image:command(25, "")
+  elseif self.frame.adopted then self:leave_adoption(1)
+  else
+    const values: {integer} = {}
+    const results = self.frame.ir.symbol.erased.results
+    for i = 1, #results do values[i] = image:load_result(self:result(i), results[i]) end
+    self:finish(values as const {integer})
+  end
+end
+
+local function Flow:sync_protect_mirrors(target: tir.Block)
+  const image = self.image
+  const insts = target:body().instructions
+  const loaded: {tir.Def: tir.Home} = {}
+  for i = 1, #insts do
+    const inst = insts[i]
+    case inst.op
+    when load(home) then
+      case home.kind
+      when stable_local() then
+        if #inst.outputs > 0 and self.frame.locals[home] ~= nil then loaded[inst.outputs[1]] = home end
+      else break end
+    when root_publish(slot_home, input) then
+      const src? = loaded[input]
+      if src and self.slots[slot_home] ~= nil then
+        image:box(self.state, self:slot(self.slots[slot_home]), input.ty, self:read_home(src))
+      end
+    when root_clear() then
+    else break end
+  end
+end
+
+local function Flow:protect(plan: Outline, failure: tir.ExitEdge, abandon: tir.Edge, span: source.Span)
+  const image, state = self.image, self.state
+  const marked = image:int(flag(plan.cleanup ~= nil))
+  const status = image:helper(abi.Helper.protect(), {state, image:address(plan.body), self.environment, marked})
+  const success, failed = image:block(self.fn), image:block(self.fn)
+  image:branch(image:binary(eq, status, image:int(0)), success, failed)
+  image:position(success)
+  image:location(self.body_scope, span)
+  self:success(plan)
+  image:position(failed)
+  image:location(self.body_scope, span)
+  self:sync_protect_mirrors(failure.continuation.target)
+  const level = self:offset(self.frame.depth)
+  local dropped: integer?
+  if plan.cleanup then
+    dropped = image:block(self.fn)
+    const ordinary = image:block(self.fn)
+    image:branch(image:binary(eq, status, image:int(0x55)), dropped, ordinary)
+    image:position(ordinary)
+    image:location(self.body_scope, span)
+  end
+  const closed = image:helper(abi.Helper.protect_close(), {state, level, status, marked})
+  const text = function(index: integer): integer return image:unbox(types.Type.string(), self:slot(index)) end
+  image:helper(abi.Helper.protect_snapshot(), {state, level, closed, self:offset(1), self:offset(2), text(3), text(4), text(5)})
+  if dropped then
+    const landing = image:block(self.fn)
+    image:branch(image:binary(eq, closed, image:int(0x55)), dropped, landing)
+    image:position(dropped)
+    image:location(self.body_scope, span)
+    image:helper(abi.Helper.unwind_close(), {state, level})
+    image:jump(self:edge(image.current, abandon))
+    image:position(landing)
+    image:location(self.body_scope, span)
+  end
+  self.values[failure.produced[1]] = image:copy(state, self:slot(1))
+  self.values[failure.produced[2]] = text(2)
+  image:external("titan_value_nil", void, {ptr}, {self:slot(1)})
+  image:external("titan_value_nil", void, {ptr}, {self:slot(2)})
+  image:jump(self:edge(image.current, failure.continuation))
+end
+
+-- Run an ordinary cleanup directly, allowing a replacement error to escape.
+-- During abandonment an unmarked guard must warn and discard such an error
+-- before continuing the native unwind; no user catch is entered.
+local function Flow:cleanup(plan: Outline)
+  const image, state = self.image, self.state
+  const action = image:load(self:selector(plan), i32, 4)
+  const unwind, normal = image:block(self.fn), image:block(self.fn)
+  image:branch(image:binary(eq, action, image:int(0)), unwind, normal)
+  image:position(unwind)
+  image:location(self.body_scope, plan.region.cleanup.span)
+  const result = image:helper(abi.Helper.protect(), {state, image:address(plan.cleanup), self.environment, image:int(0)})
+  const warn, resume = image:block(self.fn), image:block(self.fn)
+  image:branch(image:binary(eq, result, image:int(0)), resume, warn)
+  image:position(warn)
+  image:location(self.body_scope, plan.region.cleanup.span)
+  image:helper(abi.Helper.recovery_report(), {state, result})
+  image:helper(abi.Helper.unwind_close(), {state, self:offset(self.frame.depth)})
+  image:jump(resume)
+  image:position(resume)
+  image:location(self.body_scope, plan.region.cleanup.span)
+  image:helper(abi.Helper.unwind(), {state})
+  image:command(25, "")
+  image:position(normal)
+  image:location(self.body_scope, plan.region.cleanup.span)
+  image:call(plan.cleanup, {state, self.environment})
+  image:location(self.body_scope, plan.region.cleanup.span)
+  if plan.arms then
+    for i = 1, #plan.arms do
+      const arm = plan.arms[i]
+      case arm.action
+      when unwind() then
+      else
+        const next = image:block(self.fn)
+        const target = self:edge(image.current, arm.target, true, plan.region.cleanup.span)
+        image:branch(image:binary(eq, action, image:int(self.frame.actions[arm.action])), target, next)
+        image:position(next)
+      end
+    end
+  end
+  image:command(25, "")
+end

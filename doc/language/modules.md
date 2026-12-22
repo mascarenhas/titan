@@ -123,7 +123,7 @@ Variables without `local` are exported: importing Titan modules and Lua callers 
 Adding `const` makes a module binding read-only:
 
 ```titan
-const version = "0.6.0"
+const version = "0.7.0"
 local const max_retries = 3
 ```
 
@@ -444,7 +444,7 @@ Four boundaries keep this mechanism predictable:
 1. **Visibility is direct, not transitive.** If `middle` writes `import "owner.titan"` and `consumer` imports `middle`, `consumer` gains no access to `owner`'s locals unless `consumer` also writes `import "owner.titan"`.
 2. **C header environments flow transitively across `.titan` imports.** Every source module's `foreign import` directives and `foreign type` typedefs are inherited by explicit `.titan` importers, so private collaborating APIs can pass C types without repeating headers. Ordinary and binary imports never inherit C headers.
 3. **Compiled providers and Lua stay public-only.** Neither `.so`/`.a`/`.dll` imports nor Lua's `require` can observe `local` declarations.
-4. **Libraries cannot collaborate privately across the installed source fallback.** Explicit `.titan` imports are for authored source collaboration under `--tree` (or inside applications and `--test` builds). A library build (including plain non-`main` `-c`) rejects an explicit `.titan` import that resolves from the read-only implicit installed SDK fallback `<root>/lib/titan/0.6`; use an ordinary public `import` or include that source in an authored `--tree` checkout.
+4. **Libraries cannot collaborate privately across the installed source fallback.** Explicit `.titan` imports are for authored source collaboration under `--tree` (or inside applications and `--test` builds). A library build (including plain non-`main` `-c`) rejects an explicit `.titan` import that resolves from the read-only implicit installed SDK fallback `<root>/lib/titan/0.7`; use an ordinary public `import` or include that source in an authored `--tree` checkout.
 
 Because `.titan` names a logical module rather than a filename, `import "app.linux.titan"` requests logical module `app.linux`, not the Linux variant of `app`. Explicit source imports always select whichever target composition is active for the build.
 
@@ -526,13 +526,13 @@ If any transitively imported module initializes `titan.async` (for example `asyn
 
 ### Build output
 
-`titanc` writes progress and diagnostics to standard error while reserving standard output for machine-readable queries (`--print-root`, `--print-ast`, `--print-c-objects`). Pass `-q` for diagnostics only or `-v` for full C tool command lines and `--incremental` decisions; see [Build output](toolchain.md#build-output) for terminal-mode and `NO_COLOR` rules.
+`titanc` writes diagnostics and verbose build events to standard error while reserving standard output for machine-readable queries (`--print-root`, `--print-c-objects`, and `--lint --lint-format=json`). Pass `-q` for diagnostics only or `-v` for compiled/reused/checked/published decisions; see [Build output](toolchain.md#build-output).
 
 ### The Titan path
 
-Compiled providers (`.so`, `.a`, or `.dll`) are searched along a semicolon-separated list of directories taken from `TITAN_PATH_0_6` (or `TITAN_PATH`), where `;;` inserts the default path and `!` expands to the running executable's directory. At compile time the default is `.;<root>/lib/titan/0.6`; at run time it is `!;!/../lib/titan/0.6` followed by the SDK fallback (never the current working directory). Positional `titanc` build roots resolve only from authored `--tree` roots (default `.`), never from the implicit installed source fallback; ordinary `import` statements inside an authored root search authored `--tree` roots first and then fall back to the read-only implicit SDK root `<root>/lib/titan/0.6` on both native and browser targets (requiring `-o`/`--output` if an installed source is selected).
+Compiled providers (`.so`, `.a`, or `.dll`) are searched along a semicolon-separated list of directories taken from `TITAN_PATH_0_7` (or `TITAN_PATH`), where `;;` inserts the default path and `!` expands to the running executable's directory. At compile time the default is `.;<root>/lib/titan/0.7`; at run time it is `!;!/../lib/titan/0.7` followed by the SDK fallback (never the current working directory). Positional `titanc` build roots resolve only from authored `--tree` roots (default `.`), never from the implicit installed source fallback; ordinary `import` statements inside an authored root search authored `--tree` roots first and then fall back to the read-only implicit SDK root `<root>/lib/titan/0.7` on both native and browser targets (requiring `-o`/`--output` if an installed source is selected).
 
-For complete `titanc` flags and environment variables, provider search rules, `--static` archive linking, multi-module bundling, shared-library binary compatibility, `--incremental` and `-c` separate compilation, build profiles, stock Lua hosting, and `--coverage`, see [Appendix B: The `titanc` Toolchain, Linking, and Coverage](toolchain.md). For Windows DLL providers and launchers, see [Appendix A.2: Installing and Using Titan on Windows](windows-build.md).
+For complete `titanc` flags and environment variables, provider search rules, `--static` archive linking, multi-module bundling, ABI 3 shared-library binary compatibility, `--incremental` and `-c` separate compilation, build profiles, and stock Lua hosting, see [Appendix B: The `titanc` Toolchain, Linking, and Coverage](toolchain.md). For Windows DLL providers and launchers, see [Appendix A.2: Installing and Using Titan on Windows](windows-build.md).
 
 ## Packaging and distributing modules with LuaRocks
 
@@ -572,7 +572,7 @@ package = "titan-cui"
 version = "0.1.0-1"
 source = { url = "git+https://example.invalid/titan-cui.git", tag = "v0.1.0" }
 description = { summary = "Minimal console UI box helper for Titan", license = "MIT" }
-dependencies = { "lua ~> 5.5", "titan ~> 0.6" }
+dependencies = { "lua ~> 5.5", "titan ~> 0.7" }
 build = {
    type = "command",
    build_command = '"$(SCRIPTS_DIR)/titanc" --incremental --tree src --output build cui',
@@ -594,7 +594,7 @@ hooks = {
 }
 ```
 
-In a rockspec, `$(PREFIX)` is the *installing rock's private version directory* (for example `<tree>/lib/luarocks/rocks-5.5/titan-cui/0.1.0-1`), not your shell `$PREFIX`, the Titan SDK root, or `dist/`; `$(SCRIPTS_DIR)` is the tree's public `bin/`. In LuaRocks, `~>` is a prefix match (`"lua ~> 5.5"` matches `5.5.*`, and `"titan ~> 0.6"` matches Titan `0.6.*` releases; `TITAN_ABI_VERSION` is tracked independently of the package version). LuaRocks also evaluates rockspecs in an empty `_ENV` without Lua's standard globals (for example, `table` is `nil`, so `table.concat(...)` raises), so construct rockspec strings with literal strings and `..` concatenation instead.
+In a rockspec, `$(PREFIX)` is the *installing rock's private version directory* (for example `<tree>/lib/luarocks/rocks-5.5/titan-cui/0.1.0-1`), not your shell `$PREFIX`, the Titan SDK root, or `dist/`; `$(SCRIPTS_DIR)` is the tree's public `bin/`. In LuaRocks, `~>` is a prefix match (`"lua ~> 5.5"` matches `5.5.*`, and `"titan ~> 0.7"` matches Titan `0.7.*` releases; `TITAN_ABI_VERSION` is tracked independently of the package version). LuaRocks also evaluates rockspecs in an empty `_ENV` without Lua's standard globals (for example, `table` is `nil`, so `table.concat(...)` raises), so construct rockspec strings with literal strings and `..` concatenation instead.
 
 Install from the checkout (`luarocks make` builds locally without fetching `source.url`):
 
@@ -616,7 +616,7 @@ function main(args: {string}): integer
 end
 ```
 
-Compile and run with no `--tree` and no `TITAN_PATH_0_6` override (dynamic, Unix `--static`, and Lua `require` for the compiled provider):
+Compile and run with no `--tree` and no `TITAN_PATH_0_7` override (dynamic, Unix `--static`, and Lua `require` for the compiled provider):
 
 <!-- doc-check: run -->
 ```sh
@@ -659,11 +659,11 @@ Build a single library module or a related canonical bundle in ordinary library 
 
 | Staged directory | Published destination | Contents |
 | --- | --- | --- |
-| `dist/modules/` | `<tree>/lib/titan/0.6/` | Compiled native Titan providers (`cui.so` and `cui.a` on Linux/macOS; `cui.dll` only on Windows) or `.titan` source files, preserving logical subpaths (`cui/box.so` for `cui.box`). Malformed archives and WebAssembly archive members are rejected here. |
-| `dist/browser/` *(optional)* | `<tree>/lib/titan-browser/0.6/` | Compiled `--target browser` archive providers (`.a`) and regular companion browser assets. Requires the matching series' installed browser SDK (`lib/titan-browser/0.6/analysis-target`); every `.a` must contain at least one member and only relocatable WebAssembly objects (structural check only—not target-fingerprint validation). |
-| `dist/include/` *(optional)* | `<tree>/include/` | Public C headers exported by the package (for example `.titan.h` or companion FFI headers); `include/titan/` is reserved for Titan SDK headers, so place package headers in a package-specific directory such as `dist/include/cui/`. |
+| `dist/modules/` | `<tree>/lib/titan/0.7/` | Compiled native Titan providers (`cui.so` and `cui.a` on Linux/macOS; `cui.dll` only on Windows) or `.titan` source files, preserving logical subpaths (`cui/box.so` for `cui.box`). Compiled providers are checked against `lib/titan/0.7/target.tpk` via `titanc --check-provider`; malformed archives and WebAssembly archive members are rejected here. |
+| `dist/browser/` *(optional)* | `<tree>/lib/titan-browser/0.7/` | Compiled `--target browser` archive providers (`.a`) and regular companion browser assets. Requires the matching series' installed browser SDK (`lib/titan-browser/0.7/target.tpk`); compiled archives are validated against `target.tpk` via `titanc --check-provider`. |
+| `dist/include/` *(optional)* | `<tree>/include/` | Public C headers exported by the package (for example companion FFI headers); `include/titan/` is reserved for Titan SDK headers, so place package headers in a package-specific directory such as `dist/include/cui/`. |
 | `dist/lib/` *(optional)* | `<tree>/lib/` | Optional native link inputs (such as C archives or Windows import `.lib` files); these are not stand-alone Titan providers. |
-Stage only the exact final files—never copy `build/` wholesale, never stage compiler intermediates (`.c`, `.o`, `.titan/`, `.titan-links/`), `dist/bin/`, or symlinks, and never write directly into the SDK during the build. Relative paths under `dist/` must use portable ASCII ordinary file components (spaces are allowed; Windows reserved spellings, symlinks, and path or ASCII case aliases are rejected; this portable-entry naming rule does not apply to the absolute SDK or checkout path). You may alternatively recreate a fresh local `dist/` directory and declare `build.copy_directories = { "dist" }`, though staging into `$(PREFIX)/dist/modules` avoids carrying stale local files.
+Stage only the exact final files—never copy `build/` wholesale, never stage compiler intermediates (`.o`, `.ll`, `.titan/`, `.titan-links/`), `dist/bin/`, or symlinks, and never write directly into the SDK during the build. Relative paths under `dist/` must use portable ASCII ordinary file components (spaces are allowed; Windows reserved spellings, symlinks, and path or ASCII case aliases are rejected; this portable-entry naming rule does not apply to the absolute SDK or checkout path). You may alternatively recreate a fresh local `dist/` directory and declare `build.copy_directories = { "dist" }`, though staging into `$(PREFIX)/dist/modules` avoids carrying stale local files.
 
 ### Source-only modules
 
@@ -690,7 +690,7 @@ build = {
 }
 ```
 
-When compiling a consumer from an authored root (`main` below), positional `titanc` build roots—whether for a library, program, `-c`, explicit `--test`, or `--exe` build—resolve **only** from authored `--tree` roots (default `.`), never from the implicit installed source fallback (to compile a package itself, run from its source checkout with `--tree`, as the rockspec above does for `cui`, rather than naming an installed dependency as a positional root). Ordinary `import` statements inside a valid authored root search every authored root from `--tree` and then fall back to the read-only implicit SDK root `<root>/lib/titan/0.6` on both native and browser targets (on `--target browser`, `<root>/lib/titan/0.6` is searched for `.titan` source only, selecting `.browser.titan` or shared `.titan` variants normally; native providers there are never eligible):
+When compiling a consumer from an authored root (`main` below), positional `titanc` build roots—whether for a library, program, `-c`, explicit `--test`, or `--exe` build—resolve **only** from authored `--tree` roots (default `.`), never from the implicit installed source fallback (to compile a package itself, run from its source checkout with `--tree`, as the rockspec above does for `cui`, rather than naming an installed dependency as a positional root). Ordinary `import` statements inside a valid authored root search every authored root from `--tree` and then fall back to the read-only implicit SDK root `<root>/lib/titan/0.7` on both native and browser targets (on `--target browser`, `<root>/lib/titan/0.7` is searched for `.titan` source only, selecting `.browser.titan` or shared `.titan` variants normally; native providers there are never eligible):
 
 ```sh
 titanc --output build --exe build/demo main
@@ -704,7 +704,7 @@ without rebuilding the library when the dependency's distribution changes:
 
 - **Library builds:** In a library build (including plain non-`main`,
   non-`--test`, non-`--static` `-c` and `--source-first`), an ordinary public
-  `import` resolved from `<root>/lib/titan/0.6` is checked for its public
+  `import` resolved from `<root>/lib/titan/0.7` is checked for its public
   interface and public layouts and stays external. Neither that module nor its
   private helpers or native dependencies enter the library provider, even when
   imported privately or only for its initializer. Wrapper libraries forward
@@ -720,7 +720,7 @@ without rebuilding the library when the dependency's distribution changes:
   substitution. For example, the compiler resolves `warehouse.counter` by
   logical name: a compatible `warehouse.so` can supply it even when no
   `warehouse/counter.so` exists. Eligible owners are an authored `--tree` or
-  installed `<root>/lib/titan/0.6` source, a standalone compiled provider, a
+  installed `<root>/lib/titan/0.7` source, a standalone compiled provider, a
   canonical common-prefix bundle claiming that logical name, or a member
   already carried by a selected provider:
   - **Default Unix** selects a shared `.so` (loaded lazily through the
@@ -729,8 +729,8 @@ without rebuilding the library when the dependency's distribution changes:
   - **Unix `--static`** accepts only `.a` archives or compiled source and
     rejects a DSO-only provider.
   - **Windows** selects a compiled `.dll` (loaded lazily through the
-    application) or compiles source into the companion application provider DLL
-    behind the launcher (no `--static`).
+    application) or compiles source directly into the application `.exe`
+    (no `--static`, no per-app provider DLL).
   - **`--target browser`** accepts only eligible WebAssembly `.a` archives or
     `.browser.titan`/shared `.titan` source (never native host binaries or
     dynamic loading).
@@ -780,7 +780,7 @@ without rebuilding the library when the dependency's distribution changes:
 
 #### Depending on an installed source-only module from a compiled library
 
-Assuming `titan-cui` is installed as a source-only rock from the recipe above (so `cui.titan` is present under `<tree>/lib/titan/0.6/`), another compiled library can import `cui` and publish without owning it. Write `titan-banner/src/banner.titan`:
+Assuming `titan-cui` is installed as a source-only rock from the recipe above (so `cui.titan` is present under `<tree>/lib/titan/0.7/`), another compiled library can import `cui` and publish without owning it. Write `titan-banner/src/banner.titan`:
 
 ```titan
 local cui = import "cui"
@@ -798,7 +798,7 @@ package = "titan-banner"
 version = "0.1.0-1"
 source = { url = "git+https://example.invalid/titan-banner.git", tag = "v0.1.0" }
 description = { summary = "Banner helper built on source-only cui", license = "MIT" }
-dependencies = { "lua ~> 5.5", "titan ~> 0.6", "titan-cui ~> 0.1" }
+dependencies = { "lua ~> 5.5", "titan ~> 0.7", "titan-cui ~> 0.1" }
 build = {
    type = "command",
    build_command = '"$(SCRIPTS_DIR)/titanc" --incremental --tree src --output build banner',
@@ -868,8 +868,8 @@ titan-uninstall titan-cui
 Keep three packaging concepts distinct:
 
 1. **Source distribution (`.rockspec` / `.src.rock`):** A `.rockspec` describes how to fetch and build the package; running `luarocks pack titan-cui-0.1.0-1.rockspec` fetches the pinned `source` URL and tag and packs both the rockspec and sources into `titan-cui-0.1.0-1.src.rock`. To publish through your LuaRocks account, run `luarocks upload titan-cui-0.1.0-1.rockspec` (which packs a `.src.rock` by default; pass a prepacked `titan-cui-0.1.0-1.src.rock` only as the optional second argument—do not run `upload` during local verification). Consumers then run `luarocks install titan-cui` to build on their own platform.
-2. **Package-built native provider:** Compiled during `luarocks install` (or `luarocks make`) and published to `<tree>/lib/titan/0.6/` (`cui.so`/`cui.a` on Unix, `cui.dll` on Windows), usable by both Titan `import` and Lua `require`.
-3. **Installed source-only module:** `.titan` source published to `<tree>/lib/titan/0.6/`. Compiled libraries can typecheck against it and depend on it without owning it; each consuming Titan application or `--test` executable supplies one chosen owner through ordinary module lookup—compiling the source once (under `--output` whenever installed fallback source is selected or on `--target browser`) or binding a later compatible compiled provider or canonical prefix bundle without rebuilding the library (in bare Lua `require`, loading a library built against a dependency as source requires that dependency to be already initialized or natively preloaded first).
+2. **Package-built native provider:** Compiled during `luarocks install` (or `luarocks make`) and published to `<tree>/lib/titan/0.7/` (`cui.so`/`cui.a` on Unix, `cui.dll` on Windows), usable by both Titan `import` and Lua `require`.
+3. **Installed source-only module:** `.titan` source published to `<tree>/lib/titan/0.7/`. Compiled libraries can typecheck against it and depend on it without owning it; each consuming Titan application or `--test` executable supplies one chosen owner through ordinary module lookup—compiling the source once (under `--output` whenever installed fallback source is selected or on `--target browser`) or binding a later compatible compiled provider or canonical prefix bundle without rebuilding the library (in bare Lua `require`, loading a library built against a dependency as source requires that dependency to be already initialized or natively preloaded first).
 
 If you pack an already installed native rock with `luarocks pack titan-cui 0.1.0-1`, LuaRocks archives the retained `$(PREFIX)` directory (including `dist/`), and installing that `.rock` runs `hooks.post_install` without recompiling. Because `dist/modules/` sits outside LuaRocks' `lib` deployment, `luarocks pack` can name a native Titan rock `.all.rock`. Rename it to the architecture reported by `luarocks config arch` (for example `titan-cui-0.1.0-1.linux-x86_64.rock`) before sharing, and treat it as tied to the OS, CPU architecture, Lua version, Titan ABI, and build profile.
 

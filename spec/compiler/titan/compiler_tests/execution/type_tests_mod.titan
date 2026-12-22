@@ -1,0 +1,75 @@
+foreign import "titan/ffi.h"
+foreign import "type_tests_ffi.h"
+
+-- L32: boxed values, exact identities, and option unwraps
+record First
+  n: integer
+end
+record Second
+  n: integer
+end
+type IntFunction = function (integer): integer
+
+calls: integer = 0
+certain: boolean = 1 is integer
+
+local function next_value(v: value): value
+  calls = calls + 1
+  return v
+end
+local function fail(): value
+  raise "operand failed"
+end
+
+function is_integer(v: value): boolean return v is integer end
+function is_float(v: value): boolean return v is float end
+-- titan-lint: allow(tautological-boolean-test)
+function is_boolean(v: value): boolean return v is boolean end
+function is_function(v: value): boolean return v is function (integer): integer end
+function is_nil(v: value): boolean return v is nil end
+function is_string(v: value): boolean return v is string end
+function is_array(v: value): boolean return v is {integer} end
+function is_map(v: value): boolean return v is {integer: integer} end
+function is_first(v: value): boolean return v is First end
+function is_optional_integer(v: value): boolean return v is integer? end
+-- titan-lint: allow(tautological-boolean-test)
+function is_optional_boolean(v: value): boolean return v is boolean? end
+function as_optional_boolean(v: value): boolean? return v as boolean? end
+function is_optional_function(v: value): boolean return v is IntFunction? end
+function identity(i: integer): boolean return i is integer end
+function constant_test(): boolean return certain end
+function optional_int(i: integer?): boolean return i is integer end
+function once(v: value): (boolean, integer)
+  calls = 0
+  const result = next_value(v) is integer
+  return result, calls
+end
+function propagates_operand_error(): boolean return fail() is integer end
+function make_array(): {integer} return {1, 2} end
+function make_first(): First return First(1) end
+function make_second(): Second return Second(2) end
+
+-- L190: boxed C checks and nullable pointer-to-string casts
+function is_c_integer(v: value): boolean return v is foreign tt_integer end
+function is_c_float(v: value): boolean return v is foreign tt_float end
+function is_c_pointer(v: value): boolean return v is foreign tt_pointer end
+function as_c_pointer(v: value): boolean
+  const pointer = v as foreign tt_pointer
+  return pointer ~= nil
+end
+function is_c_userdata(v: value): boolean return v is foreign *Udata end
+function is_c_tvalue(v: value): boolean return v is foreign TValue end
+function has_string(present: integer): boolean
+  return ffi.tt_maybe_string(present as foreign tt_integer) is string
+end
+function sample_lightuserdata(): value
+  return ffi.tt_sample_ptr()
+end
+
+-- L262: materializes by-value C aggregates without scalar initialization
+function is_pair(): boolean
+  return ffi.tt_pair_value() is foreign tt_pair
+end
+function is_number(): boolean
+  return ffi.tt_number_value() is foreign tt_number
+end

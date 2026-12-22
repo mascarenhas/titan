@@ -1,0 +1,55 @@
+-- S0 ffi_struct_literal_spec.lua@293: C struct literal code generation lowers literals inside foreign function bodies
+foreign import "cffi_literal_1.h"
+            -- titan-lint: allow(header-dependent-public-c-export): the 0.6 case exports the header type
+            foreign function make(x: int): sl_point
+                local p: sl_point = foreign sl_point { x = x, y = x + 1 }
+                return p
+            end
+
+            foreign function nested(n: int): int
+                local r = foreign sl_rect {
+                    min = foreign sl_point { x = n },
+                    max = foreign sl_point { x = n + 2, y = 3 },
+                }
+                return ffi.sl_area(r)
+            end
+
+            foreign function const_member(n: int): int
+                local p: sl_const_pair = foreign sl_const_pair {
+                    first = foreign sl_point { x = n, y = n }, count = 1,
+                }
+                return ffi.sl_const_pair_sum(p)
+                    + ffi.sl_const_pair_sum(foreign sl_const_pair { count = n })
+                    + ffi.sl_make_const_pair(n).count
+            end
+
+            foreign function order(): int
+                ffi.sl_reset()
+                local p = foreign sl_point { y = ffi.sl_note(1), x = ffi.sl_note(2) }
+                return ffi.sl_logged(0) * 10 + ffi.sl_logged(1) + p.x * 0
+            end
+
+            foreign function pass_const(): int
+                return ffi.sl_sum_const(foreign sl_point { x = 5, y = 6 })
+            end
+
+            foreign function raw_self_ending_macro(n: int): int
+                local m = foreign sl_self_macro { sl_self_val = n, tail = 3 }
+                return ffi.sl_read_self_macro(m) * 10 + m.tail
+            end
+
+            function call(): integer
+                return make(4).y as integer * 1000000
+                    + nested(1) as integer * 10000
+                    + const_member(2) as integer * 100
+                    + order() as integer
+                    + pass_const() as integer * 0
+            end
+
+            function call_raw_self_ending_macro(): integer
+                return raw_self_ending_macro(9) as integer
+            end
+
+            function constant(): integer
+                return pass_const() as integer
+            end

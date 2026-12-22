@@ -1,0 +1,327 @@
+-- S0 const_values_spec.lua@29: nil-initializes explicitly nil-bearing mutable locals
+function test_nil_initializes_explicitly_nil_bearing_mutable_locals(_: test.Context)
+  diagnoses([[function read(): integer?
+    local pending: integer?
+    return pending
+end
+
+
+function read_many(): (integer?, string?)
+    local first: integer?, second: string?
+    return first, second
+end
+]], [[]], nil)
+end
+
+-- S0 const_values_spec.lua@59: requires an explicit type for omitted locals while admitting typed uninitialized locals
+function test_requires_an_explicit_type_for_omitted_locals_while(_: test.Context)
+  diagnoses([[function bad(): nil
+    local inferred
+    local inferred_opt?
+    local integer_value: integer
+    local boolean_value: boolean
+    return nil
+end
+]], [[test.titan:2:11: type error: local variable 'inferred' without an initializer requires an explicit type
+test.titan:3:11: type error: local variable 'inferred_opt' without an initializer requires an explicit type
+]], nil)
+end
+
+-- S0 const_values_spec.lua@77: marks every binding in a const local declaration read-only
+function test_marks_every_binding_in_a_const_local_declaration_read_only(_: test.Context)
+  diagnoses([[function bad(): nil
+    const first, second = 1, 2
+    first, second = 3, 4
+    return nil
+end
+]], [[test.titan:3:5: type error: cannot assign to const local 'first'
+test.titan:3:12: type error: cannot assign to const local 'second'
+]], nil)
+  diagnoses([[function bad_capture(): nil
+    const answer = 42
+    local overwrite = function(): nil
+        answer = 0
+        return nil
+    end
+    return nil
+end
+]], [[test.titan:4:9: type error: cannot assign to const local 'answer'
+]], nil)
+  diagnoses([[function good(): integer
+    local const answer = 42
+    return answer
+end
+]], [[]], nil)
+end
+
+-- S0 const_values_spec.lua@112: resolves const shadow initializers against the outer binding
+function test_resolves_const_shadow_initializers_against_the_outer(_: test.Context)
+  diagnoses([[function answer(flag: boolean): integer
+    local pending: integer?
+    if flag then
+        pending = 42
+    else
+        pending = 0
+    end
+    const answer = pending
+    return answer
+end
+]], [[]], nil)
+end
+
+-- S0 const_values_spec.lua@134: rejects writes to initialized const module variables
+function test_rejects_writes_to_initialized_const_module_variables(_: test.Context)
+  diagnoses([[const answer = 42
+
+function overwrite(): nil
+    answer = 0
+    return nil
+end
+]], [[test.titan:4:5: type error: cannot assign to const module variable 'answer'
+]], nil)
+  diagnoses([[const answer = 42
+
+do
+    answer = 0
+end
+]], [[test.titan:4:5: type error: cannot assign to const module variable 'answer'
+]], nil)
+end
+
+-- S0 const_values_spec.lua@159: allows nil-starting const module writes only in its owner initializer
+function test_allows_nil_starting_const_module_writes_only_in_its_owner(_: test.Context)
+  diagnoses([[const answer: integer?
+
+do
+    answer = 0
+    if true then
+        answer = 42
+    end
+end
+]], [[]], nil)
+  diagnoses([[const answer: integer?
+
+function late(): nil
+    answer = 42
+    return nil
+end
+]], [[test.titan:4:5: type error: const module variable 'answer' may only be assigned in its module initializer
+]], nil)
+  diagnoses([[const answer: integer?
+
+do
+    local late = function(): nil
+        answer = 42
+        return nil
+    end
+end
+]], [[test.titan:5:9: type error: const module variable 'answer' may only be assigned in its module initializer
+]], nil)
+end
+
+-- S0 const_values_spec.lua@200: never grants another module's initializer authority over an import
+function test_never_grants_another_module_s_initializer_authority_over(_: test.Context)
+  diagnoses([[local owner = import "owner"
+do
+    owner.answer = 42
+end
+]], [[test.titan:3:11: type error: cannot assign to const module variable 'answer'
+]], {Module("owner", [[const answer: integer?
+]])})
+end
+
+-- S0 const_values_spec.lua@217: rejects replacement of const record fields after construction
+function test_rejects_replacement_of_const_record_fields_after(_: test.Context)
+  diagnoses([[record Pair
+    const first: integer
+    local const second: string?
+end
+
+function make(): Pair
+    return Pair.new(1, nil)
+end
+]], [[]], nil)
+  diagnoses([[record Box
+    const contents: integer
+end
+
+function overwrite(box: Box): nil
+    box.contents = 2
+    return nil
+end
+]], [[test.titan:6:9: type error: cannot assign to const field 'contents'
+]], nil)
+end
+
+-- S0 const_values_spec.lua@245: constructs const Arrays contextually and rejects element writes
+function test_constructs_const_arrays_contextually_and_rejects_element(_: test.Context)
+  diagnoses([[function make(): const { integer }
+    return { 10, 20 }
+end
+]], [[]], nil)
+  diagnoses([[function overwrite(items: const { integer }): nil
+    items[1] = 99
+    return nil
+end
+]], [[test.titan:2:5: type error: cannot assign to an element of const Array 'const { integer }'
+]], nil)
+end
+
+-- S0 const_values_spec.lua@267: requires the one-way mutable-to-const Array cast
+function test_requires_the_one_way_mutable_to_const_array_cast(_: test.Context)
+  diagnoses([[function freeze(items: { integer }): const { integer }
+    return items as const { integer }
+end
+
+function can_freeze(items: { integer }): boolean
+    return items is const { integer }
+end
+]], [[]], nil)
+  diagnoses([[function implicit(items: { integer }): const { integer }
+    return items
+end
+
+function thaw(items: const { integer }): { integer }
+    return items as { integer }
+end
+]], [[test.titan:2:12: type error: types in return do not match, expected const { integer } but found { integer }
+test.titan:6:12: type error: cannot cast 'const { integer }' to '{ integer }'
+]], nil)
+end
+
+-- S0 const_values_spec.lua@301: elides an Array copy for a proven linear builder
+function test_elides_an_array_copy_for_a_proven_linear_builder(_: test.Context)
+  diagnoses([[local function increment(input: integer): integer
+    return input + 1
+end
+
+local function observe(items: { integer }): integer
+    return #items
+end
+
+function linear(): const { integer }
+    local items = { 1, 2 }
+    return items as const { integer }
+end
+
+function builder(count: integer): const { integer }
+    local items: { integer } = {}
+    for index = 1, count do
+        items[#items + 1] = increment(index)
+    end
+    if #items ~= count then
+        raise "builder length mismatch"
+    end
+    local tail = items[#items]
+    if tail ~= count + 1 then
+        raise "builder element mismatch"
+    end
+    return items as const { integer }
+end
+
+function unrelated_closure(): const { integer }
+    local items = { 1, 2 }
+    local answer = function(): integer
+        return 42
+    end
+    local ignored = answer()
+    return items as const { integer }
+end
+
+function escaped(): const { integer }
+    local items = { 1, 2 }
+    local alias = items
+    return items as const { integer }
+end
+
+function passed(): const { integer }
+    local items = { 1, 2 }
+    local length = observe(items)
+    return items as const { integer }
+end
+
+function captured(): const { integer }
+    local items = { 1, 2 }
+    local length = function(): integer
+        return #items
+    end
+    return items as const { integer }
+end
+
+function rebound(): const { integer }
+    local items = { 1, 2 }
+    items = { 3, 4 }
+    return items as const { integer }
+end
+
+function used_after(): const { integer }
+    local items = { 1, 2 }
+    const frozen = items as const { integer }
+    items[1] = 3
+    return frozen
+end
+]], [[]], nil)
+end
+
+-- S0 const_values_spec.lua@404: freezes a standalone builder cast consumed by a later statement
+function test_freezes_a_standalone_builder_cast_consumed_by_a_later(_: test.Context)
+  diagnoses([[local function consume(items: const { integer }): integer
+    return #items
+end
+
+function call_consumer(count: integer): integer
+    local items: { integer } = {}
+    for index = 1, count do
+        items[index] = index
+    end
+    local frozen = items as const { integer }
+    return consume(frozen)
+end
+
+function value_return(): value
+    local items = { 1, 2 }
+    local frozen = items as const { integer }
+    return frozen
+end
+
+function nested_argument(): integer
+    local items = { 1, 2 }
+    return consume(items as const { integer })
+end
+
+function converted_return(): value
+    local items = { 1, 2 }
+    return items as const { integer }
+end
+
+local function build(count: integer): { integer }
+    local items: { integer } = {}
+    for index = 1, count do
+        items[index] = index
+    end
+    return items
+end
+
+function linear_call(count: integer): const { integer }
+    local frozen = build(count) as const { integer }
+    return frozen
+end
+]], [[]], nil)
+end
+
+-- S0 const_values_spec.lua@472: does not recognize a const string Array main as the executable entry
+function test_does_not_recognize_a_const_string_array_main_as_the(_: test.Context)
+  diagnoses([[function main(args: const { string }): integer
+    return #args
+end
+]], [[]], nil)
+  diagnoses([[function main(args: const? { string }): integer
+    return #args
+end
+]], [[]], nil)
+  diagnoses([[function main(args: { string }): integer
+    return #args
+end
+]], [[]], nil)
+end
+

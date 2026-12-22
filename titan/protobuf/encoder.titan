@@ -480,6 +480,10 @@ local function Encoder:dynamic(
   if tag ~= ffi.LUA_TUSERDATA then
     self:dynamic_scalar(buf, candidate, tag, depth)
   else
+    const owned_mt = ffi.titan_owned_udata_metatable(raw)
+    if owned_mt ~= nil and ffi.titan_owned_mt_elem_size(owned_mt) <= 0 then
+      raise "protobuf: unsupported dynamic value"
+    end
     case reflect.inspect(candidate)
     when is_record(record_value) then
       self:dynamic_nominal(buf, candidate, record_value.type.name,
@@ -510,7 +514,7 @@ local function Encoder:begin_dynamic_nominal(
     (self.context as PortableCodec):nominal(name)
   end
   local raw: foreign TValue = candidate
-  const module = ffi.titan_codec_nominal_module(raw)
+  const module = ffi.titan_codec_nominal_module(L, raw)
   if module == nil then raise "protobuf: unsupported dynamic value" end
   const mark = begin_nested(buf, 5)
   write_bytes(buf, 1, module as string)

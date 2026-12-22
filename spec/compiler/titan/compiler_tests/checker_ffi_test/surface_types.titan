@@ -1,0 +1,195 @@
+-- Explicit foreign primitive types: the 0.6 c_ffi_surface_types_spec.lua checks over the fixture
+-- headers in checker_ffi/c_ffi_surface_types/.
+function test_surface_type_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 c_ffi_surface_types_spec.lua@34: resolves every exact spelling through the active target profile
+  out:module([[foreign type SurfaceT1 = void
+foreign type SurfaceT2 = bool
+foreign type SurfaceT3 = char
+foreign type SurfaceT4 = signed char
+foreign type SurfaceT5 = unsigned char
+foreign type SurfaceT6 = short
+foreign type SurfaceT7 = unsigned short
+foreign type SurfaceT8 = int
+foreign type SurfaceT9 = unsigned int
+foreign type SurfaceT10 = long
+foreign type SurfaceT11 = unsigned long
+foreign type SurfaceT12 = long long
+foreign type SurfaceT13 = unsigned long long
+foreign type SurfaceT14 = float
+foreign type SurfaceT15 = double
+foreign type SurfaceT16 = long double
+]],
+    [[]])
+  -- S0 c_ffi_surface_types_spec.lua@71: provides primitive allocation and layout pseudo-members
+  out:module([[function exercise(): integer
+    local chars: owned char[] = foreign char.new_array(2)
+    local floats: owned float[] =
+        foreign float.new_array(2)
+    local words: owned unsigned long[] =
+        foreign unsigned long.new_array(2)
+    local fixed = foreign int.new_array(4)
+    local wide =
+        foreign unsigned long.new_array(2)
+    return foreign bool.sizeof + foreign signed char.alignof
+        + #chars + #floats + #words
+        + fixed[0] as integer + wide[0] as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_surface_types_spec.lua@90: stores portable function pointers in module TValue slots
+  out:module([[local callback: foreign function (int): int = nil
+]],
+    [[]])
+  out:module([[callback: foreign function (int): int = nil
+]],
+    [[]])
+  out:module([[pointer: foreign *void = nil
+
+function read(): foreign *void
+    return pointer
+end
+]],
+    [[]])
+  -- S0 c_ffi_surface_types_spec.lua@109: keeps Titan bindings independent from explicit foreign primitives
+  out:module([[local char: integer = 4
+local type int = string
+
+function read(): integer
+    return char
+end
+
+function identity(item: int): int
+    return item
+end
+]],
+    [[]])
+  out:module([[local char: integer = 4
+
+function allocate(): integer
+    local chars: owned char[] = foreign char.new_array(2)
+    return #chars + char
+end
+]],
+    [[]])
+  out:module([[local type int = string
+function layout(): integer
+    return foreign int.sizeof
+end
+]],
+    [[]])
+  out:module([[local type char = integer
+function layout(): integer
+    return foreign char.alignof
+end
+]],
+    [[]])
+  -- S0 c_ffi_surface_types_spec.lua@155: allows C contextual words in the separate Titan nominal namespace
+  out:module([[record void end
+]],
+    [[]])
+  out:module([[record bool end
+]],
+    [[]])
+  out:module([[record char end
+]],
+    [[]])
+  out:module([[record signed end
+]],
+    [[]])
+  out:module([[record unsigned end
+]],
+    [[]])
+  out:module([[record short end
+]],
+    [[]])
+  out:module([[record int end
+]],
+    [[]])
+  out:module([[record long end
+]],
+    [[]])
+  out:module([[record double end
+]],
+    [[]])
+  out:module([[union unsigned
+    item()
+end
+]],
+    [[]])
+  out:module([[interface long
+    function read(): integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_surface_types_spec.lua@180: exports portable recursive graphs and rehydrates numeric traits
+  out:module([[local provider = import "provider"
+
+function size(): integer
+    return foreign unsigned long.sizeof + foreign unsigned long.alignof
+end
+
+function use(item: foreign int): foreign int
+    local box = provider.Box.new(item)
+    return provider.identity(box.number)
+end
+
+function make(): owned char[]
+    return provider.make()
+end
+
+local function pointer(item: foreign *void): foreign *void
+    return provider.pointer(item)
+end
+]],
+    [[]],
+    {Provider("provider", [[function word(item: foreign unsigned long): foreign unsigned long
+    return item
+end
+
+function pointer(item: foreign *void): foreign *void
+    return item
+end
+
+record Box
+    number: foreign int
+end
+
+function identity(item: foreign int): foreign int
+    return item
+end
+
+function make(): owned char[]
+    return foreign char.new_array(2)
+end
+]])})
+  -- S0 c_ffi_surface_types_spec.lua@234: exports named header-defined typedef aliases
+  out:module([[foreign import "c_ffi_surface_types/1.h"
+foreign type Word = local_word
+function expose(item: foreign Word): foreign Word return item end
+]],
+    [[]])
+  -- S0 c_ffi_surface_types_spec.lua@244: accepts lua_State as built-in exportable FFI type without foreign import
+  out:module([[foreign type StatePtr = *lua_State
+foreign type Callback = function (*lua_State): int
+
+record StateHolder
+    state: foreign *lua_State
+end
+
+function inspect_state(s: foreign *lua_State): foreign *lua_State
+    local cur: foreign *lua_State = L
+    return s
+end
+]],
+    [[]])
+  -- S0 c_ffi_surface_types_spec.lua@261: rejects lua_State by value as incomplete C struct
+  out:module([[function test(): integer
+    local s: foreign lua_State
+    return 0
+end
+]],
+    [[test.titan:2:14: type error: declaration of local variable 's' requires complete C struct type 'foreign lua_State', but its definition is incomplete or not yet visible
+]])
+  if out.text ~= "" then raise out.text end
+end

@@ -1,0 +1,121 @@
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local proc = import "compiler_tests.process_support"
+local ssl = import "ssl"
+local strings = import "string"
+local test = import "test"
+local portable = import "compiler_tests.execution.patch066_mod"
+
+local function is_windows(): boolean
+  return path.separator == "\\"
+end
+
+local function titanc_bin(): string
+  const explicit? = os.getenv("TITAN_EXEC_TITANC")
+  if explicit and #explicit > 0 then return explicit end
+  return "titanc"
+end
+
+function test_patch_066_all_nine_errors_standalone_cli_trees_and_exe_diagnostics(_: test.Context)
+  -- L91: all 9 stdlib Errors including native ssl.Error
+  test.assert(portable.verify_portable_errors() == "ok")
+  const se = ssl.Error {code = 7, name = "CERT", message = "bad cert", operation = "handshake"}
+  test.assert(strings.tostring(se) == "ssl.Error [handshake]: CERT (7): bad cert", strings.tostring(se))
+
+  const root = proc.temp_dir()
+  defer proc.remove_tree(root)
+  const win = is_windows()
+  const exe_suffix = win and ".exe" or ""
+
+  -- L193: standalone uncaught convertible and stdlib errors without Lua PANIC on throwing __tostring
+  do
+    const r = path.join(root, "e193")
+    proc.mkdir_p(r)
+    fs.write_file(path.join(r, "custom_err.titan"), [[
+local string = import "string"
+local record AppError
+  const code: string
+  const msg: string
+end
+function main(args: {string}): integer
+  const e = AppError("E_BOOM", "something broke")
+  string.convertible(e, function (x: AppError): string
+    return "AppError [" .. x.code .. "]: " .. x.msg
+  end)
+  if #args >= 1 and args[1] == "throw_tostring" then
+    string.convertible(e, function (_: AppError): string
+      raise "tostring exploded"
+    end)
+  end
+  raise e
+end
+]])
+    fs.write_file(path.join(r, "url_err.titan"), [[
+local url = import "url"
+function main(_: {string}): integer
+  const _?, err? = url.parse("://bad")
+  if err ~= nil then raise err end
+  return 0
+end
+]])
+    const exe1 = path.join(r, "custom_err" .. exe_suffix)
+    const args1: {string} = {"--tree", r, "--output", path.join(r, "out1"), "--exe", exe1}
+    if not win then args1[#args1 + 1] = "--static" end
+    args1[#args1 + 1] = "custom_err"
+    const b1 = proc.spawn_capture(titanc_bin(), args1, nil, nil)
+    test.assert(b1.code == 0 and b1.signal_number == 0, "compile custom_err: " .. b1.stdout .. b1.stderr)
+
+    const run1 = proc.spawn_capture(exe1, {}, nil, nil)
+    const out1 = run1.stdout .. run1.stderr
+    test.assert(run1.code ~= 0)
+    test.assert(strings.find(out1, "AppError [E_BOOM]: something broke", 1, true) ~= nil, out1)
+    test.assert(strings.find(out1, "error object is a userdata value", 1, true) == nil, out1)
+
+    const run2 = proc.spawn_capture(exe1, {"throw_tostring"}, nil, nil)
+    const out2 = run2.stdout .. run2.stderr
+    test.assert(run2.code ~= 0)
+    test.assert(strings.find(out2, "error while reporting failure", 1, true) ~= nil, out2)
+    test.assert(strings.find(out2, "PANIC", 1, true) == nil, out2)
+
+    const exe2 = path.join(r, "url_err" .. exe_suffix)
+    const args2: {string} = {"--tree", r, "--output", path.join(r, "out2"), "--exe", exe2}
+    if not win then args2[#args2 + 1] = "--static" end
+    args2[#args2 + 1] = "url_err"
+    const b2 = proc.spawn_capture(titanc_bin(), args2, nil, nil)
+    test.assert(b2.code == 0 and b2.signal_number == 0, "compile url_err: " .. b2.stdout .. b2.stderr)
+    const run3 = proc.spawn_capture(exe2, {}, nil, nil)
+    const out3 = run3.stdout .. run3.stderr
+    test.assert(run3.code ~= 0)
+    test.assert(strings.find(out3, "URL parse error [scheme] at byte 1:", 1, true) ~= nil, out3)
+  end
+
+  -- L462: accumulates repeated -t/--tree roots in order for builds and --lint
+  do
+    const r = path.join(root, "e462")
+    const a = path.join(r, "a")
+    const b = path.join(r, "b")
+    const c = path.join(r, "c")
+    proc.mkdir_p(a)
+    proc.mkdir_p(b)
+    proc.mkdir_p(c)
+    fs.write_file(path.join(a, "dep_a.titan"), "function val_a(): integer return 10 end\n")
+    fs.write_file(path.join(a, "shadow.titan"), "function who(): integer return 1 end\n")
+    fs.write_file(path.join(b, "shadow.titan"), "function who(): integer return 2 end\n")
+    fs.write_file(path.join(b, "dep_b.titan"), "function val_b(): integer return 20 end\n")
+    fs.write_file(path.join(c, "app.titan"),
+      "local a = import \"dep_a\"\nlocal b = import \"dep_b\"\nlocal s = import \"shadow\"\n" ..
+      "function main(_: {string}): integer\n  return a.val_a() + b.val_b() + s.who()\nend\n")
+    const exe = path.join(r, "out", "app" .. exe_suffix)
+    const bargs: {string} = {"-t", a .. ";" .. b, "--tree", c, "-o", path.join(r, "out"), "--exe", exe}
+    if not win then bargs[#bargs + 1] = "--static" end
+    bargs[#bargs + 1] = "app"
+    const br = proc.spawn_capture(titanc_bin(), bargs, nil, nil)
+    test.assert(br.code == 0 and br.signal_number == 0, "compile app: " .. br.stdout .. br.stderr)
+    const rr = proc.spawn_capture(exe, {}, nil, nil)
+    test.assert(rr.code == 31 and rr.signal_number == 0, "expected exit 31, got " .. rr.code)
+
+    const lr = proc.spawn_capture(titanc_bin(), {"--lint", "-t", a, "-t", b, "-t", c, "app"}, nil, nil)
+    test.assert(lr.code == 0 and lr.signal_number == 0, "lint repeated -t failed: " .. lr.stdout .. lr.stderr)
+  end
+end

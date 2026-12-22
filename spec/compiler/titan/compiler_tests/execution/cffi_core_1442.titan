@@ -1,0 +1,24 @@
+-- S0 c_ffi_spec.lua@1442: C FFI code generation generates sizeof, alignof, source pointer types, and address coercions
+foreign import "cffi_core_32.h"
+
+local function read_pointer(p: foreign const *ffi_int): integer
+    return ffi.ffi_read_const_int(p) as integer
+end
+
+function sum(v: value): integer
+    const x: foreign ffi_int = 41 as foreign ffi_int
+    return (foreign ffi_int.sizeof as integer)
+        + (foreign ffi_int.alignof as integer)
+        + (ffi.ffi_read_const_int(x) as integer)
+        + read_pointer(x)
+        + (ffi.ffi_has_const_ptr(x) as integer)
+        + (ffi.ffi_has_const_tvalue(v as foreign TValue) as integer)
+end
+
+function rvalue_const_pointer(): integer
+    return ffi.ffi_read_const_int(41 as foreign ffi_int) as integer
+end
+
+function call_result_const_pointer(): integer
+    return ffi.ffi_read_const_int(ffi.ffi_make_int()) as integer
+end

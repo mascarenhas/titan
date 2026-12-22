@@ -1,0 +1,228 @@
+local test = import "test"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local const active = Running()
+
+local function take<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, message) then raise message
+    when located(item) then raise item:format()
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function semantic(bytes: string, imports: const {checker.Imported}): tir.TirModule
+  const facts = target.RuntimeLayout("Lua", "glibc", "", "sysv", "dwarf", "elf", {
+    target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("unsigned int", 32, 4, 3, false),
+    target.Scalar("lua_Number", 64, 8, 2, nil),
+  }, {target.RecordLayout("UValue", 16, 8, {})})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), facts, strings.rep("s", 32))
+  const file = source.SourceFile("managed.titan", "/src/managed.titan", bytes, 1)
+  const tree = take(parser.parse_request(file, active))
+  const checked = take(checker.check(take(checker.assemble("app", {tree})), imports, spec, nil, active))
+  if #checked.issues > 0 then
+    case checked.issues[1].reason when located(problem) then raise problem:format() else raise "check failure" end
+  end
+  return take(lower.build(checked.checked, active))
+end
+
+function test_two_regions_and_barrier(_: test.Context)
+  const before = semantic([[record Cell local hidden: string text: string count: integer end
+function bump(c: Cell, s: string): integer
+  c.text = c.text .. s
+  c.count = c.count + 1
+  return #c.text
+end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  test.assert(#before.declared.layouts == 0 and #before.local_layouts == 0)
+  const public, private = ir.declared.layouts[1], ir.local_layouts[1]
+  test.assert(public.uv_count == 1 and private.uv_count == 2 and private.size == 8)
+  case private.fields[1] when traced(slot) then test.assert(slot == 1) else raise "private field leaked" end
+  case private.fields[2] when traced(slot) then test.assert(slot == 0) else raise "public UV misplaced" end
+  local barriers = 0
+  const fn = ir.functions[2]
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when barrier(owner, input) then
+        barriers = barriers + 1
+        case code[j - 1].op when field_write(x, field, v) then
+          test.assert(owner == x and input == v and field.name == "text")
+        else raise "missing adjacent write" end
+      end
+    end
+  end
+  test.assert(barriers == 1)
+end
+
+function test_closed_erased_call(_: test.Context)
+  const before = semantic([[function id<|T|>(x:T):T return x end
+function use(): integer return id<|integer|>(7) end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  const id, use = ir.functions[1], ir.functions[2]
+  const params = id.entry:body().parameters
+  test.assert(#params == 5 and not id.signature.result)
+  test.assert(params[4].rep:same(abi.Rep.boxed()) and params[5].rep:same(abi.Rep.pointer()))
+  const entry = use.entry:body()
+  case entry.terminator
+  when invoke(op, normal) then
+    case op
+    when native_call(_, convention, args) then
+      test.assert(convention:same(id.signature) and args[4].ty:same(types.Type.value()))
+      const last = entry.instructions[#entry.instructions]
+      case last.op
+      when result_address(ordinal, ty) then
+        test.assert(ordinal == 1 and ty:same(types.Type.value()) and last.outputs[1] == args[5])
+      else raise "missing out destination" end
+    else raise "missing erased native call" end
+    const projection = normal.continuation.target:body()
+    case projection.instructions[1].op
+    when root_publish(_, value) then test.assert(value == projection.parameters[1])
+    else raise "projection is not rooted" end
+    case projection.terminator
+    when invoke(guard, projected, failure) then
+      case guard when convert(value, plan) then
+        test.assert(value == projection.parameters[1] and failure ~= nil)
+        case plan when strict(ty) then test.assert(ty:same(types.Type.integer()))
+        else raise "wrong projection" end
+      else raise "type guard skipped" end
+      test.assert(projected.produced[1].rep:same(abi.Rep.i64()))
+    else raise "typed use without a checked result" end
+  else raise "missing generic call" end
+end
+
+function test_erased_variant_case_guard(_: test.Context)
+  const before = semantic([[union Result<|T|> ok(T) local hidden() empty() end
+function read(v:Result<|integer|>):integer
+  case v when ok(item) then return item when empty() then return 0 else return 9 end
+end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  const entry = ir.functions[4].entry:body()
+  case entry.terminator
+  when select_variant(subject, choices, otherwise) then
+    test.assert(#choices == 2 and choices[1].variant.tag == 0 and choices[2].variant.tag == 1)
+    test.assert(choices[1].target.target ~= otherwise.target)
+    const ok = choices[1].target.target:body()
+    case ok.instructions[1].op
+    when case_part(receiver, variant, part) then
+      test.assert(receiver == subject and variant == choices[1].variant and part == variant.parts[1])
+      test.assert(ok.instructions[1].outputs[1].ty:same(types.Type.value()))
+    else raise "lost payload evidence" end
+    case ok.terminator
+    when invoke(guard) then
+      case guard when convert(_, plan) then
+        case plan when strict(target_type) then test.assert(target_type:same(types.Type.integer()))
+        else raise "lost projected type" end
+      else raise "payload not checked" end
+    else raise "payload read omitted strict guard" end
+  else raise "case dispatch lost" end
+end
+
+function test_method_and_witness_evidence(_: test.Context)
+  const before = semantic([[interface Reader function get():integer end
+record Box const n:integer end
+function Box:get():integer return self.n end
+function convert(x:Box):Reader return x end
+function call(x:Reader):integer return x:get() end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  test.assert(#ir.method_sites == 1 and ir.method_sites[1].span:text() == "get")
+  test.assert(ir.method_sites[1] == before.method_sites[1])
+  test.assert(#ir.witnesses == 1 and ir.witnesses[1] == before.witnesses[1])
+  const method = ir.functions[2].entry:body()
+  test.assert(#method.parameters == 4 and method.parameters[4].rep:same(abi.Rep.collectable()))
+  const call = ir.functions[4].entry:body()
+  case call.terminator
+  when invoke(op) then
+    case op when native_call(symbol, _, args) then
+      test.assert(symbol == ir.method_sites[1].method and args[4] == call.parameters[4])
+    else raise "missing checked Interface dispatch" end
+  else raise "missing Interface call" end
+end
+
+function test_bound_method_erasure_is_owned_by_declaration(_: test.Context)
+  const before = semantic([[record Box<|T|> const x:T end
+function Box:get():T return self.x end
+interface Read<|T|> function get():T end
+function from_record(b:Box<|integer|>):integer local g=b:get return g() end
+function from_interface(r:Read<|integer|>):integer local g=r:get return g() end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  for i = 3, 4 do
+    const body = ir.functions[i].entry:body()
+    case body.terminator
+    when invoke(op, normal) then
+      case op when bound_method(_, method) then
+        const output = normal.produced[1]
+        const call = normal.continuation.target:body()
+        const receiver_free = types.Type.callable(method.erased)
+        test.assert(output.ty:same(receiver_free) and call.parameters[1].ty:same(receiver_free))
+        test.assert(output.rep:same(abi.Rep.boxed()) and method.erased.results[1]:same(types.Type.value()))
+        case call.terminator
+        when invoke(adjust) then
+          case adjust when adjust(_, _, step) then
+            case step when callable(plan) then
+              test.assert(plan.source:same(method.erased) and plan.target.results[1]:same(types.Type.integer()))
+            else raise "lost applied signature" end
+          else raise "missing checked projection" end
+        else raise "erased return must be projected" end
+      else raise "expected method capture" end
+    else raise "expected bound-method invoke" end
+  end
+end
+
+function test_layout_guarded_import(_: test.Context)
+  const id = types.Owner("dep", "Cell", types.OwnerKind.record_type())
+  const field = types.Field("count", types.Type.integer(), false, 3)
+  const wrong = types.Layout(id, 0, 16, 8, {types.Storage.native(8, 8, 8)})
+  const view = types.InterfaceSnapshot("dep", strings.rep("s", 32), {types.Export.record_type(id, {field}, false, nil)},
+                                       {}, {wrong}, {}, {})
+  const ir = semantic([[local dep = import "dep"
+function read(c: dep.Cell): integer return c.count end]], {checker.Imported.public(view)})
+  case physical.lower(ir, active)
+  when failed(issues) then
+    case issues[1].reason when located(problem) then test.assert(problem.label == "InvalidLayout")
+    else raise "unlocated import error" end
+  else raise "accepted arbitrary public field offset" end
+end
+
+function test_map_guard_is_rooted(_: test.Context)
+  const before = semantic([[function lookup(k: string): integer
+  local m: {string: integer} = { [k] = 24 }
+  m[k] = 17
+  return m[k]
+end]], {})
+  const body = take(physical.lower(before, active)).ir.functions[1]
+  local checked = false
+  for i = 1, #body.blocks do
+    case body.blocks[i]:body().terminator
+    when invoke(op, normal) then
+      case op when map_get() then
+        const next_body = normal.continuation.target:body()
+        case next_body.instructions[1].op
+        when root_publish(_, value) then test.assert(value == next_body.parameters[1])
+        else raise "boxed result not rooted before its presence check" end
+        checked = true
+      end
+    end
+  end
+  test.assert(checked)
+end

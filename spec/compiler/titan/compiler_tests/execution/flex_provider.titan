@@ -1,0 +1,3 @@
+function pair(): (...: integer)
+  return 11, 12
+end

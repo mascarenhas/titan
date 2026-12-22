@@ -675,45 +675,33 @@ end
 
 function test_transfer_closure_avoids_signature_hydration_while_reflection_stays_eager(
     context: test.Context)
-  context:run("poisoned-signature-tag-transfers-but-fails-reflection",
+  context:run("foreign-key-refused-before-reflection-or-capture-projection",
     function (_: test.Context)
       const captured = 19
       const inner = function (x: integer): integer return x + captured end
       const outer = function (y: integer): integer return inner(y) + 1 end
-      const invalid_tag = "not_a_valid_type_descriptor("
-      const poison_buffer: owned char[] = foreign char.new_array(#invalid_tag + 1)
-      ffi.memcpy(poison_buffer as foreign *char, invalid_tag as foreign const *char,
-                 #invalid_tag as foreign size_t)
-      poison_buffer[#invalid_tag] = 0 as foreign char
-      const poison_ptr = make_lightuserdata_from_buffer(poison_buffer)
-      const saved_inner = set_closure_upvalue(inner, 2, poison_ptr)
-      defer do
-        set_closure_upvalue(inner, 2, saved_inner)
-        -- This deferred use pins the mutable owner through both original-tag
-        -- restorations; the outer restoration runs first by LIFO cleanup.
-        poison_buffer[0] = 0 as foreign char
-      end
-      const saved_outer = set_closure_upvalue(outer, 2, poison_ptr)
-      defer set_closure_upvalue(outer, 2, saved_outer)
-
-      -- Eager reflection must read upvalue[1] (1-based index 2) and fail to hydrate.
-      local reflect_failed = false
+      -- A one-byte owner cannot hold a counted callable key. The lookup
+      -- must reject the pointer by identity, without reading its contents.
+      const buffer: owned char[] = foreign char.new_array(1)
+      const foreign_key = make_lightuserdata_from_buffer(buffer)
+      const original = set_closure_upvalue(inner, 2, foreign_key)
       do
-        transfer_reflect.inspect(inner)
-      catch
-        reflect_failed = true
+        defer do
+          set_closure_upvalue(inner, 2, original)
+          buffer[0] = 0 as foreign char
+        end
+        transfer_payload_error(function () transfer_reflect.inspect(inner) end, "manifest entry")
+        transfer_payload_error(function () transfer_mod.TransferValue.from_value(inner) end, "manifest entry")
+        transfer_payload_error(function () transfer_mod.TransferValue.from_value(outer) end, "manifest entry")
+        transfer_payload_error(function () transfer_roundtrip_value(outer) end, "manifest entry")
       end
-      test.assert(reflect_failed, "reflect.inspect did not eagerly hydrate closure signature")
 
-      -- Transfer (both TransferValue.from_value and encode_message) must NOT
-      -- hydrate signatures for root or nested captured closures.
+      -- A rejected nested capture must not leave a stale cycle marker.
       const policy = transfer_mod.TransferValue.from_value(outer)
       const restored_from_policy: function (integer): integer = policy:to_value()
       const restored_from_pkt: function (integer): integer = transfer_roundtrip_value(outer)
       test.assert(restored_from_policy(22) == 42 and restored_from_pkt(22) == 42)
 
-      -- Restored closures use the destination module's canonical signature tag,
-      -- so reflect.inspect succeeds eagerly on the restored closures.
       case transfer_reflect.inspect(restored_from_pkt)
       when is_titan_function{tf_type = type} then
         test.assert(#tf_type.param_descriptors == 1 and #tf_type.return_descriptors == 1)

@@ -1,0 +1,50 @@
+--- Backtrace fixture module migrated from spec/coder/backtrace_spec.lua
+-- (L42, L111, L148, L271, L303, L396).
+
+function inner(): integer
+  const x: value = {}
+  return x
+end
+
+function outer(): integer
+  return inner()
+end
+
+function fa(): integer
+  const x: value = {}
+  return x
+end
+
+function fb(): integer
+  const y: value = {}
+  return y
+end
+
+function call_fn(f: function (): integer): integer
+  return f()
+end
+
+function boom_raise(): integer
+  raise "boom"
+end
+
+function callee(): integer
+  raise "line"
+end
+
+function caller(): integer
+  local pad: integer = 1
+  pad = pad + 1
+  if pad < 0 then return 0 end
+  return callee()
+end
+
+function ga(): integer
+  const x: value = {}
+  return x
+end
+
+function gb(): integer
+  const y: value = {}
+  return y
+end

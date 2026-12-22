@@ -1,0 +1,46 @@
+-- Native ABI 3 FILE* raw-box GC stress test for closures_spec.lua@1181.
+
+foreign import "stdio.h"
+local test = import "test"
+local fs = import "fs"
+local lua = import "lua"
+
+function make_file_box(name: string): function (string): integer
+  local f = ffi.fopen(name, "r")
+  return function (next: string): integer
+    local opened = 0
+    if f then
+      opened = 1
+      const _ = ffi.fclose(f)
+    end
+    f = ffi.fopen(next, "r")
+    return opened
+  end
+end
+
+function test_closures_foreign_file_pointer_raw_box_gc_stress(_: test.Context)
+  const exists = fs.tmpname()
+  defer do fs.unlink(exists) catch end
+  const missing = exists .. ".nope"
+  do fs.unlink(missing) catch end
+  fs.write_file(exists, "x")
+
+  const runner = lua.load([[
+    local exists, missing = ...
+    local m = require "compiler_tests.execution.closures_ffi_file_test"
+    collectgarbage("generational")
+    local fns = {}
+    for i = 1, 30 do fns[i] = m.make_file_box(exists) end
+    collectgarbage()
+    for i = 1, 30 do assert(fns[i](exists) == 1) end
+    collectgarbage()
+    for i = 1, 30 do assert(fns[i](missing) == 1) end
+    collectgarbage("collect")
+    for i = 1, 30 do assert(fns[i](exists) == 0) end
+    collectgarbage()
+    for i = 1, 30 do assert(fns[i](exists) == 1) end
+    -- Close the last open FILE* handles before exiting.
+    for i = 1, 30 do assert(fns[i](missing) == 1) end
+  ]], "=closures_ffi_file_test", nil)
+  const _ = runner(exists, missing)
+end

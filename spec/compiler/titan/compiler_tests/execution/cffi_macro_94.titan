@@ -1,0 +1,10 @@
+-- S0 ffi_macro_aggregate_spec.lua@94: compound-literal macro value code generation lowers macro values in foreign function bodies and under --target browser
+foreign import "cffi_macro_1.h"
+            foreign function raw(): int
+                local w = ffi.AGG_PLAIN
+                return w.kind + ffi.AGG_RED.g + ffi.agg_kind_of(ffi.AGG_DESIGNATED)
+            end
+
+            function call(): integer
+                return raw() as integer
+            end

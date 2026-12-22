@@ -59,8 +59,8 @@ export async function runScenario(url, args = [], opts = {}) {
       const base = url.replace(/\.mjs$/, '');
       moduleUrl = await fetchBlob(url, 'text/javascript');
       const wasmUrl = await fetchBlob(`${base}.wasm`, 'application/wasm');
-      const traceUrl = await fetchBlob(`${base}.wasm.trace`, 'application/octet-stream');
-      locateFile = name => (name.endsWith('.wasm.trace') ? traceUrl : wasmUrl);
+      const traceUrl = await fetchBlob(`${base}.wasm.trace.gz`, 'application/octet-stream');
+      locateFile = name => (name.endsWith('.wasm.trace.gz') ? traceUrl : wasmUrl);
     }
     const {default: create, compile} = await import(moduleUrl);
     let precompiled = null;
@@ -72,7 +72,7 @@ export async function runScenario(url, args = [], opts = {}) {
       const prevLocate = locateFile;
       locateFile = (name, dir) => {
         precompiledLocated.push(name);
-        if (name.endsWith('.wasm.trace') || (name.endsWith('.wasm') && !name.endsWith('.sqlite3.wasm'))) {
+        if (name.endsWith('.wasm.trace.gz') || (name.endsWith('.wasm') && !name.endsWith('.sqlite3.wasm'))) {
           throw new Error(`precompiled thread image must not locate ${name}`);
         }
         return prevLocate ? prevLocate(name, dir) : new URL(name, dir).href;
@@ -198,6 +198,7 @@ export async function runScenario(url, args = [], opts = {}) {
       },
     };
     const createOpts = {
+      requireTrace: opts.requireTrace,
       stdout: bytes => { stdout += outDec.decode(bytes, {stream: true}); },
       stderr: bytes => { stderr += errDec.decode(bytes, {stream: true}); },
       bindings,

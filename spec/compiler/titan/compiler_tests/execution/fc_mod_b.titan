@@ -1,0 +1,38 @@
+-- Cross-module consumer B for first_class_functions_spec.lua (@481..@588).
+
+local a = import "compiler_tests.execution.fc_mod_a"
+
+function run_ref(): integer
+  const f: function (integer): integer = a.dbl
+  return f(21)
+end
+
+function run_direct(): integer
+  return a.dbl(21)
+end
+
+function run_own_hof(): integer
+  return a.twice(a.inc, 10)
+end
+
+function local_dbl(x: integer): integer
+  return x * 2
+end
+
+function run_other_hof(): integer
+  return a.compose2(local_dbl, 5)
+end
+
+function outer(g: function (function (): integer): integer,
+               p: function (): integer): integer
+  return g(p)
+end
+
+function run_fast(p: function (): integer): integer
+  return outer(a.inner, p)
+end
+
+function run_slow(g: function (function (): integer): integer,
+                  p: function (): integer): integer
+  return outer(g, p)
+end

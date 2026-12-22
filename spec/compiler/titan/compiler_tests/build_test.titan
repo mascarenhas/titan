@@ -1,0 +1,704 @@
+local async = import "async"
+local test = import "test"
+local strings = import "string"
+local timer = import "timer"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+
+local const active = Active()
+
+local function spec(browser: boolean): target.TargetSpec
+  if browser then
+    const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static", {}, {})
+    return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+        "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  end
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function pack_for(browser: boolean): target.TargetPack
+  return target.TargetPack(spec(browser), "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+local function label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then test.assert(#issues > 0 and label(issues[1]) == code, label(issues[1]))
+  else raise "expected " .. code
+  end
+end
+
+local record MockStage end
+
+function MockStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
+function MockStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+                          _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(files.primary.name)
+end
+
+function MockStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+
+function MockStage:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                             _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  const out: {build.CompiledC} = {}
+  for i = 1, #sources do
+    const obj = "/native/" .. i .. ".o"
+    out[i] = build.CompiledC(obj, obj, strings.rep("c", 32), false)
+  end
+  return diagnostic.Result.ok(out as const {build.CompiledC})
+end
+
+function MockStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
+                              _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
+  return diagnostic.Result.ok(nil)
+end
+
+function MockStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                        _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                        _: (const {build.LinkArg})?, _: boolean?,
+                        _: (const {string})?): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function MockStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function MockStage:close() end
+
+local record MockTools end
+
+function MockTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(MockStage())
+end
+
+function MockTools:close() end
+
+local record SlowEmitter
+  in_flight: integer
+  max_active: integer
+  const started: {string}
+  const cancelled: {string: boolean}
+end
+
+local function emit_error(code: string): diagnostic.Result<|backend.ObjectSet|>
+  const reason = diagnostic.Reason.external(nil, code, code)
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(), reason)})
+end
+
+function SlowEmitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  const name = module.ir.name
+  self.started[#self.started + 1] = name
+  self.in_flight = self.in_flight + 1
+  if self.in_flight > self.max_active then self.max_active = self.in_flight end
+  defer do self.in_flight = self.in_flight - 1 end
+  if name == "a" then
+    timer.sleep(40)
+    self.cancelled[name] = cancel:cancelled()
+    return emit_error("FirstFailure")
+  elseif name == "b" then
+    timer.sleep(5)
+    return emit_error("SecondFailure")
+  end
+  for _ = 1, 60 do
+    if cancel:cancelled() then
+      self.cancelled[name] = true
+      return diagnostic.Result.cancelled()
+    end
+    timer.sleep(5)
+  end
+  return emit_error("LateFailure")
+end
+
+function SlowEmitter:launcher(_: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                              _: string?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(nil, "UnexpectedLauncher", "unexpected launcher"))})
+end
+
+function SlowEmitter:close() end
+
+function test_parallel_emission_reports_earliest_failure_and_cancels_later_work(ctx: test.Context)
+  const files = resolver.memory({
+    ["src/a.titan"] = "function f(): integer return 1 end",
+    ["src/b.titan"] = "function f(): integer return 2 end",
+    ["src/c.titan"] = "function f(): integer return 3 end",
+    ["src/d.titan"] = "function f(): integer return 4 end",
+  })
+  const roots: const {string} = {"a", "b", "c", "d"}
+  const serial = SlowEmitter(0, 0, {}, {})
+  const seq_req = build.Request(roots, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1)
+  failed(build.run(files, {"src"}, {}, nil, build.Services(pack_for(false), serial, MockTools()), seq_req, active),
+         "FirstFailure")
+  test.assert(serial.max_active == 1 and #serial.started == 1 and serial.started[1] == "a")
+
+  const parallel = SlowEmitter(0, 0, {}, {})
+  const par_req = build.Request(roots, "out", build.Product.objects(), false, false, nil, nil, false, nil, 4)
+  failed(build.run(files, {"src"}, {}, nil, build.Services(pack_for(false), parallel, MockTools()), par_req, active),
+         "FirstFailure")
+  ctx:log("max_active=" .. parallel.max_active)
+  test.assert(parallel.cancelled["a"] == false)
+  if parallel.max_active > 1 then
+    test.assert(parallel.max_active == 4)
+    test.assert(parallel.cancelled["c"] == true and parallel.cancelled["d"] == true)
+  else
+    test.assert(parallel.max_active == 1 and #parallel.started == 1 and parallel.started[1] == "a")
+  end
+end
+
+function test_build_request_rejects_invalid_jobs_and_native_link_args(_: test.Context)
+  const files = resolver.memory({
+    ["src/app.titan"] = "function main(_: {string}): integer return 0 end",
+  })
+  const services = build.Services(pack_for(false), SlowEmitter(0, 0, {}, {}), MockTools())
+  const browser = build.Services(pack_for(true), SlowEmitter(0, 0, {}, {}), MockTools())
+  const lib: const {build.LinkArg} = {build.LinkArg.library("m")}
+
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 0), active),
+         "InvalidJobs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, -2), active),
+         "InvalidJobs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, lib, 1), active),
+         "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, browser,
+         build.Request({"app"}, "out", build.Product.program("out/app.mjs", false), false, false, nil, nil, false, lib, 1),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
+                       {build.LinkArg.library("")}, 1), active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
+                       {build.LinkArg.library_dir("bad\0dir")}, 1), active), "LinkInputs")
+  const ldflag: const {build.LinkArg} = {build.LinkArg.flag("-Wl,--as-needed")}
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, ldflag, 1), active),
+         "LinkInputs")
+  -- Safe --ldflag (such as -Wl,--wrap=...) is allowed on browser targets, while
+  -- target/profile-owned flags (-flto, -mllvm, -mexception-handling, --target,
+  -- --sysroot, -Xclang, --config, @rsp, -O*, -g*) are rejected.
+  const wrap_flag: const {build.LinkArg} = {build.LinkArg.flag("-Wl,--wrap=luaL_openselectedlibs")}
+  failed(build.run(files, {"src"}, {}, nil, browser,
+         build.Request({"app"}, "out", build.Product.program("out/app.mjs", false), false, false, nil, nil, false, wrap_flag, 1),
+         active), "LateFailure")
+  const forbidden: const {string} = {
+    "-flto", "-flto=thin", "-ffat-lto-objects", "-mllvm", "-mllvm=-wasm-enable-sjlj",
+    "-mexception-handling", "-mno-exception-handling", "-mlegacy-exception-handling",
+    "-fwasm-exceptions", "--target=wasm32-wasip1", "-target", "--sysroot=/tmp",
+    "-mexec-model=command", "-Xclang", "--config=browser.cfg", "@browser.rsp",
+    "-O2", "-g", "-fno-inline",
+  }
+  for i = 1, #forbidden do
+    failed(build.run(files, {"src"}, {}, nil, browser,
+           build.Request({"app"}, "out", build.Product.program("out/app.mjs", false), false, false, nil, nil, false,
+                         {build.LinkArg.flag(forbidden[i])}, 1), active), "LinkInputs")
+  end
+
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
+                       {build.LinkArg.flag("")}, 1), active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false,
+                       {"extra.o"} as const {string}), active), "LinkInputs")
+  -- Standalone -c --c-source compiles without Titan module roots and returns
+  -- ordered object paths; linking without Titan roots still fails MissingRoots.
+  const c_only = build.Request({}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false, nil,
+                               {"a.c", "b.c"} as const {string})
+  case build.run(files, {"src"}, {}, nil, services, c_only, active)
+  when ok(report) then
+    test.assert(#report.c_objects == 2 and report.c_objects[1] == "/native/1.o" and report.c_objects[2] == "/native/2.o",
+                "expected ordered c_objects from standalone -c --c-source")
+  else raise "standalone -c --c-source should succeed" end
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({}, "out", build.Product.program("out/app", false), false, false, nil, nil, false, nil, 1, false, nil,
+                       {"a.c"} as const {string}), active), "MissingRoots")
+end
+
+local record GuardedStage
+  const emitter: CancelEmitter
+  closed: boolean
+  leaked_at_close: integer
+end
+
+function GuardedStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
+function GuardedStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+                             _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(files.primary.name)
+end
+
+function GuardedStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+
+function GuardedStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                                _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  return diagnostic.Result.ok({})
+end
+
+function GuardedStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
+                                 _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
+  return diagnostic.Result.ok(nil)
+end
+
+function GuardedStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                           _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                           _: (const {build.LinkArg})?, _: boolean?,
+                           _: (const {string})?): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function GuardedStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function GuardedStage:close()
+  self.closed = true
+  self.leaked_at_close = self.emitter.in_flight
+end
+
+local record GuardedTools
+  const stage: GuardedStage
+end
+
+function GuardedTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(self.stage)
+end
+
+function GuardedTools:close() end
+
+local record CancelEmitter
+  in_flight: integer
+  max_active: integer
+  signalled: boolean
+  const notify: function(boolean)
+  const completed: {string}
+end
+
+function CancelEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  self.in_flight = self.in_flight + 1
+  if self.in_flight > self.max_active then self.max_active = self.in_flight end
+  defer do self.in_flight = self.in_flight - 1 end
+  -- Yield once so every concurrent worker enters emit before signalling the parent.
+  async.yield()
+  if not self.signalled then
+    self.signalled = true
+    self.notify(true)
+  end
+  timer.sleep(100)
+  self.completed[#self.completed + 1] = module.ir.name
+  return emit_error("LateFailure")
+end
+
+function CancelEmitter:launcher(_: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                                _: string?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(nil, "UnexpectedLauncher", "unexpected launcher"))})
+end
+
+function CancelEmitter:close() end
+
+function test_parent_task_cancellation_drains_workers_before_stage_close(ctx: test.Context)
+  const send, receive, close = async.channel<|boolean|>(1)
+  defer close()
+  const files = resolver.memory({
+    ["src/a.titan"] = "function f(): integer return 1 end",
+    ["src/b.titan"] = "function f(): integer return 2 end",
+    ["src/c.titan"] = "function f(): integer return 3 end",
+    ["src/d.titan"] = "function f(): integer return 4 end",
+  })
+  const emitter = CancelEmitter(0, 0, false, send, {})
+  const stage = GuardedStage(emitter, false, -1)
+  const request = build.Request({"a", "b", "c", "d"}, "out", build.Product.objects(),
+                                false, false, nil, nil, false, nil, 4)
+  const owner = async.run<|nil, nil|>(function (): nil
+    build.run(files, {"src"}, {}, nil, build.Services(pack_for(false), emitter, GuardedTools(stage)), request, active)
+    return nil
+  end)
+  receive()
+  const live_before_cancel = emitter.in_flight
+  owner:cancel()
+  const status = async.join(owner)
+  ctx:log("live=" .. live_before_cancel .. ", max_active=" .. emitter.max_active ..
+          ", leaked_at_close=" .. stage.leaked_at_close .. ", in_flight=" .. emitter.in_flight)
+  case status when cancelled() then else raise "expected cancelled owning task" end
+  test.assert(stage.closed and stage.leaked_at_close == 0 and emitter.in_flight == 0)
+  timer.sleep(150)
+  test.assert(#emitter.completed == 0)
+end
+
+function test_build_test_mode_enforces_reserved_modules_and_conflicts(_: test.Context)
+  const test_api = "record Context end\nrecord Case end\nfunction Case.new(_: string, _: string, _: function(Context)): Case return {} end\nfunction run(_: {string}, _: {Case}): integer return 0 end\n"
+  const files = resolver.memory({
+    ["src/titan/test.titan"] = test_api,
+    ["src/math.titan"] = "local test = import \"test\"\nfunction test_bad(_: test.Context) end\n",
+    ["src/app_test.titan"] = "local test = import \"test\"\nfunction test_ok(_: test.Context) end\n",
+    ["src/titan/test/runner.titan"] = "function f() end\n",
+    ["src/imports_runner.titan"] = "local r = import \"titan.test.runner\"\nfunction f() r.f() end\n",
+  })
+  const services = build.Services(pack_for(false), SlowEmitter(0, 0, {}, {}), MockTools())
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"titan.test.runner"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestModule")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"imports_runner"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestModule")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"math"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestOwner")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app_test"}, "out", build.Product.library(), false, false, nil, nil, false, nil, 1, true),
+         active), "InvalidProduct")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app_test"}, "out", build.Product.infer(false), false, false,
+                       {types.LinkInput.library("m")}, nil, false, nil, 1, true),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app_test"}, "out", build.Product.infer(false), false, false, nil, "app.tps", false, nil, 1, true),
+         active), "ProviderSupport")
+
+  -- Transitive demand for titan.test.runner discovered only while extending the
+  -- graph for an empty test root must fail instead of shadowing the runner.
+  const shadow = resolver.memory({
+    ["src/empty.titan"] = "function plain(): integer return 1 end\n",
+    ["src/titan/test.titan"] = "local _ = import \"titan.test.runner\"\n",
+    ["src/titan/test/runner.titan"] = "function main(_: {string}): integer return 42 end\n",
+  })
+  failed(build.run(shadow, {"src"}, {}, nil, services,
+         build.Request({"empty"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestModule")
+
+  const shadow_two_hop = resolver.memory({
+    ["src/empty.titan"] = "function plain(): integer return 1 end\n",
+    ["src/titan/test.titan"] = "local _ = import \"bridge\"\n",
+    ["src/bridge.titan"] = "local _ = import \"titan.test.runner\"\n",
+    ["src/titan/test/runner.titan"] = "function main(_: {string}): integer return 42 end\n",
+  })
+  failed(build.run(shadow_two_hop, {"src"}, {}, nil, services,
+         build.Request({"empty"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestModule")
+
+  -- Also verify Graph:extend_synthetic without binary providers refuses transitive demand.
+  const base_graph = resolver.resolve(shadow, {"src"}, spec(false), analysis.Request({"empty"}, {}), nil, active, nil, nil)
+  case base_graph
+  when ok(graph) then
+    const synthetic = source.SourceFile("<test-runner>", "<test-runner>", "local _ = import \"titan.test\"\n", 0)
+    failed(graph:extend_synthetic(shadow, "titan.test.runner", synthetic, nil, active, nil), "ReservedTestModule")
+  else raise "expected empty base graph" end
+end
+
+local function uleb(n: integer): string
+  local out, v = "", n
+  while v >= 128 do
+    out = out .. strings.char((v & 127) | 128)
+    v = v >> 7
+  end
+  return out .. strings.char(v)
+end
+
+local function wasm_section(id: integer, body: string): string
+  return strings.char(id) .. uleb(#body) .. body
+end
+
+local function wasm_custom(name: string, body: string): string
+  return wasm_section(0, uleb(#name) .. name .. body)
+end
+
+local const proto_suffixes: const {string} = {
+  "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"
+}
+
+local function synthetic_wasm_object(name: string, public_meta: string): string
+  const stem = (strings.gsub(name, "[.-]", function (_: string): string return "_" end))
+  const syms: {string} = {"luaopen_" .. stem}
+  for i = 1, #proto_suffixes do syms[#syms + 1] = stem .. proto_suffixes[i] end
+  const n = #syms
+  const type_sec = wasm_section(1, "\1\96\0\0")
+  const func_sec = wasm_section(3, uleb(n) .. strings.rep("\0", n))
+  const code_sec = wasm_section(10, uleb(n) .. strings.rep("\2\0\11", n))
+  const data_sec = wasm_section(11, "\1\0\65\0\11" .. uleb(#public_meta) .. public_meta)
+  const seg_info = "\1" .. uleb(11) .. ".titan.meta\0\0"
+  const sym_buf = strings.writer()
+  defer sym_buf:close()
+  sym_buf:write(uleb(n))
+  for i = 1, n do
+    const sym = syms[i]
+    sym_buf:write("\0\0" .. uleb(i - 1) .. uleb(#sym) .. sym)
+  end
+  const sym_table = sym_buf:drain()
+  const linking = "\2" .. "\5" .. uleb(#seg_info) .. seg_info .. "\8" .. uleb(#sym_table) .. sym_table
+  return "\0asm\1\0\0\0" .. type_sec .. func_sec .. code_sec .. data_sec ..
+    wasm_custom("linking", linking) .. wasm_custom("target_features", "\1+\11bulk-memory")
+end
+
+local record CaptureEmitter
+  last_entry: string?
+  last_key: string?
+  last_skip: boolean?
+  launcher_calls: integer
+end
+
+function CaptureEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  const name = module.ir.name
+  const rel = (strings.gsub(name, "\\.", function (_: string): string return "/" end)) .. ".o"
+  case metadata.encode_public(module.ir.declared, module.ir.target)
+  when ok(pub) then
+    return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(rel, synthetic_wasm_object(name, pub)), {}, nil))
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end
+
+function CaptureEmitter:launcher(entry: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                                 image_key: string?, no_uv_bootstrap: boolean?): diagnostic.Result<|backend.ObjectFile|>
+  self.launcher_calls = self.launcher_calls + 1
+  self.last_entry = entry
+  self.last_key = image_key
+  self.last_skip = no_uv_bootstrap
+  return diagnostic.Result.ok(backend.ObjectFile("launcher.o", ""))
+end
+
+function CaptureEmitter:close() end
+
+local function wasm_pack_full(): target.TargetPack
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const full = target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  return target.TargetPack(full, "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+function test_no_uv_bootstrap_forwards_to_launcher_and_enforces_program_mode(_: test.Context)
+  const test_api = "record Context end\nrecord Case end\nfunction Case.new(_: string, _: string, _: function(Context)): Case return {} end\nfunction run(_: {string}, _: {Case}): integer return 0 end\n"
+  const files = resolver.memory({
+    ["src/app.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/lib.titan"] = "function helper(): integer return 1 end\n",
+    ["src/titan/test.titan"] = test_api,
+    ["src/suite_test.titan"] = "local t = import \"test\"\nfunction test_one(_: t.Context) end\n",
+  })
+  const emitter = CaptureEmitter(nil, nil, nil, 0)
+  const services = build.Services(wasm_pack_full(), emitter, MockTools())
+
+  -- Refusals for non-program modes.
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false, nil, nil, true),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"lib"}, "out", build.Product.library(), false, false, nil, nil, false, nil, 1, false, nil, nil, true),
+         active), "InvalidProduct")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"lib"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, false, nil, nil, true),
+         active), "InvalidProduct")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"suite_test"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, true, nil, nil, true),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false, nil, {"a.c"}, true),
+         active), "LinkInputs")
+  test.assert(emitter.launcher_calls == 0)
+
+  -- Default standalone executable forwards false.
+  case build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, false, nil, nil, false),
+         active)
+  when ok() then else raise "expected default app build to succeed" end
+  test.assert(emitter.launcher_calls == 1 and emitter.last_entry == "app" and emitter.last_skip == false)
+  const default_key? = emitter.last_key
+  test.assert(default_key ~= nil and #default_key == 32)
+
+  -- --no-uv-bootstrap forwards true and changes the browser image key.
+  case build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, false, nil, nil, true),
+         active)
+  when ok() then else raise "expected --no-uv-bootstrap app build to succeed" end
+  test.assert(emitter.launcher_calls == 2 and emitter.last_entry == "app" and emitter.last_skip == true)
+  test.assert(emitter.last_key ~= nil and emitter.last_key ~= default_key)
+
+  -- --test --no-uv-bootstrap forwards true to synthetic titan.test.runner launcher.
+  case build.run(files, {"src"}, {}, nil, services,
+         build.Request({"suite_test"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true, nil, nil, true),
+         active)
+  when ok() then else raise "expected --test --no-uv-bootstrap build to succeed" end
+  test.assert(emitter.launcher_calls == 3 and emitter.last_entry == "titan.test.runner" and emitter.last_skip == true)
+end
+
+local record ReuseStage
+  const c_path: string
+  const c_digest: string
+  const hit_outputs: (const {string})?
+  last_image_key: string?
+  last_cacheable: boolean?
+  last_archive_members: (const {string})?
+  link_calls: integer
+end
+
+function ReuseStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
+function ReuseStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+                           _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(files.primary.name)
+end
+
+function ReuseStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+
+function ReuseStage:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                              _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  const out: {build.CompiledC} = {}
+  for i = 1, #sources do
+    out[i] = build.CompiledC(self.c_path, self.c_path, self.c_digest, true)
+  end
+  return diagnostic.Result.ok(out as const {build.CompiledC})
+end
+
+function ReuseStage:link_reuse(_: build.Product, _: const {string}, image_key: string, cacheable: boolean,
+                               _: diagnostic.Cancel, archive_members: (const {string})?): diagnostic.Result<|(const {string})?|>
+  self.last_image_key = image_key
+  self.last_cacheable = cacheable
+  self.last_archive_members = archive_members
+  if cacheable then return diagnostic.Result.ok(self.hit_outputs) end
+  return diagnostic.Result.ok(nil)
+end
+
+function ReuseStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                         _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                         _: (const {build.LinkArg})?, _: boolean?,
+                         _: (const {string})?): diagnostic.Result<|const {string}|>
+  self.link_calls = self.link_calls + 1
+  return diagnostic.Result.ok({"out/app.mjs"})
+end
+
+function ReuseStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function ReuseStage:close() end
+
+local record ReuseTools
+  const stage: ReuseStage
+end
+
+function ReuseTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(self.stage)
+end
+
+function ReuseTools:close() end
+
+function test_final_link_reuse_skips_runner_and_keeps_image_key_path_free(_: test.Context)
+  const test_api = "record Context end\nrecord Case end\nfunction Case.new(_: string, _: string, _: function(Context)): Case return {} end\nfunction run(_: {string}, _: {Case}): integer return 0 end\n"
+  const files = resolver.memory({
+    ["src/app.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/titan/test.titan"] = test_api,
+    ["src/suite_test.titan"] = "local t = import \"test\"\nfunction test_one(_: t.Context) end\n",
+  })
+
+  -- 1. Two completely different C cache paths with the same C object digest produce identical image_key (#1932).
+  const digest = strings.rep("d", 32)
+  const s1 = ReuseStage("/rootA/.native/aaaa.o", digest, nil, nil, nil, nil, 0)
+  const s2 = ReuseStage("/rootB/.native/bbbb.o", digest, nil, nil, nil, nil, 0)
+  const e1 = CaptureEmitter(nil, nil, nil, 0)
+  const e2 = CaptureEmitter(nil, nil, nil, 0)
+  const req1 = build.Request({"app"}, "out", build.Product.infer(false), true, false, nil, nil, false, nil, 1, false, nil, {"a.c"})
+  const req2 = build.Request({"app"}, "out", build.Product.infer(false), true, false, nil, nil, false, nil, 1, false, nil, {"b.c"})
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), e1, ReuseTools(s1)), req1, active)
+  when ok() then else raise "expected s1 ok" end
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), e2, ReuseTools(s2)), req2, active)
+  when ok() then else raise "expected s2 ok" end
+  test.assert(s1.last_image_key ~= nil and s1.last_image_key == s2.last_image_key)
+  test.assert(s1.last_cacheable == true and s1.link_calls == 1)
+  const m1? = s1.last_archive_members
+  const m2? = s2.last_archive_members
+  test.assert(m1 ~= nil and m2 ~= nil and (m1 as const {string})[1] == "aaaa.o" and (m2 as const {string})[1] == "bbbb.o")
+
+  -- 2. On a --test --incremental link_reuse hit, neither titan.test.runner launcher nor Stage:link runs.
+  const hit_stage = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/suite_test.mjs"}, nil, nil, nil, 0)
+  const hit_emit = CaptureEmitter(nil, nil, nil, 0)
+  const hit_req = build.Request({"suite_test"}, "out", build.Product.infer(false), true, false, nil, nil, false, nil, 1, true)
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), hit_emit, ReuseTools(hit_stage)), hit_req, active)
+  when ok(rep) then
+    test.assert(hit_stage.last_cacheable == true)
+    test.assert(hit_stage.link_calls == 0, "final-link hit must skip Stage:link")
+    test.assert(hit_emit.launcher_calls == 0, "final-link hit must skip emitter:launcher")
+    test.assert(#rep.outputs == 1 and rep.outputs[1] == "out/suite_test.mjs")
+  else raise "expected --test hit ok" end
+
+  -- 3. Non-incremental and --no-source-records mark link_reuse non-cacheable.
+  const noninc = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/app.mjs"}, nil, nil, nil, 0)
+  const noninc_emit = CaptureEmitter(nil, nil, nil, 0)
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), noninc_emit, ReuseTools(noninc)),
+                 build.Request({"app"}, "out", build.Product.infer(false), false), active)
+  when ok() then
+    test.assert(noninc.last_cacheable == false and noninc.link_calls == 1)
+  else raise "expected non-incremental ok" end
+
+  const pub_stage = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/app.mjs"}, nil, nil, nil, 0)
+  const pub_emit = CaptureEmitter(nil, nil, nil, 0)
+  const pub_req = build.Request({"app"}, "out", build.Product.infer(false), false, false, nil, nil, true)
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), pub_emit, ReuseTools(pub_stage)), pub_req, active)
+  when ok() then
+    test.assert(pub_stage.last_cacheable == false and pub_stage.link_calls == 1)
+  else raise "expected --no-source-records ok" end
+end
+
+-- L2193, L2246, L2658: reject unrelated library roots, direct mangled symbol
+-- collisions, and cross-family protocol symbol collisions BEFORE emitting code.
+function test_preflight_rejects_protocol_symbol_and_library_collisions(_: test.Context)
+  const files = resolver.memory({
+    ["src/alpha.titan"] = "function probe(): integer return 1 end\n",
+    ["src/beta.titan"] = "function probe(): integer return 2 end\n",
+    ["src/clash/a-b.titan"] = "function probe(): integer return 1 end\n",
+    ["src/clash/a/b.titan"] = "function probe(): integer return 2 end\n",
+    ["src/luaopen/bundle/foo.titan"] = "function probe(): integer return 2 end\n",
+    ["src/bundle/left.titan"] = 'local other = import "luaopen.bundle.foo"\nfunction probe(): integer return other.probe() end\n',
+    ["src/bundle/foo_abi.titan"] = "function probe(): integer return 1 end\n",
+    ["src/bundle/foo_abi_value.titan"] = "function probe(): integer return 1 end\n",
+    ["src/bundle/foo_source_owner.titan"] = "function probe(): integer return 1 end\n",
+    ["src/bundle/foo_ttmd.titan"] = "function probe(): integer return 1 end\n",
+  })
+  const probe = function(roots: const {string}, expected: string)
+    const emitter = SlowEmitter(0, 0, {}, {})
+    const svc = build.Services(pack_for(false), emitter, MockTools())
+    failed(build.run(files, {"src"}, {}, nil, svc, build.Request(roots, "out", build.Product.infer(false)), active), expected)
+    test.assert(#emitter.started == 0, "preflight must fail before emitting objects")
+  end
+  probe({"alpha", "beta"}, "ProviderPrefix")
+  probe({"clash.a-b", "clash.a.b"}, "SymbolCollision")
+  probe({"bundle.left", "bundle.foo_abi"}, "SymbolCollision")
+  probe({"bundle.left", "bundle.foo_abi_value"}, "SymbolCollision")
+  probe({"bundle.left", "bundle.foo_source_owner"}, "SymbolCollision")
+  probe({"bundle.left", "bundle.foo_ttmd"}, "SymbolCollision")
+end

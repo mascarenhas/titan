@@ -1,0 +1,241 @@
+-- Docs are declaration data, not attributes on potentially shared Types.
+-- The maps are private to this check. Only ordered detached documents leave it.
+local record Documents
+  const public: {types.NamedDoc}
+  const private: {types.NamedDoc}
+  const local_docs: {string: types.Document}
+  const by_module: {string: {string: types.Document}}
+end
+
+local function documents(): Documents
+  return Documents({}, {}, {}, {})
+end
+
+local function whitespace(b: integer): boolean
+  return b == 32 or (b >= 9 and b <= 13)
+end
+
+local function trim(text: string, keep_first: boolean?): string
+  local first, last = 1, #text
+  if keep_first ~= true then
+    while first <= last and whitespace(strings.byte(text, first)) do first = first + 1 end
+  end
+  while first <= last and whitespace(strings.byte(text, last)) do last = last - 1 end
+  return strings.sub(text, first, last)
+end
+
+local function prose(text: string): (string, string)
+  local newline: integer?
+  for i = 1, #text - 1 do
+    const b = strings.byte(text, i)
+    if b == 10 and not newline then newline = i end
+    if (b == 46 or b == 63) and whitespace(strings.byte(text, i + 1)) then
+      return strings.sub(text, 1, i), trim(strings.sub(text, i + 1))
+    end
+  end
+  if newline then return strings.sub(text, 1, newline - 1), trim(strings.sub(text, newline + 1)) end
+  return text, ""
+end
+
+local const tag_line = strings.compile_regex([[^\s*@([a-zA-Z_0-9]+)(.*)$]])
+local const field_line = strings.compile_regex([[^(\S+)\s+(\S)]])
+
+local function parse_doc(text: string): types.Document
+  const tags: {types.Tag} = {}
+  const part = strings.writer()
+  defer part:close()
+  local active: string?
+  local description = ""
+  local separator = ""
+  const normalized = strings.gsub(text, [[\r\n?]], function (_: string): string return "\n" end)
+  for line in strings.split(normalized, "\n") do
+    const tag? = tag_line:match(line)
+    if tag then
+      if active then tags[#tags + 1] = types.Tag(active, trim(part:drain(), true))
+      else description = trim(part:drain()) end
+      active = tag:group(1)
+      part:write(trim(tag:group(2)))
+    else
+      part:write(separator)
+      part:write(line)
+    end
+    separator = "\n"
+  end
+  if active then tags[#tags + 1] = types.Tag(active, trim(part:drain(), true))
+  else description = trim(part:drain()) end
+  const summary, rest = prose(description)
+  return types.Document(summary, rest, tags as const {types.Tag})
+end
+
+local function module_tag(doc: types.Document): boolean
+  for i = 1, #doc.tags do if doc.tags[i].name == "module" then return true end end
+  return false
+end
+
+local function links(tags: {types.Tag}, doc: types.Document?)
+  if not doc then return end
+  for i = 1, #doc.tags do
+    const tag = doc.tags[i]
+    if tag.name == "usage" or tag.name == "see" then
+      local duplicate = false
+      for j = 1, #tags do
+        if tags[j].name == tag.name and tags[j].value == tag.value then duplicate = true; break end
+      end
+      if not duplicate then tags[#tags + 1] = tag end
+    end
+  end
+end
+
+local function field_docs(doc: types.Document?): {string: types.Document}?
+  local result: {string: types.Document}?
+  if doc then
+    for i = 1, #doc.tags do
+      const tag = doc.tags[i]
+      if tag.name == "field" then
+        const fields? = field_line:match(tag.value)
+        if fields then
+          if not result then result = {} end
+          const name = fields:group(1)
+          if not result[name] then
+            const member = parse_doc(strings.sub(tag.value, fields:group_span(2).first))
+            const tags: {types.Tag} = {}
+            for j = 1, #member.tags do tags[j] = member.tags[j] end
+            links(tags, doc)
+            result[name] = types.Document(member.summary, member.description, tags as const {types.Tag})
+          end
+        end
+      end
+    end
+  end
+  return result
+end
+
+local function Documents:put(key: types.DocKey, doc: types.Document?, hidden: boolean)
+  if not doc then return end
+  const name = key:pack()
+  if self.local_docs[name] then return end
+  self.local_docs[name] = doc
+  const list = hidden and self.private or self.public
+  list[#list + 1] = types.NamedDoc(name, doc)
+end
+
+local function Documents:constructor(owner: string, variant: syntax.Variant?, parent: types.Document?,
+                                     specific: types.Document?, fields: (const {syntax.Field})?, hidden: boolean)
+  if not parent and not specific then return end
+  local key = types.DocKey.member(owner, "new")
+  local name = owner
+  if variant then
+    key = types.DocKey.constructor(owner, variant.name.text)
+    name = owner .. "." .. variant.name.text
+  end
+  local summary, detail = "Create a new " .. name .. ".", ""
+  if specific then summary, detail = specific.summary, specific.description
+  elseif parent then
+    detail = parent.summary
+    if parent.description ~= "" then detail = detail .. "\n\n" .. parent.description end
+  end
+  const tags: {types.Tag} = {}
+  if fields then
+    for i = 1, #fields do
+      const field = fields[i].name.text
+      const doc? = self.local_docs[types.DocKey.member(owner, field):pack()]
+      tags[i] = types.Tag("param", field .. " " .. (doc and doc.summary or "Initial value."))
+    end
+  elseif variant then
+    for i = 1, #variant.parts do tags[i] = types.Tag("param", part_name(variant.parts[i]) .. " Initial value.") end
+  end
+  tags[#tags + 1] = types.Tag("return", "A new " .. owner .. " value.")
+  links(tags, specific)
+  links(tags, parent)
+  self:put(key, types.Document(summary, detail, tags as const {types.Tag}), hidden)
+end
+
+local function Documents:attach(decl: syntax.Decl, at: {integer: types.Document}, state: State)
+  const doc? = at[decl.span.first]
+  const hidden = decl.is_local
+  case decl.kind
+  when variable(_, binding) then self:put(types.DocKey.named(binding.name.text), doc, hidden)
+  when func(name) then self:put(types.DocKey.named(name.text), doc, hidden)
+  when raw_func(name) then self:put(types.DocKey.named(name.text), doc, hidden)
+  when alias(name) then self:put(types.DocKey.type_name(name.text), doc, hidden)
+  when method(owner, _, name) then
+    const parent? = state.first[owner.text]
+    self:put(types.DocKey.member(owner.text, name.text), doc, hidden or (parent ~= nil and parent.is_local))
+  when static(owner, _, name) then
+    const parent? = state.first[owner.text]
+    self:put(types.DocKey.member(owner.text, name.text), doc, hidden or (parent ~= nil and parent.is_local))
+  when record_type(name, fields) then
+    self:put(types.DocKey.named(name.text), doc, hidden)
+    const fallback? = field_docs(doc)
+    local local_ctor = hidden
+    for i = 1, #fields do
+      const field = fields[i]
+      const member? = at[field.span.first] or (fallback and fallback[field.name.text])
+      self:put(types.DocKey.member(name.text, field.name.text), member, hidden or field.is_local)
+      if field.is_local then local_ctor = true end
+    end
+    if not state.defs.overrides[name.text] then self:constructor(name.text, nil, doc, nil, fields, local_ctor) end
+  when union_type(name, variants) then
+    self:put(types.DocKey.named(name.text), doc, hidden)
+    const fallback? = field_docs(doc)
+    for i = 1, #variants do
+      const variant = variants[i]
+      const member? = at[variant.span.first] or (fallback and fallback[variant.name.text])
+      self:put(types.DocKey.member(name.text, variant.name.text), member, hidden or variant.is_local)
+      self:constructor(name.text, variant, doc, member, nil, hidden or variant.is_local)
+    end
+  when interface_type(name, members) then
+    self:put(types.DocKey.type_name(name.text), doc, hidden)
+    const fallback? = field_docs(doc)
+    for i = 1, #members do
+      case members[i]
+      when field(id) then
+        self:put(types.DocKey.member(name.text, id.text), at[id.span.first] or (fallback and fallback[id.text]), hidden)
+      when method(id, _, keyword) then
+        self:put(types.DocKey.member(name.text, id.text), at[keyword.first] or (fallback and fallback[id.text]), hidden)
+      end
+    end
+  end
+end
+
+local function Documents:file(tree: syntax.FileSyntax, main: boolean, state: State)
+  const comments = tree.comments
+  if #comments == 0 then return end
+  const bytes = tree.file.bytes
+  local first = #bytes + 1
+  if tree.declarations[1] then first = tree.declarations[1].span.first
+  elseif tree.initializer then first = tree.initializer.span.first end
+  const at: {integer: types.Document} = {}
+  local i = 1
+  while i <= #comments do
+    const start = comments[i]
+    if start.starts_block then
+      const text = strings.writer()
+      text:write(start.body:text())
+      if not start.is_long then
+        while i < #comments do
+          const previous, next = comments[i], comments[i + 1]
+          if next.is_long or next.starts_block or next.span.first ~= previous.next_token then break end
+          const gap = strings.sub(bytes, previous.span.limit, next.span.first - 1)
+          if strings.find(gap, "\n") or strings.find(gap, "\r") then break end
+          text:write("\n")
+          text:write(next.body:text())
+          i = i + 1
+        end
+      end
+      const doc = parse_doc(text:drain())
+      text:close()
+      if start.span.first < first and module_tag(doc) then
+        if main then self:put(types.DocKey.module_doc(), doc, false) end
+      else at[comments[i].next_token] = doc end
+    end
+    i = i + 1
+  end
+  for j = 1, #tree.declarations do self:attach(tree.declarations[j], at, state) end
+end
+
+local function State:document(module: string, key: string): types.Document?
+  if module == self.module.name then return self.docs.local_docs[key] end
+  const named? = self.docs.by_module[module]
+  return named and named[key]
+end

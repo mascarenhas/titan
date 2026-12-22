@@ -1,0 +1,59 @@
+function test_keyword_named_members(_: test.Context)
+  const declared = "function end():integer return 1 end "
+  offers(complete(declared .. "function f() local x=@ end"), {"f"}, {"end"})
+  offers(complete(declared .. "function f() M.@ end"), {"end"}, {})
+end
+
+function test_hole_binding_and_vararg(_: test.Context)
+  const bound = complete("function f(...:integer) local __titan_completion=1 local x=@ end")
+  offers(bound, {"__titan_completion", "..."}, {"__titan_completion_"})
+  test.assert(find(bound, "...").detail == "...: integer")
+  offers(complete("function f(...:integer) local fn=function() local x=@ end end"), {"f"}, {"..."})
+end
+
+function test_shadowing_before_initializer(_: test.Context)
+  const result = complete("local earlier=1 function f(param:integer) local first=1 local first=@ end")
+  offers(result, {"param", "earlier", "ffi"}, {"__titan_completion"})
+  test.assert(find(result, "first").detail == "first: integer")
+end
+
+function test_module_initializer_frontier(_: test.Context)
+  offers(complete("local earlier=1 local current=@ local later=2 function after() end"), {"earlier", "after"},
+         {"current", "later"})
+end
+
+function test_loop_lifetimes(_: test.Context)
+  offers(complete("function f() for index=1,@ do end end"), {"f"}, {"index"})
+  offers(complete("function f() for index=1,10 do local n=@ end end"), {"index"}, {})
+end
+
+function test_repeat_and_catch_lifetimes(_: test.Context)
+  offers(complete("function f() repeat local inside=1 until @ end"), {"inside"}, {})
+  offers(complete("function f() local protected=1 catch local y=@ end"), {"error", "traceback"}, {"protected"})
+end
+
+function test_parameters_and_binders(_: test.Context)
+  offers(complete("record R x:integer end function R:read(p:integer) local held=1 local f=function() local x=@ end end"),
+         {"self", "p", "held"}, {})
+  const binders = complete("function f<|T|>(x:T) local y:@ end")
+  offers(binders, {"T", "integer"}, {"x", "f"})
+  test.assert(context_name(binders.context) == "type")
+end
+
+-- An unassigned local is a write target or statement head, never a read,
+-- and never visible from a function that would capture it.
+function test_unassigned_locals(_: test.Context)
+  offers(complete("function f():float local u:float local y=@ return 0.0 end"), {"f"}, {"u"})
+  offers(complete("function f():float local u:float @=1.0 return u end"), {"u"}, {})
+  offers(complete("local function step(n:integer):(integer,float) return n,1.0 end " ..
+                  "function f(rng:integer) local u:float rng,@=step(rng) end"), {"u"}, {})
+  offers(complete("function f() local u:float\nu@ end"), {"u"}, {})
+  offers(complete("function f():float local u:float u=1.0 local y=@ return y end"), {"u"}, {})
+  offers(complete("function f() local u:float local g=function() local y=@ end end"), {"f"}, {"u"})
+  offers(complete("function f() local u:float local g=function() @=1.0 end end"), {"f"}, {"u"})
+end
+
+function test_partial_quality(_: test.Context)
+  test.assert(quality_name(complete("function f() local x=1 x local y=@ end")) == "partial")
+  test.assert(quality_name(complete("function f() local x=1 local y=@ end")) == "complete")
+end

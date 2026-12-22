@@ -1,0 +1,1426 @@
+--- Browser playground compiler service over authenticated provider catalogs
+-- and an owned in-memory project filesystem. Zero host file, process, or C
+-- toolchain dependency; emits compact LLVM TLB command streams and reuses
+-- driver/resolver/analysis/browsertrace directly.
+local iteration = import "iteration"
+local path = import "path"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local browsertrace = import "titan-compiler.browsertrace"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local llvm = import "titan-compiler.llvm"
+local lower = import "titan-compiler.lower"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local physical = import "titan-compiler.physical"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local const sdk_root = "/sdk"
+local const project_root = "/project"
+
+record Span0
+  const path: string
+  const from: integer
+  const to: integer
+end
+
+record PgDiagnostic
+  const path: string?
+  const line: integer?
+  const col: integer?
+  const severity: string
+  const message: string
+end
+
+record HoverSection
+  const heading: string
+  const lines: const {string}
+end
+
+record HoverOrigin
+  const path: string
+  const line: integer
+  const col: integer
+  const end_col: integer?
+end
+
+record HoverResult
+  const at: Span0
+  const signature: string
+  const summary: string?
+  const description: string?
+  const sections: const {HoverSection}
+  const declaration: Span0?
+  const origin: HoverOrigin?
+  const tags: const {types.Tag}
+end
+
+record CompletionItem
+  const label: string
+  const kind: string
+  const detail: string
+  const summary: string?
+end
+
+record CompletionResult
+  const replace: Span0
+  const items: const {CompletionItem}
+end
+
+record EmittedUnit
+  const name: string
+  const payload: string
+end
+
+record LinkedProvider
+  const name: string
+  const archive_sha256: string
+end
+
+record EmitResult
+  const diagnostics: const {PgDiagnostic}
+  const units: const {EmittedUnit}
+  const launcher_name: string
+  const launcher_payload: string
+  const providers: const {LinkedProvider}
+end
+
+record DtsResult
+  const files: {string: string}
+  const bindings: {string: string}
+  const combined_bindings: string?
+  const imports: const {string}
+  const requested_roots: const {string}
+  const requested_global_anchors: const {string}
+  const diagnostics: const {PgDiagnostic}
+end
+
+interface DtsHook
+  function generate(files: {string: string}): DtsResult
+end
+
+local function pg_issue(label: string, message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                          diagnostic.Reason.external(nil, label, message))
+end
+
+local function pg_failed<|T|>(label: string, message: string): diagnostic.Result<|T|>
+  return diagnostic.Result.failed({pg_issue(label, message)})
+end
+
+-- Build a read-only virtual filesystem using the compiler's own `resolver.memory`
+-- separating /project (user files) and /sdk (preloaded authenticated providers).
+local function build_vfs(project_files: {string: string}, bundle: Bundle): (resolver.Files?, string?)
+  const map: {string: string} = {}
+  map[sdk_root .. "/titan.a"] = ""
+  for i = 1, #bundle.providers do
+    map[sdk_root .. "/" .. bundle.providers[i].name] = ""
+  end
+  for rel, contents in iteration.pairs(project_files) do
+    map[project_root .. "/" .. rel] = contents
+  end
+  return resolver.memory(map), nil
+catch
+  if error is string then return nil, error as string end
+  raise
+end
+
+local function make_providers(vfs: resolver.Files, bundle: Bundle): resolver.Providers
+  const prov = resolver.Providers(vfs, {sdk_root}, bundle.target, true, metadata.reader())
+  prov:preload(sdk_root .. "/titan.a", bundle.sdk_index, bundle.sdk_sha256, false)
+  for i = 1, #bundle.providers do
+    const item = bundle.providers[i]
+    prov:preload(sdk_root .. "/" .. item.name, item.index, item.archive_sha256, false)
+  end
+  return prov
+end
+
+local function validate_project_path(rel: string, packages: {string: boolean}): string?
+  if #rel == 0 or strings.find(rel, "\0") ~= nil or strings.find(rel, "\\") ~= nil or
+     strings.sub(rel, 1, 1) == "/" or strings.sub(rel, -1) == "/" or strings.find(rel, "//") ~= nil then
+    return 'invalid project path "' .. rel .. '"'
+  end
+  local first_seg = ""
+  local pos = 1
+  while pos <= #rel do
+    const slash? = strings.find(rel, "/", pos)
+    const seg = slash and strings.sub(rel, pos, slash - 1) or strings.sub(rel, pos)
+    if seg == "." or seg == ".." then return 'invalid project path "' .. rel .. '"' end
+    if #first_seg == 0 then first_seg = seg end
+    if not slash then break end
+    pos = slash + 1
+  end
+  if first_seg == "titan" then
+    return 'project path "' .. rel .. '" names the reserved titan/ mount'
+  end
+  -- Check if first component (stripping .titan and target suffixes) shadows an extra provider package.
+  local pkg = first_seg
+  if strings.sub(pkg, -6) == ".titan" then
+    pkg = strings.sub(pkg, 1, -7)
+    const dot? = strings.find(pkg, ".")
+    if dot then pkg = strings.sub(pkg, 1, dot - 1) end
+  end
+  if packages[pkg] then
+    return 'project path "' .. rel .. '" shadows package \'' .. pkg .. '\''
+  end
+  return nil
+end
+
+local function strip_project_prefix(raw: string): string
+  const norm = path.to_slash(raw)
+  const pfx = project_root .. "/"
+  if strings.sub(norm, 1, #pfx) == pfx then return strings.sub(norm, #pfx + 1) end
+  return norm
+end
+
+local function format_issue(item: diagnostic.Issue): PgDiagnostic
+  local sev = "error"
+  case item.severity
+  when warning() then sev = "warning"
+  when hint() then sev = "hint"
+  end
+  case item.reason
+  when located(d) then
+    const line, col = d.span:line_column()
+    const p = strip_project_prefix(d.span.file.canonical_path)
+    return PgDiagnostic(p, line, col, sev, d.message)
+  when external(file, _, msg) then
+    if file and #file > 0 then
+      return PgDiagnostic(strip_project_prefix(file), 1, 1, sev, msg)
+    end
+    return PgDiagnostic(nil, nil, nil, sev, msg)
+  end
+end
+
+local function sort_diagnostics(diags: {PgDiagnostic})
+  for i = 2, #diags do
+    const cur = diags[i]
+    local j = i - 1
+    while j >= 1 do
+      const prev = diags[j]
+      const pa, pb = cur.path or "", prev.path or ""
+      local less = false
+      if pa ~= pb then less = byte_less(pa, pb)
+      elseif (cur.line or 0) ~= (prev.line or 0) then less = (cur.line or 0) < (prev.line or 0)
+      elseif (cur.col or 0) ~= (prev.col or 0) then less = (cur.col or 0) < (prev.col or 0)
+      else less = byte_less(cur.message, prev.message) end
+      if not less then break end
+      diags[j + 1] = prev
+      j = j - 1
+    end
+    diags[j + 1] = cur
+  end
+end
+
+local function is_dependency_cascade(item: diagnostic.Issue): boolean
+  case item.reason
+  when located(d) then return d.label == "DependencyFailed"
+  when external(_, label) then return label == "DependencyFailed"
+  end
+end
+
+local function collect_diagnostics(issues: const {diagnostic.Issue}): const {PgDiagnostic}
+  local has_primary = false
+  for i = 1, #issues do
+    if not is_dependency_cascade(issues[i]) then has_primary = true; break end
+  end
+  const out: {PgDiagnostic} = {}
+  for i = 1, #issues do
+    if not has_primary or not is_dependency_cascade(issues[i]) then
+      out[#out + 1] = format_issue(issues[i])
+    end
+  end
+  sort_diagnostics(out)
+  return out as const {PgDiagnostic}
+end
+
+local function project_fingerprint(files: {string: string}): string
+  const keys: {string} = {}
+  for k in iteration.pairs(files) do keys[#keys + 1] = k end
+  sort_strings(keys)
+  const h = sha256.Context()
+  for i = 1, #keys do
+    const k = keys[i]
+    const v = files[k]
+    const hdr = strings.pack("<I4", #k)
+    h:write(hdr, 1, 4)
+    h:write(k, 1, #k)
+    const vhdr = strings.pack("<I4", #v)
+    h:write(vhdr, 1, 4)
+    h:write(v, 1, #v)
+  end
+  return h:finish()
+end
+
+local record Discovery
+  const roots: const {string}
+  const owners: {string: string}
+  const diagnostics: const {PgDiagnostic}
+end
+
+local function is_folder_constituent_only(issues: const {diagnostic.Issue}): boolean
+  if #issues == 0 then return false end
+  for i = 1, #issues do
+    case issues[i].reason
+    when external(_, label) then if label ~= "FolderConstituent" then return false end
+    else return false end
+  end
+  return true
+end
+
+-- Elect logical project modules and active file owners through the real
+-- target resolver (`resolver.sources`) rather than duplicating folder/variant
+-- ownership rules.
+local function discover_project_roots(vfs: resolver.Files, files: {string: string}, label: target.SourceLabel,
+                                      cancel: diagnostic.Cancel): diagnostic.Result<|Discovery|>
+  const keys: {string} = {}
+  for k in iteration.pairs(files) do keys[#keys + 1] = k end
+  sort_strings(keys)
+
+  const cand_set: {string: boolean} = {}
+  const diags: {PgDiagnostic} = {}
+  for i = 1, #keys do
+    const rel = keys[i]
+    if strings.sub(rel, -6) == ".titan" then
+      const dir, base = path.split(rel)
+      const clean_dir = #dir > 0 and strings.sub(dir, -1) == "/" and strings.sub(dir, 1, -2) or dir
+      case label:select(base)
+      when failed(issues) then
+        for j = 1, #issues do
+          const d = format_issue(issues[j])
+          diags[#diags + 1] = PgDiagnostic(rel, 1, 1, d.severity, d.message)
+        end
+      when ok(sel) then
+        case sel
+        when candidate(logical) then
+          const stem = strings.sub(logical, 1, -7)
+          const full_stem = #clean_dir > 0 and (clean_dir .. "/" .. stem) or stem
+          const dotted = (strings.gsub(full_stem, "/", function(_: string): string return "." end))
+          if resolver.valid_name(dotted) then cand_set[dotted] = true end
+          if #clean_dir > 0 then
+            const dir_mod = (strings.gsub(clean_dir, "/", function(_: string): string return "." end))
+            if resolver.valid_name(dir_mod) then cand_set[dir_mod] = true end
+          end
+        end
+      end
+    end
+  end
+
+  const names: {string} = {}
+  for name in iteration.pairs(cand_set) do names[#names + 1] = name end
+  sort_strings(names)
+
+  const srcs_res = resolver.sources(vfs, {project_root}, label, {})
+  local srcs: resolver.Sources
+  case srcs_res
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(s) then srcs = s
+  end
+
+  const roots: {string} = {}
+  const owners: {string: string} = {}
+  for i = 1, #names do
+    const modname = names[i]
+    case srcs:select(modname, cancel)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed(issues) then
+      if not is_folder_constituent_only(issues) then
+        for j = 1, #issues do
+          const d = format_issue(issues[j])
+          diags[#diags + 1] = PgDiagnostic(nil, nil, nil, d.severity, d.message)
+        end
+      end
+    when ok(sel) then
+      case sel
+      when selected(unit) then
+        for f = 1, #unit.files do
+          const rel = strip_project_prefix(unit.files[f].display_path)
+          if files[rel] ~= nil and not owners[rel] then
+            owners[rel] = modname
+            if #roots == 0 or roots[#roots] ~= modname then roots[#roots + 1] = modname end
+          end
+        end
+      end
+    end
+  end
+
+  sort_diagnostics(diags)
+  return diagnostic.Result.ok(Discovery(roots as const {string}, owners, diags as const {PgDiagnostic}))
+end
+
+local record CachedSnapshot
+  const fingerprint: string
+  const roots: const {string}
+  const owners: {string: string}
+  const graph: resolver.Graph?
+  const snapshot: analysis.Analysis?
+  const diagnostics: const {PgDiagnostic}
+  const files: {string: string}
+end
+
+local record DtsCache
+  const dts_fp: string
+  const user_paths_fp: string
+  const result: DtsResult
+end
+
+record Service
+  const bundle: Bundle
+  local const packages: {string: boolean}
+  local const absent_set: {string: boolean}
+  local const sdk_modules: const {string}
+  local dts_hook: DtsHook?
+  local dts_cache: DtsCache?
+  local cache: CachedSnapshot?
+  local generation: integer
+end
+
+--- Open a playground compiler service over an authenticated Bundle.
+function open(bundle: Bundle, dts_hook: DtsHook?): Service
+  const packages: {string: boolean} = {}
+  const mod_set: {string: boolean} = {}
+  for i = 1, #bundle.sdk_catalog.names do mod_set[bundle.sdk_catalog.names[i]] = true end
+  for i = 1, #bundle.providers do
+    const p = bundle.providers[i]
+    const dot? = strings.find(p.prefix, ".")
+    const first = dot and strings.sub(p.prefix, 1, dot - 1) or p.prefix
+    packages[first] = true
+    for j = 1, #p.catalog.names do mod_set[p.catalog.names[j]] = true end
+  end
+  const absent_set: {string: boolean} = {}
+  for i = 1, #bundle.absent_modules do absent_set[bundle.absent_modules[i]] = true end
+  const mods: {string} = {}
+  for name in iteration.pairs(mod_set) do mods[#mods + 1] = name end
+  sort_strings(mods)
+  return Service(bundle, packages, absent_set, mods as const {string}, dts_hook, nil, nil, 0)
+end
+
+--- Replace the optional `.d.ts` generator hook and invalidate cached expansions.
+function Service:set_dts_hook(hook: DtsHook?)
+  self.dts_hook = hook
+  self.dts_cache = nil
+  self.cache = nil
+end
+
+local function Service:validate_files(files: {string: string}): string?
+  for rel in iteration.pairs(files) do
+    const bad? = validate_project_path(rel, self.packages)
+    if bad then return bad end
+  end
+  return nil
+end
+
+local function merge_diagnostics(groups: const {const {PgDiagnostic}}): const {PgDiagnostic}
+  const out: {PgDiagnostic} = {}
+  const seen: {string: boolean} = {}
+  for g = 1, #groups do
+    const list = groups[g]
+    for i = 1, #list do
+      const d = list[i]
+      const key = (d.path or "") .. "\0" .. (d.line and ("" .. (d.line as integer)) or "") .. "\0" ..
+                  (d.col and ("" .. (d.col as integer)) or "") .. "\0" .. d.severity .. "\0" .. d.message
+      if not seen[key] then
+        seen[key] = true
+        out[#out + 1] = d
+      end
+    end
+  end
+  sort_diagnostics(out)
+  return out as const {PgDiagnostic}
+end
+
+local function dts_cache_keys(files: {string: string}): (boolean, string, string)
+  const dts_names: {string} = {}
+  const user_names: {string} = {}
+  for k in iteration.pairs(files) do
+    if strings.sub(k, -5) == ".d.ts" then dts_names[#dts_names + 1] = k
+    else user_names[#user_names + 1] = k end
+  end
+  if #dts_names == 0 then return false, "", "" end
+  sort_strings(dts_names)
+  sort_strings(user_names)
+  const h_dts = sha256.Context()
+  for i = 1, #dts_names do
+    const k = dts_names[i]
+    const v = files[k]
+    const hdr = strings.pack("<I4I4", #k, #v)
+    h_dts:write(hdr, 1, #hdr)
+    h_dts:write(k, 1, #k)
+    h_dts:write(v, 1, #v)
+  end
+  const h_usr = sha256.Context()
+  for i = 1, #user_names do
+    const k = user_names[i]
+    const hdr = strings.pack("<I4", #k)
+    h_usr:write(hdr, 1, #hdr)
+    h_usr:write(k, 1, #k)
+  end
+  return true, h_dts:finish(), h_usr:finish()
+end
+
+local function Service:run_dts(files: {string: string}): (DtsResult?, string?)
+  const has_dts, dts_fp, usr_fp = dts_cache_keys(files)
+  const hook? = self.dts_hook
+  if not has_dts or not hook then return DtsResult({}, {}, nil, {}, {}, {}, {}), nil end
+  const prev? = self.dts_cache
+  if prev and prev.dts_fp == dts_fp and prev.user_paths_fp == usr_fp then return prev.result, nil end
+  const gen = hook:generate(files)
+  for rel in iteration.pairs(gen.files) do
+    const bad? = validate_project_path(rel, self.packages)
+    if bad then return nil, bad end
+  end
+  for rel in iteration.pairs(gen.bindings) do
+    const bad? = validate_project_path(rel, self.packages)
+    if bad then return nil, bad end
+  end
+  self.dts_cache = DtsCache(dts_fp, usr_fp, gen)
+  return gen, nil
+end
+
+local function Service:expand_files(files: {string: string}): ({string: string}?, const {PgDiagnostic}, string?)
+  const merged: {string: string} = {}
+  for k, v in iteration.pairs(files) do merged[k] = v end
+  const gen?, err? = self:run_dts(files)
+  if not gen or err then return nil, {}, err or "invalid generated project files" end
+  for k, v in iteration.pairs(gen.files) do merged[k] = v end
+  return merged, gen.diagnostics, nil
+end
+
+local function Service:ensure_snapshot(files: {string: string}, cancel: diagnostic.Cancel): diagnostic.Result<|CachedSnapshot|>
+  const bad? = self:validate_files(files)
+  if bad then return pg_failed("InvalidProject", bad) end
+  const fp = project_fingerprint(files)
+  const prev? = self.cache
+  if prev and prev.fingerprint == fp then return diagnostic.Result.ok(prev) end
+
+  const expanded?, dts_diags, exp_err? = self:expand_files(files)
+  if not expanded or exp_err then return pg_failed("InvalidProject", exp_err or "invalid generated project files") end
+  const vfs?, vfs_err? = build_vfs(expanded, self.bundle)
+  if not vfs or vfs_err then return pg_failed("InvalidProject", vfs_err or "invalid project files") end
+  const disc_res = discover_project_roots(vfs, expanded, self.bundle.target.source_label, cancel)
+  local disc: Discovery
+  case disc_res
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(found) then disc = found
+  end
+  if #disc.roots == 0 then
+    const snap = CachedSnapshot(fp, disc.roots, disc.owners, nil, nil, merge_diagnostics({dts_diags, disc.diagnostics}), expanded)
+    self.cache = snap
+    return diagnostic.Result.ok(snap)
+  end
+
+  const providers = make_providers(vfs, self.bundle)
+  case resolver.resolve(vfs, {project_root}, self.bundle.target, analysis.Request(disc.roots, {}), nil, cancel, providers)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then
+    const all = merge_diagnostics({dts_diags, disc.diagnostics, collect_diagnostics(issues)})
+    const snap = CachedSnapshot(fp, disc.roots, disc.owners, nil, nil, all, expanded)
+    self.cache = snap
+    return diagnostic.Result.ok(snap)
+  when ok(graph) then
+    self.generation = self.generation + 1
+    const analysis_snap = graph:snapshot(self.generation)
+    const all = merge_diagnostics({dts_diags, disc.diagnostics, collect_diagnostics(analysis_snap.issues)})
+    const snap = CachedSnapshot(fp, disc.roots, disc.owners, graph, analysis_snap, all, expanded)
+    self.cache = snap
+    return diagnostic.Result.ok(snap)
+  end
+end
+
+--- Check every project module and return independent diagnostic copies.
+function Service:check(files: {string: string}, cancel: diagnostic.Cancel): diagnostic.Result<|const {PgDiagnostic}|>
+  case self:ensure_snapshot(files, cancel)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(snap) then
+    const copy: {PgDiagnostic} = {}
+    for i = 1, #snap.diagnostics do copy[i] = snap.diagnostics[i] end
+    return diagnostic.Result.ok(copy as const {PgDiagnostic})
+  end
+end
+
+local function format_type_params(scheme: types.Scheme?): string
+  if not scheme or #scheme.parameters == 0 then return "" end
+  const out = strings.writer()
+  defer out:close()
+  out:write("<|")
+  for i = 1, #scheme.parameters do
+    if i > 1 then out:write(", ") end
+    out:write(scheme.parameters[i].name)
+  end
+  out:write("|>")
+  return out:drain()
+end
+
+local function format_callable_sig(fn: types.Callable): string
+  const out = strings.writer()
+  defer out:close()
+  if fn.owner then
+    out:write(fn.owner.module .. "." .. fn.owner.name .. (fn.receiver and ":" or ".") .. fn.name)
+  else
+    out:write(fn.module .. "." .. fn.name)
+  end
+  out:write(format_type_params(fn.scheme))
+  out:write("(")
+  const inputs = fn.declared.inputs
+  local first = true
+  for i = 1, #inputs do
+    if not first then out:write(", ") end
+    first = false
+    const pname = i <= #fn.names and fn.names[i] or ""
+    if #pname > 0 and pname ~= "_" then out:write(pname .. ": ") end
+    out:write(inputs[i]:display())
+  end
+  if fn.declared.vararg then
+    if not first then out:write(", ") end
+    out:write("...: " .. fn.declared.vararg:display())
+  end
+  out:write("): ")
+  const results = fn.declared.results
+  const flex? = fn.declared.flex
+  if #results == 0 and not flex then
+    out:write("()")
+  elseif #results == 1 and not flex then
+    out:write(results[1]:display())
+  else
+    out:write("(")
+    for i = 1, #results do
+      if i > 1 then out:write(", ") end
+      out:write(results[i]:display())
+    end
+    if flex then
+      if #results > 0 then out:write(", ") end
+      out:write("...: " .. flex:display())
+    end
+    out:write(")")
+  end
+  return out:drain()
+end
+
+local function format_variant_line(v: types.Variant, is_local: boolean): string
+  const out = strings.writer()
+  defer out:close()
+  if is_local then out:write("local ") end
+  out:write(v.name .. "(")
+  for i = 1, #v.parts do
+    if i > 1 then out:write(", ") end
+    const part = v.parts[i]
+    const pname = #part.name > 0 and part.name or "value"
+    out:write(pname .. ": " .. part.ty:display())
+  end
+  out:write(")")
+  return out:drain()
+end
+
+local function format_export_member(modname: string, item: types.Export): string
+  case item
+  when func(fn) then return format_callable_sig(fn)
+  when variable(name, ty, is_const) then return (is_const and "const " or "") .. name .. ": " .. ty:display()
+  when record_type(owner, _, _, _, scheme) then return "record " .. owner.name .. format_type_params(scheme)
+  when union_type(owner, _, _, scheme) then return "union " .. owner.name .. format_type_params(scheme)
+  when interface_type(owner, _, _, scheme) then return "interface " .. owner.name .. format_type_params(scheme)
+  when alias(name, ty) then return "type " .. name .. " = " .. ty:display()
+  when raw(entry) then return "foreign function " .. modname .. "." .. entry.name
+  end
+end
+
+local function interface_for(graph: resolver.Graph, modname: string, same_module: boolean): (const {types.Export})?
+  for i = 1, #graph.ordered do
+    const item = graph.ordered[i]
+    if item.checked.name == modname then
+      if same_module then
+        const all: {types.Export} = {}
+        const pub = item.checked:declared_interface().exports
+        for j = 1, #pub do all[#all + 1] = pub[j] end
+        case item.checked:source_view()
+        when source(_, priv) then
+          for j = 1, #priv do all[#all + 1] = priv[j] end
+        end
+        return all as const {types.Export}
+      end
+      return item.checked:declared_interface().exports
+    end
+  end
+  for i = 1, #graph.bindings do
+    const b = graph.bindings[i]
+    if b.name == modname and b.provider then return b.provider.view.exports end
+  end
+  return nil
+end
+
+local function parse_positive_int(text: string): integer?
+  if #text == 0 then return nil end
+  local acc = 0
+  for i = 1, #text do
+    const b = strings.byte(text, i)
+    if b < 48 or b > 57 then return nil end
+    acc = acc * 10 + (b - 48)
+    if acc > 100000000 then return nil end
+  end
+  if acc >= 1 then return acc end
+  return nil
+end
+
+local function trim_ws(text: string): string
+  local a, b = 1, #text
+  while a <= b do
+    const c = strings.byte(text, a)
+    if c == 32 or c == 9 or c == 10 or c == 13 then a = a + 1 else break end
+  end
+  while b >= a do
+    const c = strings.byte(text, b)
+    if c == 32 or c == 9 or c == 10 or c == 13 then b = b - 1 else break end
+  end
+  if a > b then return "" end
+  return strings.sub(text, a, b)
+end
+
+local function parse_origin_tag(raw: string): HoverOrigin?
+  const text = trim_ws(raw)
+  if #text == 0 then return nil end
+  -- Find up to 3 trailing `:<digits>` segments: `<path>:<line>:<col>[:<end_col>]`.
+  const colons: {integer} = {}
+  for i = #text, 1, -1 do
+    if strings.byte(text, i) == 58 then
+      colons[#colons + 1] = i
+      if #colons == 3 then break end
+    end
+  end
+  if #colons < 2 then return nil end
+  local rel_path = ""
+  local line_n: integer?, col_n: integer?, end_col_n: integer?
+  if #colons == 3 then
+    const p3? = parse_positive_int(strings.sub(text, colons[1] + 1))
+    const p2? = parse_positive_int(strings.sub(text, colons[2] + 1, colons[1] - 1))
+    const p1? = parse_positive_int(strings.sub(text, colons[3] + 1, colons[2] - 1))
+    if p1 and p2 and p3 then
+      rel_path = strings.sub(text, 1, colons[3] - 1)
+      line_n, col_n, end_col_n = p1, p2, p3
+    end
+  end
+  if #rel_path == 0 then
+    const p2? = parse_positive_int(strings.sub(text, colons[1] + 1))
+    const p1? = parse_positive_int(strings.sub(text, colons[2] + 1, colons[1] - 1))
+    if not p1 or not p2 then return nil end
+    rel_path = strings.sub(text, 1, colons[2] - 1)
+    line_n, col_n, end_col_n = p1, p2, nil
+  end
+  if #rel_path == 0 or strings.find(rel_path, "\0") ~= nil or strings.find(rel_path, "\\") ~= nil or
+     strings.sub(rel_path, 1, 1) == "/" or strings.sub(rel_path, -1) == "/" or
+     strings.find(rel_path, "//") ~= nil then
+    return nil
+  end
+  if not line_n or not col_n then return nil end
+  if end_col_n and (end_col_n as integer) < (col_n as integer) then return nil end
+  return HoverOrigin(rel_path, line_n as integer, col_n as integer, end_col_n)
+end
+
+local function resolve_origin_path(decl_path: string?, origin_rel: string): string?
+  if #origin_rel == 0 then return nil end
+  if not decl_path or #decl_path == 0 then return origin_rel end
+  const segs: {string} = {}
+  local pos = 1
+  const dp = decl_path as string
+  while pos <= #dp do
+    const sl? = strings.find(dp, "/", pos)
+    const seg = sl and strings.sub(dp, pos, sl - 1) or strings.sub(dp, pos)
+    if #seg > 0 then segs[#segs + 1] = seg end
+    if not sl then break end
+    pos = sl + 1
+  end
+  if #segs > 0 then segs[#segs] = nil end
+  pos = 1
+  while pos <= #origin_rel do
+    const sl? = strings.find(origin_rel, "/", pos)
+    const seg = sl and strings.sub(origin_rel, pos, sl - 1) or strings.sub(origin_rel, pos)
+    if seg == ".." then
+      if #segs == 0 then return nil end
+      segs[#segs] = nil
+    elseif #seg > 0 and seg ~= "." then
+      segs[#segs + 1] = seg
+    end
+    if not sl then break end
+    pos = sl + 1
+  end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #segs do
+    if i > 1 then out:write("/") end
+    out:write(segs[i])
+  end
+  return out:drain()
+end
+
+local function split_doc_tags(doc: types.Document?, decl_base: string?): (HoverOrigin?, const {types.Tag})
+  const visible: {types.Tag} = {}
+  local origin: HoverOrigin?
+  if not doc then return nil, visible as const {types.Tag} end
+  for i = 1, #doc.tags do
+    const tag = doc.tags[i]
+    if tag.name == "dts_origin" then
+      const parsed? = parse_origin_tag(tag.value)
+      if parsed then
+        const resolved? = resolve_origin_path(decl_base, parsed.path)
+        if resolved then
+          origin = HoverOrigin(resolved, parsed.line, parsed.col, parsed.end_col)
+        end
+      end
+    elseif tag.name ~= "module" and tag.name ~= "name" and tag.name ~= "class" then
+      visible[#visible + 1] = tag
+    end
+  end
+  return origin, visible as const {types.Tag}
+end
+
+local function build_rich_hover(graph: resolver.Graph, current_mod: string, user_files: {string: string},
+                                hover: analysis.Hover, def_range: analysis.Range?, fact: checker.Fact?): HoverResult
+  const at = Span0(strip_project_prefix(hover.range.canonical_path), hover.range.first - 1, hover.range.limit - 1)
+  local decl: Span0?
+  local decl_base: string? = nil
+  if def_range then
+    const dpath = strip_project_prefix(def_range.canonical_path)
+    decl_base = dpath
+    if user_files[dpath] ~= nil then
+      decl = Span0(dpath, def_range.first - 1, def_range.limit - 1)
+    end
+  end
+  local summary: string?, description: string?
+  if hover.documentation then
+    if #hover.documentation.summary > 0 then summary = hover.documentation.summary end
+    if #hover.documentation.description > 0 then description = hover.documentation.description end
+  end
+  if not decl_base and fact then
+    const owner_mod?, _ = fact:origin()
+    if owner_mod then
+      const parts = strings.writer()
+      defer parts:close()
+      for k = 1, #owner_mod do
+        const b = strings.byte(owner_mod, k)
+        if b == 46 then parts:write("/") else parts:write(strings.sub(owner_mod, k, k)) end
+      end
+      parts:write(".browser.titan")
+      decl_base = parts:drain()
+    end
+  end
+  const origin?, visible_tags = split_doc_tags(hover.documentation, decl_base)
+
+  local sig = hover.detail
+  const sections: {HoverSection} = {}
+
+  -- Module namespace hover (`alias: module <mod>`): list every public export in Members.
+  const mod_tag = ": module "
+  const mpos?, mend? = strings.find(hover.detail, mod_tag)
+  if mpos and mend then
+    const target_mod = strings.sub(hover.detail, mend + 1)
+    sig = "module " .. target_mod
+    const entries? = interface_for(graph, target_mod, false)
+    if entries and #entries > 0 then
+      const lines: {string} = {}
+      for i = 1, #entries do lines[i] = format_export_member(target_mod, entries[i]) end
+      sections[#sections + 1] = HoverSection("Members", lines as const {string})
+    end
+    return HoverResult(at, sig, summary, description, sections as const {HoverSection}, decl, origin, visible_tags)
+  end
+
+  if fact then
+    const owner_mod?, member_key? = fact:origin()
+    if owner_mod and member_key then
+      const same_mod = owner_mod == current_mod
+      const entries? = interface_for(graph, owner_mod, same_mod)
+      if entries then
+        -- Find matching public + optional private view of the symbol.
+        local pub_match: types.Export?
+        local full_match: types.Export?
+        const pub_entries? = interface_for(graph, owner_mod, false)
+        const find_in = function(list: const {types.Export}): types.Export?
+          for i = 1, #list do
+            const e = list[i]
+            case e
+            when func(fn) then
+              if fn.owner then
+                if fn.owner.name .. "." .. fn.name == member_key then return e end
+              elseif fn.name == member_key then return e end
+            when record_type(o) then if o.name .. "\0type" == member_key or o.name == member_key then return e end
+            when union_type(o) then if o.name .. "\0type" == member_key or o.name == member_key then return e end
+            when interface_type(o) then if o.name .. "\0type" == member_key or o.name == member_key then return e end
+            when alias(n) then if n .. "\0type" == member_key or n == member_key then return e end
+            end
+          end
+          return nil
+        end
+        if pub_entries then pub_match = find_in(pub_entries) end
+        -- Search reversed in entries so full private/local shape wins over projected public copy when same_mod.
+        for i = #entries, 1, -1 do
+          const e = entries[i]
+          local matched = false
+          case e
+          when func(fn) then
+            if fn.owner then matched = fn.owner.name .. "." .. fn.name == member_key
+            else matched = fn.name == member_key end
+          when record_type(o) then matched = o.name .. "\0type" == member_key or o.name == member_key
+          when union_type(o) then matched = o.name .. "\0type" == member_key or o.name == member_key
+          when interface_type(o) then matched = o.name .. "\0type" == member_key or o.name == member_key
+          when alias(n) then matched = n .. "\0type" == member_key or n == member_key
+          end
+          if matched then full_match = e; break end
+        end
+        local chosen: types.Export?
+        if same_mod then chosen = full_match or pub_match else chosen = pub_match or full_match end
+        if not chosen then
+          -- Interface methods live inside their parent interface_type export.
+          for i = 1, #entries do
+            case entries[i]
+            when interface_type(o, _, methods) then
+              for m = 1, #methods do
+                if o.name .. "." .. methods[m].name == member_key then
+                  sig = format_callable_sig(methods[m])
+                  break
+                end
+              end
+            end
+          end
+        end
+        if chosen then
+          case chosen
+          when func(fn) then sig = format_callable_sig(fn)
+          when union_type(o, variants, _, scheme) then
+            sig = "union " .. o.module .. "." .. o.name .. format_type_params(scheme)
+            local pub_count = #variants
+            if pub_match then
+              case pub_match when union_type(_, pv) then pub_count = #pv end
+            end
+            const vlines: {string} = {}
+            for i = 1, #variants do
+              vlines[i] = format_variant_line(variants[i], same_mod and i > pub_count)
+            end
+            sections[#sections + 1] = HoverSection("Variants", vlines as const {string})
+          when interface_type(o, fields, methods, scheme) then
+            sig = "interface " .. o.module .. "." .. o.name .. format_type_params(scheme)
+            if #fields > 0 then
+              const flines: {string} = {}
+              for i = 1, #fields do flines[i] = fields[i].name .. ": " .. fields[i].ty:display() end
+              sections[#sections + 1] = HoverSection("Fields", flines as const {string})
+            end
+            if #methods > 0 then
+              const mlines: {string} = {}
+              for i = 1, #methods do mlines[i] = format_callable_sig(methods[i]) end
+              sections[#sections + 1] = HoverSection("Methods", mlines as const {string})
+            end
+          when record_type(o, fields, _, ctor, scheme) then
+            sig = "record " .. o.module .. "." .. o.name .. format_type_params(scheme)
+            if #fields > 0 then
+              const flines: {string} = {}
+              for i = 1, #fields do flines[i] = fields[i].name .. ": " .. fields[i].ty:display() end
+              sections[#sections + 1] = HoverSection("Fields", flines as const {string})
+            end
+            const seen_fn: {string: boolean} = {}
+            const seen_m: {string: boolean} = {}
+            local new_sig: string?
+            if ctor then
+              new_sig = format_callable_sig(ctor)
+              seen_fn["new"] = true
+            end
+            const fn_sigs: {string} = {}
+            const m_sigs: {string} = {}
+            for i = 1, #entries do
+              case entries[i]
+              when func(fn) then
+                if fn.owner and fn.owner.name == o.name then
+                  if fn.receiver ~= nil then
+                    if not seen_m[fn.name] then
+                      seen_m[fn.name] = true
+                      m_sigs[#m_sigs + 1] = format_callable_sig(fn)
+                    end
+                  elseif not seen_fn[fn.name] then
+                    seen_fn[fn.name] = true
+                    if fn.name == "new" then new_sig = format_callable_sig(fn)
+                    else fn_sigs[#fn_sigs + 1] = format_callable_sig(fn) end
+                  end
+                end
+              end
+            end
+            sort_strings(fn_sigs)
+            sort_strings(m_sigs)
+            if new_sig or #fn_sigs > 0 then
+              const out_fn: {string} = {}
+              if new_sig then out_fn[#out_fn + 1] = new_sig as string end
+              for i = 1, #fn_sigs do out_fn[#out_fn + 1] = fn_sigs[i] end
+              sections[#sections + 1] = HoverSection("Functions", out_fn as const {string})
+            end
+            if #m_sigs > 0 then
+              sections[#sections + 1] = HoverSection("Methods", m_sigs as const {string})
+            end
+          end
+        end
+      end
+    end
+  end
+  return HoverResult(at, sig, summary, description, sections as const {HoverSection}, decl, origin, visible_tags)
+end
+
+local function is_ident_byte(b: integer): boolean
+  return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
+end
+
+local function hover_checked_alias(graph: resolver.Graph, an: analysis.Analysis, canonical: string,
+                                   rel_path: string, raw_text: string, pt: analysis.Point): HoverResult?
+  -- Reuse analysis.prepare's lexical scanner so comments, strings, numbers,
+  -- and member-access positions never trigger a module-alias hover.
+  const req = analysis.CompletionRequest(an, {}, pt)
+  case analysis.prepare(req)
+  when ok(prep) then
+    if not prep.hole then return nil end
+    local after_colon = false
+    case prep.context
+    when lexical() then
+    when type_name() then
+    when colon() then after_colon = true
+    else return nil end
+    local first1, limit1 = prep.replacement.first, prep.replacement.limit
+    if limit1 <= first1 and pt.offset >= 1 and pt.offset <= #raw_text and
+       is_ident_byte(strings.byte(raw_text, pt.offset)) then
+      first1, limit1 = pt.offset, pt.offset + 1
+      while first1 > 1 and is_ident_byte(strings.byte(raw_text, first1 - 1)) do first1 = first1 - 1 end
+      while limit1 <= #raw_text and is_ident_byte(strings.byte(raw_text, limit1)) do limit1 = limit1 + 1 end
+    end
+    if limit1 <= first1 then return nil end
+    if after_colon then
+      -- Distinguish type annotation qualifier (`x: g.Type`) from method call (`obj:g()`).
+      local k = limit1
+      while k <= #raw_text and strings.byte(raw_text, k) <= 32 do k = k + 1 end
+      if k > #raw_text or strings.byte(raw_text, k) ~= 46 then return nil end
+    end
+    const ident = strings.sub(raw_text, first1, limit1 - 1)
+    for i = 1, #graph.modules do
+      const tree = graph.modules[i].syntax
+      local owns = false
+      for f = 1, #tree.files do
+        if tree.files[f].file.canonical_path == canonical then owns = true; break end
+      end
+      if owns then
+        for d = 1, #tree.declarations do
+          case tree.declarations[d].kind
+          when import_module(alias, spelling) then
+            if alias.text == ident then
+              const target_mod, _ = syntax.normalize_import(spelling)
+              const entries? = interface_for(graph, target_mod, false)
+              const sections: {HoverSection} = {}
+              if entries and #entries > 0 then
+                const lines: {string} = {}
+                for k = 1, #entries do lines[k] = format_export_member(target_mod, entries[k]) end
+                sections[#sections + 1] = HoverSection("Members", lines as const {string})
+              end
+              const at = Span0(rel_path, first1 - 1, limit1 - 1)
+              const decl = Span0(strip_project_prefix(alias.span.file.canonical_path),
+                                 alias.span.first - 1, alias.span.limit - 1)
+              return HoverResult(at, "module " .. target_mod, nil, nil, sections as const {HoverSection}, decl, nil, {})
+            end
+          end
+        end
+        return nil
+      end
+    end
+  end
+  return nil
+end
+
+local function find_fact(graph: resolver.Graph, canonical: string, first: integer): checker.Fact?
+  for i = 1, #graph.modules do
+    const facts = graph.modules[i].result.facts
+    for j = 1, #facts do
+      const f = facts[j]
+      if f.span.file.canonical_path == canonical and f.span.first == first then return f end
+    end
+  end
+  return nil
+end
+
+--- Describe the symbol at 0-based byte `offset` in project file `rel_path`.
+function Service:hover(files: {string: string}, rel_path: string, offset: integer,
+                       cancel: diagnostic.Cancel): diagnostic.Result<|HoverResult?|>
+  case self:ensure_snapshot(files, cancel)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(snap) then
+    const raw_text? = snap.files[rel_path]
+    if not raw_text or offset < 0 or offset > #raw_text then
+      return pg_failed("InvalidCursor", "invalid cursor")
+    end
+    const modname? = snap.owners[rel_path]
+    if not modname then return diagnostic.Result.ok(nil) end
+    const graph? = snap.graph
+    const an? = snap.snapshot
+    if not graph or not an then return diagnostic.Result.ok(nil) end
+    const canonical = path.normalize(project_root .. "/" .. rel_path)
+    const pt = analysis.Point(canonical, 0, offset + 1)
+    const hv? = an:hover(pt)
+    if not hv then
+      return diagnostic.Result.ok(hover_checked_alias(graph, an, canonical, rel_path, raw_text, pt))
+    end
+    const def_range? = an:definition(pt)
+    const resolved_fact? = find_fact(graph, canonical, hv.range.first)
+    return diagnostic.Result.ok(build_rich_hover(graph, modname, files, hv, def_range, resolved_fact))
+  end
+end
+
+local function starts_with(text: string, prefix: string): boolean
+  if #prefix == 0 then return true end
+  return strings.sub(text, 1, #prefix) == prefix
+end
+
+local function candidate_kind_name(k: analysis.CandidateKind): string
+  case k
+  when func() then return "function"
+  when method() then return "method"
+  when static_func() then return "function"
+  when field() then return "field"
+  when local_var() then return "variable"
+  when module_var() then return "variable"
+  when parameter() then return "parameter"
+  when record_type() then return "record"
+  when union_type() then return "union"
+  when interface_type() then return "interface"
+  when variant() then return "variant"
+  when type_alias() then return "type"
+  when module_name() then return "module"
+  when foreign_decl() then return "foreign"
+  when keyword() then return "keyword"
+  end
+end
+
+--- Complete names or import strings at 0-based byte `offset` in project file `rel_path`.
+function Service:complete(files: {string: string}, rel_path: string, offset: integer,
+                          cancel: diagnostic.Cancel): diagnostic.Result<|CompletionResult?|>
+  case self:ensure_snapshot(files, cancel)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(snap) then
+    const raw_text? = snap.files[rel_path]
+    if not raw_text or offset < 0 or offset > #raw_text then
+      return pg_failed("InvalidCursor", "invalid cursor")
+    end
+    const current_mod? = snap.owners[rel_path]
+    if not current_mod then return diagnostic.Result.ok(nil) end
+    const canonical = path.normalize(project_root .. "/" .. rel_path)
+    const base_an = snap.snapshot or analysis.snapshot(0, {}, {})
+    const sf = source.SourceFile(rel_path, canonical, raw_text, 0)
+    const req = analysis.CompletionRequest(base_an, {analysis.Overlay.replace(sf)}, analysis.Point(canonical, 0, offset + 1))
+    case analysis.prepare(req)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed() then return diagnostic.Result.ok(nil)
+    when ok(prep) then
+      -- 1. Lexical import string context (handles single/double/long quotes, tabs, and excludes comments).
+      case prep.context
+      when import_name() then
+        const items: {CompletionItem} = {}
+        const seen: {string: boolean} = {}
+        const add_mod = function(label: string, detail: string)
+          if seen[label] then return end
+          seen[label] = true
+          items[#items + 1] = CompletionItem(label, "module", detail, nil)
+        end
+        -- Project modules (excluding current module and stdlib-remapped spellings).
+        for i = 1, #snap.roots do
+          const name = snap.roots[i]
+          if name ~= current_mod then
+            const norm_plain, _ = syntax.normalize_import(name)
+            if norm_plain == name then
+              add_mod(name, "project module")
+              const with_ext = name .. ".titan"
+              const norm_ext, _ = syntax.normalize_import(with_ext)
+              if norm_ext == name then add_mod(with_ext, "project module source") end
+            end
+          end
+        end
+        -- Authenticated SDK & provider modules (excluding absent_modules); return full inventory for client filtering.
+        for i = 1, #self.sdk_modules do
+          const name = self.sdk_modules[i]
+          if not self.absent_set[name] then
+            const is_std = strings.sub(name, 1, 6) == "titan."
+            const detail = is_std and "standard library" or "provider module"
+            add_mod(name, detail)
+            if is_std then
+              const short = strings.sub(name, 7)
+              const norm_short, _ = syntax.normalize_import(short)
+              if norm_short == name and not self.absent_set[short] then
+                add_mod(short, detail)
+              end
+            end
+          end
+        end
+        for i = 2, #items do
+          const cur = items[i]
+          local j = i - 1
+          while j >= 1 and byte_less(cur.label, items[j].label) do
+            items[j + 1] = items[j]
+            j = j - 1
+          end
+          items[j + 1] = cur
+        end
+        const rep = Span0(rel_path, prep.replacement.first - 1, prep.replacement.limit - 1)
+        return diagnostic.Result.ok(CompletionResult(rep, items as const {CompletionItem}))
+      end
+
+      -- 2. Excluded contexts (comments, non-import strings, numbers, foreign headers) return nil.
+      if not prep.hole then return diagnostic.Result.ok(nil) end
+    end
+
+    -- 3. Expression / member / type completion through Graph:complete.
+    const graph? = snap.graph
+    if not graph or not snap.snapshot then return diagnostic.Result.ok(nil) end
+    case graph:complete(req, cancel)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed() then return diagnostic.Result.ok(nil)
+    when ok(comp) then
+      const prefix = strings.sub(raw_text, comp.replacement.first, offset)
+      const items: {CompletionItem} = {}
+      for i = 1, #comp.candidates do
+        const c = comp.candidates[i]
+        if starts_with(c.name, prefix) then
+          local det = c.detail
+          const colon_pfx = c.name .. ": "
+          if strings.sub(det, 1, #colon_pfx) == colon_pfx then det = strings.sub(det, #colon_pfx + 1) end
+          const sum? = c.documentation and c.documentation.summary
+          items[#items + 1] = CompletionItem(c.name, candidate_kind_name(c.kind), det, sum)
+        end
+      end
+      const rep = Span0(rel_path, comp.replacement.first - 1, comp.replacement.limit - 1)
+      return diagnostic.Result.ok(CompletionResult(rep, items as const {CompletionItem}))
+    end
+  end
+end
+
+local record CaptureHost end
+
+function CaptureHost:emit(job: llvm.Job, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile("unit.o", job.payload), {}, nil))
+end
+
+function CaptureHost:close() end
+
+local function check_main_signature(view: types.InterfaceSnapshot): boolean
+  for i = 1, #view.exports do
+    case view.exports[i]
+    when func(fn) then
+      if not fn.owner and fn.name == "main" and not fn.scheme and not fn.declared.vararg and not fn.declared.flex then
+        const ins, outs = fn.declared.inputs, fn.declared.results
+        if #ins == 1 and #outs == 1 and outs[1]:same(types.Type.integer()) then
+          case ins[1]
+          when array(_, elem) then if elem:same(types.Type.string()) then return true end
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function visit_provider(rel: string, prov_deps: {string: {string: boolean}},
+                              visited: {string: boolean}, post: {string})
+  if visited[rel] then return end
+  visited[rel] = true
+  const deps? = prov_deps[rel]
+  if deps then
+    const dlist: {string} = {}
+    for d in iteration.pairs(deps) do if d ~= "titan.a" then dlist[#dlist + 1] = d end end
+    sort_strings(dlist)
+    for k = 1, #dlist do visit_provider(dlist[k], prov_deps, visited, post) end
+  end
+  post[#post + 1] = rel
+end
+
+--- Emit compact LLVM TLB command streams for every reached project module plus
+-- the browser launcher, without source records or a C toolchain, returning the
+-- topological link order of referenced providers (`zb.a`, `za.a`, `titan.a`).
+function Service:emit(files: {string: string}, identity_hex: string,
+                      cancel: diagnostic.Cancel): diagnostic.Result<|EmitResult|>
+  const key_bytes? = decode_hex_key(identity_hex)
+  if not key_bytes then return pg_failed("InvalidIdentity", "emit identity must be 64 lowercase hex characters") end
+  const bad? = self:validate_files(files)
+  if bad then return pg_failed("InvalidProject", bad) end
+  const expanded?, dts_diags, exp_err? = self:expand_files(files)
+  if not expanded or exp_err then return pg_failed("InvalidProject", exp_err or "invalid generated project files") end
+  const vfs?, vfs_err? = build_vfs(expanded, self.bundle)
+  if not vfs or vfs_err then return pg_failed("InvalidProject", vfs_err or "invalid project files") end
+  -- Resolve ONLY module `main` and its reached closure so unrelated broken or
+  -- mis-cased files never block emitting a valid program.
+  case resolver.sources(vfs, {project_root}, self.bundle.target.source_label, {})
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then
+    return diagnostic.Result.ok(EmitResult(merge_diagnostics({dts_diags, collect_diagnostics(issues)}), {}, "", "", {}))
+  when ok(srcs) then
+    case srcs:select("main", cancel)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed(issues) then
+      return diagnostic.Result.ok(EmitResult(merge_diagnostics({dts_diags, collect_diagnostics(issues)}), {}, "", "", {}))
+    when ok(sel) then
+      case sel
+      when missing() then
+        const miss: const {PgDiagnostic} = {
+          PgDiagnostic(nil, nil, nil, "error", "a runnable program must define module 'main'"),
+        }
+        return diagnostic.Result.ok(EmitResult(merge_diagnostics({dts_diags, miss}), {}, "", "", {}))
+      end
+    end
+  end
+
+  const providers = make_providers(vfs, self.bundle)
+  case resolver.resolve(vfs, {project_root}, self.bundle.target, analysis.Request({"main"}, {}), nil, cancel, providers)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then
+    return diagnostic.Result.ok(EmitResult(merge_diagnostics({dts_diags, collect_diagnostics(issues)}), {}, "", "", {}))
+  when ok(graph) then
+    const g_issues = graph:diagnostics()
+    if #g_issues > 0 or #dts_diags > 0 then
+      return diagnostic.Result.ok(EmitResult(merge_diagnostics({dts_diags, collect_diagnostics(g_issues)}), {}, "", "", {}))
+    end
+    -- Verify main declares `function main(args: {string}): integer`, reporting
+    -- any signature error against the actual selected main source file.
+    local main_ok = false
+    local main_path = "main.titan"
+    for i = 1, #graph.ordered do
+      if graph.ordered[i].checked.name == "main" then
+        const item = graph.ordered[i]
+        if #item.unit.files > 0 then main_path = strip_project_prefix(item.unit.files[1].display_path) end
+        main_ok = check_main_signature(item.checked:declared_interface())
+        break
+      end
+    end
+    if not main_ok then
+      return diagnostic.Result.ok(EmitResult(
+          {PgDiagnostic(main_path, 1, 1, "error", "the main module must declare function main(args: {string}): integer")},
+          {}, "", "", {}))
+    end
+
+    const pack = target.TargetPack(self.bundle.target, sdk_root, "", {}, {}, {}, {}, {}, {}, self.bundle.target.abi_key)
+    const capture = CaptureHost()
+    const emitter = llvm.open(pack, capture, false)
+    defer emitter:close()
+
+    const units: {EmittedUnit} = {}
+    for i = 1, #graph.ordered do
+      const item = graph.ordered[i]
+      case lower.build(item.checked, cancel, nil, nil)
+      when cancelled() then return diagnostic.Result.cancelled()
+      when failed(issues) then
+        const out: {PgDiagnostic} = {}
+        for j = 1, #issues do out[j] = format_issue(issues[j]) end
+        return diagnostic.Result.ok(EmitResult(out as const {PgDiagnostic}, {}, "", "", {}))
+      when ok(sem) then
+        case physical.lower(sem, cancel)
+        when cancelled() then return diagnostic.Result.cancelled()
+        when failed(issues) then
+          const out: {PgDiagnostic} = {}
+          for j = 1, #issues do out[j] = format_issue(issues[j]) end
+          return diagnostic.Result.ok(EmitResult(out as const {PgDiagnostic}, {}, "", "", {}))
+        when ok(ver) then
+          case emitter:emit(ver, cancel)
+          when cancelled() then return diagnostic.Result.cancelled()
+          when failed(issues) then
+            const out: {PgDiagnostic} = {}
+            for j = 1, #issues do out[j] = format_issue(issues[j]) end
+            return diagnostic.Result.ok(EmitResult(out as const {PgDiagnostic}, {}, "", "", {}))
+          when ok(obj) then
+            units[#units + 1] = EmittedUnit(item.checked.name, obj.primary.bytes)
+          end
+        end
+      end
+    end
+
+    -- Sort units alphabetically by logical module name for deterministic output.
+    for i = 2, #units do
+      const cur = units[i]
+      local j = i - 1
+      while j >= 1 and byte_less(cur.name, units[j].name) do
+        units[j + 1] = units[j]
+        j = j - 1
+      end
+      units[j + 1] = cur
+    end
+
+    -- Build reached launcher module list (project modules + reached provider bindings, NEVER dormant siblings).
+    const linked_mods: {backend.Module} = {}
+    const provider_order: {LinkedProvider} = {}
+    const seen_prov: {string: boolean} = {}
+    const record_prov = function(rel_archive: string, digest: string)
+      if seen_prov[rel_archive] then return end
+      seen_prov[rel_archive] = true
+      provider_order[#provider_order + 1] = LinkedProvider(rel_archive, digest)
+    end
+    for i = 1, #graph.bindings do
+      const b = graph.bindings[i]
+      linked_mods[#linked_mods + 1] = backend.Module(b.name, nil)
+    end
+    -- Compute provider link order: extra providers in reverse dependency order
+    -- (dependents before dependencies), followed always by `titan.a` last.
+    const reached_prov: {string: resolver.Provider} = {}
+    const prov_deps: {string: {string: boolean}} = {}
+    const prov_of_mod: {string: string} = {}
+    for i = 1, #graph.bindings do
+      const p? = graph.bindings[i].provider
+      if p then
+        const rel = p.relative_path
+        prov_of_mod[graph.bindings[i].name] = rel
+        reached_prov[rel] = p
+        if not prov_deps[rel] then prov_deps[rel] = {} end
+      end
+    end
+    for i = 1, #graph.bindings do
+      const p? = graph.bindings[i].provider
+      if p then
+        const from_rel = p.relative_path
+        for j = 1, #p.view.imports do
+          const dep_rel? = prov_of_mod[p.view.imports[j].name]
+          if dep_rel and dep_rel ~= from_rel then prov_deps[from_rel][dep_rel] = true end
+        end
+        for j = 1, #p.view.obligations do
+          const dep_rel? = prov_of_mod[p.view.obligations[j]]
+          if dep_rel and dep_rel ~= from_rel then prov_deps[from_rel][dep_rel] = true end
+        end
+      end
+    end
+    -- Post-order DFS emits dependencies first; reversing puts dependents before dependencies (e.g. zb.a, za.a).
+    const non_sdk: {string} = {}
+    for rel in iteration.pairs(reached_prov) do
+      if rel ~= "titan.a" then non_sdk[#non_sdk + 1] = rel end
+    end
+    sort_strings(non_sdk)
+    const visited: {string: boolean} = {}
+    const post: {string} = {}
+    for i = 1, #non_sdk do visit_provider(non_sdk[i], prov_deps, visited, post) end
+    for i = #post, 1, -1 do
+      const rel = post[i]
+      record_prov(rel, reached_prov[rel].digest)
+    end
+    record_prov("titan.a", self.bundle.sdk_sha256)
+
+    case emitter:launcher("main", linked_mods as const {backend.Module}, cancel, key_bytes, false)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed(issues) then
+      const out: {PgDiagnostic} = {}
+      for j = 1, #issues do out[j] = format_issue(issues[j]) end
+      return diagnostic.Result.ok(EmitResult(out as const {PgDiagnostic}, {}, "", "", {}))
+    when ok(launcher) then
+      return diagnostic.Result.ok(EmitResult({}, units as const {EmittedUnit},
+          "titan.launcher", launcher.bytes, provider_order as const {LinkedProvider}))
+    end
+  end
+end
+
+--- Run optional `.d.ts` expansion (reusing cached output for identical `.d.ts` + user-path sets).
+function Service:generate_dts(files: {string: string}, _: diagnostic.Cancel): diagnostic.Result<|DtsResult|>
+  const bad? = self:validate_files(files)
+  if bad then return pg_failed("InvalidProject", bad) end
+  const gen?, err? = self:run_dts(files)
+  if not gen or err then return pg_failed("InvalidProject", err or "invalid generated project files") end
+  return diagnostic.Result.ok(gen)
+end

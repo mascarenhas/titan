@@ -1,0 +1,326 @@
+-- Dual-host compiler IR, checker, and LLVM linkage tests for Batch 2f-B2:
+-- covers foreign_scope_callback_spec.lua (L567, L581, L592, L602 checking rejections + positive publish control)
+-- and foreign_functions_spec.lua (L393 UCN entry family; L1318 runtime TITAN_NAMES_KEY lookup lives in foreign_dso_test).
+local backend = import "titan-compiler.backend"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local llvm = import "titan-compiler.llvm.titan"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local strings = import "string"
+local target = import "titan-compiler.target"
+local test = import "test"
+local verifier = import "titan-compiler.verifier"
+
+local record Cancel
+  const stop: boolean
+end
+function Cancel:cancelled(): boolean return self.stop end
+local const active = Cancel(false)
+
+local record CaptureHost
+  payload: string
+end
+function CaptureHost:emit(job: llvm.Job, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  self.payload = job.payload
+  const empty = backend.ObjectFile("", "")
+  return diagnostic.Result.ok(backend.ObjectSet(empty, {}, nil))
+end
+function CaptureHost:close() end
+
+local type F = target.FieldLayout
+local type R = target.RecordLayout
+
+local function make_spec(profile: target.Profile): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {
+    target.Scalar("char", 8, 1, 1, true),
+    target.Scalar("signed char", 8, 1, 1, true),
+    target.Scalar("unsigned char", 8, 1, 1, false),
+    target.Scalar("short", 16, 2, 2, true),
+    target.Scalar("unsigned short", 16, 2, 2, false),
+    target.Scalar("int", 32, 4, 3, true),
+    target.Scalar("unsigned int", 32, 4, 3, false),
+    target.Scalar("long", 64, 8, 4, true),
+    target.Scalar("unsigned long", 64, 8, 4, false),
+    target.Scalar("long long", 64, 8, 5, true),
+    target.Scalar("unsigned long long", 64, 8, 5, false),
+    target.Scalar("size_t", 64, 8, 4, false),
+    target.Scalar("float", 32, 4, 1, nil),
+    target.Scalar("double", 64, 8, 2, nil),
+    target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("lua_Number", 64, 8, 2, nil),
+    target.Scalar("long double", 128, 16, 3, nil),
+  }, {
+    R("TValue", 16, 8, {F("value_", 0, nil), F("tt_", 64, nil)}),
+    R("UValue", 16, 8, {F("uv", 0, nil)}),
+    R("StackValue", 16, 8, {F("val", 0, nil)}),
+    R("Udata", 40, 8, {F("metatable", 16 * 8, nil), F("uv", 24 * 8, nil)}),
+    R("CClosure", 48, 8, {F("upvalue", 32 * 8, nil)}),
+    R("lua_State", 128, 8, {F("ci", 32 * 8, nil), F("errfunc", 64 * 8, nil)}),
+    R("CallInfo", 64, 8, {F("func", 0, nil)}),
+    R("StkIdRel", 8, 8, {F("p", 0, nil)}),
+    R("TitanModuleData", 32, 8, {}),
+    R("TitanRuntimeMember", 32, 8, {F("native", 8 * 8, nil), F("slot", 16 * 8, nil)}),
+    R("TitanCodecPath", 32, 8, {}),
+    R("TitanCodecField", 48, 8, {F("offset", 8 * 8, nil), F("length", 16 * 8, nil)}),
+    R("TitanVargInteger", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargFloat", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargBoolean", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargString", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargArrayOrMap", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargValue", 16, 8, {F("args", 0, nil)}),
+    R("titan_scope", 32, 8, {F("token", 0, nil)}),
+    R("titan_scope_token", 32, 8, {}),
+    R("titan_adopt_frame", 256, 8, {}),
+  })
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+    "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, profile, runtime,
+    strings.rep("n", 32))
+end
+
+local function make_pack(spec: target.TargetSpec): target.TargetPack
+  return target.TargetPack(spec, "/pack", "", {}, {}, {}, {}, {}, {}, strings.rep("b", 32))
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function issue_text(item: diagnostic.Issue): string
+  case item.reason
+  when located(problem) then return problem.message
+  when external(_, _, message) then return message
+  end
+end
+
+-- Mock Queries supplying titan/scope.h (`titan_scope` and `titan_scope_token`) without Clang.
+local record ScopeQueries
+  const spec: target.TargetSpec
+  const answer: cmodel.Answer
+end
+
+function ScopeQueries:destination(): target.TargetSpec
+  return self.spec
+end
+
+function ScopeQueries:resolve(_: target.TargetSpec, _: cmodel.Environment,
+                              _: const {cmodel.Query}, _: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  return diagnostic.Result.ok(self.answer)
+end
+
+function ScopeQueries:close() end
+
+local function make_scope_queries(spec: target.TargetSpec): ScopeQueries
+  const u64 = cmodel.CType.integer(4, 64, false)
+  const void_ptr = cmodel.CType.pointer(cmodel.CType.qualified(cmodel.CType.void_type(), true, false))
+  const tok_tag_origin = cmodel.Origin("pack:include/runtime", "titan/scope.h", cmodel.Namespace.tag(), "file", "titan_scope_token")
+  const tok_ord_origin = cmodel.Origin("pack:include/runtime", "titan/scope.h", cmodel.Namespace.ordinary(), "file", "titan_scope_token")
+  const tok_tag = cmodel.CType.tag(tok_tag_origin, cmodel.TagKind.c_struct(), true, cmodel.Builtin.scope_token(), nil)
+  const tok_td = cmodel.CType.typedef(tok_ord_origin, tok_tag)
+  const tok_layout = cmodel.CRecordLayout(32, 8, {
+    cmodel.CField("scope", u64, 0, nil, 8, false, nil, nil),
+    cmodel.CField("owner", void_ptr, 64, nil, 8, false, nil, nil),
+    cmodel.CField("domain_id", u64, 128, nil, 8, false, nil, nil),
+    cmodel.CField("publication_id", u64, 192, nil, 8, false, nil, nil),
+  }, nil)
+
+  const scp_tag_origin = cmodel.Origin("pack:include/runtime", "titan/scope.h", cmodel.Namespace.tag(), "file", "titan_scope")
+  const scp_ord_origin = cmodel.Origin("pack:include/runtime", "titan/scope.h", cmodel.Namespace.ordinary(), "file", "titan_scope")
+  const scp_tag = cmodel.CType.tag(scp_tag_origin, cmodel.TagKind.c_struct(), true, cmodel.Builtin.scope_storage(), nil)
+  const scp_td = cmodel.CType.typedef(scp_ord_origin, scp_tag)
+  const scp_layout = cmodel.CRecordLayout(32, 8, {
+    cmodel.CField("token", tok_td, 0, nil, 8, false, nil, nil),
+  }, nil)
+
+  const decls: const {cmodel.Declaration} = {
+    cmodel.Declaration(tok_ord_origin, tok_td, tok_layout, nil, nil, nil, nil),
+    cmodel.Declaration(tok_tag_origin, tok_tag, tok_layout, nil, nil, nil, nil),
+    cmodel.Declaration(scp_ord_origin, scp_td, scp_layout, nil, nil, nil, nil),
+    cmodel.Declaration(scp_tag_origin, scp_tag, scp_layout, nil, nil, nil, nil),
+  }
+  return ScopeQueries(spec, cmodel.Answer(decls, {}))
+end
+
+local function check_with_scopes(name: string, code: string, profile: target.Profile): checker.Check
+  const spec = make_spec(profile)
+  const queries = make_scope_queries(spec)
+  const fcfg = checker.ForeignConfig({}, {}, "")
+  const sf = source.SourceFile(name .. ".titan", "/src/" .. name .. ".titan", code, 1)
+  const tree = ok(parser.parse_request(sf, active))
+  const assembled = ok(checker.assemble(name, {tree}))
+  return ok(checker.check(assembled, {}, spec, queries, active, fcfg))
+end
+
+local function expect_scope_error(name: string, code: string, needle: string)
+  const res = check_with_scopes(name, code, target.Profile.validation())
+  if #res.issues == 0 then raise name .. " unexpectedly succeeded; want: " .. needle end
+  for i = 1, #res.issues do
+    if strings.find(issue_text(res.issues[i]), needle, 1, true) ~= nil then return end
+  end
+  raise name .. " wrong error: " .. issue_text(res.issues[1]) .. " (want: " .. needle .. ")"
+end
+
+local function emit_payload(name: string, code: string, profile: target.Profile): string
+  const spec = make_spec(profile)
+  const res = check_with_scopes(name, code, profile)
+  if #res.issues > 0 or not res.checked then
+    raise name .. " check failed: " .. (#res.issues > 0 and issue_text(res.issues[1]) or "missing checked module")
+  end
+  const sem = ok(lower.build(res.checked as checker.CheckedModule, active))
+  const _ = ok(verifier.semantic(sem, active))
+  const phys = ok(physical.lower(sem, active)).ir
+  const verified = ok(verifier.physical(phys, active))
+  const host = CaptureHost("")
+  const emitter = llvm.open(make_pack(spec), host, false)
+  defer emitter:close()
+  const _ = ok(emitter:emit(verified, active))
+  return host.payload
+end
+
+function test_state_scope_checking_rejections(_: test.Context)
+  -- foreign_scope_callback_spec.lua@567: closure capturing C local of foreign function.
+  expect_scope_error("scope_cap", [[
+local foreign function f(tok: titan_scope_token, n: int): int
+  in tok do
+    const g = function (): integer
+      return n as integer
+    end
+    const _ = g()
+  catch
+  end
+  return 0
+end
+]], "a closure cannot capture 'n'")
+
+  -- foreign_scope_callback_spec.lua@581: non-token operand of adopting block.
+  expect_scope_error("scope_adopt_nontok", [[
+local foreign function f(n: int): int
+  in n do
+  catch
+  end
+  return 0
+end
+]], "needs a 'titan_scope_token'")
+
+  -- foreign_scope_callback_spec.lua@592: non-scope operand of publishing block.
+  expect_scope_error("scope_pub_nonscope", [[
+function g(): integer
+  in 3 do
+  end
+  return 0
+end
+]], "needs a mutable 'titan_scope' local or record field")
+
+  -- foreign_scope_callback_spec.lua@602: raw pointer, const pointer, and temporary operands of publishing block.
+  expect_scope_error("scope_pub_rawptr", [[
+local function g(p: foreign *titan_scope): integer
+  in p do
+  end
+  return 0
+end
+]], "needs a mutable 'titan_scope' local or record field")
+
+  expect_scope_error("scope_pub_constptr", [[
+local function g(p: foreign const *titan_scope): integer
+  in p do
+  end
+  return 0
+end
+]], "needs a mutable 'titan_scope' local or record field")
+
+  expect_scope_error("scope_pub_temp", [[
+function g(): integer
+  in foreign titan_scope.new() do
+  end
+  return 0
+end
+]], "needs a mutable 'titan_scope' local or record field")
+
+  -- Positive control: valid publish + adopt checks cleanly under both validation and production target profiles.
+  const valid_scope = [[
+local foreign function probe(tok: titan_scope_token): int
+  in tok do
+    return 7
+  catch
+    return -1
+  else
+    return -2
+  end
+end
+
+function run(): integer
+  local s = foreign titan_scope.new()
+  in s do
+    return probe(s.token) as integer
+  end
+end
+]]
+  const profiles: const {target.Profile} = {target.Profile.validation(), target.Profile.production()}
+  for p = 1, #profiles do
+    const res = check_with_scopes("scope_ok_" .. p, valid_scope, profiles[p])
+    test.assert(#res.issues == 0 and res.checked ~= nil, "valid scope must check cleanly")
+    const checked = res.checked as checker.CheckedModule
+    test.assert(#checked.raw_functions == 1 and #checked.functions == 1, "expected 1 raw and 1 Titan function")
+    local saw_publish = false
+    const stmts = checked.functions[1].body.statements
+    for i = 1, #stmts do
+      case stmts[i].kind when publish() then saw_publish = true end
+    end
+    test.assert(saw_publish, "valid scope body must produce a checked publish statement")
+  end
+end
+
+function test_foreign_linkage_ucn_and_trace_name_keys(_: test.Context)
+  -- Linkage spelling check (UTF-8 U+2133, never literal \u2133) in emitted LLVM payload.
+  const cmd_vis = emit_payload("test", [[
+function visible(): integer
+  return 1
+end
+]], target.Profile.validation())
+  const u2133 = "\226\132\179"
+  test.assert(strings.find(cmd_vis, "test_" .. u2133 .. "_visible_titan", 1, true) ~= nil,
+              "visible must use UTF-8 U+2133 linkage spelling in emitted LLVM payload")
+  test.assert(strings.find(cmd_vis, "\\u2133", 1, true) == nil,
+              "emitted LLVM payload must never contain escaped \\u2133")
+
+  -- foreign_functions_spec.lua@393: UCN entry family for local foreign and local Titan functions.
+  const cmd_ucn = emit_payload("ucn_mod", [[
+local foreign function add_one(input: int): int
+  return input + 1
+end
+
+local function hidden(input: integer): integer
+  do
+    if input < 0 then raise "negative" end
+  catch
+    return 0
+  end
+  return input + 2
+end
+
+function exercise(input: integer): integer
+  return (add_one(input as foreign int) as integer) + hidden(3)
+end
+]], target.Profile.validation())
+  test.assert(strings.find(cmd_ucn, "ucn_mod_" .. u2133 .. "_exercise_titan", 1, true) ~= nil,
+              "public Titan function must use UTF-8 U+2133 linkage spelling")
+  test.assert(strings.find(cmd_ucn, "ucn_mod_" .. u2133 .. "_hidden_titan", 1, true) ~= nil,
+              "local Titan function must use UTF-8 U+2133 linkage spelling")
+  test.assert(strings.find(cmd_ucn, cmodel.raw_body("ucn_mod", "add_one", "ucn_mod"), 1, true) ~= nil,
+              "local foreign function must use cmodel.raw_body linkage spelling")
+  test.assert(strings.find(cmd_ucn, "titan_source_", 1, true) == nil,
+              "must not emit legacy titan_source_ prefix")
+  test.assert(strings.find(cmd_ucn, "\\u2133", 1, true) == nil,
+              "must not emit escaped \\u2133")
+end

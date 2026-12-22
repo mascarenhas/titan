@@ -1,0 +1,13 @@
+-- S0 c_ffi_spec.lua@585: C FFI code generation keeps top-level owned C state rooted in the module
+foreign import "cffi_core_13.h"
+
+local state = foreign ffi_state.new()
+
+function state_value(): value
+    return state
+end
+
+function increment(): integer
+    ffi.ffi_collect(L)
+    return ffi.ffi_increment(state) as integer
+end

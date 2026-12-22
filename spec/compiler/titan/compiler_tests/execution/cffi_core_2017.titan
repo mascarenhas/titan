@@ -1,0 +1,6 @@
+-- S0 c_ffi_spec.lua@2017: C FFI code generation casts C char pointers to Titan strings with a NULL guard
+foreign import "stdlib.h"
+
+function path(): string
+    return ffi.getenv("PATH") as string
+end

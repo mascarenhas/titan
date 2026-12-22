@@ -1,0 +1,222 @@
+{
+  "fixtures": [
+    {
+      "file": "unused.titan",
+      "name": "unused",
+      "rules": [
+        "unused-local-binding",
+        "unused-lambda-param"
+      ],
+      "text": "local iteration = import \"iteration\"\n\nlocal function consume(n: integer): integer\n  return n + 1\nend\n\nfunction plain(xs: {integer}): integer\n  local ignored = #xs --! unused-local-binding\n  local _ = consume(1)\n  local written = 0\n  written = #xs\n  for index = 1, 3 do consume(1) end --! unused-local-binding\n  for _, item in iteration.ipairs(xs) do consume(item) end\n  for position, _ in iteration.ipairs(xs) do end --! unused-local-binding\n  local f = function (unused: integer): integer return 42 end --! unused-lambda-param\n  local g = function (_: integer): integer return 1 end\n  local h = function (a: integer, b: integer): integer return 1 end\n  local k = function (...: integer): integer return 1 end\n  return f(1) + g(1) + h(1, 2) + k()\nend\n\nfunction shadow_read(): integer\n  local _ = 1\n  local unused = 2\n  return _\nend\n\nfunction shadow_write(): integer\n  local _ = 1\n  local unused = 2\n  _ = 3\n  return 0\nend\n\nfunction shadow_closure(): function (): integer\n  local _ = 1\n  local unused = 2\n  return function (): integer return _ end\nend\n\nfunction before_and_after(): integer\n  local _ = 1\n  local unused = 2\n  local total = _\n  do\n    local _ = 3\n    total = total + _\n  end\n  return total + _\nend\n\nfunction inner_shadow_only(): integer\n  local unused = 2\n  do\n    local _ = 3\n    return _\n  end\nend\n\nfunction in_repeat(): integer\n  local count = 0\n  repeat\n    local _ = count\n    local unused = 1\n    count = count + 1\n  until _ > 3\n  return count\nend\n\nfunction in_defer(): integer\n  local _ = 1\n  local unused = 2\n  defer consume(_)\n  return 0\nend\n\nfunction lambda_shadow(): function (integer): integer\n  local _ = 1\n  return function (unused: integer): integer return _ end\nend\n\nfunction after_scope(): integer\n  do\n    local unused = 1 --! unused-local-binding\n  end\n  local _ = 2\n  return _\nend\n"
+    },
+    {
+      "file": "unused_hidden.titan",
+      "name": "unused_hidden",
+      "rules": [
+        "unused-local-binding",
+        "unused-lambda-param"
+      ],
+      "text": "local function iter(): integer?\n  return nil\nend\n\nfunction parenthesized(_: {integer}): integer?\n  local unused = 1\n  return (..._)\nend\n\nfunction result_annotation(_: integer): function (value): (integer?)\n  return function (unused: value): integer?\n    return _\n  end\nend\n\nfunction surplus(_: string): integer\n  local unused = 1\n  for _ in iter, nil, nil, nil, #_ do end\n  return 1\nend\n\nfunction unreachable(): integer\n  do return 0 end\n  local x = 1\n  return x\nend\n\nfunction read_unreachable(): integer\n  local y = 1\n  do return 0 end\n  return y\nend\n\nfunction visible(xs: {integer}): integer?\n  local dropped = 1 --! unused-local-binding\n  return (...xs)\nend\n"
+    },
+    {
+      "file": "unused_module_underscore.titan",
+      "name": "unused_module_underscore",
+      "negative": true,
+      "rules": [
+        "unused-local-binding",
+        "unused-lambda-param"
+      ],
+      "text": "local _ = import \"test\"\n\nfunction qualified(v: value): boolean\n  local unused = 1\n  return v is _.Context\nend\n\nfunction qualified_cast(v: value): _.Context\n  local unused = 1\n  return v as _.Context\nend\n\nfunction qualified_lambda(): function (value): boolean\n  return function (unused: value): boolean\n    local check = function (v: value): boolean return v is _.Context end\n    return check(1)\n  end\nend\n\nfunction annotated(): function (value): (_.Context?)\n  return function (unused: value): _.Context?\n    return nil\n  end\nend\n"
+    },
+    {
+      "file": "shorthand.titan",
+      "name": "shorthand",
+      "rules": [
+        "prefer-record-call-shorthand"
+      ],
+      "text": "local geo = import \"geo\"\n\nrecord Point\n  x: integer\n  y: integer\nend\n\nrecord Box<|T|>\n  item: T\nend\n\nfunction Box.new<|U|>(src: U, f: function (U): (T)): Box<|T|>\n  return { item = f(src) }\nend\n\nunion Shape\n  circle()\nend\n\nfunction Shape.new(): Shape\n  return Shape.circle()\nend\n\nfunction make(): (Point, Point, Point, Box<|integer|>, function (integer, integer): (Point), geo.Point, Shape)\n  local a = Point.new(1, 2) --! prefer-record-call-shorthand\n  local b = Point(3, 4)\n  local c = Point.new { x = 1, y = 2 } --! prefer-record-call-shorthand\n  local d = Box<|integer|>.new<|string|>(\"ok\", function (s: string): integer return #s end)\n  local ctor: function (integer, integer): (Point) = Point.new\n  local e = geo.Point.new(5, 6) --! prefer-record-call-shorthand\n  local s = Shape.new()\n  return a, b, c, d, ctor, e, s\nend\n\nrecord Holder<|T|>\n  item: T?\nend\n\nlocal function create(): value\n  return Holder<|integer|>.new(nil) --! prefer-record-call-shorthand\nend\n\nfunction created(): value\n  return create()\nend\n"
+    },
+    {
+      "file": "testsig.titan",
+      "name": "testsig",
+      "rules": [
+        "unmatched-public-test-signature"
+      ],
+      "text": "local test = import \"test\"\n\ntype Ctx = test.Context\n\nfunction test_ok(t: test.Context)\n  test.assert(t:name() ~= \"\")\nend\n\nfunction test_alias(t: Ctx)\n  test.assert(t:name() ~= \"\")\nend\n\nfunction test_missing() --! unmatched-public-test-signature\nend\n\nfunction test_wrong(n: integer) --! unmatched-public-test-signature\n  test.assert(n > 0)\nend\n\nfunction test_two(t: test.Context, n: integer) --! unmatched-public-test-signature\n  test.assert(n > 0)\nend\n\nlocal function test_helper(n: integer): integer\n  return n\nend\n\nfunction helper_test(n: integer): integer\n  return test_helper(n)\nend\n\nfunction test_generic<|T|>(x: T): T --! unmatched-public-test-signature\n  return x\nend\n"
+    },
+    {
+      "file": "notest.titan",
+      "name": "notest",
+      "negative": true,
+      "rules": [
+        "unmatched-public-test-signature"
+      ],
+      "text": "function test_wrong(n: integer): integer\n  return n\nend\n"
+    },
+    {
+      "file": "unions.titan",
+      "name": "unions",
+      "rules": [
+        "union-identity-equality"
+      ],
+      "text": "local async = import \"async\"\nlocal http = import \"http\"\nlocal reflect = import \"reflect\"\nlocal uv = import \"uv\"\nlocal websocket = import \"websocket\"\n\nunion Mode\n  fast()\n  slow()\nend\n\nlocal cached_mode = Mode.fast()\n\nfunction Mode.cached(): Mode\n  return cached_mode\nend\n\nfunction async_rows(a: async.Result<|integer, string|>, b: async.Result<|integer, string|>): boolean\n  if a == async.Result<|integer, string|>.success(1) then return true end --! union-identity-equality\n  return a == b\nend\n\nfunction async_nil(a: async.Result<|integer, string|>?): boolean\n  return a == nil\nend\n\nfunction uv_rows(m: uv.run_mode): boolean\n  if m == uv.run_mode.default() then return true end --! union-identity-equality\n  return m == uv.RUN_DEFAULT\nend\n\nfunction http_rows(r: http.RedirectMode, c: http.CacheMode, cr: http.CredentialsMode, q: http.RequestMode): boolean\n  if r == http.RedirectMode.follow() then return true end --! union-identity-equality\n  if c ~= http.CacheMode.reload() then return true end --! union-identity-equality\n  if cr == http.CredentialsMode.omit() then return true end --! union-identity-equality\n  return q == http.RequestMode.cors() --! union-identity-equality\nend\n\nfunction reflect_rows(a: reflect.Type, b: reflect.Type): boolean\n  if reflect.Type.is_integer() == a then return true end --! union-identity-equality\n  return a ~= b\nend\n\nfunction websocket_rows(k: websocket.MessageType): boolean\n  if k == websocket.MessageType.text() then return true end --! union-identity-equality\n  if websocket.MessageType.binary() ~= k then return true end --! union-identity-equality\n  return k == websocket.TEXT or k ~= websocket.BINARY\nend\n\nfunction user_rows(u1: Mode, u2: Mode): boolean\n  return u1 == u2 or u1 == Mode.cached() or u1 == Mode.fast()\nend\n"
+    },
+    {
+      "file": "titan/async/user.titan",
+      "name": "titan.async.user",
+      "negative": true,
+      "rules": [
+        "union-identity-equality"
+      ],
+      "text": "union U\n  a()\n  b()\nend\n\nfunction eq(x: U, y: U): boolean\n  return x == y or x == U.a()\nend\n"
+    },
+    {
+      "file": "imports.titan",
+      "name": "imports",
+      "rules": [
+        "stdlib-import-spelling"
+      ],
+      "text": "local strings = import \"titan.string\" --! stdlib-import-spelling\nlocal filesystem = import \"titan.fs\" --! stdlib-import-spelling\nlocal math = import \"math\"\nlocal collab = import \"collab.titan\"\n\nfunction use(): integer\n  return #strings.upper(\"x\") + math.floor(1.5) + #filesystem.read_file(\"x\") + collab.Item(1).id\nend\n"
+    },
+    {
+      "file": "consts.titan",
+      "name": "consts",
+      "rules": [
+        "prefer-const-local-field",
+        "prefer-const-local"
+      ],
+      "text": "foreign import \"time.h\"\n\n-- Every unmarked field of a 'local record' is module-private as well.\nlocal record Session\n  local token: string --! prefer-const-local-field\n  local uses: integer\n  label: string --! prefer-const-local-field\n  note: string\n  const name: string\n  local const fixed: integer\n  local stamp: foreign tm\n  start: foreign tm\nend\n\nrecord Public\n  value: integer\nend\n\nlocal function Session:bump(): integer\n  self.uses = self.uses + 1\n  self.note = \"bumped\"\n  return self.uses + #self.token + #self.label + #self.note + #self.name + self.fixed\nend\n\nfunction locals(n: integer): integer\n  local limit = 10 --! prefer-const-local\n  local total = 0\n  total = total + n\n  const fixed = 1\n  local a, b = 1, 2\n  local t = foreign tm.new()\n  t.tm_year = 1\n  local unused = 5\n  local omitted: value\n  return limit + total + fixed + a + b + (t.tm_year as integer) + (omitted == nil and 0 or 1)\nend\n"
+    },
+    {
+      "file": "booleans.titan",
+      "name": "booleans",
+      "rules": [
+        "boolean-option-silent-truthiness-local"
+      ],
+      "text": "function conditions(flag: boolean?, other: boolean): integer\n  if flag then return 1 end\n  if not flag then return 2 end\n  while flag do flag = false end\n  repeat flag = nil until flag\n  if flag == nil then return 3 end\n  if other then return 4 end\n  return 0\nend\n\nfunction truthiness(flags: {boolean}, i: integer): boolean\n  local active = flags[i] --! boolean-option-silent-truthiness-local\n  const fixed = flags[i] --! boolean-option-silent-truthiness-local\n  local kept? = flags[i]\n  const kept_const? = flags[i]\n  local typed: boolean = flags[i]\n  return active and fixed and (kept or kept_const or typed)\nend\n"
+    },
+    {
+      "file": "tautological_bool.titan",
+      "name": "tautological_bool",
+      "rules": [
+        "tautological-boolean-test"
+      ],
+      "text": "local function supply(): value\n  return 1\nend\n\nlocal function generic_check<|T|>(x: T): boolean\n  return x is boolean --! tautological-boolean-test\nend\n\nfunction checks(v: value, opt: boolean?, n: integer, b: boolean, fb: foreign bool): boolean\n  const a = v is boolean --! tautological-boolean-test\n  const c = v is boolean? --! tautological-boolean-test\n  const d = opt is boolean --! tautological-boolean-test\n  const e = n is boolean --! tautological-boolean-test\n  const f = supply() is boolean --! tautological-boolean-test\n  const g = generic_check<|integer|>(n)\n  -- Near misses that must stay silent:\n  const ok1 = b is boolean\n  const ok2 = opt is boolean?\n  const ok3 = fb is boolean\n  const ok4 = v is integer\n  const ok5 = v is string\n  const ok6 = v is nil\n  const ok7 = (v == true or v == false)\n  return a and c and d and e and f and g and ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7\nend\n"
+    },
+    {
+      "file": "falsy_ternary.titan",
+      "name": "falsy_ternary",
+      "rules": [
+        "falsy-ternary-branch"
+      ],
+      "text": "record Item\n  value: integer\nend\n\nlocal function check_flag(b: boolean): boolean\n  return b\nend\n\nlocal function opt_item(flag: boolean): Item?\n  if flag then return Item { value = 1 } end\n  return nil\nend\n\nfunction cases(cond: boolean, flag: boolean, other: boolean, dyn: value,\n               fallback: Item, rec: Item, items: {Item}, opt_flag: boolean?): integer\n  const a = cond and flag or other --! falsy-ternary-branch\n  const b? = cond and opt_item(flag) or opt_item(other) --! falsy-ternary-branch\n  const b_bool = cond and opt_flag or true --! falsy-ternary-branch\n  const c = cond and (nil as Item?) or fallback --! falsy-ternary-branch\n  const c_nil = cond and nil or nil --! falsy-ternary-branch\n  const d = cond and dyn or (fallback as value) --! falsy-ternary-branch\n  const e = cond and false or true --! falsy-ternary-branch\n  if check_flag(cond and flag or other) then --! falsy-ternary-branch\n    return 1\n  end\n  -- Near misses: boolean-algebra condition spines, parenthesized boolean algebra,\n  -- idiomatic non-optional defaults from truthy T? (such as `k <= #xs and xs[k] or def`),\n  -- and definitely-truthy true-branch expressions (including boxed records).\n  if cond and flag or other then return 2 end\n  while cond and flag or other do break end\n  repeat break until cond and flag or other\n  if not (cond and flag or other) then return 3 end\n  const grouped = (cond and flag) or other\n  const idx_def = (1 <= #items) and items[1] or fallback\n  const num = cond and 1 or 0\n  const zero = cond and 0 or 1\n  const text = cond and \"\" or \"fallback\"\n  const lit_true = cond and true or false\n  const boxed: value = cond and (rec as value) or (fallback as value)\n  if a and b_bool and e and grouped and lit_true and boxed ~= nil and c_nil == nil then\n    return (b ~= nil and b.value or 0) + idx_def.value + c.value + num + zero + #text + (d ~= nil and 1 or 0)\n  end\n  return 0\nend\n"
+    },
+    {
+      "file": "cnumbers.titan",
+      "name": "cnumbers",
+      "rules": [
+        "c-number-condition"
+      ],
+      "text": "function conditions(n: foreign int, d: foreign double, b: foreign bool,\n                    ob: (foreign bool)?, p: foreign *int, flag: boolean): integer\n  if n then return 1 end --! c-number-condition\n  if d then return 2 end --! c-number-condition\n  while n do n = n - 1 end --! c-number-condition\n  repeat n = n + 1 until n --! c-number-condition\n  if not d then return 3 end --! c-number-condition\n  local x = n and flag --! c-number-condition\n  local y = d or flag --! c-number-condition\n  if b then return 4 end\n  if not b then return 5 end\n  if ob then return 6 end\n  if p then return 7 end\n  if n ~= 0 then return 8 end\n  if b and flag then return 9 end\n  if flag and n ~= 0 then return 10 end\n  if x and y then return 11 end\n  return 0\nend\n"
+    },
+    {
+      "file": "iface.titan",
+      "name": "iface",
+      "rules": [
+        "ephemeral-interface-map-key"
+      ],
+      "text": "interface Keyed\n  function id(): integer\nend\n\nrecord Item\n  const code: integer\nend\n\nfunction Item:id(): integer\n  return self.code\nend\n\nfunction lookup(cache: {Keyed: string}, item: Item): string?\n  return cache[item] --! ephemeral-interface-map-key\nend\n\nfunction store(cache: {Keyed: string}, item: Item)\n  cache[item] = \"x\" --! ephemeral-interface-map-key\nend\n\nfunction reuse(cache: {Keyed: string}, item: Item): string?\n  local key: Keyed = item\n  cache[key] = \"ok\"\n  return cache[key]\nend\n"
+    },
+    {
+      "file": "errors.titan",
+      "name": "errors",
+      "rules": [
+        "catch-reraise-resets-trace",
+        "extra-do-block-around-try"
+      ],
+      "text": "local function risky()\nend\n\nfunction reraise()\n  risky()\ncatch\n  raise error --! catch-reraise-resets-trace\nend\n\nfunction bare()\n  risky()\ncatch\n  raise\nend\n\nfunction with_trace()\n  risky()\ncatch\n  raise error, traceback\nend\n\nfunction in_lambda()\n  risky()\ncatch\n  local again = function () raise error end\n  again()\nend\n\nfunction nested()\n  risky()\ncatch\n  local outer = error\n  do\n    risky()\n  catch\n    raise error --! catch-reraise-resets-trace\n  end\n  raise outer\nend\n\nfunction in_finally()\n  do --! extra-do-block-around-try\n    risky()\n  catch\n    defer raise error\n    risky()\n  end\nend\n\nfunction wrapped(): integer?\n  do --! extra-do-block-around-try\n    return 1\n  catch\n    return nil\n  end\nend\n\nfunction direct(): integer?\n  return 1\ncatch\n  return nil\nend\n\nfunction narrowed(): integer\n  local n = 1\n  do\n    n = 2\n  catch\n    return 0\n  end\n  return n\nend\n\nfunction loop_body(count: integer)\n  for _ = 1, count do\n    do --! extra-do-block-around-try\n      risky()\n    catch\n      risky()\n    end\n  end\nend\n\ndo\n  do\n    risky()\n  catch\n    risky()\n  end\nend\n"
+    },
+    {
+      "file": "records.titan",
+      "name": "records",
+      "rules": [
+        "duplicate-record-literal-field",
+        "dso-imported-record-literal",
+        "dso-closed-union-case"
+      ],
+      "text": "local geo = import \"geo\"\nlocal collab = import \"collab.titan\"\nlocal http = import \"http\"\nlocal uv = import \"uv\"\n\nrecord Pair\n  x: integer\n  y: integer\nend\n\nunion Local\n  a()\n  b()\nend\n\nfunction dup(): Pair\n  return { x = 1, y = 2, x = 3 } --! duplicate-record-literal-field\nend\n\nfunction clean(): Pair\n  return { x = 1, y = 2 }\nend\n\nfunction container(): uv.stdio_container_t\n  return { flags = 0, data = uv.stdio_data_t.fd(-1) } --! dso-imported-record-literal\nend\n\nfunction via_ctor(): uv.stdio_container_t\n  return uv.stdio_container_t(0, uv.stdio_data_t.fd(-1))\nend\n\nfunction source_owner(): geo.Point\n  return { x = 0, y = 0 }\nend\n\nfunction collab_literal(): collab.Item\n  return { id = 1 }\nend\n\nfunction describe(mode: http.RedirectMode): integer\n  case mode --! dso-closed-union-case\n  when follow() then return 1\n  when error() then return 2\n  when manual() then return 3\n  end\nend\n\nfunction describe_else(mode: http.RedirectMode): integer\n  case mode\n  when follow() then return 1\n  else return 0\n  end\nend\n\nfunction source_union(s: geo.Status): string\n  case s\n  when ok() then return \"ok\"\n  when failed(msg) then return msg\n  end\nend\n\nfunction local_case(l: Local): integer\n  case l\n  when a() then return 1\n  when b() then return 2\n  end\nend\n\nfunction collab_case(k: collab.Kind): integer\n  case k\n  when one() then return 1\n  when two() then return 2\n  end\nend\n"
+    },
+    {
+      "file": "definite_assignment.titan",
+      "name": "definite_assignment",
+      "rules": [
+        "unused-local-binding",
+        "prefer-const-local",
+        "dso-closed-union-case"
+      ],
+      "text": "local http = import \"http\"\n\nlocal function compute(): integer\n  return 1\nend\n\nfunction da_locals(mode: http.RedirectMode): integer\n  local unused_da: integer --! unused-local-binding\n  local unused_nil: integer? --! unused-local-binding\n  local assigned_once: integer\n  assigned_once = 1\n  local from_case: integer\n  case mode --! dso-closed-union-case\n  when follow() then from_case = 1\n  when error() then from_case = 2\n  when manual() then from_case = 3\n  end\n  local from_else: integer\n  case mode\n  when follow() then from_else = 1\n  when error() then from_else = 2\n  when manual() then from_else = 3\n  else from_else = 4\n  end\n  local from_falling_else: integer\n  case mode --! dso-closed-union-case\n  when follow() then from_falling_else = 1\n  when error() then from_falling_else = 2\n  when manual() then from_falling_else = 3\n  else local ignored = 0 --! unused-local-binding\n  end\n  local from_break: integer\n  while true do\n    case mode --! dso-closed-union-case\n    when follow() then from_break = 1; break\n    when error() then from_break = 2; break\n    when manual() then from_break = 3; break\n    end\n    break\n  end\n  local repeated: integer\n  repeat\n    local unused_body = 1 --! unused-local-binding\n    repeated = compute()\n  catch\n    local unused_catch = 2 --! unused-local-binding\n    repeated = 0\n  until repeated >= 0\n  return assigned_once + from_case + from_else + from_falling_else + from_break + repeated\nend\n"
+    },
+    {
+      "file": "gcs.titan",
+      "name": "gcs",
+      "rules": [
+        "gc-finalizable-non-collectable-arg",
+        "gc-finalizable-captures-target"
+      ],
+      "text": "local gc = import \"gc\"\n\nrecord Handle\n  closed: boolean\nend\n\nfunction bad()\n  gc.finalizable(42, function (_: integer) end) --! gc-finalizable-non-collectable-arg\n  gc.finalizable(\"text\", function (_: string) end) --! gc-finalizable-non-collectable-arg\nend\n\nfunction captures(): (Handle, Handle)\n  local h = Handle(false)\n  gc.finalizable(h, function (_: Handle) h.closed = true end) --! gc-finalizable-captures-target\n  local k = Handle(false)\n  gc.finalizable(k, function (target: Handle) target.closed = true end)\n  return h, k\nend\n\nfunction ok_value(x: value)\n  gc.finalizable<|value|>(x, function (_: value) end)\nend\n"
+    },
+    {
+      "file": "races.titan",
+      "name": "races",
+      "rules": [
+        "race-any-unmanaged-losers"
+      ],
+      "text": "local async = import \"async\"\nlocal timer = import \"timer\"\n\nfunction race_inline(): integer\n  local work = async.run(function (): integer\n    timer.sleep(5)\n    return 1\n  end)\n  case async.any_two(work, async.run(function (): nil --! race-any-unmanaged-losers\n    timer.sleep(20)\n    return nil\n  end))\n  when first(v) then return v\n  when second() then work:cancel(); async.join(work); return 0\n  when none() then return -1\n  end\nend\n\nfunction race_managed(): integer\n  local work = async.run(function (): integer\n    timer.sleep(5)\n    return 1\n  end)\n  local deadline = async.run(function (): nil\n    timer.sleep(20)\n    return nil\n  end)\n  case async.any_two(work, deadline)\n  when first(v) then deadline:cancel(); async.join(deadline); return v\n  when second() then work:cancel(); async.join(work); return 0\n  when none() then return -1\n  end\nend\n"
+    },
+    {
+      "file": "cexports.titan",
+      "name": "cexports",
+      "rules": [
+        "header-dependent-public-c-export"
+      ],
+      "text": "foreign import \"time.h\"\n\nfunction make_tm(): foreign tm --! header-dependent-public-c-export\n  local t = foreign tm.new()\n  t.tm_year = 1\n  return t\nend\n\nlocal function hidden(): foreign tm\n  local t = foreign tm.new()\n  t.tm_year = 2\n  return t\nend\n\nrecord Stamp\n  year: integer\n  local raw: foreign tm\nend\n\nrecord Exposed\n  raw: foreign tm --! header-dependent-public-c-export\nend\n\nunion Holder\n  held(stamp: foreign tm) --! header-dependent-public-c-export\n  empty()\nend\n\nfunction portable(n: foreign int): foreign int\n  return n\nend\n\nfunction use_hidden(): integer\n  return hidden().tm_year as integer\nend\n"
+    },
+    {
+      "file": "cgraph_a.titan",
+      "name": "cgraph_a",
+      "rules": [
+        "header-dependent-public-c-export"
+      ],
+      "text": "foreign import \"time.h\"\n\nrecord Inner\n  raw: foreign tm --! header-dependent-public-c-export\nend\n\nrecord Outer\n  inner: Inner --! header-dependent-public-c-export\nend\n\nfunction public(outer: Outer): Outer --! header-dependent-public-c-export\n  return outer\nend\n\nrecord A\n  b: B? --! header-dependent-public-c-export\n  raw: foreign tm --! header-dependent-public-c-export\nend\n\nrecord B\n  a: A? --! header-dependent-public-c-export\nend\n\nunion Either\n  left(b: B) --! header-dependent-public-c-export\n  none()\nend\n\nfunction take_b(b: B): integer --! header-dependent-public-c-export\n  return b.a == nil and 0 or 1\nend\n\nrecord Hidden\n  local raw: foreign tm\nend\n\nrecord Wraps\n  hidden: Hidden\nend\n\nfunction wraps(w: Wraps): Wraps\n  return w\nend\n"
+    },
+    {
+      "file": "cgraph_b.titan",
+      "name": "cgraph_b",
+      "rules": [
+        "header-dependent-public-c-export"
+      ],
+      "text": "foreign import \"time.h\"\n\nfunction take_b(b: B): integer --! header-dependent-public-c-export\n  return b.a == nil and 0 or 1\nend\n\nrecord B\n  a: A? --! header-dependent-public-c-export\nend\n\nrecord A\n  raw: foreign tm --! header-dependent-public-c-export\n  b: B? --! header-dependent-public-c-export\nend\n"
+    },
+    {
+      "file": "packaging_tests.titan",
+      "name": "packaging_tests",
+      "negative": true,
+      "rules": [
+        "header-dependent-public-c-export",
+        "dso-imported-record-literal",
+        "dso-closed-union-case"
+      ],
+      "text": "foreign import \"time.h\"\nlocal http = import \"http\"\nlocal test = import \"test\"\nlocal uv = import \"uv\"\n\nrecord Fixture\n  raw: foreign tm\nend\n\nfunction test_modes(t: test.Context)\n  local mode = http.RedirectMode.follow()\n  local container: uv.stdio_container_t = { flags = 0, data = uv.stdio_data_t.fd(-1) }\n  case mode\n  when follow() then test.assert(container.flags == 0, t:name())\n  when error() then test.assert(false)\n  when manual() then test.assert(false)\n  end\nend\n"
+    },
+    {
+      "file": "clean.titan",
+      "name": "clean",
+      "rules": [],
+      "text": "record Runner\n  count: integer\nend\n\nfunction Runner.new(count: integer): Runner\n  return { count = count }\nend\n\nfunction Runner:run(): integer\n  return self.count\nend\n\nfunction Runner:spawn(): integer\n  return self.count\nend\n\nfunction Runner:to_transfer_payload(): string\n  return \"payload\"\nend\n\nunion Shape\n  circle()\nend\n\nfunction Shape.new(): Shape\n  return Shape.circle()\nend\n\nlocal function run(n: integer): integer\n  return n\nend\n\nlocal function spawn(n: integer): integer\n  return n\nend\n\nlocal function finalizable(n: integer): integer\n  return n\nend\n\nlocal function ipairs(n: integer): integer\n  return n\nend\n\nfunction use(async: Runner, gc: Runner, json: Runner, thread: Runner): integer\n  async:run()\n  gc:spawn()\n  json:to_transfer_payload()\n  Shape.new()\n  return run(1) + spawn(2) + finalizable(3) + ipairs(4) + thread:run() + Runner(5).count\nend\n"
+    }
+  ],
+  "providers": {
+    "collab.titan": "record Item\n  id: integer\nend\n\nunion Kind\n  one()\n  two()\nend\n",
+    "geo.titan": "record Point\n  x: integer\n  y: integer\nend\n\nunion Status\n  ok(code: integer)\n  failed(msg: string)\nend\n"
+  }
+}

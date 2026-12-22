@@ -1,0 +1,174 @@
+-- Shared browser loader assembly used by both the native/browser CLI
+-- (`build/browser.titan`) and the in-memory playground (`playground/trace.titan`).
+-- Embeds only the reviewed SDK sources required by linked capabilities.
+
+record LoaderSources
+  const factory: string
+  const browser: string
+  const vfs: string?
+  const sql: string?
+  const worker: string?
+  const sqlite: string?
+  const process: string?
+  const threads: string?
+end
+
+record Companion
+  const name: string
+  const bytes: string
+end
+
+record Loader
+  const mjs: string
+  const companions: const {Companion}
+end
+
+local function hex_digest(bytes: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #bytes do out:write(strings.format("%02x", (strings.byte(bytes, i)))) end
+  return out:drain()
+end
+
+local function js_quote(name: string): string
+  const text = strings.writer()
+  defer text:close()
+  text:write('"')
+  local first = 1
+  for i = 1, #name do
+    const byte = strings.byte(name, i)
+    if byte < 32 or byte == 34 or byte == 92 then
+      text:write(strings.sub(name, first, i - 1))
+      text:write(strings.format("\\u%04x", byte))
+      first = i + 1
+    end
+  end
+  text:write(strings.sub(name, first))
+  text:write('"')
+  return text:drain()
+end
+
+local function sdk_failure(message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.link(), diagnostic.Severity.error(),
+                          diagnostic.Reason.external(nil, "BrowserSDK", message))
+end
+
+local function replace_single(text: string, from: string, to: string): string?
+  const first?, last? = strings.find(text, from)
+  if not first or not last or strings.find(text, from, last + 1) then return nil end
+  return strings.sub(text, 1, first - 1) .. to .. strings.sub(text, last + 1)
+end
+
+local function inline_sdk_export(text: string, symbol: string): string?
+  return replace_single(text, "export function " .. symbol .. "(", "function " .. symbol .. "(")
+end
+
+--- Assemble the browser `.mjs` loader module and link-gated companion assets
+-- (`.worker.mjs`, `.sqlite3.wasm`) for one compiled image basename and
+-- 64-character lowercase hex image identity.
+function render_loader(basename: string, identity_hex: string, capabilities: Capabilities,
+                       sources: LoaderSources): diagnostic.Result<|Loader|>
+  const factory? = replace_single(sources.factory, "export default instantiate;", "")
+  if not factory then return diagnostic.Result.failed({sdk_failure("unexpected SDK export: export default instantiate;")}) end
+  const code, count = strings.gsub(factory, "\nexport function ", function(_: string): string return "\nfunction " end)
+  if count ~= 3 then return diagnostic.Result.failed({sdk_failure("unexpected browser factory interface")}) end
+
+  const runtime = strings.writer()
+  defer runtime:close()
+  runtime:write(code)
+
+  const companions: {Companion} = {}
+  local binding, located, boot = "", "", ""
+  local storage, sql = false, false
+  case capabilities.storage
+  when vfs() then storage = true
+  when sql() then storage, sql = true, true
+  end
+  if storage then
+    const vfs_src? = sources.vfs
+    const worker_src? = sources.worker
+    if not vfs_src or not worker_src then
+      return diagnostic.Result.failed({sdk_failure("missing browser storage sources")})
+    end
+    const vfs_inlined? = inline_sdk_export(vfs_src, "titanBrowserStorage")
+    if not vfs_inlined then
+      return diagnostic.Result.failed({sdk_failure("unexpected SDK export: export function titanBrowserStorage(")})
+    end
+    runtime:write(vfs_inlined)
+    const worker_name = basename .. ".worker.mjs"
+    const file = js_quote(worker_name)
+    const worker_bytes = "// Titan-Generated-Browser-Worker: " .. identity_hex .. "\n" .. worker_src
+    companions[#companions + 1] = Companion(worker_name, worker_bytes)
+    binding = ", storage: titanBrowserStorage, worker: " .. file
+    located = "name === " .. file .. " ? new URL(" .. file .. ", import.meta.url).href : "
+    if sql then
+      const sql_src? = sources.sql
+      const service? = sources.sqlite
+      if not sql_src or not service then
+        return diagnostic.Result.failed({sdk_failure("missing browser sqlite sources")})
+      end
+      const sql_inlined? = inline_sdk_export(sql_src, "titanBrowserSql")
+      if not sql_inlined then
+        return diagnostic.Result.failed({sdk_failure("unexpected SDK export: export function titanBrowserSql(")})
+      end
+      runtime:write(sql_inlined)
+      const sqlite_name = basename .. ".sqlite3.wasm"
+      const filename = js_quote(sqlite_name)
+      companions[#companions + 1] = Companion(sqlite_name, service)
+      binding = binding .. ", sql: titanBrowserSql, sqlite: {wasm: " .. filename ..
+                ", sha256: " .. js_quote(hex_digest(sha256.digest(service))) .. "}"
+      located = located .. "name === " .. filename .. " ? new URL(" .. filename .. ", import.meta.url).href : "
+    end
+  end
+  if capabilities.process then
+    const proc_src? = sources.process
+    if not proc_src then return diagnostic.Result.failed({sdk_failure("missing browser process source")}) end
+    const proc_inlined? = inline_sdk_export(proc_src, "titanBrowserProcess")
+    if not proc_inlined then
+      return diagnostic.Result.failed({sdk_failure("unexpected SDK export: export function titanBrowserProcess(")})
+    end
+    runtime:write(proc_inlined)
+    binding = binding .. ", process: titanBrowserProcess"
+  end
+  if capabilities.threads then
+    const thr_src? = sources.threads
+    if not thr_src then return diagnostic.Result.failed({sdk_failure("missing browser thread source")}) end
+    const thr_inlined? = inline_sdk_export(thr_src, "titanBrowserThreads")
+    if not thr_inlined then
+      return diagnostic.Result.failed({sdk_failure("unexpected SDK export: export function titanBrowserThreads(")})
+    end
+    runtime:write(thr_inlined)
+    binding = binding .. ", threads: titanBrowserThreads"
+    boot = "titanBrowserThreads.boot?.(create);\n"
+  end
+  if capabilities.process or capabilities.threads then binding = binding .. ", moduleUrl: import.meta.url" end
+
+  const browser_inlined? = inline_sdk_export(sources.browser, "create")
+  if not browser_inlined then
+    return diagnostic.Result.failed({sdk_failure("unexpected SDK export: export function create(")})
+  end
+  const wasm, trace = js_quote(basename .. ".wasm"), js_quote(basename .. ".wasm.trace.gz")
+  runtime:write("\nconst titanCreate = (() => {\n")
+  runtime:write(browser_inlined)
+  runtime:write([[
+return create;
+})();
+function imageLocation(options, cached) {
+  if (options === null || typeof options !== 'object') throw new TypeError('browser options must be an object');
+  if (options.locateFile !== undefined && typeof options.locateFile !== 'function') {
+    throw new TypeError('browser locateFile must be a function');
+  }
+  const directory = (options.locateFile != null || cached) && !URL.canParse('.', import.meta.url)
+    ? '' : new URL('.', import.meta.url).href;
+  const locateFile = options.locateFile ?? (name => name.endsWith('.wasm.trace.gz') ? new URL(]])
+  runtime:write(trace .. ", import.meta.url).href : " .. located .. "new URL(" .. wasm .. ", import.meta.url).href);\n")
+  runtime:write("  return {directory, locateFile};\n}\n")
+  const facts = "identity: " .. js_quote(identity_hex) .. ", wasm: " .. wasm .. ", directory"
+  runtime:write("export function compile(options = {}) {\n  const {directory, locateFile} = imageLocation(options, false);\n")
+  runtime:write("  return compileBundle({...options, locateFile}, {" .. facts .. "});\n}\n")
+  runtime:write("export default function create(options = {}) {\n")
+  runtime:write("  const cached = options?.wasmModule !== undefined && options?.traceBytes !== undefined;\n")
+  runtime:write("  const {directory, locateFile} = imageLocation(options, cached);\n")
+  runtime:write("  return titanCreate(instantiate, {...options, locateFile}, {" .. facts .. binding .. "});\n}\n" .. boot)
+  return diagnostic.Result.ok(Loader(runtime:drain(), companions as const {Companion}))
+end
