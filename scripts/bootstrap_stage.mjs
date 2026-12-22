@@ -7,6 +7,7 @@ import {closeSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, open
   realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, relative, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {resolveWasiSdk} from './compiler_link.mjs';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const dir = path => { mkdirSync(path, {recursive: true}); return path; };
@@ -40,7 +41,13 @@ function environment(root, browser) {
   for (const key of ['OPENSSL_PKG_CONFIG', 'LD_LLD', ...(browser ? ['WASI_SDK_PATH', 'BINARYEN_ROOT', 'WASM_OPT'] : [])]) {
     if (process.env[key]) env[key] = resolve(process.env[key]);
   }
-  if (browser) assert(env.WASI_SDK_PATH && env.WASM_OPT, 'set WASI_SDK_PATH and WASM_OPT');
+  if (browser) {
+    if (!env.WASI_SDK_PATH) {
+      const wasi = resolveWasiSdk(process.env);
+      if (wasi) env.WASI_SDK_PATH = wasi;
+    }
+    assert(env.WASI_SDK_PATH && (env.WASM_OPT || env.BINARYEN_ROOT), 'set WASI_SDK_PATH and WASM_OPT or BINARYEN_ROOT');
+  }
   return env;
 }
 

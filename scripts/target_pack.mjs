@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseBrowserTargetPack } from '../titan-runtime/playground/llvm_worker.mjs';
+import { resolveWasiSdk, resolveWasmOpt } from './compiler_link.mjs';
 import { buildLayoutProbe } from './llvm_worker.mjs';
 
 const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
@@ -208,11 +209,12 @@ const hostSpecs = {
 };
 
 export function createTargetPack(root, label, profile, probe, runtimeDir = resolve('titan-runtime'), basePrefix) {
-  const { WASI_SDK_PATH: wasi, LIBBT_DIR = 'libbacktrace' } = process.env;
+  const { LIBBT_DIR = 'libbacktrace' } = process.env;
   // Component tests may borrow their base from S0. An ABI 3 staging job
   // supplies its complete prefix; never mix the two inventories.
   const sdk = basePrefix === undefined ? process.env.TITAN_S0_PREFIX : basePrefix;
   const wasm = label === 'browser';
+  const wasi = wasm ? resolveWasiSdk() : null;
   const linux = label === 'linux';
   const darwin = label === 'darwin';
   const windows = label === 'windows';
@@ -220,7 +222,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   assert(wasm || (host && host.check()),
     'this builder requires browser or the matching native host (linux x64, darwin arm64, or windows x64)');
   assert(profile === 'validation' || profile === 'production', 'unknown pack profile');
-  assert(sdk && (!wasm || wasi), 'set TITAN_S0_PREFIX and, for browser, WASI_SDK_PATH');
+  assert(sdk && (!wasm || wasi), 'set TITAN_S0_PREFIX and, for browser, WASI_SDK_PATH or wasi-sdk 34 on PATH');
   const exe = process.platform === 'win32' ? '.exe' : '';
   const triple = wasm ? 'wasm32-unknown-wasip1' : host.triple;
   const cpu = wasm ? 'generic' : host.cpu;
@@ -371,7 +373,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     : windows ? (process.env.LD_LLD || join(bin, 'ld.lld.exe'))
     : (process.env.LD_LLD || 'ld.lld');
   const tools = [driver, cc, ar, linker,
-    wasm ? (process.env.WASM_OPT || `wasm-opt${exe}`) : join(bin, `llvm-objcopy${exe}`)];
+    wasm ? resolveWasmOpt() : join(bin, `llvm-objcopy${exe}`)];
   const identity = toolIdentity(tools);
   return writePack(root, facts, {
     profile, identity, sysroot, includes, defines, startup: [], runtime, providers: [], headers: Buffer.concat(headers),

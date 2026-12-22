@@ -9,6 +9,7 @@ import {closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdte
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {resolveWasiSdk} from './compiler_link.mjs';
 import {buildLayoutProbe} from './llvm_worker.mjs';
 import {providerSupport} from './provider_support.mjs';
 import {createTargetPack} from './target_pack.mjs';
@@ -334,8 +335,8 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
   assert(profile === 'validation' || profile === 'production', 'invalid base profile');
   const jobs = process.env.TITAN_JOBS || '4';
   assert.match(jobs, /^[1-9]\d*$/);
-  if (label === 'browser') assert(process.env.WASI_SDK_PATH, 'browser base requires WASI_SDK_PATH');
-  const wasi = label === 'browser' ? resolve(process.env.WASI_SDK_PATH) : null;
+  const wasi = label === 'browser' ? resolveWasiSdk() : null;
+  if (label === 'browser') assert(wasi, 'browser base requires WASI_SDK_PATH or wasi-sdk 34 on PATH');
   const darwin = label === 'darwin';
   const windows = label === 'windows';
   const exe = process.platform === 'win32' ? '.exe' : '';

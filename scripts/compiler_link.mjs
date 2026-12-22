@@ -2,9 +2,9 @@
 // Only opaque object bytes and a closed operation code cross this boundary.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 
 const limit = 512 * 1024 * 1024;
 const sha = data => createHash('sha256').update(data).digest();
@@ -94,12 +94,38 @@ function resolveDsymutil(clang, override) {
   return 'dsymutil';
 }
 
+export function resolveWasmOpt(env = process.env) {
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  if (env.WASM_OPT) return env.WASM_OPT;
+  if (env.BINARYEN_ROOT) return join(env.BINARYEN_ROOT, 'bin', `wasm-opt${exe}`);
+  return 'wasm-opt';
+}
+
+export function resolveWasiSdk(env = process.env) {
+  if (env.WASI_SDK_PATH) return resolve(env.WASI_SDK_PATH);
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  for (const entry of (env.PATH || '').split(delimiter)) {
+    if (!entry) continue;
+    const clang = join(entry, `clang${exe}`);
+    const versionFile = join(entry, '..', 'VERSION');
+    try {
+      accessSync(clang, constants.X_OK);
+      if (!statSync(clang).isFile() || !statSync(versionFile).isFile()) continue;
+      if (readFileSync(versionFile, 'utf8').trimStart().startsWith('34.')) {
+        return resolve(entry, '..');
+      }
+    } catch {}
+  }
+  return null;
+}
+
 export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = process.env.LD_LLD || '',
-  wasi = process.env.WASI_SDK_PATH, optimizer = process.env.WASM_OPT || 'wasm-opt',
+  wasi = resolveWasiSdk(), optimizer = resolveWasmOpt(),
   dsymutil = process.env.TITAN_DSYMUTIL || '', dsymName = null,
   extraLinkFlags = [], onArchive, onDsym } = {}) {
   const pack = readPack(dir);
   const browser = pack.label === 'browser';
+  if (browser) expect(wasi, 'browser link requires WASI_SDK_PATH or wasi-sdk 34 on PATH');
   const linux = pack.label === 'linux';
   const darwin = pack.label === 'darwin';
   const windows = pack.label === 'windows';

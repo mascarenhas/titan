@@ -8,6 +8,7 @@ import {chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readF
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createAbi3Base} from './abi3_base.mjs';
+import {resolveWasmOpt} from './compiler_link.mjs';
 import {openCompiler, openSeed, providerManifest, toGuestPath} from './compiler_seed.mjs';
 import {buildLayoutProbe, buildQuery, buildWorker} from './llvm_worker.mjs';
 import {verifySeed} from './seed_integrity.mjs';
@@ -295,7 +296,7 @@ export class Destination {
     this.tools = {query, clang, ar, resources: text(clang, ['-print-resource-dir']), systemIncludes,
       ...(darwin && opensslMeta?.libDirs?.length ? {extraLinkFlags: opensslMeta.libDirs} : {})};
     if (browser) {
-      assert.match(text(process.env.WASM_OPT, ['--version']), /\bversion 133\b/);
+      assert.match(text(resolveWasmOpt(), ['--version']), /\bversion 133\b/);
       for (const name of browserAssets) copy(join('titan-runtime/browser', name), join(this.sdk, name));
       copy(join(base, 'lib/titan-browser/0.7/titan-sqlite3-service.wasm'), join(this.sdk, 'titan-sqlite3-service.wasm'));
       if (process.platform === 'win32') {
