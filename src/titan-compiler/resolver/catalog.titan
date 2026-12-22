@@ -79,7 +79,11 @@ local function Catalog:dormant(name: string, cancel: diagnostic.Cancel): Planned
     const archive = self.archives[i]
     case take(archive.image.index:lookup(name), cancel)
     when public(envelope) then
-      const view = take(metadata.read_public(envelope, name, self.target, metadata.reader(), cancel), cancel)
+      local view? = archive.image.index:cached_view(name, self.target)
+      if not view then
+        view = take<|types.InterfaceSnapshot|>(
+            metadata.read_public(envelope, name, self.target, metadata.reader(), cancel), cancel)
+      end
       const provider = Provider(view, archive.relative_path, archive.canonical_path, archive.image.digest, false)
       return Planned.frame(Frame(name, Input.compiled(provider), public_edges(view), {}, {}, 1))
     end
