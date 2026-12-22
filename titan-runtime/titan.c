@@ -205,6 +205,15 @@ typedef char titan_array_assert_length_width[
 #undef TITAN_ARRAY_EXPANSION
 #undef TITAN_ARRAY_TEXT
 
+/* A write in line also decides whether luaC_barrierback would act. */
+typedef char titan_array_assert_mark_bits[
+    (bitmask(BLACKBIT) == 0x20 && WHITEBITS == 0x18 &&
+     sizeof(((GCObject *)0)->marked) == 1) ? 1 : -1];
+typedef char titan_array_assert_mark_offset[
+    (offsetof(Table, marked) == offsetof(GCObject, marked) &&
+     offsetof(TString, marked) == offsetof(GCObject, marked) &&
+     offsetof(Udata, marked) == offsetof(GCObject, marked)) ? 1 : -1];
+
 const char *titan_publish_function_type_tag(lua_State *L,
                                             const char *registry_key,
                                             const char *candidate) {

@@ -1,0 +1,125 @@
+-- Arrays of strings, records, unions and other Arrays, which compiled code
+-- opens in line. As in array_fastpath_mod, Lua supplies the reference.
+local gc = import "gc"
+
+record Item
+  const name: string
+end
+
+record Other
+  const name: string
+end
+
+union Shape
+  dot()
+  line(length: integer)
+end
+
+function new_strings(): {string} return {} end
+function read_string(xs: {string}, i: integer): string? return xs[i] end
+function need_string(xs: {string}, i: integer): string return xs[i] end
+function write_string(xs: {string}, i: integer, x: string?) xs[i] = x end
+function count_strings(xs: {string}): integer return #xs end
+
+function new_items(): {Item} return {} end
+function read_item(xs: {Item}, i: integer): Item? return xs[i] end
+function need_item(xs: {Item}, i: integer): Item return xs[i] end
+function write_item(xs: {Item}, i: integer, x: Item?) xs[i] = x end
+function count_items(xs: {Item}): integer return #xs end
+
+function new_shapes(): {Shape} return {} end
+function read_shape(xs: {Shape}, i: integer): Shape? return xs[i] end
+function need_shape(xs: {Shape}, i: integer): Shape return xs[i] end
+function write_shape(xs: {Shape}, i: integer, x: Shape?) xs[i] = x end
+function count_shapes(xs: {Shape}): integer return #xs end
+
+function new_rows(): {{integer}} return {} end
+function read_row(xs: {{integer}}, i: integer): {integer}? return xs[i] end
+function need_row(xs: {{integer}}, i: integer): {integer} return xs[i] end
+function write_row(xs: {{integer}}, i: integer, x: {integer}?) xs[i] = x end
+function count_rows(xs: {{integer}}): integer return #xs end
+
+function row_of(...: integer): {integer} return {...} end
+function fixed_row_of(...: integer): const {integer} return {...} end
+function fixed_rows_of(x: const {integer}, y: const {integer}): const {const {integer}} return {x, y} end
+function read_fixed_row(xs: const {const {integer}}, i: integer): const {integer}? return xs[i] end
+function read_viewed_row(xs: const? {const? {integer}}, i: integer): const? {integer}? return xs[i] end
+function read_mixed_row(xs: {const {integer}}, i: integer): const {integer}? return xs[i] end
+function write_mixed_row(xs: {const {integer}}, i: integer, x: const {integer}?) xs[i] = x end
+function new_mixed_rows(): {const {integer}} return {} end
+
+-- A cast to an Array type checks the outer Array, never its elements.
+function new_values(): {value} return {} end
+function write_value(xs: {value}, i: integer, x: value) xs[i] = x end
+function freeze(xs: {value}): value return xs as const {value} end
+function strings_in(xs: value): {string} return xs as {string} end
+function items_in(xs: value): {Item} return xs as {Item} end
+function shapes_in(xs: value): {Shape} return xs as {Shape} end
+function rows_in(xs: value): {{integer}} return xs as {{integer}} end
+function fixed_rows_in(xs: value): const {const {integer}} return xs as const {const {integer}} end
+function viewed_rows_in(xs: value): const? {const? {integer}} return xs as const? {const? {integer}} end
+
+function spread_strings(xs: {string}): string
+  const join = function(...: string): string
+    local text = ""
+    for i = 1, #... do text = text .. ...[i] end
+    return text
+  end
+  return join(...xs)
+end
+
+function multiply(a: {{float}}, b: {{float}}, n: integer): {{float}}
+  const c: {{float}} = {}
+  for i = 1, n do
+    c[i] = {}
+    for j = 1, n do
+      local sum = 0.0
+      for k = 1, n do sum = sum + a[i][k] * b[k][j] end
+      c[i][j] = sum
+    end
+  end
+  return c
+end
+
+local function text_of(n: integer): string
+  -- Longer than the strings that Lua interns, so nothing else holds it.
+  return "a string that only one Array element refers to: " .. n
+end
+
+-- Replace elements while the collector is in every state it can reach, and
+-- count the elements that did not survive.
+function churn(rounds: integer, size: integer, collect: function(integer)): integer
+  const names: {string}, items: {Item}, shapes: {Shape}, rows: {{integer}} = {}, {}, {}, {}
+  const stamp: {integer} = {}
+  for i = 1, size do
+    names[i], items[i], shapes[i], rows[i], stamp[i] = text_of(i), Item(text_of(i)), Shape.line(i), {i, i + 1}, i
+  end
+  local lost = 0
+  for r = 1, rounds do
+    collect(r)
+    const i, n = (r * 7) % size + 1, r * 1000
+    names[i] = text_of(n)
+    items[i] = Item(text_of(n))
+    shapes[i] = Shape.line(n)
+    rows[i] = {n, n + 1}
+    stamp[i] = n
+    collect(-r)
+    const j = (r * 5) % size + 1
+    names[i], names[j] = names[j], names[i]
+    items[i], items[j] = items[j], items[i]
+    shapes[i], shapes[j] = shapes[j], shapes[i]
+    rows[i], rows[j] = rows[j], rows[i]
+    stamp[i], stamp[j] = stamp[j], stamp[i]
+    if r % 16 == 0 or r == rounds then
+      for k = 1, size do
+        const want = stamp[k]
+        local good = names[k] == text_of(want) and items[k].name == text_of(want)
+          and #rows[k] == 2 and rows[k][1] == want and rows[k][2] == want + 1
+        case shapes[k] when line(length) then good = good and length == want when dot() then good = false end
+        if not good then lost = lost + 1 end
+      end
+    end
+  end
+  gc.collect()
+  return lost
+end
