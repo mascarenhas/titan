@@ -2,7 +2,6 @@
 -- Only a partial block crosses a write boundary.
 local strings = import "string"
 
-local const mask = 0xffffffff
 local const rounds: const {integer} = {
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -15,8 +14,14 @@ local const rounds: const {integer} = {
 }
 
 record Context
-  local const state: {integer}
-  local const words: {integer}
+  local s0: foreign unsigned int
+  local s1: foreign unsigned int
+  local s2: foreign unsigned int
+  local s3: foreign unsigned int
+  local s4: foreign unsigned int
+  local s5: foreign unsigned int
+  local s6: foreign unsigned int
+  local s7: foreign unsigned int
   local count: integer
   local tail: string
   local result: string?
@@ -24,50 +29,95 @@ end
 
 function Context.new(): Context
   return {
-    state = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-             0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19},
-    words = {}, count = 0, tail = "", result = nil,
+    s0 = 0x6a09e667 as foreign unsigned int,
+    s1 = 0xbb67ae85 as foreign unsigned int,
+    s2 = 0x3c6ef372 as foreign unsigned int,
+    s3 = 0xa54ff53a as foreign unsigned int,
+    s4 = 0x510e527f as foreign unsigned int,
+    s5 = 0x9b05688c as foreign unsigned int,
+    s6 = 0x1f83d9ab as foreign unsigned int,
+    s7 = 0x5be0cd19 as foreign unsigned int,
+    count = 0, tail = "", result = nil,
   }
 end
 
-local function rotate(n: integer, bits: integer): integer
-  return ((n >> bits) | (n << (32 - bits))) & mask
+local k_table: owned unsigned int[]? = nil
+
+local function round_table(): owned unsigned int[]
+  const known? = k_table
+  if known then return known end
+  const table: owned unsigned int[] = foreign unsigned int.new_array(64)
+  for i = 1, 64 do table[i - 1] = rounds[i] as foreign unsigned int end
+  k_table = table
+  return table
 end
 
-local function Context:block(bytes: string, first: integer)
-  const w, state = self.words, self.state
-  -- This borrow stays inside one checked 64-byte block. No foreign storage
-  -- or native-endian casts are part of the representation.
+local function Context:blocks(bytes: string, first: integer, last: integer): integer
+  const table = round_table()
+  const k: foreign *unsigned int = table
+  local w_buf = foreign unsigned int.new_array(64)
+  const w: foreign *unsigned int = w_buf
+  -- Borrow stays strictly inside the checked 1-based [first, last] range.
   const data = bytes as foreign const *unsigned char
-  for i = 1, 16 do
-    const p = first - 1 + (i - 1) * 4
-    w[i] = ((data[p] as integer) << 24) | ((data[p + 1] as integer) << 16) |
-           ((data[p + 2] as integer) << 8) | (data[p + 3] as integer)
+  local s0 = self.s0
+  local s1 = self.s1
+  local s2 = self.s2
+  local s3 = self.s3
+  local s4 = self.s4
+  local s5 = self.s5
+  local s6 = self.s6
+  local s7 = self.s7
+  local pos = first
+  while last - pos >= 63 do
+    for i = 0, 15 do
+      const p = pos - 1 + i * 4
+      w[i] = ((data[p] as foreign unsigned int) << 24) |
+             ((data[p + 1] as foreign unsigned int) << 16) |
+             ((data[p + 2] as foreign unsigned int) << 8) |
+             (data[p + 3] as foreign unsigned int)
+    end
+    for i = 16, 63 do
+      const x = w[i - 15]
+      const y = w[i - 2]
+      const r0 = ((x >> 7) | (x << 25)) ~ ((x >> 18) | (x << 14)) ~ (x >> 3)
+      const r1 = ((y >> 17) | (y << 15)) ~ ((y >> 19) | (y << 13)) ~ (y >> 10)
+      w[i] = w[i - 16] + r0 + w[i - 7] + r1
+    end
+    local a, b, c, d = s0, s1, s2, s3
+    local e, f, g, h = s4, s5, s6, s7
+    for i = 0, 63 do
+      const sum1 = ((e >> 6) | (e << 26)) ~ ((e >> 11) | (e << 21)) ~ ((e >> 25) | (e << 7))
+      const t1 = h + sum1 + ((e & f) ~ ((~e) & g)) + k[i] + w[i]
+      const sum0 = ((a >> 2) | (a << 30)) ~ ((a >> 13) | (a << 19)) ~ ((a >> 22) | (a << 10))
+      const t2 = sum0 + ((a & b) ~ (a & c) ~ (b & c))
+      h = g
+      g = f
+      f = e
+      e = d + t1
+      d = c
+      c = b
+      b = a
+      a = t1 + t2
+    end
+    s0 = s0 + a
+    s1 = s1 + b
+    s2 = s2 + c
+    s3 = s3 + d
+    s4 = s4 + e
+    s5 = s5 + f
+    s6 = s6 + g
+    s7 = s7 + h
+    pos = pos + 64
   end
-  for i = 17, 64 do
-    const x, y = w[i - 15], w[i - 2]
-    const s0 = rotate(x, 7) ~ rotate(x, 18) ~ (x >> 3)
-    const s1 = rotate(y, 17) ~ rotate(y, 19) ~ (y >> 10)
-    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & mask
-  end
-  local a, b, c, d = state[1], state[2], state[3], state[4]
-  local e, f, g, h = state[5], state[6], state[7], state[8]
-  for i = 1, 64 do
-    const sum1 = rotate(e, 6) ~ rotate(e, 11) ~ rotate(e, 25)
-    const t1 = h + sum1 + ((e & f) ~ ((~e) & g)) + rounds[i] + w[i]
-    const sum0 = rotate(a, 2) ~ rotate(a, 13) ~ rotate(a, 22)
-    const t2 = sum0 + ((a & b) ~ (a & c) ~ (b & c))
-    h, g, f, e = g, f, e, (d + t1) & mask
-    d, c, b, a = c, b, a, (t1 + t2) & mask
-  end
-  state[1] = (state[1] + a) & mask
-  state[2] = (state[2] + b) & mask
-  state[3] = (state[3] + c) & mask
-  state[4] = (state[4] + d) & mask
-  state[5] = (state[5] + e) & mask
-  state[6] = (state[6] + f) & mask
-  state[7] = (state[7] + g) & mask
-  state[8] = (state[8] + h) & mask
+  self.s0 = s0
+  self.s1 = s1
+  self.s2 = s2
+  self.s3 = s3
+  self.s4 = s4
+  self.s5 = s5
+  self.s6 = s6
+  self.s7 = s7
+  return pos
 end
 
 --- Hash an inclusive, one-based span. Use last = first - 1 for an empty span.
@@ -85,14 +135,11 @@ function Context:write(bytes: string, first: integer, last: integer)
       self.tail = self.tail .. strings.sub(bytes, pos, last)
       return
     end
-    self:block(self.tail .. strings.sub(bytes, pos, pos + remaining - 1), 1)
+    self:blocks(self.tail .. strings.sub(bytes, pos, pos + remaining - 1), 1, 64)
     self.tail = ""
     pos = pos + remaining
   end
-  while last - pos >= 63 do
-    self:block(bytes, pos)
-    pos = pos + 64
-  end
+  if last - pos >= 63 then pos = self:blocks(bytes, pos, last) end
   if pos <= last then self.tail = strings.sub(bytes, pos, last) end
 end
 
@@ -101,10 +148,12 @@ function Context:finish(): string
   if self.result then return self.result end
   const padding = (55 - #self.tail) % 64
   const final = self.tail .. "\128" .. strings.rep("\0", padding) .. strings.pack(">I8", self.count * 8)
-  self:block(final, 1)
-  if #final == 128 then self:block(final, 65) end
-  const h = self.state
-  const result = strings.pack(">I4I4I4I4I4I4I4I4", h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8])
+  self:blocks(final, 1, #final)
+  const result = strings.pack(
+    ">I4I4I4I4I4I4I4I4",
+    self.s0 as integer, self.s1 as integer, self.s2 as integer, self.s3 as integer,
+    self.s4 as integer, self.s5 as integer, self.s6 as integer, self.s7 as integer
+  )
   self.result = result
   return result
 end
