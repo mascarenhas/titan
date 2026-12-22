@@ -27,6 +27,7 @@ _Static_assert(LUA_VLIGHTUSERDATA == 0x02, "light userdata tag");
 _Static_assert(udatamemoffset(0) == offsetof(Udata0, bindata) &&
                udatamemoffset(2) == offsetof(Udata, uv) + 2 * sizeof(UValue), "userdata payload offsets");
 #undef FIELD_SIZE
+_Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128, "llvm/casts.titan spells FLT_MAX");
 
 /* Mutable cells carry their current value in a traced slot. They are shared
  * by live siblings but never cross a transfer boundary as an object. */

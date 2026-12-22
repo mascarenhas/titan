@@ -1,0 +1,55 @@
+local iteration = import "iteration"
+local math = import "math"
+local strings = import "string"
+local test = import "test"
+local m = import "compiler_tests.execution.c_bounds_mod"
+
+local function refused(fn: function(): value, expected: string)
+  local message = "no error"
+  do fn() catch message = error as string end
+  test.assert(strings.find(message, expected, 1, true) ~= nil, message)
+end
+
+function test_fixed_and_owned_elements_stay_in_range(_: test.Context)
+  for i = 0, 3 do
+    test.assert(m.fixed_get(i) == 10 + i)
+    test.assert(m.owned_get(4, i) == 20 + i)
+    test.assert(m.owned_set(4, i) == 7)
+  end
+  const outside = {-1, 4, math.maxinteger, math.mininteger, 1 << 32, 1 << 62}
+  for _, i in iteration.ipairs(outside) do
+    const expected = "C index " .. i .. " out of range [0, 4)"
+    refused(function(): value return m.fixed_get(i) end, expected)
+    refused(function(): value return m.owned_get(4, i) end, expected)
+    refused(function(): value return m.owned_set(4, i) end, expected)
+  end
+  refused(function(): value return m.owned_get(0, 0) end, "C index 0 out of range [0, 0)")
+end
+
+function test_raw_pointers_refuse_only_null(_: test.Context)
+  test.assert(m.raw_get(4, -4) == 30 and m.raw_get(4, 0) == 34 and m.raw_get(4, 3) == 37)
+  refused(function(): value return m.null_get(0) end, "cannot index a NULL C pointer")
+  refused(function(): value return m.null_get(3) end, "cannot index a NULL C pointer")
+end
+
+function test_float_narrowing_accepts_exactly_the_finite_range(_: test.Context)
+  const largest = 0x1.fffffep+127
+  const tiny = 0x1p-149
+  const kept = {0.0, 1.5, -1.5, largest, -largest, 0x1p-126, tiny, -tiny}
+  for _, x in iteration.ipairs(kept) do
+    test.assert(m.fits(x) and m.narrow(x) == x and m.store(x) == x, "refused " .. x)
+  end
+  -- Rounding and underflow are not range errors, and zero keeps its sign.
+  test.assert(m.fits(0.1) and m.narrow(0.1) == 0x1.99999ap-4)
+  test.assert(m.fits(0x1p-200) and m.narrow(0x1p-200) == 0.0)
+  test.assert(1.0 / m.narrow(-0.0) == -math.huge)
+
+  -- One double past the largest float would still round down to it.
+  const past = 0x1.fffffe0000001p+127
+  const refusals = {past, -past, 0x1p+128, 1e300, -1e300, math.huge, -math.huge, 0.0 / 0.0}
+  for _, x in iteration.ipairs(refusals) do
+    test.assert(not m.fits(x), "accepted " .. x)
+    refused(function(): value return m.narrow(x) end, "outside the range of foreign float")
+    refused(function(): value return m.store(x) end, "outside the range of foreign float")
+  end
+end

@@ -253,9 +253,19 @@ local function Flow:c_index(owner: tir.Def, key: tir.Def, element: cmodel.CType,
   const index = self:integer_operand(key, bounds ~= nil)
   if bounds then
     const length = self:index_bound(owner, bounds)
+    local valid = image:binary(ne, base, image:none())
+    case bounds
+    when unchecked() then
+    else valid = image:binary(54, valid, image:binary(57, index, length)) end
+    const pass, fail = image:block(self.fn), image:block(self.fn)
+    image:branch(valid, pass, fail)
+    image:position(fail)
+    -- The runtime repeats the test, to say which part of it failed.
     const line, column = span:line_column()
     image:helper(abi.Helper.c_index_check(), {self.state,base,index,length,
         image:c_string(span.file.display_path),image:int(line),image:int(column)})
+    image:command(25, "")
+    image:position(pass)
     case bounds
     when flexible(field) then base = image:offset(base, field.bit_offset // 8)
     end
