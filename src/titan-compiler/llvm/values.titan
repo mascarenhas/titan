@@ -7,41 +7,41 @@ end
 
 local function Image:copy(state: integer, source_value: integer): integer
   const storage = self:snapshot()
-  self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, storage, source_value})
+  self:copy_value(storage, source_value)
   return storage
 end
 
 local function Image:box(state: integer, destination: integer, ty: types.Type, value: integer)
   case ty
-  when nil_type() then self:external("titan_value_nil", void, {ptr}, {destination})
-  when boolean() then self:external("titan_value_boolean", void, {ptr, i32}, {destination, value})
-  when integer() then self:external("titan_value_integer", void, {ptr, i64}, {destination, value})
-  when float() then self:external("titan_value_float", void, {ptr, f64}, {destination, value})
-  when string() then self:external("titan_value_string", void, {ptr, ptr, ptr}, {state, destination, value})
-  when nominal() then self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, destination, value})
-  when owned() then self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, destination, value})
+  when nil_type() then self:nil_value(destination)
+  when boolean() then self:boolean_value(destination, value)
+  when integer() then self:set_value(destination, self:byte(tag_integer), value)
+  when float() then self:set_value(destination, self:byte(tag_float), value)
+  when string() then self:string_value(destination, value)
+  when nominal() then self:set_value(destination, self:byte(tag_userdata), value)
+  when owned() then self:set_value(destination, self:byte(tag_userdata), value)
   when option(base) then
     if self:native_option(ty) then
       const present, absent, done = self:block(self.active), self:block(self.active), self:block(self.active)
       self:branch(self:present(ty,value),present,absent)
       self:position(absent)
-      self:external("titan_value_nil",void,{ptr},{destination})
+      self:nil_value(destination)
       self:jump(done)
       self:position(present)
       self:box_capture(state,destination,base,self:present_item(ty,value))
       self:jump(done)
       self:position(done)
-    else self:external("titan_value_copy",void,{ptr,ptr,ptr},{state,destination,value}) end
-  when map() then self:external("titan_value_map", void, {ptr, ptr, ptr}, {state, destination, value})
-  when array() then self:external("titan_value_array", void, {ptr, ptr, ptr}, {state, destination, value})
+    else self:copy_value(destination, value) end
+  when map() then self:set_value(destination, self:byte(tag_table), value)
+  when array() then self:set_value(destination, self:byte(tag_userdata), self:array_proxy(value))
   when foreign() then
     case abi.parameter(ty)
-    when boxed() then self:external("titan_value_copy", void, {ptr,ptr,ptr}, {state,destination,value})
+    when boxed() then self:copy_value(destination, value)
     when collectable() then self:external("titan_value_udata_pointer", void, {ptr,ptr,ptr}, {state,destination,value})
     else self:box_capture(state,destination,ty,value) end
   else
     case abi.parameter(ty)
-    when boxed() then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, destination, value})
+    when boxed() then self:copy_value(destination, value)
     else raise Failure("LLVMBox", "not a Lua value: " .. ty:display()) end
   end
 end
@@ -68,14 +68,14 @@ local function Image:box_carrier(state: integer, destination: integer, ty: types
     const present, absent, done = self:block(self.active), self:block(self.active), self:block(self.active)
     self:branch(self:present(ty, value), present, absent)
     self:position(absent)
-    self:external("titan_value_nil", void, {ptr}, {destination})
+    self:nil_value(destination)
     self:jump(done)
     self:position(present)
-    self:external("titan_value_integer", void, {ptr, i64}, {destination, self:cast(zext, self:present_item(ty, value), i64)})
+    self:set_value(destination, self:byte(tag_integer), self:cast(zext, self:present_item(ty, value), i64))
     self:jump(done)
     self:position(done)
   else
-    self:external("titan_value_integer", void, {ptr, i64}, {destination, self:cast(zext, value, i64)})
+    self:set_value(destination, self:byte(tag_integer), self:cast(zext, value, i64))
   end
 end
 
@@ -125,9 +125,11 @@ local function Image:require(fn: Function, valid: integer, state: integer, value
   self:position(failure)
   if span and scope then self:location(scope, span) end
   if span then
+    -- Report a copy: only a snapshot whose address never reaches a call can
+    -- live in registers on the path that succeeds.
     const line, column = span:line_column()
     self:helper(abi.Helper.value_failure(),
-                  {state, value, self:c_string(expected), self:c_string(span.file.display_path), self:int(line), self:int(column)})
+                  {state, self:copy(state, value), self:c_string(expected), self:c_string(span.file.display_path), self:int(line), self:int(column)})
   else self:helper(abi.Helper.value_error(), {state, self:c_string("expected " .. expected)}) end
   self:command(25, "")
   self:position(success)
@@ -174,7 +176,7 @@ end
 local function Image:unbox(ty: types.Type, value: integer): integer
   case ty
   when nil_type() then return self:int(0)
-  when boolean() then return self:external("titan_value_truth", i32, {ptr}, {value})
+  when boolean() then return self:value_truth(value)
   when foreign(ct) then
     case abi.parameter(ty)
     when collectable() then return self:external("titan_raw_udata", ptr, {ptr}, {value})
@@ -222,7 +224,7 @@ local function Image:dynamic(fn: Function, state: integer, module: integer, ty: 
   const kind = lua_result_kind(ty)
   if kind ~= 0 then
     local out = scratch or 0
-    if scratch then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, out, value})
+    if scratch then self:copy_value(out, value)
     else out = self:copy(state, value) end
     self:external("titan_dynamic_scalar", i32, {ptr, i32, ptr}, {value, self:int(kind), out})
     value = out
@@ -260,10 +262,9 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
   when option(base) then
     if self:native_option(ty) then
       const out = self:result_slot(ty)
-      const kind = self:external("titan_value_kind",i32,{ptr},{value})
       const present, done = self:block(fn),self:block(fn)
       self:absent_slot(out,ty)
-      self:branch(self:binary(ne,kind,self:int(1)),present,done)
+      self:branch(self:value_present(value),present,done)
       self:position(present)
       if span and scope then self:location(scope,span) end
       self:present_slot(state,out,ty,self:checked(fn,state,module,base,value,span,scope,strict,dynamic))
@@ -279,9 +280,8 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     when nominal(owner) then
       case owner.kind when interface_type() then result = self:copy(state, value) end
     end
-    const kind = self:external("titan_value_kind", i32, {ptr}, {value})
     const present, done = self:block(fn), self:block(fn)
-    self:branch(self:binary(eq, kind, self:int(1)), done, present)
+    self:branch(self:value_present(value), present, done)
     self:position(present)
     if span and scope then self:location(scope, span) end
     const item = self:checked(fn, state, module, base, value, span, scope, strict, dynamic)
@@ -300,9 +300,8 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
       return self:unbox(ty, out)
     end
   end
-  const actual = self:external("titan_value_kind", i32, {ptr}, {value})
   const expected = ty
-  self:require(fn, self:binary(eq, actual, self:int(type_id(expected))), state, value, expected_label(expected, strict), span, scope)
+  self:require(fn, self:value_is(value, type_id(expected)), state, value, expected_label(expected, strict), span, scope)
   case expected
   when nominal(id) then
     const object = self:unbox(expected, value)
@@ -323,13 +322,13 @@ end
 
 local function Flow:slot(index: integer): integer
   const image = self.image
-  return image:external("titan_value_slot", ptr, {ptr, image.size_type}, {self.state, self:offset(index)})
+  return image:stack_slot(self.state, self:offset(index))
 end
 
 local function Flow:fresh_text(text: integer): integer
   self.image:box(self.state, self:slot(0), types.Type.string(), text)
   self.image:helper(abi.Helper.gc_poll(), {self.state})
-  self.image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  self.image:nil_value(self:slot(0))
   return text
 end
 
@@ -344,11 +343,11 @@ local function Flow:managed(inst: tir.Inst): integer
       if capacity > 0 then
         const base = self:offset(self.slots[home])
         image:each_index(self.fn, image:integer(capacity), function (index: integer)
-          image:external("titan_value_nil", void, {ptr}, {image:dynamic_root(state, base, index)})
+          image:nil_value(image:dynamic_root(state, base, index))
         end)
       end
       return 0
-    else return image:external("titan_value_nil", void, {ptr}, {self:slot(self.slots[home])}) end
+    else image:nil_value(self:slot(self.slots[home])); return 0 end
   when string_length(input) then return image:external("titan_string_length", i64, {ptr}, {values[input]})
   when number_text(input) then
     case input.ty
@@ -364,7 +363,7 @@ local function Flow:managed(inst: tir.Inst): integer
   when alloc_map() then
     const table = image:helper(abi.Helper.map_new(), {state, self.base})
     image:helper(abi.Helper.gc_poll(), {state})
-    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+    image:nil_value(self:slot(0))
     return table
   when map_init(owner, key, input) then return self:map_store(owner, key, input, true)
   when map_set(owner, key, input) then return self:map_store(owner, key, input, false)
@@ -372,7 +371,7 @@ local function Flow:managed(inst: tir.Inst): integer
     image:box_carrier(state, self:slot(0), key.ty, values[key])
     image:helper(abi.Helper.map_lookup(), {state, values[owner], self.base})
     const snapshot = image:copy(state, self:slot(0))
-    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+    image:nil_value(self:slot(0))
     return image:checked(self.fn, state, module, inst.outputs[1].ty, snapshot, inst.span, self.body_scope)
   when convert(input, plan) then
     case plan
@@ -381,7 +380,7 @@ local function Flow:managed(inst: tir.Inst): integer
     when from_tvalue(ty) then return image:checked(self.fn,state,module,ty,values[input],inst.span,self.body_scope)
     when to_udata() then
       case input.ty
-      when array() then return image:external("titan_array_proxy",ptr,{ptr},{values[input]})
+      when array() then return image:array_proxy(values[input])
       else return values[input] end
     when from_udata(ty) then
       return image:checked(self.fn,state,module,ty,image:boxed(state,input.ty,values[input]),inst.span,self.body_scope)

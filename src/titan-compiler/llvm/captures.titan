@@ -116,13 +116,13 @@ local function Flow:closure(symbol: types.Callable, captures: const {tir.Capture
       case captures[i]
       when copy(input) then image:box_capture(self.state, dest, input.ty, self.values[input])
       when cell(home) then
-        image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state,dest,self:slot(self.slots[home])})
+        image:copy_value(dest, self:slot(self.slots[home]))
       end
     end
   end
   image:helper(abi.Helper.lambda_new(), {self.state, self.values[self.owner], image:address(entry.lua), entry.key,
                image:address(entry.native), image:address(entry.strict), image:int(#captures), captures_ptr, self.base})
   const fn_val = image:copy(self.state, self:slot(0))
-  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  image:nil_value(self:slot(0))
   return fn_val
 end

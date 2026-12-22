@@ -35,8 +35,7 @@ local function Flow:is_nil(input: tir.Def): integer
   when option() then return image:cast(zext,image:binary(eq,image:present(input.ty,value),image:constant(i1,"\0")),i32)
   when foreign() then return image:cast(zext, image:binary(eq, value, image:none()), i32)
   end
-  const kind = image:external("titan_value_kind", i32, {ptr}, {value})
-  return image:cast(zext, image:binary(eq, kind, image:int(1)), i32)
+  return image:cast(zext, image:value_is(value, 1), i32)
 end
 
 local function predicate(op: tir.Predicate): (integer, boolean, boolean)
@@ -260,12 +259,12 @@ local function Flow:length(owner: tir.Def, span: source.Span): integer
     const line, column = span:line_column()
     const n = image:helper(abi.Helper.map_length(), {self.state, value, self.base,
       image:c_string(span.file.display_path), image:int(line), image:int(column)})
-    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+    image:nil_value(self:slot(0))
     return n
   when array() then return image:external("titan_array_count", i64, {ptr}, {value})
   when foreign(raw) then
     case cmodel.normalized(raw) when array(_, n) then if n then return image:integer(n) end end
-  when owned() then return image:external("titan_owned_count", i64, {ptr}, {value})
+  when owned() then return image:owned_count(value)
   end
   raise located(span, "missing checked collection extent")
 end

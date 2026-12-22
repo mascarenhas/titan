@@ -85,6 +85,6 @@ local function Flow:nominal(owner: types.Owner, tag: integer, layout: types.Layo
     end
   end
   image:helper(abi.Helper.gc_poll(), {self.state})
-  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  image:nil_value(self:slot(0))
   return object
 end

@@ -140,7 +140,7 @@ local function Flow:borrow(owner: tir.Def): integer
   const original = self.values[owner]
   case owner.ty
   when string() then return self.image:external("titan_string_bytes", ptr, {ptr}, {original})
-  when owned() then return self.image:external("titan_value_payload", ptr, {ptr}, {original})
+  when owned() then return self.image:udata_payload(original)
   else return original end
 end
 
@@ -164,7 +164,7 @@ local function Flow:owned_new(plan: Owned, length: integer, span: source.Span): 
   const obj = image:helper(abi.Helper.owned_new(), {self.state, mt, length, image:integer(plan.minimum),
       image:integer(plan.prefix), image:integer(plan.stride), self.base,
       image:c_string(span.file.display_path), image:int(line), image:int(column)})
-  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  image:nil_value(self:slot(0))
   return obj
 end
 
@@ -228,7 +228,7 @@ local function Flow:own_c(input: tir.Def, count: integer?, output: types.Type, s
     const length = count or 0
     const extent = plan.prefix >= 0 and plan.prefix + length * plan.stride or 0
     const obj = self:owned_new(plan, image:integer(length), span)
-    image:copy_bytes(image:external("titan_value_payload", ptr, {ptr}, {obj}), self.values[input],
+    image:copy_bytes(image:udata_payload(obj), self.values[input],
         extent > plan.minimum and extent or plan.minimum)
     return obj
   end
@@ -238,11 +238,11 @@ end
 local function Flow:index_bound(owner: tir.Def, bounds: types.IndexBounds): integer
   case bounds
   when fixed(n) then return self.image:integer(n)
-  when owned() then return self.image:external("titan_owned_count", i64, {ptr}, {self.values[owner]})
+  when owned() then return self.image:owned_count(self.values[owner])
   when unchecked() then return self.image:integer(-1)
   when flexible(_, count) then
     if count then return self.image:integer(count) end
-    return self.image:external("titan_owned_count", i64, {ptr}, {self.values[owner]})
+    return self.image:owned_count(self.values[owner])
   end
 end
 
@@ -282,7 +282,7 @@ local function Flow:c_bytes(input: tir.Def, count: tir.Def?, test: boolean, span
   local counted = count ~= nil
   case input.ty
   when owned() then
-    capacity = image:external("titan_owned_count", i64, {ptr}, {self.values[input]})
+    capacity = image:owned_count(self.values[input])
     length, counted = capacity, true
   end
   if count then

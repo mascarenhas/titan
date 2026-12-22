@@ -98,7 +98,7 @@ strict GC safety on variadic descriptors
 - Whenever the variadic element type `T` is GC-bearing (`collectable` or
   `boxed`), the caller anchors every GC element in a contiguous range of
   rooted Lua stack slots (`Image:dynamic_root` / `Flow:tail_root`, addressed
-  by byte offset from `L->stack` via `titan_value_slot` so stack growth never
+  by byte offset from `L->stack` via `Image:stack_slot` so stack growth never
   invalidates roots) for the full duration of the call.
 - A callee reading from `...` may borrow elements directly while the caller's
   roots stay live; storing a read element into a local or passing it across a

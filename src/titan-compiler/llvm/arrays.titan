@@ -122,7 +122,7 @@ local function Flow:array_input(input: tir.Def): integer
   case input.ty
   when array() then
     const item = image:snapshot()
-    image:external("titan_value_map", void, {ptr,ptr,ptr}, {self.state,item,raw})
+    image:set_value(item, image:byte(tag_table), raw)
     return item
   end
   return image:boxed_carrier(self.state, input.ty, raw)

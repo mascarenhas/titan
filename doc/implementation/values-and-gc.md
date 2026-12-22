@@ -41,12 +41,11 @@ representations and GC invariants are enforced jointly by:
 unboxed physical carriers and Lua `TValue` slots at dynamic boundaries
 (`value`, `T?`, Lua entries, Map keys/values, and generic erasure):
 
-- **Boxing (`Image:box`):** writes into a caller-allocated `TValue` snapshot
-  via `titan_value_nil`, `titan_value_boolean`, `titan_value_integer`,
-  `titan_value_float`, `titan_value_string`, `titan_value_userdata`,
-  `titan_value_map`, `titan_value_array`, `titan_value_udata_pointer`, or
-  `titan_value_copy`. Native C options branch on presence to emit either
-  `titan_value_nil` or a boxed scalar.
+- **Boxing (`Image:box`):** writes the payload and tag of a caller-allocated
+  `TValue` snapshot in line (see [Inline value
+  operations](#inline-value-operations)). Only a `Udata*` that may be `NULL`
+  calls a helper, `titan_value_udata_pointer`. Native C options branch on
+  presence to emit either nil or a boxed scalar.
 - **Unboxing and guards (`Image:require`, `Wrapper:input`):** checks exact
   Lua tags (`lua_type`, `lua_isinteger`, nominal `Udata.metatable` identity
   against the module's canonical metatable slot) and raises located type
@@ -54,6 +53,28 @@ unboxed physical carriers and Lua `TValue` slots at dynamic boundaries
 - **Runtime type codes (`type_id`):** reflection and runtime schemas identify
   types via `TITAN_TYPE_*` constants (`1..25`, including `TITAN_TYPE_C_ENUM = 25`),
   never raw Lua internal tags or compiler-process pointers.
+
+### Inline value operations
+
+`src/titan-compiler/llvm/tagged.titan` emits the small operations on `TValue`,
+`Udata` and `L->stack` as LLVM instructions instead of runtime calls: reading,
+testing and writing a tag, copying a value, addressing a root slot
+(`Image:stack_slot`), restoring `L->top` (`Image:close_values`), and finding an
+Array's proxy or a userdata's payload. A call would hide the memory from LLVM
+and make it reload everything afterwards.
+
+- Offsets and sizes come from the sealed `runtime_layout` in `target.tpk`. Tag
+  values are written in `tagged.titan`, and `titan-runtime/abi3_values.c`
+  asserts each one against the pinned Lua headers with `_Static_assert`. Add
+  the assertion in the same change as any new tag.
+- `Image:copy_value` copies the payload and the tag, never a whole stack slot.
+  The padding of a `StackValue` holds the `tbclist` delta.
+- `Image:stack_slot` loads `L->stack` at every use. Never keep its result
+  across a call.
+- `Image:require` reports a copy of the rejected snapshot. Passing the snapshot
+  itself to a call would keep it in memory on the path that succeeds.
+- The equivalent `titan_value_*` functions stay in the runtime for hand-written
+  C and for objects compiled by Titan 0.7.0.
 
 ---
 
@@ -78,10 +99,10 @@ trigger a collection.
   pointers cached across a call, because `luaD_growstack` reallocates
   `L->stack`). `llvm/entries.titan` reloads `CallInfo.func` after any
   potentially moving call.
-- **Snapshot pointers (`Image:snapshot`):** `TValue` snapshots passed to
-  `titan_value_*` helpers occupy native stack storage for non-moving reads,
-  writes, and tag guards; any GC value surviving a call is anchored in a
-  rooted stack slot via `titan_value_push` / rooted home stores.
+- **Snapshot pointers (`Image:snapshot`):** `TValue` snapshots occupy native
+  stack storage for non-moving reads, writes, and tag guards; any GC value
+  surviving a call is anchored in a rooted stack slot via `titan_value_push` /
+  rooted home stores.
 - **Borrowed C copies:** C pointers borrowed from `owned *T` / `owned T[]` or
   `string` keep their owning `Udata*` / `TString*` rooted for the full
   duration of the C call.
@@ -101,7 +122,7 @@ At every native, strict, coercive, or indirect call site:
   converting subsequent arguments so the fresh wrapper cannot be collected
   mid-argument list.
 - Outlined adoption bodies (`llvm/scopes.titan`) close their temporary root
-  frame on exit via `titan_values_close(L, base)`.
+  frame on exit via `Image:close_values`.
 
 ### 4. `luaC_checkGC` at entry and at allocating loop tails
 

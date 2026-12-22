@@ -264,12 +264,12 @@ local function Image:wire_decode(name: string, fqtn: string, messages: const {Me
           self:branch(self:binary(eq,flags[j],self:int(0)),handoff,done)
           self:position(handoff)
         end
-        self:external("titan_value_copy",void,{ptr,ptr,ptr},{state,value,self:root_at(state,scratch,j)})
+        self:copy_value(value, self:root_at(state,scratch,j))
         self:construct_field(fn,state,module,object,field.storage,field.ty,value,dyn_scratch)
         if field.packed then self:jump(done); self:position(done) end
       end
     end
-    self:external("titan_values_close",void,{ptr,self.size_type},{state,scratch})
+    self:close_values(state, scratch)
     self:helper(abi.Helper.gc_poll(),{state})
     self:ret()
     if is_union then self:position(next) end

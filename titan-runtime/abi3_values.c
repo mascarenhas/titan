@@ -10,6 +10,24 @@
 #include <float.h>
 #include <math.h>
 
+/* The compiler opens these representations in line (llvm/tagged.titan). It
+ * takes offsets and structure sizes from target.tpk, but spells the tags and
+ * the widths of these fields itself. */
+#define FIELD_SIZE(type, field) sizeof(((type *)0)->field)
+_Static_assert(FIELD_SIZE(TValue, tt_) == 1 && FIELD_SIZE(TString, tt) == 1, "tags are bytes");
+_Static_assert(FIELD_SIZE(Udata, nuvalue) == 2 && offsetof(Udata, nuvalue) == offsetof(Udata0, nuvalue),
+               "both userdata headers count user values alike");
+_Static_assert(offsetof(StackValue, val) == 0 && sizeof(ptrdiff_t) == sizeof(void *), "stack slots are values");
+_Static_assert(LUA_VNIL == 0 && novariant(0xFF) == 0x0F, "nil is any tag whose basic type is zero");
+_Static_assert(LUA_VFALSE == 0x01 && LUA_VTRUE == (LUA_VFALSE | 1 << 4), "boolean tags");
+_Static_assert(LUA_VNUMINT == 0x03 && LUA_VNUMFLT == 0x13, "number tags");
+_Static_assert(LUA_TSTRING == 4 && BIT_ISCOLLECTABLE == 0x40, "a string's tag is its object variant, marked collectable");
+_Static_assert(ctb(LUA_VTABLE) == 0x45 && ctb(LUA_VUSERDATA) == 0x47, "table and userdata tags");
+_Static_assert(LUA_VLIGHTUSERDATA == 0x02, "light userdata tag");
+_Static_assert(udatamemoffset(0) == offsetof(Udata0, bindata) &&
+               udatamemoffset(2) == offsetof(Udata, uv) + 2 * sizeof(UValue), "userdata payload offsets");
+#undef FIELD_SIZE
+
 /* Mutable cells carry their current value in a traced slot. They are shared
  * by live siblings but never cross a transfer boundary as an object. */
 static const char cell_cookie;

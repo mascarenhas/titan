@@ -108,7 +108,7 @@ local function Image:store_result(state: integer, address: integer, ty: types.Ty
   const object? = self:aggregate_result(ty)
   if object then self:copy_bytes(address, value, object.size); return end
   case abi.parameter(ty)
-  when boxed() then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, address, value})
+  when boxed() then self:copy_value(address, value)
   else self:store(address, value, self:result_alignment(ty)) end
 end
 
@@ -609,7 +609,7 @@ local function Flow:finish(values: const {integer})
       image:store_result(self.state, self.values[params[last - #values + i]], results[i], values[i])
     end
     if self.base ~= 0 then
-      image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, self.base})
+      image:close_values(self.state, self.base)
     end
     if self.fn.result == void then image:ret() else image:ret(values[1]) end
   end
@@ -694,8 +694,8 @@ local function Flow:protect(plan: Outline, failure: tir.ExitEdge, abandon: tir.E
   end
   self.values[failure.produced[1]] = image:copy(state, self:slot(1))
   self.values[failure.produced[2]] = text(2)
-  image:external("titan_value_nil", void, {ptr}, {self:slot(1)})
-  image:external("titan_value_nil", void, {ptr}, {self:slot(2)})
+  image:nil_value(self:slot(1))
+  image:nil_value(self:slot(2))
   image:jump(self:edge(image.current, failure.continuation))
 end
 

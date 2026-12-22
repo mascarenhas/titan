@@ -211,7 +211,7 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
       end)
       image:set_count(output,count)
     end
-    image:external("titan_values_close", void, {ptr, image.size_type}, {state, base})
+    image:close_values(state, base)
     image:jump(join)
   end
   image:position(join)
@@ -256,10 +256,10 @@ local function Image:raw_transfer(fn: Function, state: integer, ty: types.Type, 
     const int_layout = self.spec.runtime_layout:scalar("int")
     local exists: integer
     if writing then
-      exists = self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {value}), self:int(1))
+      exists = self:value_present(value)
       self:store(address, self:cast(zext, exists, i32), int_layout.alignment)
     else
-      self:external("titan_value_nil", void, {ptr}, {value})
+      self:nil_value(value)
       exists = self:binary(ne, self:load(address, i32, int_layout.alignment), self:int(0))
     end
     self:branch(exists, present, done)
@@ -326,7 +326,7 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
           item = self:offset(cell, self:uv(0))
         end
         const bad, empty = self:block(project), self:block(project)
-        self:branch(self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {item}), self:int(1)), bad, empty)
+        self:branch(self:value_present(item), bad, empty)
         self:position(bad)
         self:helper(abi.Helper.value_error(), {state, self:c_string("cannot transfer a captured Lua-managed C pointer")})
         self:command(25, "")
@@ -376,7 +376,7 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
       elseif is_managed_udata_pointer(ty:required()) then
         self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(0), item})
         const bad, empty = self:block(restore), self:block(restore)
-        self:branch(self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {item}), self:int(1)), bad, empty)
+        self:branch(self:value_present(item), bad, empty)
         self:position(bad)
         self:helper(abi.Helper.value_error(), {dest, self:c_string("cannot transfer a captured Lua-managed C pointer")})
         self:command(25, "")

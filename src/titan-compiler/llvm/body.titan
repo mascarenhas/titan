@@ -214,7 +214,7 @@ local function Flow:copy_snapshot(destination: integer, ty: types.Type, source_v
   if self.frame.raw then
     image:copy_bytes(destination, source_value, image.spec.runtime_layout:structure("TValue").size)
   else
-    image:external("titan_value_copy", void, {ptr, ptr, ptr}, {self.state, destination, source_value})
+    image:copy_value(destination, source_value)
   end
 end
 
@@ -343,7 +343,8 @@ local function Flow:operation(inst: tir.Inst): integer
     if raw then
       image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type}, {self.state, item, image:size(raw.size)})
     else image:external("titan_checked_cell", ptr, {ptr,ptr}, {self.state,item}) end
-    return image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state,self:slot(self.slots[home]),item})
+    image:copy_value(self:slot(self.slots[home]), item)
+    return 0
   when cell_get(home) then
     const raw? = image:raw_capture_extent(home.ty)
     if raw then
@@ -431,7 +432,7 @@ local function Flow:operation(inst: tir.Inst): integer
     return 0
   when alloc_array(ty, count) then
     const vec = self:make_vector(ty,image:integer(count),self.base)
-    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+    image:nil_value(self:slot(0))
     return vec
   when array_get(owner, key) then return self:array_read(owner, values[key], inst.outputs[1].ty, inst.span)
   when array_init(owner, index, input) then return self:array_init(owner, index, input)
@@ -674,10 +675,10 @@ end
 
 local function Flow:clear_scratch()
   const image = self.image
-  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  image:nil_value(self:slot(0))
   if #self.frame.ir.regions > 0 then
-    image:external("titan_value_nil", void, {ptr}, {self:slot(1)})
-    image:external("titan_value_nil", void, {ptr}, {self:slot(2)})
+    image:nil_value(self:slot(1))
+    image:nil_value(self:slot(2))
   end
 end
 
