@@ -111,28 +111,150 @@ local function Image:array_copy(state: integer, input: integer): integer
   return self:helper(abi.Helper.array_copy(), {state,input,self:snapshot()})
 end
 
-local function Flow:array_read(owner: tir.Def, index: integer, ty: types.Type, span: source.Span): integer
-  const image, result = self.image, self.image:snapshot()
-  image:external("titan_vector_read", void, {ptr,ptr,i64,ptr}, {self.state,self.values[owner],index,result})
-  return image:checked(self.fn,self.state,self.values[self.owner],ty,result,span,self.body_scope)
+-- Lua splits the array part around one pointer: element values grow down
+-- from it, the length and then the element tags grow up. Slot 0 holds the
+-- proxy, so a Titan index is also the slot index. titan-runtime/titan.c
+-- asserts the ltable.h macros that these addresses mirror.
+local function Image:array_part(array: integer): integer
+  return self:pointer(array, self:field("Table", "array"))
 end
 
-local function Flow:array_input(input: tir.Def): integer
-  const image, raw = self.image, self.values[input]
-  case input.ty
-  when array() then
-    const item = image:snapshot()
-    image:set_value(item, image:byte(tag_table), raw)
-    return item
+local function Image:array_capacity(array: integer): integer
+  const width = self.spec.runtime_layout:scalar("unsigned int")
+  return self:cast(zext, self:load(self:offset(array, self:field("Table", "asize")), i32, width.alignment), i64)
+end
+
+local function Image:array_length(elements: integer): integer
+  return self:cast(zext, self:load(elements, i32, self.spec.runtime_layout:scalar("unsigned int").alignment), i64)
+end
+
+local function Image:set_array_length(elements: integer, length: integer)
+  self:store(elements, length, self.spec.runtime_layout:scalar("unsigned int").alignment)
+end
+
+local function Image:element_tag(elements: integer, index: integer): integer
+  return self:index(self:offset(elements, self.spec.runtime_layout:scalar("unsigned int").bits // 8), index, 1)
+end
+
+local function Image:element_value(elements: integer, index: integer): integer
+  const size = self.spec.runtime_layout:structure("Value").size
+  return self:index(self:offset(elements, -size), index, -size)
+end
+
+-- Element types that are neither converted nor collected.
+local function scalar_element(ty: types.Type): boolean
+  case ty
+  when boolean() then return true
+  when integer() then return true
+  when float() then return true
+  else return false end
+end
+
+local function Flow:array_read(owner: tir.Def, index: integer, ty: types.Type, span: source.Span): integer
+  const image, array, item = self.image, self.values[owner], ty:required()
+  if not scalar_element(item) then
+    const result = image:snapshot()
+    image:external("titan_vector_read", void, {ptr,ptr,i64,ptr}, {self.state,array,index,result})
+    return image:checked(self.fn,self.state,self.values[self.owner],ty,result,span,self.body_scope)
   end
-  return image:boxed_carrier(self.state, input.ty, raw)
+  const optional = ty ~= item
+  const out = image:result_slot(ty)
+  const inside, found, wrong, done = image:block(self.fn), image:block(self.fn), image:block(self.fn), image:block(self.fn)
+  const other, absent = optional and image:block(self.fn) or wrong, optional and image:block(self.fn) or wrong
+  image:branch(image:binary(57, index, image:array_capacity(array)), inside, absent)
+  image:position(inside)
+  const elements = image:array_part(array)
+  const tag = image:load(image:element_tag(elements, index), i8, 1)
+  image:branch(image:tag_is(tag, type_id(item)), found, other)
+  image:position(found)
+  case item
+  when boolean() then
+    if optional then image:set_tag(out, tag)
+    else image:store(out, image:cast(zext, image:binary(ne, tag, image:byte(tag_false)), i32), image:result_alignment(ty)) end
+  else
+    const payload = image:load(image:element_value(elements, index), image:carrier(abi.parameter(item)),
+                               image.spec.runtime_layout:structure("Value").alignment)
+    if optional then image:set_value(out, tag, payload)
+    else image:store(out, payload, image:result_alignment(ty)) end
+  end
+  image:jump(done)
+  if optional then
+    -- The proxy in slot 0 is not an element, and its tag matches none.
+    image:position(other)
+    image:branch(image:binary(55, image:tag_is(tag, 1), image:binary(eq, index, image:integer(0))), absent, wrong)
+    image:position(absent)
+    image:nil_value(out)
+    image:jump(done)
+  end
+  -- The runtime finds the element again, for the error to describe. This
+  -- path never returns, so its calls do not limit how LLVM optimizes a loop.
+  image:position(wrong)
+  const held = image:snapshot()
+  image:external("titan_vector_read", void, {ptr,ptr,i64,ptr}, {self.state,array,index,held})
+  image:require(self.fn, image:constant(i1, "\0"), self.state, held, item:display(), span, self.body_scope)
+  image:command(25, "")
+  image:position(done)
+  return image:load_result(out, ty)
+end
+
+-- The runtime borrows its input. Lend it a copy, so that the snapshot itself
+-- can live in registers.
+local function Flow:array_input(input: tir.Def): integer
+  const image, item, raw = self.image, self.image:snapshot(), self.values[input]
+  case input.ty
+  when array() then image:set_value(item, image:byte(tag_table), raw)
+  else image:box_carrier(self.state, item, input.ty, raw) end
+  return item
+end
+
+-- The input must be present. A boolean is all tag.
+local function Flow:put_element(elements: integer, index: integer, input: tir.Def)
+  const image, ty, value = self.image, input.ty, self.values[input]
+  image:store(image:element_tag(elements, index), image:tag(image:boxed(self.state, ty, value)), 1)
+  case ty:required() when boolean() then return end
+  image:store(image:element_value(elements, index), image:present_item(ty, value),
+              image.spec.runtime_layout:structure("Value").alignment)
 end
 
 local function Flow:array_init(owner: tir.Def, index: integer, input: tir.Def): integer
-  return self.image:external("titan_vector_init", void, {ptr,ptr,i32,ptr},
-      {self.state,self.values[owner],self.image:int(index),self:array_input(input)})
+  const image, array = self.image, self.values[owner]
+  -- Not for an optional input: a nil must leave the length alone.
+  if scalar_element(input.ty) then
+    const elements = image:array_part(array)
+    self:put_element(elements, image:integer(index), input)
+    image:set_array_length(elements, image:int(index))
+    return 0
+  end
+  return image:external("titan_vector_init", void, {ptr,ptr,i32,ptr},
+      {self.state,array,image:int(index),self:array_input(input)})
 end
 
 local function Flow:array_store(owner: tir.Def, index: integer, input: tir.Def): integer
-  return self.image:helper(abi.Helper.array_write(), {self.state,self.values[owner],index,self:array_input(input)})
+  const image, array = self.image, self.values[owner]
+  if not scalar_element(input.ty:required()) then
+    return image:helper(abi.Helper.array_write(), {self.state,array,index,self:array_input(input)})
+  end
+  const present, store, append, extend = image:block(self.fn), image:block(self.fn), image:block(self.fn), image:block(self.fn)
+  const slow, done = image:block(self.fn), image:block(self.fn)
+  -- An assignment supplies T?. Only the runtime shrinks an Array.
+  image:branch(image:present(input.ty, self.values[input]), present, slow)
+  image:position(present)
+  const elements = image:array_part(array)
+  -- Up to the length, a write replaces an element or fills a hole. Beyond
+  -- it, but within the capacity, the new element is the last one.
+  image:branch(image:binary(57, image:binary(sub, index, image:integer(1)), image:array_length(elements)), store, append)
+  image:position(append)
+  const spare = image:binary(57, index, image:array_capacity(array))
+  image:branch(image:binary(54, spare, image:binary(ne, index, image:integer(0))), extend, slow)
+  image:position(extend)
+  image:set_array_length(elements, image:cast(trunc, index, i32))
+  image:jump(store)
+  image:position(store)
+  self:put_element(elements, index, input)
+  image:jump(done)
+  image:position(slow)
+  image:helper(abi.Helper.array_write(), {self.state,array,index,self:array_input(input)})
+  image:jump(done)
+  image:position(done)
+  return 0
 end

@@ -1,0 +1,99 @@
+-- Array accesses that compiled code performs in line. Lua performs the same
+-- accesses through the runtime, which makes it the reference for the tests.
+
+function new_integers(): {integer} return {} end
+function read_integer(xs: {integer}, i: integer): integer? return xs[i] end
+function write_integer(xs: {integer}, i: integer, x: integer?) xs[i] = x end
+function count_integers(xs: {integer}): integer return #xs end
+
+function new_floats(): {float} return {} end
+function read_float(xs: {float}, i: integer): float? return xs[i] end
+function write_float(xs: {float}, i: integer, x: float?) xs[i] = x end
+function count_floats(xs: {float}): integer return #xs end
+
+function new_booleans(): {boolean} return {} end
+function read_boolean(xs: {boolean}, i: integer): boolean? return xs[i] end
+function write_boolean(xs: {boolean}, i: integer, x: boolean?) xs[i] = x end
+function count_booleans(xs: {boolean}): integer return #xs end
+
+-- Literals of a known length.
+function integers_of(x: integer, y: integer): {integer} return {1, 2, x, y} end
+function floats_of(x: float): const {float} return {0.5, x} end
+function booleans_of(x: boolean): {boolean} return {true, false, x} end
+
+-- Reads that must find an element.
+function need_integer(xs: {integer}, i: integer): integer return xs[i] end
+function need_float(xs: {float}, i: integer): float return xs[i] end
+function need_boolean(xs: {boolean}, i: integer): boolean return xs[i] end
+
+local function add(...: integer): integer
+  local total = 0
+  for i = 1, #... do total = total * 10 + ...[i] end
+  return total
+end
+
+local function weigh(...: float): float
+  local total = 0.0
+  for i = 1, #... do total = total * 10.0 + ...[i] end
+  return total
+end
+
+local function count_true(...: boolean): integer
+  local total = 0
+  for i = 1, #... do if ...[i] then total = total + 1 end end
+  return total
+end
+
+function spread_integers(xs: {integer}, first: integer, last: integer): integer return add(...xs[first, last]) end
+function spread_floats(xs: {float}): float return weigh(...xs) end
+function spread_booleans(xs: {boolean}): integer return count_true(...xs) end
+
+-- A cast to an Array type checks the Array, never its elements.
+function integers_in(xs: value): {integer} return xs as {integer} end
+function floats_in(xs: value): {float} return xs as {float} end
+function booleans_in(xs: value): {boolean} return xs as {boolean} end
+
+record Item
+  name: string
+end
+
+function any_values(): {value}
+  const row: {integer} = {7}
+  const map: {string: integer} = {["x"] = 1}
+  const item = Item("i")
+  return {1, 1.5, true, "s", row, map, item}
+end
+
+-- The call can grow or shrink the Array that both accesses use.
+function around(xs: {integer}, call: function ()): (integer?, integer?, integer)
+  const before? = xs[1]
+  call()
+  const after? = xs[1]
+  return before, after, #xs
+end
+
+function fill(xs: {integer}, n: integer)
+  for i = 1, n do xs[i] = i end
+end
+
+function append(xs: {integer}, n: integer)
+  for i = 1, n do xs[#xs + 1] = i end
+end
+
+function shift(xs: {integer}, ys: {integer})
+  for i = 1, #xs do ys[i + 1] = xs[i] end
+end
+
+function drain(xs: {integer}): integer
+  local popped = 0
+  while #xs > 0 do
+    xs[#xs] = nil
+    popped = popped + 1
+  end
+  return popped
+end
+
+function protected_write(xs: {integer}, i: integer): string
+  do xs[i] = 1 catch return error as string end
+  return ""
+end
