@@ -278,6 +278,26 @@ When `build.Product` is `Product.program(path, static_link)` (or
 - **Provider validation (`--check-provider`):** runs `objects.check_provider`
   on compiled archives/shared libraries (used by `scripts/titan_install.lua`).
 
+Early-exit informational flags and usage diagnostics are handled inside
+`tools/titanc.titan`:
+
+- **Help and version (`-h`/`--help`, `-V`/`--version`):** `options()` answers
+  as soon as either flag is parsed—before validating the target, SDK
+  (`TITAN_ROOT`), `TITAN_JOBS`, or later arguments—by storing `help_text` (7
+  groups, wrapped to 80 columns) or `version_text` (formatted from
+  `ffi.TITAN_VERSION` and `ffi.TITAN_ABI_VERSION` in `titan.h` as
+  `titanc <version> (ABI <abi>)\n`) in `config.answer`; `run()` writes
+  `config.answer` to `os.stdout` and returns `0`. Both flags are treated as
+  ordinary text after `--` or when consumed as another option's value (for
+  example `--exe --help`). Lowercase `-v` remains `--verbose`.
+- **Usage errors vs. build errors:** `Usage` exceptions (status `2`) and
+  `misuse(...)` calls (status `1`, used for bare `titanc` and option conflicts
+  whose callers expect exit status `1`) route through `complain(message)`,
+  writing `titanc: <message>\n` followed by `usage_text`
+  (`Usage: titanc [options] <module>...\nTry 'titanc --help' for more information.\n`)
+  to stderr. Build, resolution, and compilation failures (`reject(...)` and
+  `show(issues)`) do not append `usage_text`.
+
 `tools/titanc_start.c` handles `--print-root` directly before invoking
 `bin/titanc-driver`. On Windows, because `bin/titanc-driver.exe` dynamically
 links its sibling `..\lib\titan\0.7\{titan,titan-compiler}.dll`, the launcher
@@ -290,12 +310,12 @@ back to `TITAN_PATH_0_7` / `TITAN_PATH` on direct driver invocations).
 
 ### Progress reporting
 
-`tools/titanc.titan` writes lint reports (`report:human()` or `report:json()`)
-to stdout, and prints build/check diagnostics in deterministic order on stderr
-(`problem:format()` for located diagnostics and `<name or titanc>: <message>`
-for external diagnostics). With `--print-c-objects` (combined with `-c` and
-`--c-source`), certified C object paths are written to stdout in argument
-order.
+`tools/titanc.titan` writes `-h`/`--help`, `-V`/`--version`, `--print-root`,
+`--print-c-objects` (certified C object paths in argument order with `-c` and
+`--c-source`), and lint reports (`report:human()` or `report:json()`) to
+stdout. Progress, usage errors, and build/check diagnostics go to stderr in
+deterministic order (`problem:format()` for located diagnostics and
+`<name or titanc>: <message>` for external diagnostics).
 
 ### GNU Make jobserver participation
 
@@ -354,7 +374,12 @@ C runtime in `titan-runtime/`:
 - `titan-runtime/abi3_values.c`, `abi3_values.h`: ABI 3 value conversions,
   nominal/record/union/interface binding and projection helpers, closure
   restoration, `titan_source_import`, `titan_scope_reserve`, string pool
-  initialization, and `titan_values_close`.
+  initialization, and ABI 3 compatibility helpers such as `titan_values_close`
+  (newly emitted code restores `L->top.p` inline via `Image:close_values` in
+  `src/titan-compiler/llvm/tagged.titan` and performs common `TValue`/slot
+  operations inline across `llvm/tagged.titan` and `llvm/body.titan`, while
+  `titan_values_close` and `titan_value_*` remain exported for hand-written C
+  and Titan 0.7.0 objects; see [Values and GC](values-and-gc.md)).
 - `titan-runtime/abi3_codecs.c`: ABI 3 Proto3/transfer wire primitives
   (`titan_wire_*`) backing LLVM-emitted `__titan_codecs` callbacks.
 - `titan-runtime/titan_path.c`: runtime provider search path resolution
