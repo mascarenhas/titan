@@ -48,3 +48,28 @@ end
 function constrained(): Constrained<|Impl|> return Constrained(Impl("c", 99)) end
 function impl(x: HasImpl): integer return x.item.code end
 function took(x: Takes<|Impl|>): integer return x:take(Impl("g", 55)) end
+
+-- Applications of a constrained parameter that a caller only ever infers.
+interface HasBase<|U: Base|> item: U end
+interface MayHaveBase<|U: Base|> item: U? end
+interface Makes<|U: Base|>
+  function make(): U
+end
+record PlainBox const item: Impl end
+record OptionBox const item: Impl? end
+record Maker const code: integer end
+record Slot<|T: Base|> item: T end
+function Maker:make(): Impl return Impl("made", self.code) end
+function Constrained:take(x: T): integer return #x.name end
+
+function has(x: HasBase<|Impl|>): integer return x.item.code end
+function may(x: MayHaveBase<|Impl|>): integer
+  const item? = x.item
+  return item and item.code or -1
+end
+function makes(x: Makes<|Impl|>): string
+  const item = x:make()
+  return item.name .. item.code
+end
+function slot(): Slot<|Impl|> return Slot(Impl("s", 1)) end
+function fill(x: Slot<|Impl|>): integer return x.item.code end

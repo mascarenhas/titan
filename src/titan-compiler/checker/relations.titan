@@ -347,6 +347,13 @@ local function State:condition(expr: Expression): Expression?
     if c_numeric(raw) and not from_c(raw, boolean_type) then
       return Expression(boolean_type, expr.span, ExpressionKind.convert(expr, types.Conversion.test(boolean_type)))
     end
+    case cmodel.normalized(raw) when tag() then
+      if not tvalue_representable(expr.ty) then
+        self:problem(expr.span, "ConditionType", "a C struct or union has no truth value: '" .. expr.ty:display() ..
+                     "' cannot be a condition or an operand that must be boolean; test one of its fields")
+        return nil
+      end
+    end
     return self:adjust(expr, boolean_type, "condition")
   else return Expression(boolean_type, expr.span, ExpressionKind.convert(expr, types.Conversion.test(boolean_type)))
   end

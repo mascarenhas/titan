@@ -6,7 +6,14 @@ end
 
 local function State:public_type(span: source.Span, ty: types.Type)
   case ty
-  when foreign(raw) then self:public_c(span, raw)
+  when foreign(raw) then
+    if scope_storage(raw) then
+      self:problem(span, "PrivateCType", "cannot export C FFI type '" .. ty:display() .. "' from Titan module '" ..
+                   self.module.name .. "'; 'titan_scope' storage belongs to its declaring module: keep it local, or " ..
+                   "export an 'owned *titan_scope' or its '.token'")
+      return
+    end
+    self:public_c(span, raw)
   when owned(raw) then self:public_c(span, raw)
   when nominal(owner, args) then
     if owner.module == self.module.name and self.defs.type_decls[owner.name].is_local then

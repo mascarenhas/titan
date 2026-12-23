@@ -97,6 +97,41 @@ foreign function through_alias(token: token_alias, scope: *titan_scope): int
 end
 ]],
     [[]])
+  -- #488: storage held by value never leaves its module, whatever names it
+  out:module([[foreign type scope_alias = titan_scope
+record Holder
+    label: string
+    scope: foreign titan_scope
+    alias: foreign scope_alias
+end
+union Choice
+    held(scope: foreign titan_scope)
+    none()
+end
+function take(scope: foreign titan_scope) end
+]],
+    [[test.titan:4:5: type error: cannot export C FFI type 'foreign titan_scope' from Titan module 'test'; 'titan_scope' storage belongs to its declaring module: keep it local, or export an 'owned *titan_scope' or its '.token'
+test.titan:5:5: type error: cannot export C FFI type 'foreign scope_alias' from Titan module 'test'; 'titan_scope' storage belongs to its declaring module: keep it local, or export an 'owned *titan_scope' or its '.token'
+test.titan:8:17: type error: cannot export C FFI type 'foreign titan_scope' from Titan module 'test'; 'titan_scope' storage belongs to its declaring module: keep it local, or export an 'owned *titan_scope' or its '.token'
+test.titan:11:1: type error: cannot export C FFI type 'foreign titan_scope' from Titan module 'test'; 'titan_scope' storage belongs to its declaring module: keep it local, or export an 'owned *titan_scope' or its '.token'
+]])
+  -- #488: private storage, pointers, owners and tokens still export
+  out:module([[local record Hidden
+    scope: foreign titan_scope
+end
+record Holder
+    local scope: foreign titan_scope
+    owner: owned *titan_scope
+    raw: foreign *titan_scope
+    token: foreign titan_scope_token
+end
+union Choice
+    held(scope: owned *titan_scope)
+    none()
+end
+function size(items: {owned *titan_scope}): integer return #items end
+]],
+    [[]])
   -- S0 ffi_scope_builtin_spec.lua@117: imports token and scope signatures from a compiled provider
   out:module([[local p = import "provider"
 foreign function relay(token: titan_scope_token, scope: *titan_scope): titan_scope_token

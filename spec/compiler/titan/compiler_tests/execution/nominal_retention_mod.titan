@@ -15,3 +15,20 @@ function generic_snapshot(): integer return owner.secret(owner.box()) end
 function downcast(): boolean return owner.plain() is LocalOnly end
 function constrained_snapshot(): integer return owner.impl(owner.constrained()) end
 function direct_generic_slot(): integer return owner.took(Handler(1)) end
+
+-- #488: none of these write the constrained type they convert to, so nothing
+-- else in this module proves that Impl implements the bound.
+function constrained_field(): integer return owner.has(owner.PlainBox(owner.Impl("p", 21))) end
+function constrained_option(): integer
+  return owner.may(owner.OptionBox(owner.Impl("o", 30))) + owner.may(owner.OptionBox(nil))
+end
+function constrained_result(): string return owner.makes(owner.Maker(7)) end
+function constrained_source(): integer
+  return owner.has(owner.constrained()) + owner.took(owner.constrained())
+end
+function constrained_store(): integer
+  const slot = owner.slot()
+  slot.item = owner.Impl("n", 12)
+  return slot.item.code
+end
+function constrained_literal(): integer return owner.fill({item = owner.Impl("l", 33)}) end

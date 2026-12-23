@@ -221,7 +221,10 @@ local function Frame:field_access(base: Expression, owner: types.Owner, args: co
       const scheme? = item:scheme()
       if scheme and not self.state:form(scheme, args, field.ty, name.span, base.ty:required()) then return nil end
       local ty = scheme and types.instantiate(scheme, args):rewrite(field.ty) or field.ty
-      if not write and ty ~= field.ty then self.state:require_projection(types.erase(field.ty, scheme, nil), ty) end
+      if ty ~= field.ty then
+        if write then self.state:require_application(scheme, base.ty:required(), name.span)
+        else self.state:require_projection(types.erase(field.ty, scheme, nil), ty) end
+      end
       const embedded? = embedded_type(ty)
       if embedded and not write then ty = types.Type.foreign(cmodel.CType.pointer(embedded)) end
       return Access(PlacePlan.field(base, field), ty, nil)

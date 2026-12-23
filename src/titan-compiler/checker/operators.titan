@@ -136,6 +136,15 @@ local function logical_operand(input: Expression): Expression
   return input
 end
 
+-- A C struct, union or fixed array is held by value and has no nil. An array
+-- without an extent is a pointer.
+local function has_nil(ty: types.Type): boolean
+  case ty when foreign(raw) then
+    case cmodel.normalized(raw) when array(_, count) then return count == nil end
+  end
+  return tvalue_representable(ty)
+end
+
 local function State:logical(span: source.Span, a: Expression, b: Expression, is_and: boolean,
                              expected: types.Type?, token: source.Span): Expression?
   a = logical_operand(a)
@@ -154,6 +163,11 @@ local function State:logical(span: source.Span, a: Expression, b: Expression, is
   elseif is_and then
     if left_bool and right_bool then result = boolean_type
     else
+      if not has_nil(rhs) then
+        self:problem(b.span, "LogicalType", "right hand side of 'and' cannot have type '" .. rhs:display() ..
+                     "': a falsy left hand side yields nil, and this type cannot be optional; use an 'if' statement")
+        return nil
+      end
       result = rhs:optional()
       short_nil = true
       const adjusted? = self:adjust(b, result, "right hand side of 'and'")
