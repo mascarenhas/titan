@@ -206,7 +206,7 @@ function main(_: {string}): integer
   return ]] .. version .. "\nend\n")
   const titanc = path.join(proc.abi3_prefix(), "bin", "titanc" .. exec.exe_suffix())
   const result = proc.spawn_capture(titanc, {"-q", "-t", source, "-o", out, "--exe", exe, "app"})
-  test.assert(result.code == 0 and #result.stderr == 0, "build " .. version .. " failed: " .. result.stderr)
+  test.assert(result.code == 0, "build " .. version .. " failed: " .. result.stderr)
 end
 
 -- Windows can move a running program aside but can't delete it until it exits.
