@@ -1,4 +1,4 @@
-# Native Windows x64 / MSYS2 CLANG64 build for Titan 0.7.1 (ABI 3).
+# Native Windows x64 / MSYS2 CLANG64 build for Titan 0.7.2 (ABI 3).
 # Invoke from CLANG64 with:
 #   mingw32-make -f Makefile.win lua luarocks PREFIX=C:/path/to/titan-sdk
 #   mingw32-make -f Makefile.win compiler PREFIX=C:/path/to/titan-sdk SEED_SHA256=<lock>
@@ -9,7 +9,7 @@ SHELL := $(if $(filter Windows_NT,$(OS)),bash.exe,/bin/bash)
 .DEFAULT_GOAL := all
 
 TITAN_ABI_VERSION          := 3
-TITAN_VERSION              := 0.7.1
+TITAN_VERSION              := 0.7.2
 TITAN_ROCK_VERSION         := $(TITAN_VERSION)-1
 TITAN_LIBRARY_VERSION      := $(word 1,$(subst ., ,$(TITAN_VERSION))).$(word 2,$(subst ., ,$(TITAN_VERSION)))
 TITAN_LIBRARY_VERSION_SUFFIX := _$(subst .,_,$(TITAN_LIBRARY_VERSION))

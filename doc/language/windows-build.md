@@ -43,7 +43,7 @@ Make targets pass the SDK's LuaRocks configuration automatically. For direct
 ```sh
 # MSYS2 Bash
 export LUAROCKS_CONFIG="$(cygpath -m /c/Titan/sdk/etc/luarocks/config-5.5.lua)"
-/c/Titan/sdk/bin/luarocks.exe install titan-0.7.1-1.src.rock
+/c/Titan/sdk/bin/luarocks.exe install titan-0.7.2-1.src.rock
 ```
 
 ```powershell
@@ -130,11 +130,11 @@ Run browser builds from the MSYS2 CLANG64 shell (not `cmd` or PowerShell).
 Install `wasi-sdk` 34 and Binaryen `version_133` (set `WASI_SDK_PATH` and
 `BINARYEN_ROOT` or `WASM_OPT`), install Node 26+, and set `TITAN_NODE` (or put
 Node 26+ first on `PATH`). With `LUAROCKS_CONFIG` pointing at your SDK's
-`config-5.5.lua`, install `titan-browser-0.7.1-1.src.rock` with LuaRocks:
+`config-5.5.lua`, install `titan-browser-0.7.2-1.src.rock` with LuaRocks:
 
 ```sh
 export LUAROCKS_CONFIG="$(cygpath -m "$PREFIX/etc/luarocks/config-5.5.lua")"
-"$PREFIX/bin/luarocks.exe" --lua-version=5.5 --tree="$PREFIX" install titan-browser-0.7.1-1.src.rock
+"$PREFIX/bin/luarocks.exe" --lua-version=5.5 --tree="$PREFIX" install titan-browser-0.7.2-1.src.rock
 titanc --target browser -o out-browser --exe out-browser/app.mjs app
 sh "$PREFIX/lib/titan-browser/0.7/titan-browser-run" out-browser/app.mjs
 ```

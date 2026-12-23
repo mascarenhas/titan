@@ -1,6 +1,6 @@
 # Titan agent guide
 
-Titan is a statically typed sister language to Lua. In Titan **0.7.1 (ABI 3)**,
+Titan is a statically typed sister language to Lua. In Titan **0.7.2 (ABI 3)**,
 the self-hosted Titan-in-Titan compiler (`src/titan-compiler/`) compiles each
 logical `.titan` module directly through typed IR (`tir` → `physical`) and
 LLVM 23.1 (`TLB\1` over `TLE\2` via `libexec/titan/0.7/llvm-worker`, with
@@ -115,7 +115,7 @@ Read the [style guide](doc/style-guide.md) before application or stdlib work.
 | Replacing a DSO: `TAK\1` erased export/callable keys, `TitanRuntimeModule`/`TitanRuntimeImport` runtime verification | [Binary compatibility](doc/implementation/binary-compatibility.md) |
 | Hover/doc comments, completion (`analysis/completion.titan`), long-lived `driver.Session` clients | [Documentation comments](doc/implementation/documentation-comments.md), [completion](doc/implementation/completion.md), [language-server API](doc/implementation/driver.md#language-server-compiler-api) |
 
-ABI 3 (`TITAN_ABI_VERSION "3"`, `TITAN_VERSION "0.7.1"`,
+ABI 3 (`TITAN_ABI_VERSION "3"`, `TITAN_VERSION "0.7.2"`,
 `TITAN_LIBRARY_VERSION "0.7"`) version identities live in
 [`titan-runtime/titan.h`](titan-runtime/titan.h) and
 [`src/titan-compiler/metadata/framing.titan`](src/titan-compiler/metadata/framing.titan);

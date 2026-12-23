@@ -1,5 +1,5 @@
 -- Standalone offline unit tests for scripts/check_bundled_deps.lua (zero Busted).
--- Updated for Titan 0.7.1-1 + titan-browser-0.7.1-1 rockspecs (no `inspect` dep).
+-- Updated for Titan 0.7.2-1 + titan-browser-0.7.2-1 rockspecs (no `inspect` dep).
 local raw_assert = assert
 local standalone_tests = {}
 
@@ -161,7 +161,7 @@ test("parses LuaRocks manifests and filters prereleases and non-numeric tags", f
     check.equal("1.6.2-1", mod.latest_stable_rock_version(parsed.lpeglabel))
 end)
 
-test("passes offline parity against the live 0.7.1 repository pins", function()
+test("passes offline parity against the live 0.7.2 repository pins", function()
     local pins, parity_errors = mod.load_repo_pins(".")
     check.same({}, parity_errors)
     local names = {}
