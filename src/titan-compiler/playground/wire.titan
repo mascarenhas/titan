@@ -311,6 +311,79 @@ local function encode_emit_json(res: EmitResult): string
   return out:drain()
 end
 
+-- `%.3f` would print NaN or an infinity as text that is not JSON.
+local function encode_ms(ms: float): string
+  if not (ms >= 0.0 and ms < 1.0e15) then return "0.000" end
+  return strings.format("%.3f", ms)
+end
+
+local function write_tir_span(out: strings.StringWriter, span: TirSpan?)
+  if not span then out:write("null"); return end
+  out:write('{"col":' .. span.col .. ',"from":' .. span.from .. ',"line":' .. span.line ..
+            ',"path":' .. json_quote(span.path) .. ',"to":' .. span.to .. "}")
+end
+
+local function write_tir_functions(out: strings.StringWriter, functions: const {TirFuncGraph})
+  out:write("[")
+  for i = 1, #functions do
+    const fn = functions[i]
+    out:write((i > 1 and "," or "") .. '{"blocks":[')
+    for j = 1, #fn.blocks do
+      const block = fn.blocks[j]
+      out:write((j > 1 and "," or "") .. '{"dump":' .. json_quote(block.dump) .. ',"id":' .. block.id ..
+                ',"insts":' .. block.insts .. ',"params":' .. block.params .. ',"scope_id":' .. block.scope_id ..
+                ',"span":')
+      write_tir_span(out, block.span)
+      out:write(',"term_kind":' .. json_quote(block.term_kind) ..
+                ',"term_summary":' .. json_quote(block.term_summary) .. "}")
+    end
+    out:write('],"dump":' .. json_quote(fn.dump) .. ',"edges":[')
+    for j = 1, #fn.edges do
+      const edge = fn.edges[j]
+      out:write((j > 1 and "," or "") .. '{"from_id":' .. edge.from_id .. ',"kind":' .. json_quote(edge.kind) ..
+                ',"label":' .. json_quote(edge.label) .. ',"to_id":' .. edge.to_id .. "}")
+    end
+    const homes = fn.homes
+    out:write('],"entry_id":' .. fn.entry_id .. ',"homes":{"cell":' .. homes.cell ..
+              ',"foreign_auto":' .. homes.foreign_auto .. ',"recovery_field":' .. homes.recovery_field ..
+              ',"root_slot":' .. homes.root_slot .. ',"stable_local":' .. homes.stable_local ..
+              ',"tail":' .. homes.tail .. ',"total":' .. homes.total .. '},"inst_total":' .. fn.inst_total ..
+              ',"name":' .. json_quote(fn.name) .. ',"regions":' .. fn.regions ..
+              ',"role":' .. json_quote(fn.role) .. ',"span":')
+    write_tir_span(out, fn.span)
+    out:write("}")
+  end
+  out:write("]")
+end
+
+local function encode_inspect_json(res: TirInspectResult): string
+  const out = strings.writer()
+  defer out:close()
+  out:write('{"diagnostics":' .. encode_diagnostics_json(res.diagnostics))
+  out:write(',"module_name":' .. json_quote(res.module_name) .. ',"modules":[')
+  for i = 1, #res.modules do
+    const entry = res.modules[i]
+    out:write((i > 1 and "," or "") .. '{"name":' .. json_quote(entry.name) .. ',"paths":[')
+    for j = 1, #entry.paths do out:write((j > 1 and "," or "") .. json_quote(entry.paths[j])) end
+    out:write("]}")
+  end
+  out:write('],"physical":')
+  write_tir_functions(out, res.physical)
+  out:write(',"semantic":')
+  write_tir_functions(out, res.semantic)
+  const times = res.timings
+  out:write(',"timings":{"llvm_ms":' .. encode_ms(times.llvm_ms) .. ',"lower_ms":' .. encode_ms(times.lower_ms) ..
+            ',"physical_ms":' .. encode_ms(times.physical_ms) .. ',"snapshot_ms":' .. encode_ms(times.snapshot_ms) ..
+            ',"total_ms":' .. encode_ms(times.total_ms) .. ',"verify_ms":' .. encode_ms(times.verify_ms) .. '},"tlb":')
+  const tlb? = res.tlb
+  if tlb then
+    out:write('{"blocks":' .. tlb.blocks .. ',"bytes":' .. tlb.bytes .. ',"commands":' .. tlb.commands ..
+              ',"dwarf_nodes":' .. tlb.dwarf_nodes .. ',"functions":' .. tlb.functions ..
+              ',"sha256":' .. json_quote(tlb.sha256) .. ',"values":' .. tlb.values .. "}}")
+  else out:write("null}") end
+  return out:drain()
+end
+
 interface HostBackend
   function open(catalog: string, sdk_sha256: string, absent_modules: const {string},
                 providers: const {ProviderAsset}): diagnostic.Result<|Service|>
@@ -556,6 +629,15 @@ function WireHost:handle(request: string): string
       const reply: {string} = {"ok", encode_emit_json(res), res.launcher_payload}
       for u = 1, #res.units do reply[#reply + 1] = res.units[u].payload end
       return encode_frame(reply as const {string})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  elseif op == "inspect_tir" then
+    if #parts < 2 then return wire_error("malformed inspect_tir request") end
+    const files?, perr? = parse_project_pairs(parts, 3)
+    if not files or perr then return wire_error(perr or "malformed project files") end
+    case svc:inspect_tir(files, parts[2], self.cancel)
+    when ok(res) then return encode_frame({"ok", encode_inspect_json(res)})
     when failed(issues) then return wire_error(first_issue_text(issues))
     when cancelled() then return wire_error("request cancelled")
     end

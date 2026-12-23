@@ -1,0 +1,449 @@
+-- On-demand Semantic and Physical SSA TIR inspection of one project module:
+-- control-flow graphs, storage-home counts, `TLB\1` counters, stage timings,
+-- and project source spans. Nothing here runs for check, hover, complete or emit.
+
+record TirModuleEntry
+  const name: string
+  const paths: const {string}
+end
+
+--- A half-open range of 0-based UTF-8 byte offsets, with the 1-based line and
+-- byte column of its start for files the client does not hold.
+record TirSpan
+  const path: string
+  const from: integer
+  const to: integer
+  const line: integer
+  const col: integer
+end
+
+record TirEdge
+  const from_id: integer
+  const to_id: integer
+  const kind: string
+  const label: string
+end
+
+--- Block and region IDs are the 1-based numbers of `TirModule:dump()`; a
+-- `scope_id` of 0 means the block belongs to no region.
+record TirBlockInfo
+  const id: integer
+  const params: integer
+  const insts: integer
+  const scope_id: integer
+  const term_kind: string
+  const term_summary: string
+  const dump: string
+  const span: TirSpan?
+end
+
+--- `total` also counts external homes, which have no counter of their own.
+record TirHomeCounts
+  const total: integer
+  const stable_local: integer
+  const root_slot: integer
+  const recovery_field: integer
+  const cell: integer
+  const tail: integer
+  const foreign_auto: integer
+end
+
+record TirFuncGraph
+  const name: string
+  const role: string
+  const entry_id: integer
+  const blocks: const {TirBlockInfo}
+  const edges: const {TirEdge}
+  const homes: TirHomeCounts
+  const regions: integer
+  const inst_total: integer
+  const dump: string
+  const span: TirSpan?
+end
+
+record TirTlbStats
+  const bytes: integer
+  const functions: integer
+  const blocks: integer
+  const values: integer
+  const dwarf_nodes: integer
+  const commands: integer
+  const sha256: string
+end
+
+--- Milliseconds per stage; a stage that did not run is 0. `total_ms` is the
+-- whole request, so it also covers building the graphs.
+record TirTimings
+  const snapshot_ms: float
+  const lower_ms: float
+  const verify_ms: float
+  const physical_ms: float
+  const llvm_ms: float
+  const total_ms: float
+end
+
+--- `tlb` is present exactly when the selected module went through every stage.
+-- `diagnostics` may then still report warnings or errors of other modules.
+record TirInspectResult
+  const diagnostics: const {PgDiagnostic}
+  const modules: const {TirModuleEntry}
+  const module_name: string
+  const semantic: const {TirFuncGraph}
+  const physical: const {TirFuncGraph}
+  const tlb: TirTlbStats?
+  const timings: TirTimings
+end
+
+local function project_span(span: source.Span): TirSpan?
+  const full = span.file.canonical_path
+  const rel = strip_project_prefix(full)
+  if #rel == #full then return nil end
+  const line, col = span:line_column()
+  return TirSpan(rel, span.first - 1, span.limit - 1, line, col)
+end
+
+local function role_name(role: tir.Role): string
+  case role
+  when body() then return "body"
+  when initializer() then return "init"
+  when lambda(ordinal) then return "lambda#" .. ordinal
+  when lua_entry() then return "lua_entry"
+  when strict_entry() then return "strict_entry"
+  when protected_body(ordinal) then return "protected#" .. ordinal
+  when raw() then return "raw"
+  when adopt(ordinal) then return "adopt#" .. ordinal
+  when adapter() then return "adapter"
+  end
+end
+
+-- Lowering names a closure or adopted body only by its ordinal. Map each one
+-- to the function whose body creates it.
+local function enclosing_functions(ir: tir.TirModule): {types.Callable: types.Callable}
+  const parents: {types.Callable: types.Callable} = {}
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    const visit = function(op: tir.Op)
+      case op when closure(symbol) then parents[symbol] = fn.symbol end
+    end
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      for k = 1, #body.instructions do visit(body.instructions[k].op) end
+      case body.terminator
+      when invoke(op) then visit(op)
+      when adopt(_, helper) then parents[helper] = fn.symbol
+      end
+    end
+  end
+  return parents
+end
+
+local function function_name(fn: tir.Func, parents: {types.Callable: types.Callable}): string
+  local symbol = fn.symbol
+  while true do
+    const parent? = parents[symbol]
+    if not parent then break end
+    symbol = parent
+  end
+  local name = symbol.name
+  if symbol.owner then name = symbol.owner.name .. (symbol.receiver and ":" or ".") .. name end
+  case fn.role
+  when body() then return name
+  when initializer() then return name
+  when protected_body(ordinal) then return name .. " [__protected_" .. ordinal .. "]"
+  else return name .. " [" .. role_name(fn.role) .. "]" end
+end
+
+local function count_homes(homes: const {tir.Home}): TirHomeCounts
+  local stable, roots, recovery, cells, tails, foreign_autos = 0, 0, 0, 0, 0, 0
+  for i = 1, #homes do
+    case homes[i].kind
+    when stable_local() then stable = stable + 1
+    when root_slot() then roots = roots + 1
+    when recovery_field() then recovery = recovery + 1
+    when cell() then cells = cells + 1
+    when tail_backing() then tails = tails + 1
+    when tail_roots() then tails = tails + 1
+    when foreign_auto() then foreign_autos = foreign_autos + 1
+    when external() then
+    end
+  end
+  return TirHomeCounts(#homes, stable, roots, recovery, cells, tails, foreign_autos)
+end
+
+local function resume_edge(action: tir.Action): (string, string)
+  case action
+  when fallthrough() then return "normal", "continue"
+  when return_saved() then return "cleanup", "return"
+  when break_loop() then return "cleanup", "break"
+  when propagate() then return "error", "error"
+  when unwind() then return "cleanup", "unwind"
+  end
+end
+
+local record FlowScan
+  const blocks: {tir.Block: integer}
+  const regions: {tir.Region: integer}
+  const edges: {TirEdge}
+  current: integer
+end
+
+local function FlowScan:edge(edge: tir.Edge, kind: string, label: string): integer
+  const id = self.blocks[edge.target]
+  self.edges[#self.edges + 1] = TirEdge(self.current, id, kind, label)
+  return id
+end
+
+-- Record the outgoing edges of the current block and describe its terminator.
+local function FlowScan:terminator(term: tir.Term): (string, string)
+  case term
+  when jump(edge) then return "jump", "jump b" .. self:edge(edge, "normal", "")
+  when branch(_, yes, no) then
+    const yes_id = self:edge(yes, "true", "T")
+    return "branch", "branch b" .. yes_id .. " / b" .. self:edge(no, "false", "F")
+  when select_variant(_, choices, otherwise) then
+    for i = 1, #choices do self:edge(choices[i].target, "variant", choices[i].variant.name) end
+    self:edge(otherwise, "false", "else")
+    return "variant", "case (" .. #choices .. " arms)"
+  when invoke(_, normal, failure, abandon) then
+    const normal_id = self:edge(normal.continuation, "normal", "ok")
+    if failure then self:edge(failure.continuation, "error", "err") end
+    if abandon then self:edge(abandon, "cleanup", "abdn") end
+    return "invoke", "invoke -> b" .. normal_id
+  when ret(results) then return "ret", "ret (" .. #results .. ")"
+  when raise_error(_, _, exit) then
+    if not exit then return "raise", "raise" end
+    return "raise", "raise -> b" .. self:edge(exit.continuation, "error", "raise")
+  when leave(region, edge) then
+    const label = "leave r" .. self.regions[region]
+    return "leave", label .. " -> b" .. self:edge(edge, "cleanup", label)
+  when dispatch(region, arms) then
+    for i = 1, #arms do
+      const kind, label = resume_edge(arms[i].action)
+      self:edge(arms[i].target, kind, label)
+    end
+    return "dispatch", "dispatch r" .. self.regions[region] .. " (" .. #arms .. " arms)"
+  when adopt(_, _, _, done, returned, refused) then
+    if done then self:edge(done, "normal", "done") end
+    if returned then self:edge(returned.continuation, "normal", "ret") end
+    self:edge(refused, "error", "refused")
+    return "adopt", "adopt"
+  when adopt_done() then return "adopt_done", "adopt.done"
+  when propagate() then return "propagate", "propagate"
+  when unwind() then return "unwind", "unwind"
+  when unreachable() then return "unreachable", "unreachable"
+  end
+end
+
+local record DumpCursor
+  const text: string
+  position: integer
+end
+
+-- `%q` writes a newline inside a string constant as a backslash and a newline,
+-- so a line of the dump ends only at a newline with no backslash before it.
+local function DumpCursor:take(lines: integer): string
+  const first = self.position
+  for _ = 1, lines do
+    repeat
+      const stop = (strings.find(self.text, "\n", self.position)) as integer
+      self.position = stop + 1
+    until strings.byte(self.text, stop - 1) ~= 92
+  end
+  return strings.sub(self.text, first, self.position - 1)
+end
+
+-- The dump holds one module line, then for each function one header line and,
+-- for each block, one line per instruction between its label and terminator.
+local function function_graphs(ir: tir.TirModule, parents: {types.Callable: types.Callable}): const {TirFuncGraph}
+  const dump = DumpCursor(ir:dump(), 1)
+  dump:take(1)
+  const graphs: {TirFuncGraph} = {}
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    const scan = FlowScan({}, {}, {}, 0)
+    for j = 1, #fn.blocks do scan.blocks[fn.blocks[j]] = j end
+    for j = 1, #fn.regions do scan.regions[fn.regions[j]] = j end
+    const first = dump.position
+    dump:take(1)
+    const blocks: {TirBlockInfo} = {}
+    local instructions = 0
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      const count = #body.instructions
+      instructions = instructions + count
+      scan.current = j
+      const kind, summary = scan:terminator(body.terminator)
+      blocks[j] = TirBlockInfo(j, #body.parameters, count, body.scope and scan.regions[body.scope] or 0,
+                               kind, summary, dump:take(count + 2), project_span(fn.blocks[j].span))
+    end
+    graphs[i] = TirFuncGraph(function_name(fn, parents), role_name(fn.role), scan.blocks[fn.entry],
+                             blocks as const {TirBlockInfo}, scan.edges as const {TirEdge}, count_homes(fn.homes),
+                             #fn.regions, instructions, strings.sub(dump.text, first, dump.position - 1),
+                             project_span(fn.entry.span))
+  end
+  return graphs as const {TirFuncGraph}
+end
+
+-- src/bridge/llvm_ops.h: magic, u16 LLVM major and minor, counted module name,
+-- then u32 counts of functions, blocks, values, metadata nodes and commands.
+local function tlb_stats(payload: string): TirTlbStats?
+  if #payload < 12 or strings.sub(payload, 1, 4) ~= "TLB\1" then return nil end
+  const name_length: integer = strings.unpack("<I4", payload, 9)
+  const counts = 13 + name_length
+  if #payload < counts + 19 then return nil end
+  const functions, blocks, values, nodes, commands = strings.unpack("<I4I4I4I4I4", payload, counts)
+  return TirTlbStats(#payload, functions, blocks, values, nodes, commands, sha256_hex(payload))
+end
+
+local record StageClock
+  const started: integer
+  last: integer
+end
+
+local function elapsed_ms(from: integer, to: integer): float
+  return (to - from) / 1000000.0
+end
+
+local function StageClock:lap(): float
+  const now = timer.monotonic_ns()
+  const elapsed = elapsed_ms(self.last, now)
+  self.last = now
+  return elapsed
+end
+
+local union InspectTarget
+  ready(resolver.SourceModule)
+  -- A project module that did not check, or "" when no module did.
+  unchecked(name: string)
+  unknown(name: string)
+end
+
+local function sorted_modules(graph: resolver.Graph): const {resolver.SourceModule}
+  const items: {resolver.SourceModule} = {}
+  for i = 1, #graph.ordered do
+    const cur = graph.ordered[i]
+    local j = i - 1
+    while j >= 1 and byte_less(cur.checked.name, items[j].checked.name) do
+      items[j + 1] = items[j]
+      j = j - 1
+    end
+    items[j + 1] = cur
+  end
+  return items as const {resolver.SourceModule}
+end
+
+-- The graph orders only modules that checked together with all their imports,
+-- so an error elsewhere in the project never blocks the selected module.
+local function select_target(items: const {resolver.SourceModule}, roots: const {string}, requested: string?): InspectTarget
+  const explicit = requested ~= nil and #requested > 0
+  local wanted = "main"
+  if requested and explicit then wanted = requested end
+  for i = 1, #items do
+    if items[i].checked.name == wanted then return InspectTarget.ready(items[i]) end
+  end
+  for i = 1, #roots do
+    if roots[i] == wanted then return InspectTarget.unchecked(wanted) end
+  end
+  if explicit then return InspectTarget.unknown(wanted) end
+  if #items == 0 then return InspectTarget.unchecked("") end
+  return InspectTarget.ready(items[1])
+end
+
+local function module_entry(item: resolver.SourceModule): TirModuleEntry
+  const paths: {string} = {}
+  for i = 1, #item.unit.files do paths[i] = strip_project_prefix(item.unit.files[i].display_path) end
+  sort_strings(paths)
+  return TirModuleEntry(item.checked.name, paths as const {string})
+end
+
+local function format_issues(issues: const {diagnostic.Issue}): const {PgDiagnostic}
+  const out: {PgDiagnostic} = {}
+  for i = 1, #issues do out[i] = format_issue(issues[i]) end
+  return out as const {PgDiagnostic}
+end
+
+--- Lower one project module and describe its Semantic and Physical SSA TIR.
+-- `module_name` selects a module; nil or "" selects `main`, or the first
+-- checked module by name in a project without `main`. An unchanged project
+-- reuses the snapshot of earlier check, hover and complete requests.
+function Service:inspect_tir(files: {string: string}, module_name: string?,
+                             cancel: diagnostic.Cancel): diagnostic.Result<|TirInspectResult|>
+  const started = timer.monotonic_ns()
+  const clock = StageClock(started, started)
+  local snap: CachedSnapshot
+  case self:ensure_snapshot(files, cancel)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(found) then snap = found
+  end
+  const snapshot_ms = clock:lap()
+  local lower_ms, verify_ms, physical_ms, llvm_ms = 0.0, 0.0, 0.0, 0.0
+  local selected = ""
+  const modules: {TirModuleEntry} = {}
+  const finish = function(diagnostics: const {PgDiagnostic}, before: const {TirFuncGraph},
+                          after: const {TirFuncGraph}, tlb: TirTlbStats?): diagnostic.Result<|TirInspectResult|>
+    const timings = TirTimings(snapshot_ms, lower_ms, verify_ms, physical_ms, llvm_ms,
+                               elapsed_ms(started, timer.monotonic_ns()))
+    return diagnostic.Result.ok(TirInspectResult(diagnostics, modules as const {TirModuleEntry}, selected,
+                                                 before, after, tlb, timings))
+  end
+
+  const graph? = snap.graph
+  if not graph then return finish(snap.diagnostics, {}, {}, nil) end
+  const items = sorted_modules(graph)
+  for i = 1, #items do modules[i] = module_entry(items[i]) end
+  local item: resolver.SourceModule
+  case select_target(items, snap.roots, module_name)
+  when unknown(name) then
+    return finish({PgDiagnostic(nil, nil, nil, "error", "unknown project module '" .. name .. "'")}, {}, {}, nil)
+  when unchecked(name) then
+    selected = name
+    return finish(snap.diagnostics, {}, {}, nil)
+  when ready(found) then
+    item = found
+    selected = found.checked.name
+  end
+
+  clock:lap()
+  const built = lower.build(item.checked, cancel, nil, nil)
+  lower_ms = clock:lap()
+  local semantic: tir.TirModule
+  case built
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
+  when ok(ir) then semantic = ir
+  end
+
+  const checked = verifier.semantic(semantic, cancel)
+  verify_ms = clock:lap()
+  case checked
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
+  when ok(ir) then semantic = ir
+  end
+
+  const planned = physical.lower(semantic, cancel)
+  physical_ms = clock:lap()
+  local verified: verifier.VerifiedModule
+  case planned
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
+  when ok(module) then verified = module
+  end
+
+  const spec = self.bundle.target
+  const pack = target.TargetPack(spec, sdk_root, "", {}, {}, {}, {}, {}, {}, spec.abi_key)
+  const emitter = llvm.open(pack, CaptureHost(), false)
+  defer emitter:close()
+  const emitted = emitter:emit(verified, cancel)
+  llvm_ms = clock:lap()
+  case emitted
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
+  when ok(object) then
+    -- Physical lowering keeps every function symbol of the Semantic module.
+    const parents = enclosing_functions(semantic)
+    return finish(snap.diagnostics, function_graphs(semantic, parents), function_graphs(verified.ir, parents),
+                  tlb_stats(object.primary.bytes))
+  end
+end

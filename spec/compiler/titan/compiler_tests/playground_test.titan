@@ -11,18 +11,26 @@
 --      variant hover visibility (PG-3 L1886), and rich module/interface/generic hover (L2008)
 --   7. Wire protocol binary framing, canonical JSON locks, tagged build_trace (INT-1),
 --      and every refusal (L2116)
+--   8. On-demand TIR inspection: exact graph and dump slices, module selection, wire replies
 local iteration = import "iteration"
+local json = import "json"
 local strings = import "string"
 local test = import "test"
 local analysis = import "titan-compiler.analysis"
 local browsertrace = import "titan-compiler.browsertrace"
 local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
 local metadata = import "titan-compiler.metadata"
 local objects = import "titan-compiler.objects"
+local physical = import "titan-compiler.physical"
 local playground = import "titan-compiler.playground"
+local internals = import "titan-compiler.playground.titan"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
 local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
 
 local record Never end
 function Never:cancelled(): boolean return false end
@@ -1138,4 +1146,387 @@ function test_wire_protocol_framing_canonical_locks_and_tagged_trace(_: test.Con
   test.assert(rbad_op[1] == "error" and rbad_op[2] == "unknown playground operation nope")
   const trunc?, err_t? = playground.decode_frame(h:handle("\1\0\0"))
   test.assert(trunc ~= nil and err_t == nil and (trunc as const {string})[1] == "error")
+end
+
+-- One module with closures, a mutable capture, a loop, every `defer` exit, a
+-- `catch`, a union `case`, and a string constant that imitates dump headers.
+local const inspect_src = [[-- α 👀 multibyte text before every function
+record Box
+  const value: integer
+end
+function Box:get(): integer
+  return self.value
+end
+union Shape
+  dot()
+  square(integer)
+  text(string)
+end
+local counter: integer = 3
+local function area(shape: Shape): integer
+  case shape
+  when dot() then return 0
+  when square(n) then return n * n
+  when text(t) then return #t
+  end
+end
+local function total(items: {integer}): integer
+  local sum = 0
+  for i = 1, #items do
+    if items[i] == 7 then break end
+    sum = sum + items[i]
+  end
+  return sum
+end
+local function guarded(n: integer, log: {string}): integer
+  for i = 1, n do
+    defer log[#log + 1] = "done"
+    if i == 5 then break end
+    if i == 7 then return i end
+    if i == 9 then raise "nine" end
+  end
+  return n
+catch
+  log[#log + 1] = "tail\\\nfunc main.fake entry b1\nb2(%1:integer):\n\"  ret \n\\"
+  return -1
+end
+local function adder(n: integer): function(integer): integer
+  local calls = 0
+  return function(x: integer): integer
+    calls = calls + 1
+    const scale = function(y: integer): integer return y * n end
+    return scale(x) + calls
+  end
+end
+function main(args: {string}): integer
+  const log: {string} = {}
+  return area(Shape.square(counter)) + total({1, 2}) + guarded(3, log) + adder(2)(3) + Box(1):get() + #args
+end
+]]
+
+local function inspect_service(hook: playground.DtsHook?): playground.Service
+  const spec = browser_spec()
+  const sdk_sha = strings.rep("9", 64)
+  const sdk_cat, _ = make_sdk_catalog(spec, sdk_sha)
+  return playground.open(expect_ok(playground.open_bundle(spec, sdk_cat, sdk_sha, {}), "open"), hook)
+end
+
+local function graph_named(functions: const {playground.TirFuncGraph}, name: string): playground.TirFuncGraph
+  for i = 1, #functions do
+    if functions[i].name == name then return functions[i] end
+  end
+  raise "no function graph named " .. name
+end
+
+local function edge_list(edges: const {playground.TirEdge}, from_id: integer): string
+  local text = ""
+  for i = 1, #edges do
+    const edge = edges[i]
+    if edge.from_id == from_id then text = text .. " " .. edge.kind .. ":" .. edge.label .. ">" .. edge.to_id end
+  end
+  return text
+end
+
+local function terminator_edges(graph: playground.TirFuncGraph, kind: string): string
+  local text = ""
+  for i = 1, #graph.blocks do
+    if graph.blocks[i].term_kind == kind then text = text .. edge_list(graph.edges, i) end
+  end
+  return text
+end
+
+local function module_names(res: playground.TirInspectResult): string
+  local text = ""
+  for i = 1, #res.modules do
+    text = text .. res.modules[i].name .. "="
+    for j = 1, #res.modules[i].paths do text = text .. res.modules[i].paths[j] .. ";" end
+  end
+  return text
+end
+
+local function assert_refused(res: playground.TirInspectResult, name: string, needle: string)
+  test.assert(res.module_name == name, "selected " .. res.module_name)
+  test.assert(#res.semantic == 0 and #res.physical == 0 and res.tlb == nil, name .. ": expected no graphs")
+  test.assert(#res.diagnostics > 0 and strings.find(res.diagnostics[1].message, needle) ~= nil,
+              name .. ": expected diagnostic " .. needle)
+  test.assert(res.timings.lower_ms == 0.0 and res.timings.llvm_ms == 0.0, name .. ": a skipped stage reported time")
+end
+
+-- Block and function slices are exact, IDs are dense, and counters agree.
+local function assert_graphs(ir: tir.TirModule, graphs: const {playground.TirFuncGraph}, src: string)
+  local whole = "module " .. ir.name .. " " .. ir.target.triple .. "\n"
+  test.assert(#graphs == #ir.functions)
+  for i = 1, #graphs do
+    const graph = graphs[i]
+    whole = whole .. graph.dump
+    const first? = graph.blocks[1]
+    if not first then raise graph.name .. " has no blocks" end
+    local pieces = strings.sub(graph.dump, 1, ((strings.find(graph.dump, "\n")) as integer))
+    test.assert(strings.find(pieces, "func main.") == 1 and strings.sub(pieces, -#(" b" .. graph.entry_id) - 1, -2) == " b" .. graph.entry_id,
+                pieces)
+    local instructions = 0
+    for j = 1, #graph.blocks do
+      const block = graph.blocks[j]
+      const label = (block.scope_id > 0 and "r" .. block.scope_id .. " " or "") .. "b" .. j .. "("
+      test.assert(block.id == j and strings.find(block.dump, label) == 1, graph.name .. ": " .. block.dump)
+      test.assert(block.scope_id <= graph.regions)
+      pieces = pieces .. block.dump
+      instructions = instructions + block.insts
+    end
+    test.assert(pieces == graph.dump, graph.name .. ": block slices do not rebuild the function dump")
+    test.assert(instructions == graph.inst_total)
+    const homes = graph.homes
+    test.assert(homes.total == homes.stable_local + homes.root_slot + homes.recovery_field + homes.cell + homes.tail + homes.foreign_auto)
+    for j = 1, #graph.edges do
+      const edge = graph.edges[j]
+      test.assert(edge.from_id >= 1 and edge.from_id <= #graph.blocks and edge.to_id >= 1 and edge.to_id <= #graph.blocks)
+    end
+    const span? = graph.span
+    if not span then raise graph.name .. " has no span" end
+    test.assert(span.path == "main.titan" and span.from < span.to and span.to <= #src)
+    const line_start = span.from - span.col + 1
+    test.assert(line_start == 0 or strings.byte(src, line_start) == 10, graph.name .. ": column does not reach the line start")
+  end
+  test.assert(whole == ir:dump(), "function slices do not rebuild the module dump")
+end
+
+function test_inspect_tir_graphs_spans_homes_and_tlb(_: test.Context)
+  const svc = inspect_service(nil)
+  const files = {["main.titan"] = inspect_src}
+  assert_clean(expect_ok(svc:check(files, never), "check"), "inspect_src")
+  const warm? = svc.cache
+  const res = expect_ok(svc:inspect_tir(files, nil, never), "inspect")
+  test.assert(svc.cache == warm and svc.generation == 1, "inspecting a checked project resolved it again")
+  assert_clean(res.diagnostics, "inspect")
+  test.assert(res.module_name == "main" and module_names(res) == "main=main.titan;", module_names(res))
+
+  const graph? = warm and warm.graph
+  if not graph then raise "no cached graph" end
+  const semantic = expect_ok(lower.build(graph.ordered[1].checked, never, nil, nil), "lower")
+  assert_graphs(semantic, res.semantic, inspect_src)
+  assert_graphs(expect_ok(physical.lower(semantic, never), "physical").ir, res.physical, inspect_src)
+  test.assert(strings.find(graph_named(res.semantic, "guarded").dump, "\nfunc main.fake entry b1\\\nb2(") ~= nil,
+              "the adversarial constant is missing from its dump")
+
+  const phases = {res.semantic, res.physical}
+  for i = 1, #phases do
+    const functions = phases[i]
+    const area = graph_named(functions, "area")
+    test.assert(edge_list(area.edges, 1) == " variant:dot>2 variant:square>3 variant:text>4 false:else>5", edge_list(area.edges, 1))
+    test.assert(area.blocks[1].term_kind == "variant" and area.blocks[1].term_summary == "case (3 arms)")
+    test.assert(area.blocks[2].term_kind == "ret" and area.blocks[2].term_summary == "ret (1)")
+    test.assert(area.blocks[5].term_kind == "unreachable" and edge_list(area.edges, 5) == "")
+
+    const total = graph_named(functions, "total")
+    test.assert(strings.find(terminator_edges(total, "branch"), " true:T>") == 1)
+    test.assert(strings.find(terminator_edges(total, "branch"), " false:F>") ~= nil)
+    test.assert(strings.find(terminator_edges(total, "jump"), " normal:>") == 1)
+    test.assert(strings.find(terminator_edges(total, "invoke"), " normal:ok>2 error:err>3") == 1)
+
+    const guarded = graph_named(functions, "guarded")
+    test.assert(guarded.regions == 2)
+    const resumed = terminator_edges(guarded, "dispatch")
+    const actions = {" error:error>", " cleanup:unwind>", " cleanup:break>", " cleanup:return>", " normal:continue>"}
+    for j = 1, #actions do test.assert(strings.find(resumed, actions[j]) ~= nil, resumed) end
+    test.assert(strings.find(terminator_edges(guarded, "leave"), " cleanup:leave r2>") == 1)
+    test.assert(strings.find(terminator_edges(guarded, "raise"), " error:raise>") == 1)
+    test.assert(strings.find(terminator_edges(guarded, "invoke"), " cleanup:abdn>") ~= nil)
+    test.assert(terminator_edges(guarded, "propagate") == "" and terminator_edges(guarded, "unwind") == "")
+
+    test.assert(graph_named(functions, "$init").role == "init")
+    test.assert(graph_named(functions, "Box:get").role == "body" and graph_named(functions, "Box.new").role == "body")
+    -- The inner closure is named after the source function, not its parent closure.
+    test.assert(graph_named(functions, "adder [lambda#1]").role == "lambda#1")
+    test.assert(graph_named(functions, "adder [lambda#2]").role == "lambda#2")
+    test.assert(graph_named(functions, "adder").homes.cell == 1, "a mutable capture lives in a cell")
+  end
+
+  -- Recovery fields exist only before Physical lowering assigns their storage.
+  const before, after = graph_named(res.semantic, "guarded").homes, graph_named(res.physical, "guarded").homes
+  test.assert(before.recovery_field > 0 and before.stable_local == 0)
+  test.assert(after.recovery_field == 0 and after.stable_local > 0 and after.root_slot > before.root_slot)
+
+  const span? = graph_named(res.semantic, "area").span
+  if not span then raise "area has no span" end
+  const area_at = (strings.find(inspect_src, "local function area")) as integer
+  test.assert(span.from == area_at - 1 and span.line == 14 and span.col == 1, "area at " .. span.from .. ":" .. span.line)
+  test.assert(strings.sub(inspect_src, span.to - 2, span.to) == "end")
+  const arm? = graph_named(res.semantic, "area").blocks[3].span
+  if not arm then raise "arm has no span" end
+  test.assert(strings.find(strings.sub(inspect_src, arm.from + 1, arm.to), "when square(n)") == 1 and arm.line == 17 and arm.col == 3)
+
+  -- The counters describe exactly the command stream that emit publishes.
+  const payload = expect_ok(svc:emit(files, strings.rep("0", 64), never), "emit").units[1].payload
+  const tlb? = res.tlb
+  if not tlb then raise "no TLB stats" end
+  const _, _, _, name, functions, blocks, values, nodes, commands = strings.unpack("<c4I2I2s4I4I4I4I4I4", payload)
+  test.assert(name == "main" and tlb.bytes == #payload and tlb.sha256 == sha256_hex(payload))
+  test.assert(tlb.functions == functions and tlb.blocks == blocks and tlb.values == values and
+              tlb.dwarf_nodes == nodes and tlb.commands == commands and tlb.commands > tlb.blocks)
+  for size = 0, 35 do test.assert(internals.tlb_stats(strings.sub(payload, 1, size)) == nil, "accepted a truncated header") end
+  test.assert(internals.tlb_stats("TLB\2" .. strings.sub(payload, 5)) == nil)
+
+  const times = res.timings
+  test.assert(times.lower_ms > 0.0 and times.verify_ms > 0.0 and times.physical_ms > 0.0 and times.llvm_ms > 0.0)
+  test.assert(times.total_ms >= times.snapshot_ms + times.lower_ms + times.verify_ms + times.physical_ms + times.llvm_ms)
+end
+
+-- `adopt` needs a raw frame and so a C toolchain, which the playground lacks.
+function test_inspect_tir_adopt_and_exitless_terminators(_: test.Context)
+  const file = source.SourceFile("main.titan", "/project/main.titan", "x", 0)
+  const span = source.Span(file, 1, 2)
+  const token = tir.Def(types.Type.integer(), nil, span)
+  const empty = types.Signature({}, nil, {}, nil)
+  const helper = types.Callable("main", nil, "<adopt.1>", {}, nil, empty, empty)
+  const first, second, third = tir.Block(span), tir.Block(span), tir.Block(span)
+  const edges: {playground.TirEdge} = {}
+  const scan = internals.FlowScan({[first] = 1, [second] = 2, [third] = 3}, {}, edges, 1)
+  const describe = function(term: tir.Term): string
+    const kind, summary = scan:terminator(term)
+    return kind .. "|" .. summary
+  end
+  test.assert(describe(tir.Term.adopt(token, helper, {}, tir.Edge(first, {}), tir.ExitEdge({}, tir.Edge(second, {})),
+                                      tir.Edge(third, {}), span)) == "adopt|adopt")
+  test.assert(edge_list(edges as const {playground.TirEdge}, 1) == " normal:done>1 normal:ret>2 error:refused>3")
+  scan.current = 2
+  test.assert(describe(tir.Term.adopt(token, helper, {}, nil, nil, tir.Edge(third, {}), span)) == "adopt|adopt")
+  test.assert(edge_list(edges as const {playground.TirEdge}, 2) == " error:refused>3")
+  scan.current = 3
+  test.assert(describe(tir.Term.adopt_done()) == "adopt_done|adopt.done")
+  test.assert(describe(tir.Term.propagate(token, token)) == "propagate|propagate")
+  test.assert(describe(tir.Term.raise_error(token, tir.TraceMode.capture(), nil, span)) == "raise|raise")
+  test.assert(describe(tir.Term.unwind()) == "unwind|unwind")
+  test.assert(describe(tir.Term.unreachable()) == "unreachable|unreachable")
+  test.assert(edge_list(edges as const {playground.TirEdge}, 3) == "")
+
+  test.assert(internals.project_span(span) ~= nil)
+  const outside = source.SourceFile("titan.a", "/sdk/titan.a", "x", 0)
+  test.assert(internals.project_span(source.Span(outside, 1, 2)) == nil, "a span outside the project was published")
+end
+
+local record StopAfter
+  polls: integer
+end
+function StopAfter:cancelled(): boolean
+  self.polls = self.polls - 1
+  return self.polls < 0
+end
+
+function test_inspect_tir_module_selection_errors_and_generated_sources(_: test.Context)
+  const hook = MockDtsHook(0)
+  const svc = inspect_service(hook)
+  const zed = "function zed(): integer\n  return 26\nend\n"
+  const lib = {["ink/ink.titan"] = "function digit(): integer\n  return seven()\nend\n",
+               ["ink/digit.titan"] = "local function seven(): integer\n  return 7\nend\n", ["zed.titan"] = zed}
+  const inspect = function(files: {string: string}, name: string?): playground.TirInspectResult
+    return expect_ok(svc:inspect_tir(files, name, never), "inspect")
+  end
+
+  -- Without `main` the first module by name is selected, and a folder module lists every file.
+  const first = inspect(lib, nil)
+  test.assert(first.module_name == "ink" and module_names(first) == "ink=ink/digit.titan;ink/ink.titan;zed=zed.titan;", module_names(first))
+  const seven? = graph_named(first.semantic, "seven").span
+  test.assert(seven ~= nil and seven.path == "ink/digit.titan")
+
+  -- A generated module can be inspected although its source is not a user file.
+  const files: {string: string} = {["api.d.ts"] = "interface Calc { scale(x: number): number; }\n",
+    ["main.titan"] = 'local api = import "api"\nfunction main(args: {string}): integer\n' ..
+                     "  if api.scale(2.0) > 0.0 then return #args end\n  return 1\nend\n"}
+  for path, text in iteration.pairs(lib) do files[path] = text end
+  const listing = "api=api.browser.titan;ink=ink/digit.titan;ink/ink.titan;main=main.titan;zed=zed.titan;"
+  test.assert(inspect(files, "").module_name == "main" and inspect(files, nil).module_name == "main")
+  const generated = inspect(files, "api")
+  assert_clean(generated.diagnostics, "generated")
+  test.assert(generated.module_name == "api" and module_names(generated) == listing, module_names(generated))
+  test.assert(#generated.semantic == 1 and #generated.physical == 1 and generated.tlb ~= nil)
+  const scale? = generated.semantic[1].span
+  test.assert(scale ~= nil and scale.path == "api.browser.titan" and scale.line == 5 and scale.col == 1)
+  test.assert(#inspect(files, "zed").semantic == 1)
+  test.assert(svc.generation == 2 and hook.calls == 1, "switching modules resolved an unchanged project again")
+
+  const unknown = inspect(files, "nope")
+  assert_refused(unknown, "", "unknown project module 'nope'")
+  test.assert(#unknown.diagnostics == 1 and module_names(unknown) == listing)
+  assert_refused(inspect(files, "titan.io"), "", "unknown project module 'titan.io'")
+
+  -- An error blocks the module that has it and its importers, never a sibling.
+  files["zed.titan"] = "function zed(): integer\n  return true\nend\n"
+  files["user.titan"] = 'local zed = import "zed"\nfunction use(): integer return zed.zed() end\n'
+  assert_refused(inspect(files, "zed"), "zed", "expected integer but found boolean")
+  assert_refused(inspect(files, "user"), "user", "expected integer but found boolean")
+  const sibling = inspect(files, "ink")
+  test.assert(#sibling.semantic == 2 and sibling.tlb ~= nil and #sibling.diagnostics == 1 and sibling.diagnostics[1].path == "zed.titan")
+  test.assert(module_names(sibling) == "api=api.browser.titan;ink=ink/digit.titan;ink/ink.titan;main=main.titan;", module_names(sibling))
+  -- A broken `main` stays selected instead of silently showing another module.
+  files["main.titan"] = "function main("
+  test.assert(inspect(files, nil).module_name == "main" and #inspect(files, nil).semantic == 0)
+
+  const empty = inspect({["notes.txt"] = "x"}, nil)
+  test.assert(empty.module_name == "" and #empty.modules == 0 and #empty.diagnostics == 0 and empty.tlb == nil)
+  expect_err(svc:inspect_tir({["../main.titan"] = ""}, nil, never), "invalid project path", "bad path")
+
+  -- Every cancellation point answers `cancelled`, then the same service still works.
+  local polls = 0
+  while true do
+    local stopped = false
+    case svc:inspect_tir(lib, nil, StopAfter(polls))
+    when cancelled() then stopped = true
+    when ok(done) then test.assert(done.tlb ~= nil and polls > 4, "finished after " .. polls .. " polls")
+    when failed(issues) then test.assert(false, format_issues("cancelled inspect", issues))
+    end
+    if not stopped then break end
+    polls = polls + 1
+  end
+end
+
+function test_inspect_tir_wire_frames(_: test.Context)
+  const spec = browser_spec()
+  const sdk_sha = strings.rep("9", 64)
+  const sdk_cat, _ = make_sdk_catalog(spec, sdk_sha)
+  const host = playground.host(spec, never)
+  const call = function(parts: const {string}): const {string}
+    const reply?, err? = playground.decode_frame(host:handle(playground.encode_frame(parts)))
+    if not reply then raise err or "bad reply frame" end
+    return reply
+  end
+  test.assert(call({"inspect_tir", ""})[2] == "the playground compiler is not open")
+  test.assert(call({"open", sdk_cat, sdk_sha, ""})[1] == "ok")
+  test.assert(call({"inspect_tir"})[2] == "malformed inspect_tir request")
+  test.assert(call({"inspect_tir", "", "main.titan"})[2] == "malformed project files")
+  test.assert(call({"inspect_tir", "", "../main.titan", ""})[1] == "error")
+
+  const unknown = call({"inspect_tir", 'a"b', "main.titan", inspect_src})
+  test.assert(#unknown == 2 and unknown[1] == "ok" and
+              strings.find(unknown[2], [[{"diagnostics":[{"message":"unknown project module 'a\"b'","severity":"error"}],]] ..
+                           '"module_name":"","modules":[{"name":"main","paths":["main.titan"]}],"physical":[],"semantic":[],' ..
+                           '"timings":{"llvm_ms":0.000,"lower_ms":0.000,"physical_ms":0.000,"snapshot_ms":') == 1, unknown[2])
+  test.assert(strings.sub(unknown[2], -12) == ',"tlb":null}' or strings.sub(unknown[2], -11) == '"tlb":null}')
+
+  -- Object keys arrive sorted, so re-encoding the decoded reply changes nothing.
+  const reply = call({"inspect_tir", "main", "main.titan", inspect_src})
+  test.assert(#reply == 2 and reply[1] == "ok")
+  const tree: {string: value} = json.decode(reply[2])
+  const timings: {string: value} = tree["timings"]
+  for key, ms in iteration.pairs(timings) do test.assert(ms is float and (ms as float) >= 0.0, key) end
+  const cut = function(text: string): string
+    return strings.sub(text, 1, (strings.find(text, ',"timings":{')) as integer)
+  end
+  test.assert(cut(json.encode(tree)) == cut(reply[2]), "inspect_tir keys are not sorted")
+  test.assert(cut(call({"inspect_tir", "", "main.titan", inspect_src})[2]) == cut(reply[2]), "inspect_tir replies differ")
+
+  const direct = expect_ok(inspect_service(nil):inspect_tir({["main.titan"] = inspect_src}, nil, never), "direct")
+  const functions: {value} = tree["physical"]
+  test.assert(#functions == #direct.physical)
+  for i = 1, #functions do
+    const fn: {string: value} = functions[i]
+    const expected = direct.physical[i]
+    const blocks: {value}, edges: {value} = fn["blocks"], fn["edges"]
+    test.assert(fn["name"] == expected.name and fn["dump"] == expected.dump and #blocks == #expected.blocks and #edges == #expected.edges)
+  end
+  const tlb: {string: value} = tree["tlb"]
+  test.assert(direct.tlb ~= nil and tlb["sha256"] == direct.tlb.sha256)
+
+  const zero = 0.0
+  test.assert(internals.encode_ms(1.25) == "1.250" and internals.encode_ms(zero / zero) == "0.000" and
+              internals.encode_ms(1.0 / zero) == "0.000")
 end
