@@ -769,8 +769,7 @@ static void titan_add_raw_lua_trace(luaL_Buffer *buf, int *wrote_any,
         p = e + 1;
     }
 }
-#endif
-
+#else
 /* A best-effort function name for a CallInfo, mirroring luaL_traceback's
 ** pushfuncname but without the global-name search (which would manipulate the
 ** Lua stack while a luaL_Buffer is open at the top). Writes into `out` and
@@ -788,6 +787,7 @@ static const char *titan_funcname(lua_Debug *ar, char *out, size_t outsz) {
     }
     return out;
 }
+#endif
 #ifdef TITAN_HAVE_LIBBACKTRACE
 /* libbacktrace snapshots the set of loaded objects ONCE, on the first
 ** symbolization, and never re-scans. Windows uses a PE module snapshot with
@@ -2744,7 +2744,15 @@ static int titan_trace_pinned(lua_State *L) {
   return pinned;
 }
 
-/* Everything the error handler allocates. */
+#if !defined(TITAN_HAVE_LIBBACKTRACE) && !defined(TITAN_TARGET_BROWSER)
+/* The native stack at a raise, innermost frame first. */
+typedef struct titan_native_frames {
+  void *pc[255];
+  int count;
+} titan_native_frames;
+#endif
+
+/* Everything the error handler allocates in Lua. */
 static void titan_capture_error(lua_State *L, void *ud) {
   int top = lua_gettop(L);
   luaL_Buffer buf;
@@ -2783,26 +2791,19 @@ static void titan_capture_error(lua_State *L, void *ud) {
   ** plus raw execinfo C frames. Without libbacktrace we cannot splice Titan
   ** frames into the Lua trace. */
   {
+    const titan_native_frames *native = (const titan_native_frames *)ud;
     int wrote_any = 0;
-    void *nbuf[255];
-    int calls;
-#if !defined(_WIN32)
-    char **bt;
-#endif
-    (void)ud;
     titan_add_raw_lua_trace(&buf, &wrote_any, lua_trace);
 #if defined(_WIN32)
     /* Without libbacktrace, preserve Lua frames and report native addresses. */
-    calls = CaptureStackBackTrace(0, sizeof(nbuf) / sizeof(void *), nbuf, NULL);
-    for (int i = 0; i < calls; i++) {
+    for (int i = 0; i < native->count; i++) {
       char frame[64];
-      snprintf(frame, sizeof(frame), "[native address %p]", nbuf[i]);
+      snprintf(frame, sizeof(frame), "[native address %p]", native->pc[i]);
       titan_bt_addframe(&buf, &wrote_any, frame);
     }
 #else
-    calls = backtrace(nbuf, sizeof(nbuf) / sizeof(void *));
-    bt = backtrace_symbols(nbuf, calls);
-    for (int i = 0; i < calls; i++) {
+    char **bt = backtrace_symbols(native->pc, native->count);
+    for (int i = 0; bt != NULL && i < native->count; i++) {
       titan_bt_addframe(&buf, &wrote_any, bt[i]);
     }
     free(bt);
@@ -2845,8 +2846,18 @@ int errorhandler(lua_State *L) {
   titan_browser_trace_in_use = 1;
   status = titan_uncollected(L, titan_capture_error, &capture_status);
   titan_browser_trace_in_use = nested;
-#else
+#elif defined(TITAN_HAVE_LIBBACKTRACE)
   status = titan_uncollected(L, titan_capture_error, NULL);
+#else
+  /* Walk the stack here: from titan_capture_error, the trace would start with
+  ** the frames that protect it. This takes no Lua memory. */
+  titan_native_frames native;
+#if defined(_WIN32)
+  native.count = CaptureStackBackTrace(0, sizeof(native.pc) / sizeof(void *), native.pc, NULL);
+#else
+  native.count = backtrace(native.pc, sizeof(native.pc) / sizeof(void *));
+#endif
+  status = titan_uncollected(L, titan_capture_error, &native);
 #endif
   if (status != LUA_OK) luaD_throw(L, (TStatus)status);
   lua_settop(L, top);  /* error obj stays on top */

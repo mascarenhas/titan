@@ -146,7 +146,9 @@ steps in between allocate, and none of them may collect:
   restores both fields whether the body returns or raises. The body includes the
   pin lookup, which interns its key. It also replaces a `nil` error object with
   `<no error object>`, because `luaG_errormsg` would otherwise allocate that
-  string after the handler returns.
+  string after the handler returns. Without `libbacktrace`, `errorhandler` first
+  walks the native stack itself, so that the trace starts at its own frame. That
+  allocates nothing in Lua.
 - **The call to the error handler.** `precallC` allocates a `CallInfo` when the
   thread has no spare one, before the handler can stop anything. `titan_protect`
   therefore allocates a spare before it enters the body, and `luaE_shrinkCI`
@@ -180,9 +182,10 @@ format:
    reads DWARF debug info embedded directly by LLVM 23.1 (`DISubprogram` /
    `DILocation` emitted from `source.Span` via `TLB\1` / `llvm_replay.c`) to
    resolve native PCs to exact `.titan` files and line numbers.
-2. **No-libbacktrace fallback (`TITAN_NO_LIBBACKTRACE`):** falls back to
-   Lua `CallInfo` frames and registered entry display names when `libbacktrace`
-   is disabled.
+2. **No-libbacktrace fallback (`TITAN_NO_LIBBACKTRACE`):** lists the lines of
+   `luaL_traceback`, then up to 255 native frames, innermost first. A native frame
+   is a `backtrace_symbols` line, or on Windows only an address. The two lists are
+   not interleaved, and nothing names `.titan` files or lines.
 3. **Browser trace backend (`.wasm.trace.gz`):** resolves WebAssembly PCs
    against the deterministic gzip-compressed binary `TTRC\1` table emitted by
    pure-Titan `src/titan-compiler/browsertrace/`.
