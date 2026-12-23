@@ -12,7 +12,7 @@ const out = resolve(process.argv[2]);
 const assets = resolveNativeAssets(sdk, LIBBT_DIR);
 const reactor = reactorToolchain(sdk, wasi);
 const sources = ['spec/compiler/runtime/closures.c', 'spec/compiler/runtime/collections.c',
-  'titan-runtime/titan.c', 'titan-runtime/titan_path.c'];
+  'titan-runtime/titan.c', 'titan-runtime/titan_path.c', 'titan-runtime/abi3_values.c'];
 const common = ['-DTITAN_BUILD_ABI3', '-ffunction-sections', '-fdata-sections', '-Wall',
   '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter'];
 const native = ['-std=c99', '-D_GNU_SOURCE', '-DLUA_USE_LINUX', '-Ititan-runtime',

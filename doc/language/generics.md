@@ -336,6 +336,51 @@ For a constrained parameter `T: I`, storing a `value` checks the `value -> I` In
 - **Callbacks:** Passing a concrete function into a generic parameter (such as the lambda passed to `foldl`) automatically adapts arguments and results across the erased boundary; closure identity is not preserved across such adapted boundaries. For a constrained `T: I`, generic code passes the callback an `I` and a Titan callback receives your concrete value, not the wrapper. A function written in Lua is not adapted, so it receives the wrapper, which shows only the members of `I`.
 - **From Lua:** Lua has no type-argument syntax and always sees the erased declaration—unconstrained parameters and fields behave as `value`, constrained ones expect the erased Interface, and non-generic parameters and fields keep their ordinary Lua boundary checks.
 
+### What constrained code stores
+
+Inside generic code, a `T: I` is an `I` wrapper around your object. When that code puts a `T` into an Array, a Map or another record, it stores the wrapper. Reading it back at the concrete type gives you the object itself:
+
+```titan
+interface Tagged
+    function tag(): integer
+end
+
+record Item
+    n: integer
+end
+
+function Item:tag(): integer
+    return self.n
+end
+
+record Holds<|V|>
+    const v: V
+end
+
+function append<|T: Tagged|>(list: {T}, item: T)
+    list[#list + 1] = item
+end
+
+function hold<|T: Tagged|>(item: T): Holds<|T|>
+    return Holds<|T|>(item)
+end
+
+function reads_the_object(): boolean
+    const item = Item(4)
+    const list: {Item} = {}
+    append(list, item)
+    return list[1] == item and hold(item).v == item -- true
+end
+```
+
+This holds wherever a record or a union is expected: container elements, fields, union parts, function arguments, and `value as Item` or `value is Item`. If the wrapper holds an object of another type, the read raises and names the Interface, as in `expected Item but found Tagged`.
+
+Only a typed read looks inside the wrapper. Keep in mind:
+
+- **Untyped code sees the wrapper.** This includes `==` between two `value`s, Lua code that reads the container, and `reflect.inspect`. `json.encode` writes only the Interface's fields. `protobuf.serialize` and `TransferValue.from_value` encode the object where a field or a union part has a type such as `Item` or `{Item}`. They refuse the wrapper where no type is declared: in a `value`, in a field of a generic parameter's type, or in an Array that you send on its own or capture in a closure that you send. To store the object itself, let the caller store it, or leave the parameter unconstrained if the body does not need the Interface.
+- **Map keys stay wrappers.** After generic code runs `map[key] = item` with `key: T`, looking up your own object in the Map finds nothing, because a Map compares keys by identity. See [Wrapper identity and Map keys](interfaces.md#wrapper-identity-and-map-keys).
+- **Another constraint does not match.** Generic code with `T: Tagged` cannot read an element that code with `T: Other` stored. One Interface never converts to another.
+
 ### Optional Arrays and Maps
 
 Use the instantiated type of a generic result or field just as you would a

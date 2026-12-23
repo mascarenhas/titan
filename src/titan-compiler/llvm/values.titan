@@ -273,13 +273,11 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
       if span and scope then self:location(scope,span) end
       return out
     end
-    -- A present Interface can allocate a distinct wrapper; do not mutate
-    -- the borrowed input (which may be an aliased local or an argument).
+    -- A present nominal can be another object than the input's: a new
+    -- Interface wrapper, or what an old one holds. Do not mutate the borrowed
+    -- input, which may be an aliased local or an argument.
     local result = value
-    case base
-    when nominal(owner) then
-      case owner.kind when interface_type() then result = self:copy(state, value) end
-    end
+    case base when nominal() then result = self:copy(state, value) end
     const present, done = self:block(fn), self:block(fn)
     self:branch(self:value_present(value), present, done)
     self:position(present)
@@ -304,12 +302,27 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
   self:require(fn, self:value_is(value, type_id(expected)), state, value, expected_label(expected, strict), span, scope)
   case expected
   when nominal(id) then
-    const object = self:unbox(expected, value)
-    const have = self:pointer(object, self:field("Udata", "metatable"))
-    const want = self:metatable(module, id)
-    self:require(fn, self:binary(eq, have, want), state, value, expected:display(), span, scope)
+    const object = self:nominal_object(self:unbox(expected, value), self:metatable(module, id))
+    self:require(fn, self:binary(ne, object, self:none()), state, value, expected:display(), span, scope)
+    return object
   end
   return self:unbox(expected, value)
+end
+
+-- The record or union that a userdata stands for, or null if it is not one
+-- with the metatable `want`. Generic code bounded by an Interface stores its
+-- wrappers in containers that a caller reads at the concrete type, so look
+-- inside a wrapper, but only after the object itself fails the test.
+local function Image:nominal_object(object: integer, want: integer): integer
+  const out = self:storage(self.pointer_bytes, self.pointer_bytes)
+  const other, done = self:block(self.active), self:block(self.active)
+  self:store(out, object, self.pointer_bytes)
+  self:branch(self:binary(eq, self:pointer(object, self:field("Udata", "metatable")), want), done, other)
+  self:position(other)
+  self:store(out, self:external("titan_wrapped_nominal", ptr, {ptr, ptr}, {object, want}), self.pointer_bytes)
+  self:jump(done)
+  self:position(done)
+  return self:load(out, ptr, self.pointer_bytes)
 end
 
 local function Image:uv(slot: integer): integer

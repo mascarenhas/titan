@@ -406,7 +406,16 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
     when interface_type() then
       return image:helper(abi.Helper.interface_coerce(), {self.state, boxed, expected, image:int(1), image:none()})
     end
-    return image:external("titan_matches_nominal", i32, {ptr, ptr}, {boxed, expected})
+    const result = image:storage(4, 4)
+    image:store(result, image:int(0), 4)
+    const object, done = image:block(self.fn), image:block(self.fn)
+    image:branch(image:value_is(boxed, type_id(target)), object, done)
+    image:position(object)
+    const found = image:nominal_object(image:unbox(target, boxed), expected)
+    image:store(result, image:cast(zext, image:binary(ne, found, image:none()), i32), 4)
+    image:jump(done)
+    image:position(done)
+    return image:load(result, i32, 4)
   end
   const numeric = lua_result_kind(target)
   if dynamic and numeric ~= 0 then

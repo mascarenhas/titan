@@ -179,3 +179,28 @@ function test_value_fields_carry_endpoints_in_packets(_context: test.Context)
   reply:send(9)
   test.assert(rx:receive() == 9, "a dynamic endpoint lost its channel")
 end
+
+-- A channel end that generic code stored is a resource too.
+interface Closing
+  function close()
+end
+record Outbox
+  senders: {thread.Sender<|integer|>}
+end
+local function enlist<|T: Closing|>(list: {T}, item: T) list[#list + 1] = item end
+
+function test_resource_in_an_interface_wrapper_is_transferred(_: test.Context)
+  local tx, rx = thread.channel<|integer|>(1)
+  defer tx:close()
+  defer rx:close()
+  const outbox = Outbox({})
+  enlist(outbox.senders, tx)
+  local out, back = thread.channel<|Outbox|>(1)
+  defer out:close()
+  defer back:close()
+  out:send(outbox)
+  const sent = back:receive()
+  defer sent.senders[1]:close()
+  sent.senders[1]:send(42)
+  test.assert(rx:receive() == 42)
+end

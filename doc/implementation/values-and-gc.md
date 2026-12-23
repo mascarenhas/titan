@@ -49,7 +49,9 @@ unboxed physical carriers and Lua `TValue` slots at dynamic boundaries
 - **Unboxing and guards (`Image:require`, `Wrapper:input`):** checks exact
   Lua tags (`lua_type`, `lua_isinteger`, nominal `Udata.metatable` identity
   against the module's canonical metatable slot) and raises located type
-  errors via `abi.Helper.value_failure()` / `titan_entry_wrong_type`.
+  errors via `abi.Helper.value_failure()` / `titan_entry_wrong_type`. A record
+  or union can also arrive [inside an Interface
+  wrapper](interfaces.md#reading-a-concrete-type).
 - **Runtime type codes (`type_id`):** reflection and runtime schemas identify
   types via `TITAN_TYPE_*` constants (`1..25`, including `TITAN_TYPE_C_ENUM = 25`),
   never raw Lua internal tags or compiler-process pointers.

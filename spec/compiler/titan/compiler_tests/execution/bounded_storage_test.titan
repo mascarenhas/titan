@@ -1,0 +1,100 @@
+local lua = import "lua"
+local strings = import "string"
+local test = import "test"
+local m = import "compiler_tests.execution.bounded_storage_mod"
+
+local function refused(message: string, found: string)
+  test.assert(strings.find(message, "expected compiler_tests.execution.bounded_storage_mod.Impl but found " .. found, 1, true) ~= nil,
+              message)
+end
+
+function test_containers_give_back_the_object_that_went_in(_: test.Context)
+  const a, b = m.returned_array()
+  test.assert(a and b, "returned Array")
+  const n, k = m.appended_array()
+  test.assert(n == 66 and k == 6, "appended " .. n .. " " .. k)
+  const found, missing, choice = m.returned_map()
+  test.assert(found and missing and choice, "returned Map")
+  const c, d = m.boxed()
+  test.assert(c and d, "generic record")
+  const e, f, put = m.copied()
+  test.assert(e and f and put == 9, "copied record")
+  const g, h, i = m.union_payloads()
+  test.assert(g and h and i, "union payloads")
+  const j, l, sum, slot = m.nested()
+  test.assert(j and l and sum == 4 and slot, "nested " .. sum)
+  const all, again = m.tails()
+  test.assert(all == 9 and again == 9, "tails")
+  test.assert(m.mixed_bounds() == 7)
+end
+
+function test_callables_in_a_container_convert_both_ways(_: test.Context)
+  const a, b, c, d = m.callables()
+  test.assert(a == 4 and b == 4 and c == 10 and d == 6, a .. " " .. b .. " " .. c .. " " .. d)
+end
+
+function test_an_optional_read_leaves_no_wrapper(_: test.Context)
+  const a, b, c, d = m.optional_reads()
+  test.assert(a and b and c and d)
+end
+
+function test_a_test_agrees_with_its_cast(_: test.Context)
+  const impl, choice = m.tests()
+  test.assert(impl == "1111110000010000", impl)
+  test.assert(choice == "00001000", choice)
+  const a, b = m.casts()
+  test.assert(a and b)
+end
+
+function test_another_object_in_a_wrapper_is_refused(_: test.Context)
+  refused(m.wrong_cast(), "compiler_tests.execution.bounded_storage_owner.Base")
+  refused(m.wrong_optional(), "compiler_tests.execution.bounded_storage_owner.Base")
+  refused(m.wrong_element(), "compiler_tests.execution.bounded_storage_owner.Base")
+end
+
+function test_a_wrapper_does_not_become_another_interface(_: test.Context)
+  test.assert(not m.crosses_interfaces())
+  const message = m.crossing_cast()
+  test.assert(strings.find(message, "bounded_storage_owner.Named", 1, true) ~= nil, message)
+end
+
+function test_unwrapped_objects_survive_collection(_: test.Context)
+  test.assert(m.under_collection() == 2540, "" .. m.under_collection())
+end
+
+function test_lua_passes_wrappers_to_typed_code(_: test.Context)
+  const chunk = lua.load([[
+local m = require "compiler_tests.execution.bounded_storage_mod"
+local x = m.make(7)
+local w, bad = m.wrap(x), m.wrap_rival(m.rival(1))
+local function refuses(f, ...)
+  local ok, err = pcall(f, ...)
+  assert(not ok and tostring(err):find("Impl", 1, true), tostring(err))
+end
+assert(rawequal(w, x) == false)
+assert(m.number(w) == 7 and m.number_or(w) == 7 and m.number_or(nil) == -1)
+assert(m.count(w, x, w) == 21)
+assert(rawequal(m.optional_unwrapped(x), x))
+refuses(m.number, bad)
+refuses(m.number_or, bad)
+refuses(m.count, x, bad)
+refuses(m.number, io and io.stdout or {})
+
+local a, h, r = m.array(), m.holes(), m.row()
+a[1], h[2] = w, w
+assert(rawequal(a[1], x) and rawequal(h[2], x) and m.same_element(a, 1, x))
+refuses(function() a[1] = bad end)
+r.item, r.maybe = w, w
+assert(rawequal(r.item, x) and rawequal(r.maybe, x) and m.item_is(r, x))
+refuses(function() r.item = bad end)
+refuses(function() r.maybe = bad end)
+m.current = w
+assert(m.current_is(x) and rawequal(m.current, x))
+refuses(function() m.current = bad end)
+
+-- Lua can copy an Interface's shape but not its brand.
+local forged = setmetatable({}, {__index = {tag = function() return 1 end}})
+refuses(m.number, forged)
+]], "=bounded_storage", nil)
+  chunk()
+end

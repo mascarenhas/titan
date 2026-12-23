@@ -1025,6 +1025,20 @@ int titan_matches_nominal(const TValue *value, Table *expected) {
     return ttisfulluserdata(value) && uvalue(value)->metatable == expected;
 }
 
+/* The record or union inside an Interface wrapper, if `expected` is its
+ * metatable. Any Interface will do: generic code bounded by one stores its
+ * wrappers where the caller's type is the concrete one. The caller has already
+ * found that the object's own metatable is not `expected`. */
+Udata *titan_wrapped_nominal(const Udata *object, Table *expected) {
+    TValue key, brand;
+    if (!object->metatable || object->nuvalue < 2) return NULL;
+    setpvalue(&key, TITAN_BRAND);
+    if (tagisempty(luaH_get(object->metatable, &key, &brand)) || !ttisinteger(&brand) ||
+        ivalue(&brand) != TITAN_INTERFACE || !ttisfulluserdata(&object->uv[0].uv) ||
+        !titan_matches_nominal(&object->uv[1].uv, expected)) return NULL;
+    return uvalue(&object->uv[1].uv);
+}
+
 Udata *titan_interface_receiver(const TValue *value, Table *interface_mt, Table *concrete_mt) {
     if (!titan_matches_nominal(value, interface_mt)) return NULL;
     const Udata *wrapper = uvalue(value);

@@ -61,11 +61,11 @@ function pairs<|K, V|>(map: {K: V}):
 - `K` must satisfy Titan's [Map key rules](arrays-maps.md#maps) (`nil` and
   option types are not valid Map keys).
 
-`pairs(map)` returns the four-slot generic-`for` tuple `(next, map, nil, nil)`.
-Titan infers `K` and `V` from `map` automatically (or accepts explicit type
-arguments such as `iteration.pairs<|string, integer|>(scores)`). The loop stops
-only when the control key is `nil`, so a `false` boolean key is visited
-normally:
+`pairs(map)` returns the four-slot generic-`for` tuple `(step, map, nil, nil)`,
+where `step` advances like `next`. Titan infers `K` and `V` from `map`
+automatically (or accepts explicit type arguments such as
+`iteration.pairs<|string, integer|>(scores)`). The loop stops only when the
+control key is `nil`, so a `false` boolean key is visited normally:
 
 ```titan
 local iteration = import "iteration"
@@ -84,6 +84,23 @@ function first_entry(scores: {string: integer}): (string?, integer?)
   return iteration.next<|string, integer|>(scores, nil)
 end
 ```
+
+### Keys stored by constrained generic code
+
+A generic function with a constraint such as `K: Tagged` stores its keys as
+Interface wrappers, and reads your records as wrappers
+([What constrained code stores](generics.md#what-constrained-code-stores)). The
+key that a loop gives you can therefore be a different object from the key in
+the Map. `pairs` visits every entry exactly once in both cases. Two operations
+still compare keys by identity:
+
+- **`map[key]` inside such a loop** does not find the entry. Use the loop's
+  second variable. To change or delete entries, collect them in a new Map.
+- **`next(map, key)`** raises `invalid key to 'next'`, because the Map does not
+  contain that key. Use `pairs`.
+
+If the Map holds both a record and a wrapper around it, those are two entries,
+and the loop gives you the same record twice.
 
 ## Array iteration
 

@@ -227,13 +227,13 @@ local function Flow:array_read(owner: tir.Def, index: integer, ty: types.Type, s
     if optional then image:set_tag(out, tag)
     else image:store(out, image:cast(zext, image:binary(ne, tag, image:byte(tag_false)), i32), image:result_alignment(ty)) end
   else
-    const payload = image:load(image:element_value(elements, index), image:carrier(abi.parameter(item)),
+    local payload = image:load(image:element_value(elements, index), image:carrier(abi.parameter(item)),
                                image.spec.runtime_layout:structure("Value").alignment)
     case item
     when array() then self:guard_backing(array, payload, wrong)
     when nominal(id) then
-      const metatable = image:pointer(payload, image:field("Udata", "metatable"))
-      self:guard(image:binary(eq, metatable, image:metatable(self.values[self.owner], id)), wrong)
+      payload = image:nominal_object(payload, image:metatable(self.values[self.owner], id))
+      self:guard(image:binary(ne, payload, image:none()), wrong)
     end
     if not optional then image:store(out, payload, image:result_alignment(ty))
     elseif nested then image:box(self.state, out, item, payload)

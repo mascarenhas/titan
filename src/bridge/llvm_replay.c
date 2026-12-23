@@ -209,6 +209,12 @@ static const char *declare(Job *j, Reader *r) {
         LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
             LLVMCreateStringAttribute(j->context, key, sizeof(key) - 1, "true", 4));
     }
+    /* The emitter calls this one only after an inline test of the metatable
+     * fails. Without the attribute LLVM weighs both paths alike, and a loop
+     * over records keeps its registers free for the call. */
+    const char wrapped[] = "titan_wrapped_nominal";
+    if (linkage == TLB_IMPORT && name.size == sizeof(wrapped) - 1 && !memcmp(name.data, wrapped, sizeof(wrapped) - 1))
+        LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, attribute(j, "cold", 0));
     if (flags & TLB_WASM_EXPORT) {
         const char key[] = "wasm-export-name";
         LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,

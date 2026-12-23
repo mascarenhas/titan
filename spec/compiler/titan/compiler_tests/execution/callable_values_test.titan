@@ -105,7 +105,8 @@ end
 
 function test_a_relay_removes_only_its_inverse(_: test.Context)
   const refused = b.keeps_interface_check()
-  test.assert(strings.find(refused, "expected", 1, true) ~= nil, refused)
+  test.assert(strings.find(refused, "expected a compatible Interface receiver", 1, true) ~= nil, refused)
+  test.assert(b.reads_adapted_result() == 2)
   test.assert(b.keeps_omitted_parameter() == 2)
   const n, absent = b.keeps_dropped_result()
   test.assert(n == 2 and absent)

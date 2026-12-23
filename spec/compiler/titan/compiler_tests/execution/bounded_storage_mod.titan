@@ -1,0 +1,189 @@
+-- The caller's side: every element below was stored by the owner's generic
+-- code, and is read here as the record or the union that went in.
+local gc = import "gc"
+local iteration = import "iteration"
+local o = import "compiler_tests.execution.bounded_storage_owner"
+
+record Impl
+  n: integer
+end
+function Impl:tag(): integer return self.n end
+function Impl:name(): string return "impl" end
+record Rival
+  n: integer
+end
+function Rival:tag(): integer return self.n end
+union Choice
+  num(integer)
+  text(string)
+end
+function Choice:tag(): integer
+  case self when num(n) then return n when text(s) then return #s end
+end
+
+function returned_array(): (boolean, boolean)
+  const x, u = Impl(4), Choice.num(5)
+  return o.list(x)[1] == x, o.list(u)[1] == u
+end
+function appended_array(): (integer, integer)
+  const xs: {Impl}, us: {Choice} = {}, {}
+  for i = 1, 3 do
+    xs[#xs + 1] = Impl(i)
+    o.push(xs, Impl(10 * i))
+    o.push(us, Choice.num(i))
+  end
+  local n, m = 0, 0
+  for i = 1, #xs do n = n + xs[i].n end
+  for i = 1, #us do m = m + us[i]:tag() end
+  return n, m
+end
+function returned_map(): (boolean, boolean, boolean)
+  const x, u = Impl(4), Choice.text("abc")
+  const m = o.map(x)
+  const found?, missing? = m["k"], m["none"]
+  return found == x, missing == nil, o.map(u)["k"] == u
+end
+function boxed(): (boolean, boolean)
+  const x, u = Impl(4), Choice.num(4)
+  return o.box(x).v == x, o.box(u).v == u
+end
+function copied(): (boolean, boolean, integer)
+  const x, u = Impl(4), Choice.num(4)
+  const h = o.Holds<|Impl|>(x)
+  o.put(h, Impl(9))
+  return o.copy(o.Holds<|Impl|>(x)).v == x, o.copy(o.Holds<|Choice|>(u)).v == u, h.v.n
+end
+function callables(): (integer, integer, integer, integer)
+  const s = o.Steps<|Impl|>({function (x: Impl): Impl return Impl(x.n + 1) end})
+  const c = o.Steps<|Choice|>({function (x: Choice): Choice return Choice.num(x:tag() + 1) end})
+  const back = o.steps(function (x: Impl): Impl return Impl(x.n * 2) end)
+  return s:first(Impl(3)).n, c:first(Choice.num(3)):tag(), back[1](Impl(5)).n, back[2](Impl(6)).n
+end
+
+-- `result` must hold the object itself, or `==` would see the wrapper.
+function optional_reads(): (boolean, boolean, boolean, boolean)
+  const x = Impl(4)
+  const holes = o.sparse(x)
+  const first?, second? = holes[1], holes[2]
+  const held?, empty? = o.box_maybe(x).v, o.box_maybe<|Impl|>(nil).v
+  const from: value = o.as_base(x)
+  const loose: Impl? = from
+  const cast? = from as Impl?
+  const none = nil as value
+  const no: Impl? = none
+  return first == x and second == nil, held == x and empty == nil, loose == x and cast == x, no == nil
+end
+function optional_unwrapped(x: Impl): value
+  const holes = o.sparse(x)
+  const item? = holes[1]
+  return item
+end
+function union_payloads(): (boolean, boolean, boolean)
+  const x, u = Impl(4), Choice.num(4)
+  local a, b, c = false, false, false
+  case o.ok(x) when ok(v) then a = v == x else end
+  case o.ok(u) when ok(v) then b = v == u else end
+  case o.maybe(x) when maybe(v) then c = v == x else end
+  return a, b, c
+end
+function nested(): (boolean, boolean, integer, boolean)
+  const x = Impl(4)
+  const s = o.slot(x)
+  const spare? = s.spare
+  local n = 0
+  for i, item in iteration.ipairs(o.list(x)) do n = n + i * item.n end
+  return o.rows(x)[1][1] == x, o.frozen(x)[1] == x, n, s.item == x and spare == x
+end
+function tails(): (integer, integer)
+  const xs: {Impl} = {}
+  o.push(xs, Impl(4)); o.push(xs, Impl(5))
+  const all = {o.spread(xs)}
+  const again = {...xs[1,]}
+  return all[1].n + all[2].n, again[1].n + again[2].n
+end
+
+-- The two directions of a test and of a cast always agree.
+function tests(): (string, string)
+  local yes, no = "", ""
+  const mark = function (v: value)
+    yes = yes .. (v is Impl and "1" or "0") .. (v is Impl? and "1" or "0")
+    no = no .. (v is Choice and "1" or "0")
+  end
+  mark(Impl(1)); mark(o.as_base(Impl(1))); mark(o.as_named(Impl(1)))
+  mark(o.as_base(Rival(1))); mark(o.as_base(Choice.num(1))); mark(nil); mark("x"); mark({1})
+  return yes, no
+end
+function casts(): (boolean, boolean)
+  const x, u = Impl(1), Choice.num(1)
+  return (o.as_named(x) as Impl) == x, (o.as_base(u) as Choice) == u
+end
+function wrong_cast(): string
+  const v = o.as_base(Rival(1))
+  return "read " .. (v as Impl).n
+catch
+  return error as string
+end
+function wrong_optional(): string
+  const x: Impl? = o.as_base(Rival(1))
+  return x == nil and "nil" or "read"
+catch
+  return error as string
+end
+function wrong_element(): string
+  const raw: {value} = {o.as_base(Rival(1))}
+  const xs = (raw as value) as {Impl}
+  return "read " .. xs[1].n
+catch
+  return error as string
+end
+function crosses_interfaces(): boolean return o.is_base(o.as_named(Impl(1))) end
+function crossing_cast(): string
+  return "read " .. o.to_base(o.as_named(Impl(1)))
+catch
+  return error as string
+end
+function mixed_bounds(): integer
+  const xs: {Impl} = {Impl(1)}
+  o.push(xs, Impl(2)); o.push_named(xs, Impl(4))
+  local n = 0
+  for i = 1, #xs do n = n + xs[i].n end
+  return n
+end
+
+-- The wrapper is garbage as soon as it is read, and its object is not.
+function under_collection(): integer
+  const s = o.Steps<|Impl|>({function (x: Impl): Impl gc.collect(); return Impl(x.n + 1) end})
+  local n = 0
+  for i = 1, 40 do
+    const x = o.list(Impl(i))[1]
+    gc.collect()
+    const y? = o.sparse(Impl(i))[1]
+    gc.collect()
+    n = n + x.n + y.n + o.box(Impl(1)).v.n + s:first(Impl(i)).n
+  end
+  return n
+end
+
+-- Entries for Lua, which can only pass and store what the owner gave it.
+record Row
+  item: Impl
+  maybe: Impl?
+end
+current: Impl? = nil
+function number(x: Impl): integer return x.n end
+function number_or(x: Impl?): integer return x and x.n or -1 end
+function count(...: Impl): integer
+  local n = 0
+  for i = 1, #... do n = n + ...[i].n end
+  return n
+end
+function make(n: integer): Impl return Impl(n) end
+function rival(n: integer): Rival return Rival(n) end
+function array(): {Impl} return {Impl(0)} end
+function holes(): {Impl?} return {Impl(0)} end
+function row(): Row return Row(Impl(0), nil) end
+function item_is(r: Row, x: Impl): boolean return r.item == x and r.maybe == x end
+function same_element(xs: {Impl}, i: integer, x: Impl): boolean return xs[i] == x end
+function wrap(x: Impl): value return o.as_base(x) end
+function wrap_rival(x: Rival): value return o.as_base(x) end
+function current_is(x: Impl): boolean return current == x end

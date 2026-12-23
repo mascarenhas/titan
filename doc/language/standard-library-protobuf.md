@@ -184,6 +184,10 @@ Maps, Interfaces, Titan and Lua callables, non-counted `owned *T` pointers,
 `owned T[]` over aggregates, pointers, `long double`, or integers wider than
 64 bits, C unions, incomplete C aggregates, and flexible C arrays are rejected.
 A `value` holding an unsupported kind raises `protobuf: unsupported dynamic value`.
+Where the declared type is a record or a union, an Interface wrapper that holds
+that type is encoded as the object inside. [Constrained generic
+code](generics.md#what-constrained-code-stores) stores such wrappers. In a
+`value` slot or in a field of a generic parameter's type, the wrapper is rejected.
 Foreign C visibility follows the [FFI rules](ffi.md).
 
 `serialize` inspects the runtime value graph lazily, so an absent Option or

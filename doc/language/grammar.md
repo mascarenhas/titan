@@ -167,7 +167,7 @@ accept any type: ordinary Titan values use Lua truthiness (only `nil` and
 | Mutable `{S}` `as const { T }` | Explicit only; `S` and `T` must be equal or gradually consistent. | Creates a shallow read-only copy preserving holes and length (or freezes in place when unaliased). |
 | `{T}` or `const { T }` -> `const? { T }` | Implicit read-only view (and Option forms `({T})?` / `(const {T})?` -> `(const? {T})?`). | Zero-copy view; downcast back with explicit `as {T}` / `as const { T }` (runtime tag check). |
 | Non-exact function `A -> B` (implicit or `as`) | Directional shape adjustment (aligned params/results/tails; no scalar, Option, C, or Interface coercions inside). | Evaluates operand once; creates a fresh wrapper when adapting a matching Titan closure, leaving other callables for runtime checked dispatch. |
-| Implicit `value -> T` in a typed Titan sink | **Strict** projection (`T` must be guardable). | Requires `T`'s exact tag or nominal identity (plus compiler-witnessed Interfaces). Rejects `2.0` for `integer`, rejects non-booleans for `boolean`, and rejects raw C pointers. |
+| Implicit `value -> T` in a typed Titan sink | **Strict** projection (`T` must be guardable). | Requires `T`'s exact tag or nominal identity (plus compiler-witnessed Interfaces, and an Interface wrapper that holds a `T`). Rejects `2.0` for `integer`, rejects non-booleans for `boolean`, and rejects raw C pointers. |
 | Typed Array or Map element read | **Strict** guard on the requested element/value type. | Succeeds with the requested type or raises before native Titan uses the value. |
 | Written `v as T` / `v is T` on `v: value` | **Dynamic conversion** (shared with genuine Lua boundaries). | `as` converts or raises; `is` returns `boolean` without raising and never narrows `v`'s static type. Both evaluate `v` once. |
 | Genuine Lua argument, exported variable write, public record-field write, non-nil Array write, or Lua-callable return | Same **dynamic conversion** as `value as T`. | Applies the target-directed rules in the dynamic conversion table below. Writing `nil` to a mutable Array deletes the slot. |
@@ -201,7 +201,8 @@ accept any type: ordinary Titan values use Lua truthiness (only `nil` and
 | `integer` | Lua integer, or an exact in-range integral float (converted to integer). |
 | `float` | Lua float or integer (converted to float). |
 | `boolean` | Any value via Lua truthiness (`value is boolean` is always `true`). |
-| `string`, record, union, `owned` C type | Exact runtime category or nominal metatable only. |
+| `string`, `owned` C type | Exact runtime category or nominal metatable only. |
+| record, union | Exact nominal metatable, or an Interface wrapper that holds that type (yields the object inside). |
 | Interface `I` | Existing exact `I` wrapper, or bare full userdata with a compiler-witnessed `(R, I)` conversion (never performs runtime method search). |
 | `{T}`, `const { T }`, `const? { T }` | Canonical Titan Array proxy matching the qualifier (`const?` accepts either). Elements are not walked; later reads stay strict. |
 | `{K: V}` | Any Lua table. Entries are not walked; later reads stay strict. |

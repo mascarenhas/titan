@@ -142,6 +142,7 @@ and the preload helpers).
 | `lua_setfield` | Pop one value. May invoke `__newindex`, allocate, or raise. |
 | `lua_rawget`, `lua_rawgeti`, `lua_rawgetp` | Replace the key (`rawget`) or push one value; no metamethods. |
 | `lua_rawset` | Pop key and value; no metamethods; applies Lua's write barrier. |
+| `lua_getiuservalue` | Push one user value, or nil when the userdata has fewer. The slot must hold full userdata. |
 | `lua_rawequal` | Net zero; primitive equality without `__eq`. |
 | `lua_next` | Pop the key; on success push the next key and value, on exhaustion push nothing. Raises for an invalid key. Copy surviving results to traced locals before restoring. |
 | `lua_getmetatable` | Push the metatable when present, otherwise push nothing; no `__metatable` lookup. |

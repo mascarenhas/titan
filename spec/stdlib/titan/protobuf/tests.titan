@@ -4519,6 +4519,102 @@ function test_metered_closed_descriptors(_: test.Context)
   expect_path(function () protobuf.deserialize_metered("\8\2", resource, job) end,
     "protobuf: metered descriptor has a packet resource")
 end
+-- Generic code bounded by an Interface stores its wrappers in these.
+interface Weighed
+  function weight(): integer
+end
+interface Scaled
+  function weight(): integer
+end
+record Load
+  n: integer
+end
+function Load:weight(): integer return self.n end
+record Parcel
+  n: integer
+end
+function Parcel:weight(): integer return self.n end
+function Parcel:to_transfer_payload(): string return "n" .. self.n end
+function Parcel.from_transfer_payload(payload: string): Parcel return Parcel(#payload) end
+record OtherLoad
+  n: integer
+end
+function OtherLoad:weight(): integer return self.n end
+union Freight
+  single(integer)
+  many({integer})
+end
+function Freight:weight(): integer
+  case self when single(n) then return n when many(ns) then return #ns end
+end
+record Shipment
+  loads: {Load}
+  spare: {Load?}
+  freight: const {Freight}
+  parcels: {Parcel}
+end
+union Cargo
+  loads({Load})
+end
+union Cages
+  cages({Freight})
+end
+record Loop
+  next: {Loop}
+end
+function Loop:weight(): integer return #self.next end
+record Crate<|T|>
+  item: T
+end
+record Truck
+  crate: Crate<|Load|>
+end
+local function weigh<|T: Weighed|>(list: {T}, item: T): {T} list[#list + 1] = item; return list end
+local function scale<|T: Scaled|>(list: {T}, item: T): {T} list[#list + 1] = item; return list end
+local function spared<|T: Weighed|>(item: T?): {T?} return {item} end
+local function sealed<|T: Weighed|>(item: T): const {T} return {item} end
+local function crated<|T: Weighed|>(item: T): Crate<|T|> return Crate<|T|>(item) end
+
+local function refused(loads: value, message: string)
+  expect_path(function () protobuf.serialize(Cargo.loads(loads)) end, message)
+end
+
+function test_protobuf_encodes_the_object_in_an_interface_wrapper(_: test.Context)
+  const load, freight, parcel = Load(7), Freight.many({1, 2}), Parcel(5)
+  const bare = Shipment({load, load}, {load}, {freight}, {parcel})
+  const wrapped = Shipment(weigh(weigh({}, load), load), spared(load), sealed(freight), weigh({}, parcel))
+  scale(wrapped.loads, load)
+  bare.loads[3] = load
+  const before = protobuf.use_generated_codecs(true)
+  defer protobuf.use_generated_codecs(before)
+  for pass = 1, 2 do
+    protobuf.use_generated_codecs(pass == 2)
+    test.assert(protobuf.serialize(wrapped) == protobuf.serialize(bare))
+    const back = roundtrip(wrapped) as Shipment
+    test.assert(#back.loads == 3 and back.loads[3].n == 7 and back.freight[1]:weight() == 2 and back.parcels[1].n == 2)
+    test.assert(protobuf.serialize(Cargo.loads(weigh({}, load))) == protobuf.serialize(Cargo.loads({load})))
+    const sent: Shipment = transfer.TransferValue.from_value(wrapped):to_value()
+    test.assert(sent.loads[1].n == 7)
+    const read: function (): integer = transfer.TransferValue.from_value(function (): integer
+      return wrapped.loads[2].n
+    end):to_value()
+    test.assert(read() == 7)
+    refused(weigh({}, OtherLoad(1)), "protobuf: record type mismatch at $[\"value\"][1]")
+    refused(weigh({}, freight), "protobuf: expected a record at $[\"value\"][1]")
+    const loop = Loop({})
+    weigh(loop.next, loop)
+    expect_path(function () protobuf.serialize(loop) end, "protobuf: cyclic object graph at $[\"next\"][1]")
+    expect_path(function () protobuf.serialize(Cages.cages((weigh({}, load) as value) as {Freight})) end,
+      "protobuf: expected a union at $[\"value\"][1]")
+    -- With no declared type, the wrapper is what the value is.
+    expect_path(function () protobuf.serialize(Truck(crated(load))) end, "protobuf: unsupported dynamic value at $[\"crate\"][\"item\"]")
+    expect_path(function () transfer.TransferValue.from_value(wrapped.loads) end, "protobuf: unsupported dynamic value at $[1]")
+  end
+
+  const codec = protobuf.portable({descriptor(load),
+    reflect.Type.is_array(reflect.ArrayTypeConstness.is_mutable(), descriptor(load))})
+  test.assert(codec:encode(load, wrapped.loads) == codec:encode(load, bare.loads))
+end
 
 do
   CODEC_DEPTH_LIMIT = ffi.TITAN_CODEC_DEPTH_LIMIT

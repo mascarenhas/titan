@@ -121,9 +121,9 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
       const value = image:copy(state, self:argument(index))
       return image:helper(abi.Helper.interface_argument(), {state, value, image:metatable(module, id)})
     end
-    const object = image:pointer(self:argument(index), 0)
-    const metatable = image:pointer(object, image:field("Udata", "metatable"))
-    self:check(image:binary(eq, metatable, image:metatable(module, id)), index, ty:display())
+    -- The argument stays on the stack, so a wrapper keeps its object alive.
+    const object = image:nominal_object(image:pointer(self:argument(index), 0), image:metatable(module, id))
+    self:check(image:binary(ne, object, image:none()), index, ty:display())
     return object
   when value() then return image:copy(state, self:argument(index))
   when owned() then

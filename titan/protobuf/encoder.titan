@@ -262,8 +262,18 @@ local function Encoder:array_field(
   end_nested(buf, mark)
 end
 
+-- Generic code bounded by an Interface stores its wrappers where the declared
+-- type is a record or a union. Encode the object inside.
+local function inspect_declared(candidate: value): reflect.Value
+  const actual = reflect.inspect(candidate)
+  case actual
+  when is_interface(wrapper) then return reflect.inspect(wrapper.wrapped)
+  else return actual
+  end
+end
+
 local function inspected_record(candidate: value, expected: string): reflect.RecordValue
-  case reflect.inspect(candidate)
+  case inspect_declared(candidate)
   when is_record(actual) then
     if actual.type.name ~= expected then raise "protobuf: record type mismatch" end
     return actual
@@ -277,7 +287,11 @@ local function Encoder:resource_field(
   if self.context is PortableCodec then
     raise "protobuf: " .. name .. " is a packet resource and is not portable"
   end
-  encode_resource_field(buf, codec, number, candidate, self.context)
+  local object = candidate
+  if record_identity(object) == nil then
+    case reflect.inspect(object) when is_interface(wrapper) then object = wrapper.wrapped end
+  end
+  encode_resource_field(buf, codec, number, object, self.context)
 end
 
 local function Encoder:hook_field(
@@ -331,7 +345,7 @@ local function Encoder:union_field(
       return
     end
   end
-  case reflect.inspect(candidate)
+  case inspect_declared(candidate)
   when is_union(actual) then
     if actual.type.name ~= expected.name then raise "protobuf: union type mismatch" end
     const mark = begin_nested(buf, number)

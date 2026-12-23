@@ -162,6 +162,7 @@ Converting `R` to `I` is a single outer wrapper-construction operation, not a su
 | `I` | `value` | Boxes the existing wrapper |
 | `value` | `I` | Exact `I` wrapper, or witnessed bare userdata (see below) |
 | `I` | concrete `R` | Explicit `as R` downcast only |
+| `value` | concrete `R` | Bare `R`, or the `R` inside a wrapper of any Interface |
 
 Because conversion does not lift through containers or function types, `{R}` is not `{I}` and `function (): (R)` is not `function (): (I)`. Build `{I}` at element sinks instead:
 
@@ -247,7 +248,8 @@ Concrete-to-Interface casts and Interface-to-concrete downcasts are explicit:
 
 - **Concrete to Interface:** If `R` statically satisfies `I`, `r as I` constructs a fresh wrapper, while `r is I` evaluates `r` once and returns `true` without allocating. If `R` does not satisfy `I`, both are compile-time errors.
 - **Interface to concrete:** For any visible record or union `R`, `i is R` tests whether the wrapped object has exact nominal type `R`, and `i as R` returns that original concrete reference (raising on mismatch). The same operations work on `I?`: `i is R` returns `false` on `nil`, and `i as R` raises on `nil`.
-- **No cross-Interface cast:** `i as J` for a distinct Interface `J` is a compile-time error; recover the concrete type first if you need to re-wrap it as another Interface.
+- **`value` to concrete:** `v is R` and `v as R` also look inside a wrapper, whatever its Interface. If `v` holds an `R` that was converted to `I` first, `v is R` is `true` and `v as R` returns the `R`.
+- **No cross-Interface cast:** `i as J` for a distinct Interface `J` is a compile-time error; recover the concrete type first if you need to re-wrap it as another Interface. A `value` that holds an `I` wrapper follows the same rule at run time: `v is J` is `false` and `v as J` raises.
 
 ```titan
 local io = import "io"
@@ -274,6 +276,8 @@ Boxing an Interface into `value` preserves the wrapper. When a `value` or Lua ar
 
 1. an existing `I` wrapper (returned as-is); or
 2. a bare concrete record or union instance, **provided some initialized module in the current Lua state contains a compiled static `R -> I` conversion (not merely `r is I`)** (even if that source branch never ran). In that case, Titan constructs a fresh `I` wrapper for the bare instance.
+
+The other direction works too. Where a `value`, a container element or a Lua argument must be a record or a union, Titan accepts a wrapper that holds one and uses the object inside. This is how you read back what [constrained generic code](generics.md#what-constrained-code-stores) stored. Two `value`s are still compared as they are, so a boxed wrapper never equals its object.
 
 Titan does not scan methods dynamically at run time. If no loaded module has ever compiled an `R -> I` conversion, passing a bare `R` through `value` or Lua where `I` is expected raises a runtime type error. `v is I` checks whether `v` is an existing `I` wrapper or a witnessed concrete value without allocating a wrapper.
 
