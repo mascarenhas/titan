@@ -91,8 +91,47 @@ interface's module (`titan.mt.<module>.<Interface>`):
 - `x is Concrete` tests the wrapped receiver's canonical metatable and returns
   a `boolean` (never throwing on mismatch); `x as Concrete`
   (`llvm/adjustments.titan:Image:unwrap`) checks the same metatable and raises
-  a located type error on mismatch.
+  a located type error on mismatch. Here `x` has the Interface's static type.
 
+### Reading a concrete type
+
+A `TValue` that must be a record or a union can hold a wrapper instead, usually
+because [constrained generic code](generics.md#focused-cast-and-adapter-insertion)
+stored it. `Image:nominal_object` (`llvm/values.titan`) handles both cases. It
+compares the object's metatable with the expected one in line. Only if they
+differ does it call `titan_wrapped_nominal` (`titan-runtime/abi3_values.c`), which
+returns the object inside a wrapper or `NULL`. Four places use it:
+
+| Place | Reads |
+|---|---|
+| `Image:checked` | `value` conversions and casts, Map values, generic fields and union parts, results of indirect calls, writes from Lua to fields and variables |
+| `Flow:array_read` | Array elements |
+| `Wrapper:input` | parameters of both Lua stack entries, and Array writes from Lua |
+| `Flow:boxed_predicate` | `v is R` |
+
+- **Authentication.** The helper requires `TITAN_BRAND` to be `TITAN_INTERFACE` in
+  the object's metatable, by raw lookup. Lua code cannot name that key. It then requires
+  userdata in `uv[0]` and `uv[1]`, and the expected metatable on `uv[1]`. The
+  Interface itself does not matter. `titan_matches_nominal` stays exact, because
+  `titan_interface_receiver` relies on it.
+- **The other direction is unchanged.** `titan_interface_coerce` wraps only a
+  record or a union, so an `I` wrapper never becomes a `J` wrapper.
+- **`R?` holds the object.** `Image:checked` copies the input of an option of a
+  nominal and boxes the object that it found. Otherwise the wrapper would remain
+  in the option, and later reads of it are not checked.
+- **Rooting.** The helper does not allocate. The object gets its own root when the
+  result is published. Until then the wrapper keeps it alive: an argument stays in
+  its Lua stack slot throughout the native call.
+- **Errors.** A failed read reports the original value, so the message names the
+  Interface.
+- **Cost.** A bare object still costs one comparison. The worker marks the helper
+  `cold` by name (`src/bridge/llvm_replay.c`). Otherwise LLVM treats both paths as
+  equally likely, and loops over records keep registers free for the call.
+
+The helper is an addition to ABI 3. Every executable and shared library carries its
+own copy of the runtime, so images built by 0.7.0 or 0.7.1 work together with newer
+ones and keep their exact checks. An object file that calls the helper must be
+linked with a runtime archive that has it.
 
 ---
 

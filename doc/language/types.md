@@ -257,7 +257,7 @@ function read_number(raw: value): integer?
 end
 ```
 
-Notice the pairing in `read_number`: because `raw is integer` uses the dynamic conversion rules and returns `true` for the float `2.0`, a strict implicit `local n: integer = raw` afterward would reject `2.0`, whereas `raw as integer` converts it consistently. For nominal types such as records and unions, strict and dynamic checks require the exact same nominal identity, so an annotated binding works directly after `if raw is Point`.
+Notice the pairing in `read_number`: because `raw is integer` uses the dynamic conversion rules and returns `true` for the float `2.0`, a strict implicit `local n: integer = raw` afterward would reject `2.0`, whereas `raw as integer` converts it consistently. For nominal types such as records and unions, strict and dynamic checks are the same: they require that exact type, or an Interface wrapper that holds it. An annotated binding therefore works directly after `if raw is Point`.
 
 Reserve `as` for places where you specifically want dynamic conversion (`value as integer`), an Array snapshot or qualifier downcast (`items as const { T }`), an Interface concrete downcast (`writer as strings.StringWriter`), or an explicit FFI cast. Do not write `as` after an option `nil` check where automatic unwrapping already applies.
 

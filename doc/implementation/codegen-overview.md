@@ -156,8 +156,9 @@ lambda) compiles into three cooperating entries (`src/titan-compiler/llvm/entrie
    onto `L`.
 3. **Strict Titan entry (`_titanentry_strict`, `lua_CFunction`):** invoked for
    indirect calls through `value` or strict dynamic boundaries. Enforces exact
-   Titan types (rejecting floats for `integer`, non-booleans for `boolean`, and
-   exact nominal metatables) before calling the native body.
+   Titan types (rejecting floats for `integer` and non-booleans for `boolean`,
+   and [looking through Interface wrappers](interfaces.md#reading-a-concrete-type)
+   for a record or a union) before calling the native body.
 
 Both `_titanentry_lua` and `_titanentry_strict` carry `uwtable | noinline | nomerge`
 so backtraces identify the exact entry boundary.

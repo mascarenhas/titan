@@ -97,7 +97,7 @@ The element type decides how much is in line:
 |---|---|---|
 | `integer`, `float`, `boolean` | tag test | no barrier |
 | `string` | tag test | barrier test |
-| record or union | tag test, then metatable identity | barrier test |
+| record or union | tag test, then metatable identity or a wrapper's object | barrier test |
 | Array whose qualifier matches the outer Array's | tag test, then `Flow:guard_backing` | barrier test |
 | Array with another qualifier, or a `const?` view | runtime | barrier test |
 | Map, `value`, callable, Interface, C type | runtime | runtime |
@@ -105,11 +105,14 @@ The element type decides how much is in line:
 **Reads (`Flow:array_read`).** One unsigned comparison with the capacity rejects
 negative and out-of-range indexes. An out-of-range index, an empty slot, or slot
 0 yields `nil` for `T?`. The proxy's tag is also the tag of a record or union, so
-those types test for index 0 before they test the tag. When a scalar, string,
-record or union element is missing or has the wrong type, the failing path calls
-`titan_vector_read` to describe what it found and then raises the error. That path
-never returns, so LLVM can still hoist the capacity and the array pointer out of
-a loop.
+those types test for index 0 before they test the tag. If the metatable differs,
+the element can still be an Interface wrapper around the right object
+([Reading a concrete type](interfaces.md#reading-a-concrete-type)). When a
+scalar, string, record or union element is missing or has the wrong type, the
+failing path calls `titan_vector_read` to describe what it found and then raises
+the error. That path never returns, so LLVM can still hoist the capacity and the
+array pointer out of a loop. A loop over records reloads both anyway, because it
+writes each element to a root slot on the Lua stack.
 
 **Nested Arrays.** An Array element is stored as its backing Table. A `{value}`
 Array can also hold plain Lua Tables, and a cast to `{{T}}` does not inspect

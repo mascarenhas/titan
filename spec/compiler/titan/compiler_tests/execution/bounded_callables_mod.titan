@@ -222,10 +222,16 @@ end
 -- A relay may remove only its own inverse. These adapters check or drop
 -- something, so what they wrap must stay hidden.
 function keeps_interface_check(): string
-  const f? = o.as_other<|Num|>(o.held_as_base<|Num|>(add))
+  const held = function (x: o.Holds<|integer|>): o.Holds<|integer|> return x end
+  const f? = o.as_other<|Num|>(o.held_as_base<|o.Holds<|integer|>|>(held))
   return f and "called " .. f(Num(1)).n or "absent"
 catch
   return error as string
+end
+-- The result arrives in the wrapper that the first adapter made.
+function reads_adapted_result(): integer
+  const f? = o.as_other<|Num|>(o.held_as_base<|Num|>(add))
+  return f and f(Num(1)).n or -1
 end
 function keeps_dropped_result(): (integer, boolean)
   const pair = function (x: Num): (Num, integer?) return Num(x.n + 1), 42 end

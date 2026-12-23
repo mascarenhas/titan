@@ -3,6 +3,7 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "titan.h"
+#include "abi3_values.h"
 
 #define CHECK(expr) do { if (!(expr)) { \
   fprintf(stderr, "collections:%d: %s\n", __LINE__, #expr); abort(); \
@@ -258,10 +259,97 @@ static void interfaces(lua_State *L, Udata *module, Udata *object) {
   lua_settop(L, base);
 }
 
+static void push_branded(lua_State *L, int brand) {
+  lua_newtable(L);
+  if (brand) {
+    lua_pushinteger(L, brand);
+    lua_rawsetp(L, -2, TITAN_BRAND);
+  }
+}
+
+/* Push a userdata with `slots` user values: a branded metatable, a module and
+** a subject, as far as they fit. */
+static Udata *shaped(lua_State *L, int brand, int slots, Udata *module, const TValue *subject) {
+  lua_newuserdatauv(L, 0, slots);
+  Udata *object = uvalue(s2v(L->top.p - 1));
+  push_branded(L, brand);
+  lua_setmetatable(L, -2);
+  if (slots > 0) {
+    titan_pushmodule(L, module);
+    lua_setiuservalue(L, -2, 1);
+  }
+  if (slots > 1) {
+    lua_pushtvalue(L, *subject);
+    lua_setiuservalue(L, -2, 2);
+  }
+  return object;
+}
+
+/* Reading a concrete type finds the object inside an Interface wrapper, but
+** only inside a genuine one. */
+static void wrapped(lua_State *L, Udata *module, Udata *object) {
+  int base = lua_gettop(L);
+  Table *concrete = object->metatable;
+  TValue subject, inner;
+  setuvalue(L, &subject, object);
+  Udata *wrapper = shaped(L, TITAN_INTERFACE, 2, module, &subject);
+  setuvalue(L, &inner, wrapper);
+  CHECK(titan_wrapped_nominal(wrapper, concrete) == object);
+  CHECK(titan_wrapped_nominal(shaped(L, TITAN_INTERFACE, 5, module, &subject), concrete) == object);
+
+  /* The exact test and the static downcast do not look through a wrapper. */
+  CHECK(titan_matches_nominal(&subject, concrete) && !titan_matches_nominal(&inner, concrete));
+  CHECK(titan_interface_receiver(&inner, wrapper->metatable, concrete) == object);
+  CHECK(!titan_interface_receiver(&inner, concrete, concrete));
+
+  /* Another concrete type, and a wrapper inside a wrapper. */
+  CHECK(!titan_wrapped_nominal(wrapper, wrapper->metatable));
+  CHECK(!titan_wrapped_nominal(shaped(L, TITAN_INTERFACE, 2, module, &inner), concrete));
+
+  /* The right shape without the brand, or with the brand of something else. */
+  const int brands[] = {0, TITAN_ARRAY, TITAN_CONST_ARRAY, TITAN_RECORD, TITAN_UNION, TITAN_OWNED};
+  for (size_t i = 0; i < sizeof(brands) / sizeof(*brands); ++i)
+    CHECK(!titan_wrapped_nominal(shaped(L, brands[i], 2, module, &subject), concrete));
+  Udata *text = shaped(L, 0, 2, module, &subject);
+  CHECK(lua_getmetatable(L, -1));
+  lua_pushfstring(L, "%d", TITAN_INTERFACE);
+  lua_rawsetp(L, -2, TITAN_BRAND);
+  lua_pop(L, 1);
+  CHECK(!titan_wrapped_nominal(text, concrete));
+  /* Only a raw brand counts, not one that a metatable supplies. */
+  Udata *indirect = shaped(L, 0, 2, module, &subject);
+  CHECK(lua_getmetatable(L, -1));
+  lua_newtable(L);
+  push_branded(L, TITAN_INTERFACE);
+  lua_setfield(L, -2, "__index");
+  lua_setmetatable(L, -2);
+  lua_pop(L, 1);
+  CHECK(!titan_wrapped_nominal(indirect, concrete));
+
+  /* The brand without the shape: never index a short user value area. */
+  for (int slots = 0; slots < 2; ++slots)
+    CHECK(!titan_wrapped_nominal(shaped(L, TITAN_INTERFACE, slots, module, &subject), concrete));
+  lua_newuserdatauv(L, 0, 2);
+  CHECK(!titan_wrapped_nominal(uvalue(s2v(L->top.p - 1)), concrete)); /* no metatable */
+  TValue odd;
+  setnilvalue(&odd);
+  CHECK(!titan_wrapped_nominal(shaped(L, TITAN_INTERFACE, 2, module, &odd), concrete));
+  setpvalue(&odd, object);
+  CHECK(!titan_wrapped_nominal(shaped(L, TITAN_INTERFACE, 2, module, &odd), concrete));
+  sethvalue(L, &odd, concrete);
+  CHECK(!titan_wrapped_nominal(shaped(L, TITAN_INTERFACE, 2, module, &odd), concrete));
+  Udata *orphan = shaped(L, TITAN_INTERFACE, 2, module, &subject);
+  lua_pushnil(L);
+  lua_setiuservalue(L, -2, 1);
+  CHECK(!titan_wrapped_nominal(orphan, concrete));
+  lua_settop(L, base);
+}
+
 void check_collections(lua_State *L, Udata *module, Udata *object) {
   luaL_checkstack(L, 32, "checking collections");
   arrays(L, module);
   owned(L);
   interfaces(L, module, object);
+  wrapped(L, module, object);
   puts("ABI 3 Array owners, owned buffers and Interface witnesses passed");
 }

@@ -67,6 +67,11 @@ erased types meet:
   back to the caller's instantiated concrete type (`Image:component`), or
   constructs an adjustment wrapper when the instantiated type is a callable or
   interface.
+- **Reading what constrained code stored:** `T: I` erases to `I`, so an element,
+  field or part that generic code stores is an `I` wrapper. The container is
+  shared rather than converted, and it has no record of the type argument.
+  The reader therefore accepts the wrapper, as described in
+  [reading a concrete type](interfaces.md#reading-a-concrete-type).
 - **Callables over a constrained parameter:** are relayed at the exact applied
   witness, as described in
   [closure adjustment wrappers](closure-adjustment-wrappers.md#callables-over-a-constrained-parameter).

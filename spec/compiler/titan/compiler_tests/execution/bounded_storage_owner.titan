@@ -1,0 +1,62 @@
+-- Generic code whose parameter has a bound carries it as the bound's Interface.
+-- What it stores is that wrapper, in containers its callers read at their type.
+interface Base
+  function tag(): integer
+end
+interface Named
+  function tag(): integer
+  function name(): string
+end
+
+record Holds<|V|>
+  v: V
+end
+record Slot<|T: Base|>
+  item: T
+  spare: T?
+end
+union Outcome<|V, E|>
+  ok(V)
+  maybe(V?)
+  err(E)
+end
+record Steps<|T: Base|>
+  list: {function (T): T}
+end
+
+function list<|T: Base|>(x: T): {T} return {x} end
+function push<|T: Base|>(xs: {T}, x: T) xs[#xs + 1] = x end
+function push_named<|T: Named|>(xs: {T}, x: T) xs[#xs + 1] = x end
+function sparse<|T: Base|>(x: T): {T?}
+  const xs: {T?} = {x}
+  xs[3] = x
+  return xs
+end
+function rows<|T: Base|>(x: T): {{T}} return {{x}} end
+function frozen<|T: Base|>(x: T): const {T} return {x} end
+function map<|T: Base|>(x: T): {string: T} return {["k"] = x} end
+function fill<|T: Base|>(m: {T: string}, x: T, item: string) m[x] = item end
+function fill_named<|T: Named|>(m: {T: string}, x: T, item: string) m[x] = item end
+function box<|T: Base|>(x: T): Holds<|T|> return Holds<|T|>(x) end
+function box_maybe<|T: Base|>(x: T?): Holds<|T?|> return Holds<|T?|>(x) end
+function copy<|T: Base|>(h: Holds<|T|>): Holds<|T|> return Holds<|T|>(h.v) end
+function put<|T: Base|>(h: Holds<|T|>, x: T) h.v = x end
+function slot<|T: Base|>(x: T): Slot<|T|> return Slot<|T|>(x, x) end
+function ok<|T: Base|>(x: T): Outcome<|T, string|> return Outcome<|T, string|>.ok(x) end
+function maybe<|T: Base|>(x: T?): Outcome<|T, string|> return Outcome<|T, string|>.maybe(x) end
+function spread<|T: Base|>(xs: {T}): (...: T) return ...xs[1,] end
+function sum<|T: Base|>(xs: {T}): integer
+  local n = 0
+  for i = 1, #xs do n = n + xs[i]:tag() end
+  return n
+end
+
+-- One side fills the Array of callables and the other calls them.
+function Steps:first(x: T): T return self.list[1](x) end
+local function same<|T: Base|>(x: T): T return x end
+function steps<|T: Base|>(f: function (T): T): {function (T): T} return {f, same} end
+
+function as_base(x: Base): value return x end
+function as_named(x: Named): value return x end
+function is_base(v: value): boolean return v is Base end
+function to_base(v: value): integer return (v as Base):tag() end

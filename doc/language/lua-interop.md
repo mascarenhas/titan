@@ -73,8 +73,8 @@ All 26 native standard modules use this qualified naming (`titan.async`, `titan.
 | `const { T }` | Canonical const Titan Array proxy (elements checked on read) | Same const userdata proxy (aliased) |
 | `const? { T }` | Either mutable or const Titan Array proxy | Same userdata proxy (aliased) |
 | `{K: V}` | Any Lua table (contents checked on read) | Same Lua table (aliased) |
-| Record | Userdata of that exact record type | Userdata with record metatable |
-| Union | Userdata of that exact union type | Opaque union userdata |
+| Record | Userdata of that exact record type, or an Interface wrapper that holds one | Userdata with record metatable |
+| Union | Userdata of that exact union type, or an Interface wrapper that holds one | Opaque union userdata |
 | Interface | Exact wrapper, or bare userdata with a compiled witness for that Interface | Existing or fresh Interface wrapper |
 | Function | Any boxed value (callability checked at call time) | Boxed callable |
 | `T?` | `nil`, or any value accepted by `T` | `nil`, or what `T` returns |
