@@ -369,9 +369,11 @@ A native frame has the runtime form
 functions/methods and the `titan.test.runner` namespace, but not unrelated user
 modules whose names merely begin `titan.test.`. It remembers the first external
 Titan frame and prefers one whose function belongs to the known test owner.
-The raw trace stays unmodified for verbose output. Normal `#line` directives,
-`-g`, and the test-owner sibling-call flag are therefore part of the useful
-location contract.
+The raw trace stays unmodified for verbose output. DWARF debug locations
+(`DISubprogram` / `DILocation` in emitted LLVM IR) and Binaryen's
+frame-preserving browser test passes (`inlining-optimizing` and
+`duplicate-function-elimination` skipped on production browser test builds)
+are therefore part of the useful location contract.
 
 ## Standalone asynchronous bootstrap
 

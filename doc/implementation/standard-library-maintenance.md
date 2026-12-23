@@ -187,7 +187,7 @@ host boundary.
    - *Called through a function pointer* (libuv callbacks, `__gc` and other
      `lua_CFunction`s): a `local foreign function`, address taken.
    - *Called by name where any C symbol works*: a public `foreign function`; C
-     callers use the generated `.titan.h` (or the mangled declaration).
+     callers declare the mangled C-ABI symbol.
    - *A private helper of such an entry, or a C-only critical interval* (a body
      that holds a native mutex, performs an atomic handoff, or moves a native
      resource between two owners, where nothing may raise, collect, or grow the
