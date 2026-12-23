@@ -17,6 +17,8 @@ The build coordinator lives in the folder module `src/titan-compiler/build/`:
 | `test.titan` | Synthetic `titan.test.runner` generation from discovered `test_*` functions |
 | `host.native.titan` | Native OS lock (`_output_lock_open`, `_stat_precise`), LLD/Clang/ar/wasm-opt spawning, provider export lists |
 | `host.browser.titan` | Browser-hosted compiler `TLK\2` link transport (`compiler.link` binding), sequential worker limit `1` |
+| `discovery.titan` | Public host C-toolchain discovery (`discover_toolchain`, `system_includes`, `clang_resources`, `library_dirs`, `wasi_sdk`) shared by `titanc` and library consumers |
+| `probes.native.titan`, `probes.browser.titan` | Native host probes (`clang`, `xcrun`, `pkg-config`, `brew`, `wasi-sdk` 34 `PATH` scan) and portable browser stubs backing `discovery.titan` |
 
 ---
 
