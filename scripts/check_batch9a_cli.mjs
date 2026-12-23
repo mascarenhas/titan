@@ -698,14 +698,16 @@ await runCases(logFile, [
     // External successor compiles & publishes sharedExe returning 22.
     runRaw(['-t', join(s900, 'second'), '-o', secondOut, '--exe', sharedExe, 'app'], 0, cliEnv(), s900);
     runExe(sharedExe, [], 22);
-    // Release the orphaned linker child from the killed coordinator and verify it exited 0 cleanly.
+    // It also reclaimed the killed coordinator's staging directory, so the orphaned linker,
+    // once released, has nowhere to write. Nothing reads its exit status.
+    assert(!existsSync(dirname(stagedTarget)), 'successor must reclaim the killed coordinator\'s staging directory');
     writeFileSync(releaseFile, 'go');
     const waitDone = Date.now() + 10000;
     while (!existsSync(doneMarker) && Date.now() < waitDone) {
       await new Promise(r => setTimeout(r, 50));
     }
     assert(existsSync(doneMarker), 'orphaned linker child did not finish');
-    assert.equal(readFileSync(doneMarker, 'utf8').trim(), '0', 'orphaned linker child must exit 0');
+    assert(!existsSync(dirname(stagedTarget)), 'orphaned linker child must not bring the staging directory back');
     // Successor's executable MUST remain intact (exit 22, never overwritten by exit 11)!
     runExe(sharedExe, [], 22);
 

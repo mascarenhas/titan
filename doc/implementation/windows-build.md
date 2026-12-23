@@ -257,8 +257,17 @@ beside its executables. The standard DLL name lets Lua 5.5 binary modules use
 the same runtime when their architecture and Lua configuration match. Arbitrary
 long-path support is not promised.
 
-`lua.exe` and `titanc.exe` embed per-process UTF-8 `activeCodePage` and `longPathAware`
-manifest declarations for Windows 11. This build does not change machine code
+`lua.exe`, `titanc.exe`, `titanc-driver.exe`, and every program that Titan links
+embed per-process UTF-8 `activeCodePage` and `longPathAware` manifest declarations
+for Windows 11. For linked programs the declarations come from the target pack:
+`scripts/target_pack.mjs` compiles `vendor/windows-compiler/titan-app.rc` to
+`lib/titan-app-manifest.o` and lists it as a `startup` asset, which program links
+use and DLL links don't. Its manifest has a neutral resource language, which in
+LLD's MinGW mode marks a default: LLD drops it when any other input brings a
+manifest with a specific language, and keeps the first of two neutral ones. Both
+linkers (`build/host.native.titan` and `scripts/compiler_link.mjs`) therefore place
+startup assets after the caller's inputs. A caller's icon or version resource
+doesn't displace the default. This build does not change machine code
 pages or the OS long-path policy. The latter declaration is only the application
 opt-in: usable path lengths still depend on OS policy and each API in the path.
 See [Microsoft's long-path requirements](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation).
@@ -784,16 +793,15 @@ archive/DSO path in
   backup path (`fs.rename(item.final, item.backup)`), renames the staged output
   into `item.final` (`fs.rename(staged, item.final)`), writes or clears the
   `.titan-links/` certificate, and deletes the backup and staging directory on
-  close. Close
-  running programs and consumers holding mapped DLLs before rebuilding: because
-  the old file is moved aside before the new file is renamed into place, do not
-  rely on a running executable or mapped DLL failing cleanly before its final
-  pathname is replaced.
-- **Interrupted builds:** On normal completion or caught failure, the
-  transaction cleans up its own `.titan-stage-*` directory. If a process is
-  killed abruptly, leftover `.titan-stage-*` directories remain until removed
-  manually; later builds do not scan for or auto-retire stale stage
-  directories.
+  close.
+- **Running programs:** Windows lets a running program be renamed but not
+  deleted (`EPERM`). Rebuilding one therefore succeeds: the old image keeps
+  running from its backup path, and `Transaction:close` leaves only what it can't
+  delete. A later build removes the rest, as described next.
+- **Leftover staging directories:** A build that is killed, or that replaces a
+  running program, leaves a `.titan-stage-*` directory behind. The next build with
+  the same output removes it; see
+  [Output-tree coordination](build-coordinator.md#output-tree-coordination).
 
 ## Shared native standard-library tests
 

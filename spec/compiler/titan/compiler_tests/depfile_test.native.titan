@@ -1,8 +1,14 @@
 -- Native ABI 3 unit tests for src/titan-compiler/build/c_sources.native.titan
 -- depfile parsing and Make-safe rendering (ports all 19/19 rows of spec/depfile_spec.lua
--- via explicit .titan source import with zero production file changes).
+-- via explicit .titan source import with zero production file changes), and of
+-- replacing a program while it runs.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
 local strings = import "string"
 local test = import "test"
+local exec = import "compiler_tests.execution.native_exec_support"
+local proc = import "compiler_tests.process_support"
 local build = import "titan-compiler.build.titan"
 
 local function eq_list(actual: const {string}, expected: const {string}, label: string)
@@ -188,4 +194,44 @@ function test_response_file_gnu_quoting_large_lists_and_rejections(_: test.Conte
   expect_build_error(function ()
     const _ = build.format_response_file({"bad\narg"})
   end, "LinkFailed", "unrepresentable control byte", "lf")
+end
+
+local function build_version(version: integer, source: string, out: string, exe: string)
+  fs.write_file(path.join(source, "app.titan"), [[
+local io = import "io"
+local os = import "os"
+function main(_: {string}): integer
+  io.print("running")
+  while os.stdin:read() do end
+  return ]] .. version .. "\nend\n")
+  const titanc = path.join(proc.abi3_prefix(), "bin", "titanc" .. exec.exe_suffix())
+  const result = proc.spawn_capture(titanc, {"-q", "-t", source, "-o", out, "--exe", exe, "app"})
+  test.assert(result.code == 0, "build " .. version .. " failed: " .. result.stderr)
+end
+
+-- Windows can move a running program aside but can't delete it until it exits.
+function test_a_running_program_can_be_rebuilt(_: test.Context)
+  const root = proc.temp_dir()
+  defer proc.remove_tree(root)
+  const source, out = path.join(root, "source"), path.join(root, "out")
+  const exe = path.join(out, "app" .. exec.exe_suffix())
+  fs.mkdir(source)
+  build_version(1, source, out, exe)
+
+  const child = os.spawn(exe, {})
+  local running = true
+  defer do if running then child.stdin:close(); const _ = child:wait() end end
+  const greeting = child.stdout:read() or ""
+  test.assert(strings.find(greeting, "running", 1, true) ~= nil, "the first program did not start")
+  build_version(2, source, out, exe)
+  child.stdin:close()
+  running = false
+  test.assert(child:wait().code == 1, "the rebuild disturbed the running program")
+
+  test.assert(proc.spawn_capture(exe, {}).code == 2, "the rebuild did not replace the program")
+  build_version(3, source, out, exe)
+  const names = fs.list(out)
+  for i = 1, #names do
+    test.assert(strings.find(names[i], ".titan-stage-", 1, true) ~= 1, "a later build left " .. names[i])
+  end
 end

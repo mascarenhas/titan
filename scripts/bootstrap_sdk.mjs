@@ -64,6 +64,7 @@ export function sourceFiles() {
     'vendor/libbacktrace/libbacktrace-0b9b49c-windows-images.patch',
     'vendor/lua/lua-5.5.1-windows.manifest', 'vendor/lua/lua-5.5.1-windows.rc',
     'vendor/windows-compiler/titanc.manifest', 'vendor/windows-compiler/titanc.rc',
+    'vendor/windows-compiler/titan-app.manifest', 'vendor/windows-compiler/titan-app.rc',
     'vendor/windows-native/CMakeLists.txt', 'vendor/windows-native/dependencies.tsv',
     'lua-5.5.1/Makefile', 'lua-5.5.1/README.md',
     'lua-5.5.1/tools/install-browser.sh', 'lua-5.5.1/tools/wasm-target-features.awk'];
@@ -650,8 +651,36 @@ end\n`;
         {cwd: app, env: {...env, TITAN_PATH_0_7: '', TITAN_PATH: sdk}}, 1).stderr;
       assert.match(emptyLint, /titan-compiler\.sha256/);
       assert.doesNotMatch(emptyLint, /cannot load module 'titan\.dll'/);
+      checkWindowsManifest(stage, tool, app, env);
     }
   }
+}
+
+// A program without a manifest gets its arguments in the machine's code page,
+// which has no spelling for these. The caller's own manifest must win.
+function checkWindowsManifest(stage, tool, app, env) {
+  const argument = 'selected sdk é 東京';
+  const bin = dirname(stage.tools.clang);
+  const resources = file => text(join(bin, 'llvm-readobj.exe'), ['--coff-resources', file]);
+  put(join(app, 'echo.titan'), `function main(args: {string}): integer
+  if args[1] == ${JSON.stringify(argument)} then return 41 end
+  return 1
+end\n`);
+  const link = (name, ...flags) => {
+    const exe = join(app, `${name}.exe`);
+    runNative(tool, ['-q', '-t', '.', '-o', name, ...flags, '--exe', exe, 'echo'], {env, cwd: app});
+    return exe;
+  };
+  const exe = link('utf8');
+  runNative(exe, [argument], {cwd: app, env: {...env, PATH: `${join(stage.prefix, 'bin')};${join(stage.base.base, 'bin')}`,
+    TITAN_PATH_0_7: stage.sdk}}, 41);
+  assert.match(resources(exe), /Type: MANIFEST \(ID 24\)[\s\S]*Language: \(ID 0\)/);
+  const res = join(app, 'caller.res');
+  execFileSync(join(bin, 'llvm-rc.exe'), ['/FO', res, resolve('vendor/windows-compiler/titanc.rc')],
+    {cwd: resolve('vendor/windows-compiler')});
+  const custom = resources(link('custom', `--ldflag=${res}`));
+  assert.equal(custom.match(/Type: MANIFEST/g).length, 1);
+  assert.match(custom, /Language: \(ID 1033\)/);
 }
 
 export async function buildSdk(root, target, profile, distfiles, producer) {
