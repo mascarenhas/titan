@@ -272,6 +272,7 @@ const progOpt = readFileSync(optLog, 'utf8');
 assert(progOpt.includes('-O2'), progOpt);
 assert(!progOpt.includes('--skip-pass=inlining-optimizing'), progOpt);
 assert(!progOpt.includes('--skip-pass=duplicate-function-elimination'), progOpt);
+assert(!progOpt.includes('--coalesce-locals'), progOpt);
 await execProduct(join(prodProgDir, 'app.mjs'), true, 19);
 
 writeFileSync(optLog, '');
@@ -285,10 +286,13 @@ await execProduct(join(prodTestDir, 'suite/folder_test__main.mjs'), true, 10);
 
 writeFileSync(optLog, '');
 const valTestDir = join(root, 'val-test-check');
-runCli(['-t', src, '--binary-root', join(root, 'bin/browser-val'), '--test', '-o', valTestDir, 'empty_suite'], 0, browserVal);
+const valTest = runCli(['-t', src, '--binary-root', join(root, 'bin/browser-val'), '--test', '-o', valTestDir, 'empty_suite'], 0, browserVal);
 const valTestOpt = readFileSync(optLog, 'utf8');
 assert(!valTestOpt.includes('-O2'), valTestOpt);
 assert(!valTestOpt.includes('--skip-pass='), valTestOpt);
+assert(valTestOpt.includes('--coalesce-locals'), valTestOpt);
+// Binaryen warns that this pass loses variable locations, which titanc never reads.
+assert(!valTest.stderr.includes('DWARF'), valTest.stderr);
 
 // 7b. Authored titan.test as a positional test root stays valid (matching S0),
 //     while transitive demand for titan.test.runner via titan.test is refused.

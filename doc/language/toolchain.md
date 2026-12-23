@@ -892,7 +892,8 @@ Use separate SDK prefixes when maintaining both profiles side by side, or
 select an alternate pack explicitly with `--target-pack DIR`. On
 `--target browser`, `production` also runs Binaryen `wasm-opt -O2 --stack-check`
 (skipping inlining/duplicate-function passes on `--test` images), whereas
-`validation` runs `wasm-opt --stack-check` without `-O2`; see
+`validation` runs `wasm-opt --stack-check --coalesce-locals` without `-O2`,
+which saves engine stack and keeps every frame; see
 [Browser build profiles](browser-target.md#build-profiles).
 
 ### Parallelism

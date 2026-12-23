@@ -301,8 +301,23 @@ local function drain_stream(stream: os.InputStream): string
   return head_text .. "\n... [" .. omitted .. " bytes omitted] ...\n" .. tail
 end
 
+-- Binaryen prints this whenever --coalesce-locals runs on an image with DWARF.
+-- The pass loses the locations of variables, but titanc reads only the line
+-- table, which the pass updates.
+local const coalesce_notice = "warning: running pass 'coalesce-locals' which is not fully compatible with DWARF"
+
+local function without_line(text: string, line: string): string
+  const first?, last? = strings.find(text, line)
+  if not first or not last then return text end
+  local rest = last + 1
+  if rest <= #text and strings.byte(text, rest) == 13 then rest = rest + 1 end
+  if rest <= #text and strings.byte(text, rest) == 10 then rest = rest + 1 end
+  return strings.sub(text, 1, first - 1) .. strings.sub(text, rest)
+end
+
+-- `notice` is a line that a successful run may print and users need not see.
 local function execute(program: string, args: {string}, cancel: diagnostic.Cancel, scrub: boolean?,
-                       progress: Progress?, workdir: string?)
+                       progress: Progress?, workdir: string?, notice: string?)
   checkpoint(cancel)
   -- Always capture child stdout and stderr off titanc's stdout so noisy C/link
   -- tools can never corrupt machine-readable stdout (e.g. --print-c-objects)
@@ -369,6 +384,7 @@ local function execute(program: string, args: {string}, cancel: diagnostic.Cance
       "tool failed (status " .. status.code .. ", signal " .. status.signal_number .. ")")
     raise Stop.failed(issues as const {diagnostic.Issue})
   end
+  if notice then captured = without_line(captured, notice) end
   if #captured > 0 then
     if progress then
       progress:write(captured)
@@ -558,7 +574,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     check_binaryen_version(host.optimizer, cancel)
     const args = {inputs[1], "-o", output}
     append_args(args, optimizer_flags(pack.spec.profile, preserve_frames))
-    execute(host.optimizer, args, cancel, false, progress)
+    execute(host.optimizer, args, cancel, false, progress, nil, coalesce_notice)
   when program(exported, extra, providers, dsym) then
     const args = {"-target", pack.spec.triple, "-o", output}
     if #pack.sysroot > 0 then args[#args + 1] = "--sysroot=" .. pack.sysroot end

@@ -61,6 +61,11 @@ local function optimizer_flags(profile: target.Profile, preserve_frames: boolean
       flags[#flags + 1] = "--skip-pass=inlining-optimizing"
       flags[#flags + 1] = "--skip-pass=duplicate-function-elimination"
     end
+  when validation() then
+    -- At O0, LLVM gives nearly every value its own Wasm local, and engines
+    -- give every local a stack slot. Sharing them makes room for recursion
+    -- and keeps every function and call site.
+    flags[#flags + 1] = "--coalesce-locals"
   end
   return flags as const {string}
 end

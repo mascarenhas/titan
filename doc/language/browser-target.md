@@ -314,7 +314,7 @@ Browser builds follow `TITAN_BUILD_PROFILE` (`production` by default, or `valida
 | Profile | Compile & Link | Stack traces |
 | --- | --- | --- |
 | `production` | LLVM `default<O2>` (and `-O2` for `--c-source`) plus Binaryen `wasm-opt -O2 --stack-check` | Exact `.titan` files/lines for surviving frames; inlined functions merge into their caller |
-| `validation` | LLVM `default<O0>` (and `-O0 -g` for `--c-source`) plus Binaryen `wasm-opt --stack-check` | Every frame preserved |
+| `validation` | LLVM `default<O0>` (and `-O0 -g` for `--c-source`) plus Binaryen `wasm-opt --stack-check --coalesce-locals` | Every frame preserved |
 
 Both profiles emit DWARF 4 line tables. After `wasm-opt`, `titanc` derives `<stem>.wasm.map` and the gzip-compressed binary TTRC table `<stem>.wasm.trace.gz` from the DWARF line data; the published `.wasm` omits `.debug_*` sections. Under `production`, `titanc --target browser --test` skips Binaryen's `inlining-optimizing` and `duplicate-function-elimination` passes so test failure locations remain exact.
 

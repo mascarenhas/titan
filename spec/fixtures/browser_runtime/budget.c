@@ -17,6 +17,8 @@ enum { STACK_LOW, STACK_HIGH, STACK_POINTER, STACK_COOKIE, STACK_COOKIE_HIGH };
 /* The cookie the factory keeps at a coroutine stack's low end. */
 #define BUDGET_COOKIE 0x02135467U
 #define BUDGET_COOKIE_HIGH 0x89bacdfeU
+/* The frame of a leaf function below, such as budget_on_main, at O0. */
+#define BUDGET_LEAF_FRAME 16
 
 static volatile uint32_t seed = 0x329U, sink;
 static int fail_create, failed_allocator;
@@ -56,6 +58,11 @@ static int budget_on_main(const uint32_t state[5]) {
 static void budget_installed_stack(uint32_t state[5]) {
   budget_stack_state(state);
   if (state[STACK_POINTER] < state[STACK_LOW] || state[STACK_POINTER] >= state[STACK_HIGH]) abort();
+  /* An O0 leaf writes below the stack pointer without moving it, so
+   * --stack-check does not see it. With no room left, that write would leave
+   * the stack: past address 0 on main, which crashes a headless Chromium page,
+   * or into the heap in a coroutine. Report the exhausted stack here instead. */
+  if (state[STACK_POINTER] - state[STACK_LOW] < BUDGET_LEAF_FRAME) abort();
   if (budget_on_main(state) ? state[STACK_HIGH] != (uintptr_t)&__stack_high :
       state[STACK_LOW] < (uintptr_t)&__stack_high) abort();
 }

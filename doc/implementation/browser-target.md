@@ -1217,8 +1217,18 @@ LLVM emits browser objects with `default<O2>` (`LLVMCodeGenLevelDefault`) in
 ### Link flags per purpose
 
 `build/link.titan` (`optimizer_flags`) adds `-O2` in `production` (plus
-frame-preserving skip passes when `preserve_frames` is true for `--test`),
-and passes **no** `-O` flag in `validation`.
+frame-preserving skip passes when `preserve_frames` is true for `--test`).
+
+In `validation` it passes no `-O` flag, only `--coalesce-locals`. LLVM at `O0`
+gives nearly every value its own Wasm local, and V8's baseline compiler gives
+every local a stack slot, so recursive functions could exhaust the engine stack.
+The pass lets values share locals. It neither merges nor removes a function or a
+call, so tracebacks keep every frame and position.
+
+Binaryen warns that the pass is "not fully compatible with DWARF", because it
+loses the locations of variables. `browsertrace` reads only `.debug_line`, which
+the pass updates, so `build/host.native.titan` drops that one line from the output
+of a successful run.
 
 ### Test images
 
@@ -1252,7 +1262,8 @@ current JSPI production measurements live under [Records](#records).
    links the pack's startup/runtime archives, launcher object, module objects,
    `--c-source` / `-X` objects, and external browser provider archives with
    `wasm-ld` (via `clang --target=wasm32-wasip1 -mexec-model=reactor`), then
-   runs Binaryen 133 `wasm-opt` with `--debuginfo --stack-check`.
+   runs Binaryen 133 `wasm-opt` with `--debuginfo --stack-check` and the
+   [profile's passes](#link-flags-per-purpose).
 4. **Trace and capability extraction (`browsertrace.build`):** parses DWARF
    `.debug_line` in pure Titan (`src/titan-compiler/browsertrace/`), strips
    `.debug_*` sections, appends `sourceMappingURL` (`<basename>.wasm.map`),
@@ -1947,6 +1958,13 @@ destination bounds before restoring SP. A new coroutine stack receives a
 two-word cookie at its low end; the main stack has none because its low bound
 is `0` under `--stack-first`. Memory views are never retained across memory
 growth.
+
+A leaf function compiled at `O0` can write below the stack pointer without moving
+it, and `--stack-check` does not see such a write. Past the end of the main stack
+it is a memory fault, because that stack ends at address 0. Past the end of a
+coroutine's stack it lands in the heap. `budget.c` therefore aborts when fewer than
+16 bytes remain, before it calls a leaf, so both C-stack probes end in
+`unreachable` on every engine.
 
 `spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`
 measures checked root/coroutine C-stack limits,
