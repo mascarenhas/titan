@@ -60,12 +60,19 @@ in rooted stack slots across any allocating evaluation
 - **Explicit and implicit conversions (`llvm/casts.titan`, `llvm/values.titan`):**
   every checker-elaborated `types.Conversion` (`identity`, `strict`, `dynamic`,
   `test`, numeric widen/narrow, `is` type tests, `as` checked casts) lowers
-  directly to LLVM tag checks, runtime helpers (`titan_value_*`), or nominal
-  metatable comparisons.
+  directly to LLVM tag checks, runtime helpers, or nominal metatable
+  comparisons. A `float` narrowed to C `float` must be finite and within
+  `±FLT_MAX` before rounding; `Image:fits_f32` tests that with two ordered
+  comparisons, which are false for a NaN.
 - **C operators (`llvm/c_operators.titan`):** lower target-exact integer
   promotion, usual arithmetic conversions, pointer arithmetic (`GEP` over
   probed `cmodel` element sizes), bit-field extract/insert, and address-of
   (`&`) / dereference (`*`).
+- **C indexing (`llvm/memory.titan:Flow:c_index`):** compares the base with
+  `NULL` and, when the extent is known, the index with the count, in line. The
+  failing branch calls `titan_c_index_check`, which repeats the test and raises
+  the matching error. LLVM can then hoist a test whose operands do not change
+  in a loop.
 
 ---
 
@@ -126,8 +133,8 @@ in rooted stack slots across any allocating evaluation
 
 - **`if` / `elseif` / `else`, `while`, `repeat ... until`, numeric `for`
   (`lower/loops.titan`):** lower to structured CFG blocks with `i1` branch
-  conditions normalized to `i32` only at value boundaries. Allocating loops
-  emit `titan_gc_poll` / GC checks on loop backedges so long-running loops
+  conditions normalized to `i32` only at value boundaries. Loops whose
+  body can leave garbage emit `titan_gc_poll` on the backedge so they
   cannot starve Lua's incremental/generational collector
   ([Values and GC](values-and-gc.md#4-luac_checkgc-at-entry-and-at-allocating-loop-tails)).
 

@@ -72,7 +72,11 @@ local function Providers:claim(name: string, relative_path: string, filename: st
   case take(image.index:lookup(name), cancel)
   when absent() then return nil
   when public(envelope) then
-    const view = take(metadata.read_public(envelope, name, self.destination, self.reader, cancel), cancel)
+    local view? = image.index:cached_view(name, self.destination)
+    if not view then
+      view = take<|types.InterfaceSnapshot|>(
+          metadata.read_public(envelope, name, self.destination, self.reader, cancel), cancel)
+    end
     return Provider(view, path.to_slash(relative_path), filename, image.digest, shared)
   end
 catch

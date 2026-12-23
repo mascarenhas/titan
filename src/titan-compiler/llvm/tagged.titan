@@ -1,0 +1,128 @@
+-- The Lua 5.5.1 value representation, opened in line. Offsets and sizes come
+-- from the sealed target pack. The tags are spelled here, and
+-- titan-runtime/abi3_values.c asserts each of them against the pinned headers.
+-- The runtime keeps an equivalent titan_* function for every operation below.
+local const tag_false = 0x01
+local const tag_pointer = 0x02
+local const tag_integer = 0x03
+local const tag_float = 0x13
+local const tag_table = 0x45
+local const tag_userdata = 0x47
+local const tag_collectable = 0x40
+local const tag_boolean_shift = 4
+local const type_bits = 0x0F
+local const type_nil = 0
+local const type_boolean = 1
+local const type_string = 4
+
+local function Image:byte(n: integer): integer
+  return self:constant(i8, strings.char(n))
+end
+
+local function Image:no(condition: integer): integer
+  return self:binary(eq, condition, self:constant(i1, "\0"))
+end
+
+local function Image:tag(value: integer): integer
+  return self:load(self:offset(value, self:field("TValue", "tt_")), i8, 1)
+end
+
+local function Image:set_tag(value: integer, tag: integer)
+  self:store(self:offset(value, self:field("TValue", "tt_")), tag, 1)
+end
+
+-- The basic type, ignoring variants such as short and long strings.
+local function Image:has_type(tag: integer, basic: integer): integer
+  return self:binary(eq, self:binary(54, tag, self:byte(type_bits)), self:byte(basic))
+end
+
+-- Whether titan_value_kind would classify this tag as the given TITAN_TYPE_*
+-- selector. No value has any of the other kinds.
+local function Image:tag_is(tag: integer, kind: integer): integer
+  if kind == 1 then return self:has_type(tag, type_nil)
+  elseif kind == 2 then return self:has_type(tag, type_boolean)
+  elseif kind == 3 then return self:binary(eq, tag, self:byte(tag_integer))
+  elseif kind == 4 then return self:binary(eq, tag, self:byte(tag_float))
+  elseif kind == 5 then return self:has_type(tag, type_string)
+  elseif kind == 9 then return self:binary(eq, tag, self:byte(tag_table))
+  elseif kind == 10 then return self:binary(eq, tag, self:byte(tag_userdata))
+  elseif kind == 19 then return self:binary(eq, tag, self:byte(tag_pointer)) end
+  return self:constant(i1, "\0")
+end
+
+local function Image:value_is(value: integer, kind: integer): integer
+  return self:tag_is(self:tag(value), kind)
+end
+
+local function Image:value_present(value: integer): integer
+  return self:no(self:value_is(value, 1))
+end
+
+-- Lua truth as an i32: neither false nor any nil.
+local function Image:value_truth(value: integer): integer
+  const tag = self:tag(value)
+  const falsy = self:binary(55, self:binary(eq, tag, self:byte(tag_false)), self:has_type(tag, type_nil))
+  return self:cast(zext, self:no(falsy), i32)
+end
+
+-- setobj, not a copy of the whole slot: the padding of a stack slot holds the
+-- delta of a to-be-closed variable. Copy the payload as bytes, because a
+-- wasm32 pointer defines only half of it.
+local function Image:copy_value(destination: integer, source_value: integer)
+  const data = self:field("TValue", "value_")
+  self:copy_bytes(self:offset(destination, data), self:offset(source_value, data),
+                  self.spec.runtime_layout:structure("Value").size)
+  self:set_tag(destination, self:tag(source_value))
+end
+
+local function Image:nil_value(destination: integer)
+  self:set_tag(destination, self:byte(type_nil))
+end
+
+local function Image:set_value(destination: integer, tag: integer, value: integer)
+  self:store(self:offset(destination, self:field("TValue", "value_")), value,
+             self.spec.runtime_layout:structure("TValue").alignment)
+  self:set_tag(destination, tag)
+end
+
+local function Image:boolean_value(destination: integer, value: integer)
+  const truth = self:cast(zext, self:binary(ne, value, self:int(0)), i8)
+  self:set_tag(destination, self:binary(55, self:binary(67, truth, self:byte(tag_boolean_shift)), self:byte(tag_false)))
+end
+
+local function Image:string_value(destination: integer, text: integer)
+  const variant = self:load(self:offset(text, self:field("TString", "tt")), i8, 1)
+  self:set_value(destination, self:binary(55, variant, self:byte(tag_collectable)), text)
+end
+
+-- Slot 0 of an Array's backing Table permanently holds its proxy.
+local function Image:array_proxy(array: integer): integer
+  const elements = self:pointer(array, self:field("Table", "array"))
+  return self:load(self:binary(gep, elements, self:size(-self.spec.runtime_layout:structure("Value").size)), ptr, self.pointer_bytes)
+end
+
+-- Recompute a stack address at every use: any call can move the stack.
+local function Image:stack_slot(state: integer, offset: integer): integer
+  return self:binary(gep, self:pointer(state, self:field("lua_State", "stack") + self:field("StkIdRel", "p")), offset)
+end
+
+local function Image:close_values(state: integer, base: integer)
+  self:store(self:offset(state, self:field("lua_State", "top") + self:field("StkIdRel", "p")),
+             self:stack_slot(state, base), self.pointer_bytes)
+end
+
+local function Image:owned_count(object: integer): integer
+  return self:load(self:offset(object, self:uv(0) + self:field("TValue", "value_")), i64,
+                   self.spec.runtime_layout:structure("TValue").alignment)
+end
+
+-- getudatamem, without a select: a userdata that has no user values also has
+-- no gclist field before its payload.
+local function Image:udata_payload(object: integer): integer
+  const count = self:cast(zext, self:load(self:offset(object, self:field("Udata", "nuvalue")), i16, 2), self.size_type)
+  const some = self:cast(zext, self:binary(ne, count, self:size(0)), self.size_type)
+  const plain = self:field("Udata0", "bindata")
+  const header = self:binary(37, some, self:size(self:field("Udata", "uv") - plain))
+  const slots = self:binary(37, count, self:size(self.spec.runtime_layout:structure("UValue").size))
+  return self:offset(self:binary(gep, object, self:binary(add, header, slots)), plain)
+end

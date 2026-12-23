@@ -48,15 +48,20 @@ local function browser_spec(): target.TargetSpec
       {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
        target.Scalar("lua_Number", 64, 8, 0, true), target.Scalar("unsigned char", 8, 1, 1, false),
        target.Scalar("size_t", 32, 4, 3, false), target.Scalar("ptrdiff_t", 32, 4, 3, true),
-       target.Scalar("lu_byte", 8, 1, 1, false)},
-      {target.RecordLayout("TValue", 16, 8, {fl("value_", 0), fl("tt_", 8)}),
+       target.Scalar("lu_byte", 8, 1, 1, false), target.Scalar("unsigned int", 32, 4, 3, false)},
+      {target.RecordLayout("Value", 8, 8, {}),
+       target.RecordLayout("TValue", 16, 8, {fl("value_", 0), fl("tt_", 8)}),
        target.RecordLayout("UValue", 16, 8, {fl("uv", 0)}),
        target.RecordLayout("StackValue", 16, 8, {fl("val", 0)}),
        target.RecordLayout("StkIdRel", 4, 4, {fl("p", 0)}),
-       target.RecordLayout("Udata", 32, 8, {fl("metatable", 12), fl("uv", 24)}),
+       target.RecordLayout("Udata", 48, 16, {fl("nuvalue", 6), fl("len", 8), fl("metatable", 12), fl("uv", 32)}),
+       target.RecordLayout("Udata0", 32, 16, {fl("bindata", 16)}),
+       target.RecordLayout("GCObject", 8, 4, {fl("marked", 5)}),
+       target.RecordLayout("TString", 28, 4, {fl("tt", 4)}),
+       target.RecordLayout("Table", 28, 4, {fl("asize", 8), fl("array", 12)}),
        target.RecordLayout("CClosure", 40, 8, {fl("upvalue", 24)}),
        target.RecordLayout("CallInfo", 32, 4, {fl("func", 0)}),
-       target.RecordLayout("lua_State", 64, 4, {fl("ci", 16), fl("errfunc", 24)}),
+       target.RecordLayout("lua_State", 124, 4, {fl("top", 8), fl("ci", 16), fl("stack", 24), fl("errfunc", 88)}),
        target.RecordLayout("TitanModuleData", 32, 8, {}),
        target.RecordLayout("TitanRuntimeMember", 16, 4, {fl("native", 4), fl("slot", 8)}),
        target.RecordLayout("TitanCodecPath", 16, 4, {}),
@@ -317,6 +322,123 @@ function test_provider_archive_names_and_lock_authentication(_: test.Context)
              'project path "zb/extra.titan" shadows package \'zb\'', "shadow dir")
   expect_err(svc:check({["main.titan"] = main_zb, ["za.browser.titan"] = ""}, never),
              'project path "za.browser.titan" shadows package \'za\'', "shadow variant")
+end
+
+-- #486: interfaces decoded when an archive is mounted answer every later
+-- request, and never outlive or cross over from that archive.
+function test_decoded_interfaces_belong_to_their_mounted_archive(_: test.Context)
+  const spec = browser_spec()
+  const sdk_sha = strings.rep("7", 64)
+  const sdk_cat, sdk_envs = make_sdk_catalog(spec, sdk_sha)
+  const as_integer, _ = make_provider(spec, sdk_sha, "za.a", strings.rep("1", 64), {
+    ["za.titan"] = "--- Integer base.\nfunction base(): integer\n  return 40\nend\n",
+  }, {"za"}, sdk_envs)
+  const as_string, _ = make_provider(spec, sdk_sha, "za.a", strings.rep("2", 64), {
+    ["za.titan"] = '--- String base.\nfunction base(): string\n  return "x"\nend\n',
+  }, {"za"}, sdk_envs)
+  const main_src = 'local io = import "io"\nlocal za = import "za"\nfunction main(args: {string}): integer\n' ..
+                   '  io.print("base")\n  return za.base() + #args\nend\n'
+  const read_src = 'local za = import "za"\nfunction read()\n  local _ = za.base()\nend\n'
+  const part_src = 'local za = import "za"\nfunction main(args: {string}): integer\n  return za.ba()\nend\n'
+  const base_at = "" .. ((strings.find(read_src, "base()") or 0) as integer)
+  const part_at = "" .. ((strings.find(part_src, "za.ba") or 0) as integer + 4)
+
+  const send = function(host: playground.WireHost, parts: const {string}): string
+    const reply?, err? = playground.decode_frame(host:handle(playground.encode_frame(parts)))
+    if not reply then raise err or "bad reply frame" end
+    return reply[1] .. " " .. reply[2]
+  end
+  const mount = function(host: playground.WireHost, asset: playground.ProviderAsset?): string
+    if not asset then return send(host, {"open", sdk_cat, sdk_sha, ""}) end
+    return send(host, {"open", sdk_cat, sdk_sha, "", playground.canonical_lock_json(asset.lock), asset.catalog})
+  end
+  -- Each revision differs, so the service rebuilds its graph for every request.
+  local revision = 0
+  const answers = function(host: playground.WireHost): string
+    local all = ""
+    for _ = 1, 2 do
+      revision = revision + 1
+      const edit = "-- " .. revision .. "\n"
+      const round = send(host, {"check", "main.titan", main_src .. edit}) .. "\n" ..
+                    send(host, {"hover", "main.titan", base_at, "main.titan", read_src .. edit}) .. "\n" ..
+                    send(host, {"complete", "main.titan", part_at, "main.titan", part_src .. edit})
+      test.assert(all == "" or all == round, "a repeated request changed its answer: " .. all .. " -> " .. round)
+      all = round
+    end
+    return all
+  end
+
+  const host = playground.host(spec, never)
+  test.assert(mount(host, as_integer) == "ok true")
+  const integer_answers = answers(host)
+  test.assert(strings.find(integer_answers, "ok []\n") == 1, integer_answers)
+  test.assert(strings.find(integer_answers, '"signature":"za.base(): integer","summary":"Integer base."') ~= nil, integer_answers)
+  test.assert(strings.find(integer_answers, '"detail":"function (): integer"') ~= nil, integer_answers)
+
+  -- Replacing the archive under the same name changes every answer.
+  test.assert(mount(host, as_string) == "ok true")
+  const string_answers = answers(host)
+  test.assert(strings.find(string_answers, "ok []\n") == nil, string_answers)
+  test.assert(strings.find(string_answers, '"signature":"za.base(): string","summary":"String base."') ~= nil, string_answers)
+  test.assert(strings.find(string_answers, '"detail":"function (): string"') ~= nil, string_answers)
+
+  -- A rejected archive leaves the mounted one in service.
+  const damaged = playground.ProviderAsset(as_integer.lock, as_string.catalog)
+  test.assert(mount(host, damaged) == "error provider 'za.a' catalog digest does not match its lock")
+  test.assert(answers(host) == string_answers, "a rejected mount changed the mounted archive")
+
+  -- Unmounting removes the module, and mounting it again restores its answers.
+  test.assert(mount(host, nil) == "ok true")
+  const unmounted = answers(host)
+  test.assert(strings.find(unmounted, "module 'za' not found") ~= nil, unmounted)
+  test.assert(strings.find(unmounted, "za.base") == nil, unmounted)
+  test.assert(mount(host, as_integer) == "ok true")
+  test.assert(answers(host) == integer_answers, "remounting the archive changed its answers")
+
+  -- Services over different archives with one name stay separate when interleaved.
+  const other = playground.host(spec, never)
+  test.assert(mount(other, as_string) == "ok true")
+  for _ = 1, 2 do
+    test.assert(answers(other) == string_answers, "string archive answered from another service")
+    test.assert(answers(host) == integer_answers, "integer archive answered from another service")
+  end
+
+  -- Separate graphs share the decoded interface, and no request changes it.
+  const bundle = expect_ok(playground.open_bundle(spec, sdk_cat, sdk_sha, {}, {as_integer}), "bundle")
+  const index = bundle.providers[1].index
+  const decoded? = index:cached_view("za", spec)
+  if not decoded then raise "a mounted interface was not retained" end
+  const envelope = bundle.providers[1].catalog.envelopes["za"]
+  const project = resolver.memory({["project/main.titan"] = main_src, ["sdk/titan.a"] = "", ["sdk/za.a"] = ""})
+  const resolve = function(destination: target.TargetSpec): diagnostic.Result<|resolver.Graph|>
+    const providers = resolver.Providers(project, {"sdk"}, destination, true, metadata.reader())
+    providers:preload("sdk/titan.a", bundle.sdk_index, sdk_sha, false)
+    providers:preload("sdk/za.a", index, as_integer.lock.archive_sha256, false)
+    return resolver.resolve(project, {"project"}, destination, analysis.Request({"main"}, {}), nil, never, providers)
+  end
+  for _ = 1, 2 do
+    const graph = expect_ok(resolve(spec), "resolve")
+    test.assert(#graph:diagnostics() == 0, format_issues("shared", graph:diagnostics()))
+    local shared = false
+    for i = 1, #graph.bindings do
+      const provider? = graph.bindings[i].provider
+      if provider and graph.bindings[i].name == "za" then shared = provider.view == decoded end
+    end
+    test.assert(shared, "a resolution decoded a mounted interface again")
+  end
+  const service = playground.open(bundle)
+  test.assert(#expect_ok(service:check({["main.titan"] = main_src}, never), "service") == 0)
+  test.assert(index:cached_view("za", spec) == decoded)
+  test.assert(expect_ok(metadata.encode_public(decoded, spec), "encode") == envelope, "a request changed a shared interface")
+
+  -- An interface admitted for one target is never served to another.
+  const foreign_spec = target.TargetSpec(spec.source_label, spec.triple, spec.cpu, spec.features, spec.data_layout,
+      spec.object_format, spec.pointer_bits, spec.long_bits, spec.little_endian, 3, spec.profile, spec.runtime_layout,
+      strings.rep("c", 32))
+  test.assert(index:cached_view("za", foreign_spec) == nil)
+  const refused = expect_ok(resolve(foreign_spec), "foreign target")
+  test.assert(strings.find(format_issues("foreign", refused:diagnostics()), "incompatible metadata target") ~= nil,
+              format_issues("foreign", refused:diagnostics()))
 end
 
 -- L562, L577, L596, L631, L653, L670: in-memory check, hover, completion,

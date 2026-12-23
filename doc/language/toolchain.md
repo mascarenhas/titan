@@ -10,8 +10,22 @@ links standalone executables, test runners, or library providers with LLD
 
 `titanc` takes zero or more dotted logical module names (for example
 `app.main`, never file paths) and compiles them from the source tree. At
-least one module name is required unless you pass `--print-root`,
-`--check-provider`, `--test-dir`, or `-c --c-source`.
+least one module name is required unless you pass `-h` / `--help`,
+`-V` / `--version`, `--print-root`, `--check-provider`, `--test-dir`, or
+`-c --c-source`.
+
+Running bare `titanc` with no arguments or passing invalid or conflicting
+options prints the error message to stderr followed by a usage line pointing
+to `titanc --help` (exiting with status `1` or `2`, depending on the error).
+Compilation, module-resolution, and build failures omit the usage hint.
+
+### Help, version, and option parsing
+
+| Option | Meaning |
+| --- | --- |
+| `-h`, `--help` | Print grouped usage and option descriptions to stdout and exit `0`. Short-circuits as soon as parsed, before inspecting the target, SDK (`TITAN_ROOT`), `TITAN_JOBS`, or remaining arguments. Treated as ordinary text after `--` or when consumed as another option's value (for example `--exe --help`). |
+| `-V`, `--version` | Print `titanc <TITAN_VERSION> (ABI <TITAN_ABI_VERSION>)` to stdout and exit `0`. Short-circuits as soon as parsed, and is treated as ordinary text after `--` or as another option's value. Lowercase `-v` remains `--verbose`. |
+| `--` | Stop option parsing; treat all remaining arguments as positional module names (or file paths under `--check-provider`). |
 
 ### Core build and target options
 
@@ -56,7 +70,7 @@ least one module name is required unless you pass `--print-root`,
 | `--export-framework NAME` | Link macOS framework `-framework NAME` into a macOS provider and record it for static consumers. Repeatable; order preserved. |
 | `--c-source FILE` | Compile and certify an authored or generated C file under `<output>/.native/`, linked before `-X` payloads. Repeatable, order preserved. |
 | `--print-c-objects` | With `-c` and at least one `--c-source`, print each certified object's absolute path on stdout in argument order. |
-| `-X`, `--extra-object FILE...` | Carry native `.o` or `.a` payloads into linked library providers or final executables. |
+| `-X`, `--extra-object FILE...` | Carry native `.o` or `.a` payloads into linked library providers or final executables. Consumes every following non-option argument; repeatable. |
 
 ### Testing options
 
@@ -81,8 +95,8 @@ least one module name is required unless you pass `--print-root`,
 | Option | Meaning |
 | --- | --- |
 | `-j`, `--jobs N` | Cap concurrent module compilations within one `titanc` invocation (default: `TITAN_JOBS` or `4`). Must be a positive integer. |
-| `-q`, `--quiet` | Suppress verbose build event lines; stderr keeps diagnostics and native tool output. |
-| `-v`, `--verbose` | Print `compiled`, `reused`, `checked`, and `published` module/output lines (and `checked <module>` under `--check-provider`) to stderr. |
+| `-q`, `--quiet` | Hide build progress; stderr keeps diagnostics and native tool output. Cannot be combined with `-v` / `--verbose`. |
+| `-v`, `--verbose` | Print `compiled`, `reused`, `checked`, and `published` module/output lines (and `checked <module>` under `--check-provider`) to stderr. Lowercase `-v` remains `--verbose`; use `-V` for `--version`. |
 
 ### Lint options
 
@@ -878,7 +892,8 @@ Use separate SDK prefixes when maintaining both profiles side by side, or
 select an alternate pack explicitly with `--target-pack DIR`. On
 `--target browser`, `production` also runs Binaryen `wasm-opt -O2 --stack-check`
 (skipping inlining/duplicate-function passes on `--test` images), whereas
-`validation` runs `wasm-opt --stack-check` without `-O2`; see
+`validation` runs `wasm-opt --stack-check --coalesce-locals` without `-O2`,
+which saves engine stack and keeps every frame; see
 [Browser build profiles](browser-target.md#build-profiles).
 
 ### Parallelism
@@ -889,9 +904,9 @@ and diagnostic order never depend on `N`.
 
 ### Build output
 
-`titanc` writes progress, diagnostics, and verbose events to stderr, keeping
-stdout clean for `--print-root`, `--print-c-objects`, and
-`--lint --lint-format=json`.
+`titanc` writes progress, diagnostics, usage errors, and verbose events to
+stderr, keeping stdout clean for `-h` / `--help`, `-V` / `--version`,
+`--print-root`, `--print-c-objects`, and `--lint` reports.
 
 | Mode | Selection | Stderr output |
 | --- | --- | --- |

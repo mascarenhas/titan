@@ -1,0 +1,51 @@
+-- Compiled integer loops must visit exactly what a Lua 5.5 loop visits.
+local test = import "test"
+local lua = import "lua"
+local strings = import "string"
+local loops = import "compiler_tests.execution.integer_for_edge_mod"
+
+function test_every_boundary_matches_lua(_: test.Context)
+  const fn = lua.load([[
+    local m = require "compiler_tests.execution.integer_for_edge_mod"
+    local least, most = math.mininteger, math.maxinteger
+    local ends = {least, least + 1, least + 2, -3, -1, 0, 1, 2, 7, most - 2, most - 1, most}
+    local steps = {least, least + 1, -3, -2, -1, 1, 2, 3, most - 1, most}
+    local fixed = {[1] = m.up, [-1] = m.down, [3] = m.up_three, [most] = m.up_most, [least] = m.down_most}
+    local function same(seen, first, last, step)
+      local n = 0
+      for i = first, last, step do
+        n = n + 1
+        if seen[n] ~= i then
+          error(("%d, %d, %d: iteration %d is %s, not %d"):format(first, last, step, n, tostring(seen[n]), i))
+        end
+        if n == 6 then break end
+      end
+      assert(#seen == n, ("%d, %d, %d: %d iterations, not %d"):format(first, last, step, #seen, n))
+    end
+    for _, first in ipairs(ends) do
+      for _, last in ipairs(ends) do
+        for _, step in ipairs(steps) do
+          same(m.stepped(first, last, step), first, last, step)
+          if fixed[step] then same(fixed[step](first, last), first, last, step) end
+        end
+      end
+    end
+  ]], "=integer_for_edge_test", nil)
+  const _ = fn()
+end
+
+function test_constant_bounds_and_a_growing_limit(_: test.Context)
+  test.assert(loops.constant_ends() == 4)
+  const xs = {5, 6, 7}
+  test.assert(loops.growing(xs) == 3 and #xs == 6 and xs[4] == 1 and xs[6] == 3)
+end
+
+function test_a_zero_step_fails_before_the_first_iteration(_: test.Context)
+  for last = -1, 1 do
+    const ran, message = loops.zero_step(0, last, 0)
+    test.assert(ran == 0)
+    test.assert(strings.find(message, "integer_for_edge_mod.titan:78:5: 'for' step is zero") ~= nil, message)
+  end
+  const ran, message = loops.zero_step(0, 2, 1)
+  test.assert(ran == 3 and message == "")
+end

@@ -111,28 +111,242 @@ local function Image:array_copy(state: integer, input: integer): integer
   return self:helper(abi.Helper.array_copy(), {state,input,self:snapshot()})
 end
 
-local function Flow:array_read(owner: tir.Def, index: integer, ty: types.Type, span: source.Span): integer
+-- Lua splits the array part around one pointer: element values grow down
+-- from it, the length and then the element tags grow up. Slot 0 holds the
+-- proxy, so a Titan index is also the slot index. titan-runtime/titan.c
+-- asserts the ltable.h macros that these addresses mirror.
+local function Image:array_part(array: integer): integer
+  return self:pointer(array, self:field("Table", "array"))
+end
+
+local function Image:array_capacity(array: integer): integer
+  const width = self.spec.runtime_layout:scalar("unsigned int")
+  return self:cast(zext, self:load(self:offset(array, self:field("Table", "asize")), i32, width.alignment), i64)
+end
+
+local function Image:array_length(elements: integer): integer
+  return self:cast(zext, self:load(elements, i32, self.spec.runtime_layout:scalar("unsigned int").alignment), i64)
+end
+
+local function Image:set_array_length(elements: integer, length: integer)
+  self:store(elements, length, self.spec.runtime_layout:scalar("unsigned int").alignment)
+end
+
+local function Image:element_tag(elements: integer, index: integer): integer
+  return self:index(self:offset(elements, self.spec.runtime_layout:scalar("unsigned int").bits // 8), index, 1)
+end
+
+local function Image:element_value(elements: integer, index: integer): integer
+  const size = self.spec.runtime_layout:structure("Value").size
+  return self:index(self:offset(elements, -size), index, -size)
+end
+
+-- The bits of GCObject.marked that luaC_barrierback tests, asserted there too.
+local const mark_black = 0x20
+local const mark_white = 0x18
+
+local function scalar_element(ty: types.Type): boolean
+  case ty
+  when boolean() then return true
+  when integer() then return true
+  when float() then return true
+  else return false end
+end
+
+-- Whether compiled code opens elements of this type itself. The runtime
+-- keeps the others: a Map may turn out to be the backing of an Array, and a
+-- value, a callable, an Interface or a C value may need a conversion.
+local function direct_element(ty: types.Type, nested: boolean): boolean
+  case ty
+  when string() then return true
+  when array() then return nested
+  when nominal(id) then
+    case id.kind when interface_type() then return false else return true end
+  else return scalar_element(ty) end
+end
+
+-- Whether an Array and the Arrays that it holds must share one metatable.
+local function same_metatable(owner: types.Type, item: types.Type): boolean
+  case owner when array(outer) then
+    case item when array(inner) then return qualifier(outer) == qualifier(inner) and qualifier(outer) ~= 2 end
+  end
+  return false
+end
+
+local function Flow:guard(condition: integer, otherwise: integer)
+  const pass = self.image:block(self.fn)
+  self.image:branch(condition, pass, otherwise)
+  self.image:position(pass)
+end
+
+-- titan_array_try_proxy in line. The owner has passed the same test, so its
+-- own proxy supplies the metatable. A Table that is not a backing can lack
+-- slot 0, or hold anything there, even the proxy of another Array.
+local function Flow:guard_backing(owner: integer, backing: integer, otherwise: integer)
+  const image = self.image
+  self:guard(image:binary(ne, image:array_capacity(backing), image:integer(0)), otherwise)
+  const first = image:load(image:element_tag(image:array_part(backing), image:integer(0)), i8, 1)
+  self:guard(image:binary(eq, first, image:byte(tag_userdata)), otherwise)
+  const proxy, metatable = image:array_proxy(backing), image:field("Udata", "metatable")
+  const size = image:load(image:offset(proxy, image:field("Udata", "len")), image.size_type, image.pointer_bytes)
+  const slots = image:load(image:offset(proxy, image:field("Udata", "nuvalue")), i16, 2)
+  const shaped = image:binary(54, image:binary(eq, size, image:size(0)),
+                              image:binary(eq, slots, image:constant(i16, strings.pack("<i2", 2))))
+  const branded = image:binary(eq, image:pointer(proxy, metatable), image:pointer(image:array_proxy(owner), metatable))
+  self:guard(image:binary(54, branded, shaped), otherwise)
+  const table = image:binary(eq, image:tag(image:offset(proxy, image:uv(0))), image:byte(tag_table))
+  self:guard(image:binary(54, table, image:binary(eq, image:object_at(proxy, 0), backing)), otherwise)
+end
+
+local function Flow:runtime_read(array: integer, index: integer, ty: types.Type, span: source.Span): integer
   const image, result = self.image, self.image:snapshot()
-  image:external("titan_vector_read", void, {ptr,ptr,i64,ptr}, {self.state,self.values[owner],index,result})
+  image:external("titan_vector_read", void, {ptr,ptr,i64,ptr}, {self.state,array,index,result})
   return image:checked(self.fn,self.state,self.values[self.owner],ty,result,span,self.body_scope)
 end
 
-local function Flow:array_input(input: tir.Def): integer
-  const image, raw = self.image, self.values[input]
-  case input.ty
-  when array() then
-    const item = image:snapshot()
-    image:external("titan_value_map", void, {ptr,ptr,ptr}, {self.state,item,raw})
-    return item
+local function Flow:array_read(owner: tir.Def, index: integer, ty: types.Type, span: source.Span): integer
+  const image, array, item = self.image, self.values[owner], ty:required()
+  const nested, optional = same_metatable(owner.ty, item), ty ~= item
+  if not direct_element(item, nested) then return self:runtime_read(array, index, ty, span) end
+  const out = image:result_slot(ty)
+  const inside, found, wrong, done = image:block(self.fn), image:block(self.fn), image:block(self.fn), image:block(self.fn)
+  const other, absent = optional and image:block(self.fn) or wrong, optional and image:block(self.fn) or wrong
+  -- Slot 0 holds the proxy, not an element. Its tag is that of a record or
+  -- a union, so only those need the test before the tag matches.
+  const proxy = image:binary(eq, index, image:integer(0))
+  local valid = image:binary(57, index, image:array_capacity(array))
+  case item when nominal() then valid = image:binary(54, valid, image:no(proxy)) end
+  image:branch(valid, inside, absent)
+  image:position(inside)
+  const elements = image:array_part(array)
+  const tag = image:load(image:element_tag(elements, index), i8, 1)
+  image:branch(nested and image:binary(eq, tag, image:byte(tag_table)) or image:tag_is(tag, type_id(item)), found, other)
+  image:position(found)
+  case item
+  when boolean() then
+    if optional then image:set_tag(out, tag)
+    else image:store(out, image:cast(zext, image:binary(ne, tag, image:byte(tag_false)), i32), image:result_alignment(ty)) end
+  else
+    const payload = image:load(image:element_value(elements, index), image:carrier(abi.parameter(item)),
+                               image.spec.runtime_layout:structure("Value").alignment)
+    case item
+    when array() then self:guard_backing(array, payload, wrong)
+    when nominal(id) then
+      const metatable = image:pointer(payload, image:field("Udata", "metatable"))
+      self:guard(image:binary(eq, metatable, image:metatable(self.values[self.owner], id)), wrong)
+    end
+    if not optional then image:store(out, payload, image:result_alignment(ty))
+    elseif nested then image:box(self.state, out, item, payload)
+    else image:set_value(out, tag, payload) end
   end
-  return image:boxed_carrier(self.state, input.ty, raw)
+  image:jump(done)
+  if optional then
+    image:position(other)
+    image:branch(image:binary(55, image:tag_is(tag, 1), proxy), absent, wrong)
+    image:position(absent)
+    image:nil_value(out)
+    image:jump(done)
+  end
+  image:position(wrong)
+  if nested then
+    -- A gradual write can store the proxy instead of the backing.
+    image:store_result(self.state, out, ty, self:runtime_read(array, index, ty, span))
+    image:jump(done)
+  else
+    -- The runtime finds the element again, for the error to describe. This
+    -- path never returns, so its calls do not limit how LLVM optimizes a loop.
+    const held = image:snapshot()
+    image:external("titan_vector_read", void, {ptr,ptr,i64,ptr}, {self.state,array,index,held})
+    image:require(self.fn, image:constant(i1, "\0"), self.state, held, item:display(), span, self.body_scope)
+    image:command(25, "")
+  end
+  image:position(done)
+  return image:load_result(out, ty)
+end
+
+-- The runtime borrows its input. Lend it a copy, so that the snapshot itself
+-- can live in registers. An Array is stored as its backing.
+local function Flow:array_input(input: tir.Def): integer
+  const image, item, ty, value = self.image, self.image:snapshot(), input.ty, self.values[input]
+  case ty:required()
+  when array() then
+    const present, done = image:block(self.fn), image:block(self.fn)
+    image:nil_value(item)
+    image:branch(image:present(ty, value), present, done)
+    image:position(present)
+    image:set_value(item, image:byte(tag_table), image:present_item(ty, value))
+    image:jump(done)
+    image:position(done)
+  else image:box_carrier(self.state, item, ty, value) end
+  return item
+end
+
+-- luaC_barrierback acts when a black Array starts to refer to a white object.
+local function Flow:guard_barrier(array: integer, object: integer, otherwise: integer)
+  const image, marked = self.image, self.image:field("GCObject", "marked")
+  const unmarked = function(target: integer, bits: integer): integer
+    const byte = image:load(image:offset(target, marked), i8, 1)
+    return image:binary(eq, image:binary(54, byte, image:byte(bits)), image:byte(0))
+  end
+  const black, clear = image:block(self.fn), image:block(self.fn)
+  image:branch(unmarked(array, mark_black), clear, black)
+  image:position(black)
+  image:branch(unmarked(object, mark_white), clear, otherwise)
+  image:position(clear)
+end
+
+-- Store an input that is known to be present. A boolean is all tag.
+local function Flow:put_element(elements: integer, index: integer, input: tir.Def)
+  const image, ty, value = self.image, input.ty, self.values[input]
+  local tag = 0
+  case ty:required()
+  when array() then tag = image:byte(tag_table)
+  else tag = image:tag(image:boxed(self.state, ty, value)) end
+  image:store(image:element_tag(elements, index), tag, 1)
+  case ty:required() when boolean() then return end
+  image:store(image:element_value(elements, index), image:present_item(ty, value),
+              image.spec.runtime_layout:structure("Value").alignment)
 end
 
 local function Flow:array_init(owner: tir.Def, index: integer, input: tir.Def): integer
-  return self.image:external("titan_vector_init", void, {ptr,ptr,i32,ptr},
-      {self.state,self.values[owner],self.image:int(index),self:array_input(input)})
+  const image, array = self.image, self.values[owner]
+  -- Not for an optional input: a nil must leave the length alone.
+  if scalar_element(input.ty) then
+    const elements = image:array_part(array)
+    self:put_element(elements, image:integer(index), input)
+    image:set_array_length(elements, image:int(index))
+    return 0
+  end
+  return image:external("titan_vector_init", void, {ptr,ptr,i32,ptr},
+      {self.state,array,image:int(index),self:array_input(input)})
 end
 
 local function Flow:array_store(owner: tir.Def, index: integer, input: tir.Def): integer
-  return self.image:helper(abi.Helper.array_write(), {self.state,self.values[owner],index,self:array_input(input)})
+  const image, array, item, value = self.image, self.values[owner], input.ty:required(), self.values[input]
+  if not direct_element(item, true) then
+    return image:helper(abi.Helper.array_write(), {self.state,array,index,self:array_input(input)})
+  end
+  const store, append, extend = image:block(self.fn), image:block(self.fn), image:block(self.fn)
+  const slow, done = image:block(self.fn), image:block(self.fn)
+  -- An assignment supplies T?. Only the runtime shrinks an Array.
+  self:guard(image:present(input.ty, value), slow)
+  if not scalar_element(item) then self:guard_barrier(array, image:present_item(input.ty, value), slow) end
+  const elements = image:array_part(array)
+  -- Up to the length, a write replaces an element or fills a hole. Beyond
+  -- it, but within the capacity, the new element is the last one.
+  image:branch(image:binary(57, image:binary(sub, index, image:integer(1)), image:array_length(elements)), store, append)
+  image:position(append)
+  const spare = image:binary(57, index, image:array_capacity(array))
+  image:branch(image:binary(54, spare, image:binary(ne, index, image:integer(0))), extend, slow)
+  image:position(extend)
+  image:set_array_length(elements, image:cast(trunc, index, i32))
+  image:jump(store)
+  image:position(store)
+  self:put_element(elements, index, input)
+  image:jump(done)
+  image:position(slow)
+  image:helper(abi.Helper.array_write(), {self.state,array,index,self:array_input(input)})
+  image:jump(done)
+  image:position(done)
+  return 0
 end

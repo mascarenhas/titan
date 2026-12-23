@@ -63,14 +63,13 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
       when to_tvalue() then return self:boxed(state,from,input)
       when from_udata(ty) then return self:checked(fn,state,module,ty,self:boxed(state,from,input),span)
       when to_udata() then
-        case from when array() then return self:external("titan_array_proxy",ptr,{ptr},{input}) else return input end
+        case from when array() then return self:array_proxy(input) else return input end
       when wrap() then return self:wrap(state,from,to,input)
       when test() then return self:truth(state,from,input)
       when present() then return self:require_item(fn,state,module,from,input,span)
       when strict(ty) then
         if to:same(types.Type.value()) and not ty:same(to) then
-          const kind = self:external("titan_value_kind", i32, {ptr}, {input})
-          self:require(fn, self:binary(ne, kind, self:int(1)), state, input, ty:display(), span)
+          self:require(fn, self:value_present(input), state, input, ty:display(), span)
           const checked = self:strict(fn, state, module, from, ty, input, span)
           return self:boxed(state, ty, checked)
         end
@@ -317,7 +316,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     self:adapt_tail(items,source_sig.results,produced,applied_source.results,#target.results,source_sig.flex,
                     applied_source.flex,incoming,self:integer(0))
   end
-  self:external("titan_values_close", void, {ptr, self.size_type}, {state, base})
+  self:close_values(state, base)
   self:ret(direct)
 end
 
@@ -333,12 +332,10 @@ end
 -- carrier, full userdata) that holds its address.
 local function Flow:boxed_pointer(boxed: integer, target: types.Type): integer
   const image = self.image
-  const kind = image:external("titan_value_kind",i32,{ptr},{boxed})
-  const nil_value = image:binary(eq,kind,image:int(1))
-  local tag = 19
-  case abi.parameter(target) when collectable() then tag = 10 end
-  const pointer = image:binary(eq,kind,image:int(tag))
-  return image:cast(zext,image:binary(55,nil_value,pointer),i32)
+  local kind = 19
+  case abi.parameter(target) when collectable() then kind = 10 end
+  const tag = image:tag(boxed)
+  return image:cast(zext,image:binary(55,image:tag_is(tag,1),image:tag_is(tag,kind)),i32)
 end
 
 local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic: boolean): integer
@@ -346,8 +343,7 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
   case target
   when value() then return image:int(1)
   when option(base) then
-    const kind = image:external("titan_value_kind", i32, {ptr}, {boxed})
-    const missing = image:cast(zext, image:binary(eq, kind, image:int(1)), i32)
+    const missing = image:cast(zext, image:value_is(boxed, 1), i32)
     return image:binary(55, missing, self:boxed_predicate(boxed, base, dynamic))
   when array(q) then
     const array = image:external("titan_vector_backing", ptr, {ptr,ptr,i32}, {self.state,boxed,image:int(qualifier(q))})
@@ -369,8 +365,7 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
         const ok = image:external("titan_dynamic_scalar",i32,{ptr,i32,ptr},{boxed,image:int(kind),converted})
         valid,boxed = image:binary(ne,ok,image:int(0)),converted
       else
-        const tag = image:external("titan_value_kind",i32,{ptr},{boxed})
-        valid = image:binary(eq,tag,image:int(kind))
+        valid = image:value_is(boxed, kind)
       end
       const result = image:storage(4,4)
       image:store(result,image:int(0),4)
@@ -399,8 +394,7 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
   if dynamic and numeric ~= 0 then
     return image:external("titan_dynamic_scalar", i32, {ptr, i32, ptr}, {boxed, image:int(numeric), image:none()})
   end
-  const kind = image:external("titan_value_kind", i32, {ptr}, {boxed})
-  return image:cast(zext, image:binary(eq, kind, image:int(type_id(target))), i32)
+  return image:cast(zext, image:value_is(boxed, type_id(target)), i32)
 end
 
 -- Test the checked adjustment, not the target's storage tag. The operand

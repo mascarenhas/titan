@@ -241,7 +241,6 @@ export async function checkEmission(native, image, worker, buildPack) {
       const imported = transcript(second);
       assert.match(imported.ir, /@titan_runtime_import[(]/);
       assert.match(imported.ir, /call i64 %[0-9]+[(]ptr [^,]+, ptr [^,]+, ptr null, i64 /);
-      assert.match(imported.ir, /@titan_value_payload[(]/);
       const consumerObject = join(dir, 'consumer.o'), consumerLauncher = join(dir, 'consumer-launcher.o');
       writeFileSync(consumerObject, imported.object);
       writeFileSync(consumerLauncher, imported.launcher);

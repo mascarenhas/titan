@@ -96,7 +96,7 @@ local function Image:dynamic_root(state: integer, base: integer, index: integer)
   const bytes = self:binary(37,index,self:integer(self.spec.runtime_layout:structure("StackValue").size))
   local amount = bytes
   if self.size_type == i32 then amount = self:cast(trunc,bytes,i32) end
-  return self:external("titan_value_slot",ptr,{ptr,self.size_type},{state,self:binary(add,base,amount)})
+  return self:stack_slot(state, self:binary(add,base,amount))
 end
 
 local function Flow:tail_root(home: tir.Home, index: integer, value: integer)
@@ -166,7 +166,7 @@ local function Flow:read_selected(run: tir.Run, index: integer, ty: types.Type, 
     image:box(self.state,self:slot(0),types.Type.integer(),key)
     image:helper(abi.Helper.map_lookup(),{self.state,self.values[base],self.base})
     const snapshot = image:copy(self.state,self:slot(0))
-    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+    image:nil_value(self:slot(0))
     return image:checked(self.fn,self.state,self.values[self.owner],ty,snapshot,span,self.body_scope)
   when array(base) then return self:array_read(base,key,ty,span)
   when dots(home) then

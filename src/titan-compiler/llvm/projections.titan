@@ -139,10 +139,10 @@ local function Projection:field(object: integer, storage: types.Storage, ty: typ
       const int, slot = image.spec.runtime_layout:scalar("int"), image:c_object(ct)
       local exists: integer
       if self.writing then
-        exists = image:binary(ne,image:external("titan_value_kind",i32,{ptr},{value}),image:int(1))
+        exists = image:value_present(value)
         image:store(address,image:cast(zext,exists,i32),int.alignment)
       else
-        image:external("titan_value_nil",void,{ptr},{value})
+        image:nil_value(value)
         exists = image:binary(ne,image:load(address,i32,int.alignment),image:int(0))
       end
       image:branch(exists,present,done)

@@ -46,6 +46,14 @@ local function Image:fits_unsigned_carrier(input: integer): integer
   return self:binary(eq, self:binary(slt, input, self:integer(0)), self:constant(i1, "\0"))
 end
 
+-- Finite and within FLT_MAX before rounding. An ordered comparison is false
+-- for a NaN, and each infinity fails one side.
+local function Image:fits_f32(input: integer): integer
+  const largest = 0x1.fffffep+127
+  const above = self:binary(61, self:constant(f64, strings.pack("<d", -largest)), input)
+  return self:binary(54, above, self:binary(61, input, self:constant(f64, strings.pack("<d", largest))))
+end
+
 -- A test returns the same condition that guards the conversion, without
 -- performing any partial cast (notably LLVM fptosi/fptoui).
 local function Numeric:to_integer(input: integer, dest: cmodel.CType, bits: integer, signed: boolean,
@@ -214,7 +222,7 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
   when floating(kind) then
     if test then
       case kind
-      when f32() then if not integral then return image:external("titan_c_fits_float", i32, {f64}, {value}) end
+      when f32() then if not integral then return image:cast(zext, image:fits_f32(value), i32) end
       end
       return image:int(1)
     end
@@ -233,8 +241,7 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
     case kind
     when f32() then
       if not integral and checked then
-        const valid = image:external("titan_c_fits_float", i32, {f64}, {value})
-        self:range(image:binary(ne, valid, image:int(0)), types.Type.foreign(destination), span)
+        self:range(image:fits_f32(value), types.Type.foreign(destination), span)
       end
       return image:unary(42, value)
     else return value end

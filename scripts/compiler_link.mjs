@@ -248,7 +248,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = pr
       }
       if (op === 4) {
         expect(browser && inputs.length === 1, 'invalid optimizer inputs');
-        run(optimizer, [inputs[0], '-o', output, ...optimize, ...(pack.profile === 'production' ? ['-O2'] : [])]);
+        run(optimizer, [inputs[0], '-o', output, ...optimize, ...(pack.profile === 'production' ? ['-O2'] : ['--coalesce-locals'])]);
       }
       const result = readFileSync(output);
       expect(result.length > 0 && result.length <= limit, 'invalid result extent');

@@ -19,7 +19,7 @@ local function Flow:append_value(rest: tir.Append, i: integer, span: source.Span
   if anchored then image:box(self.state,self:slot(0),projection.source_type,value) end
   const converted = image:component(self.fn,self.state,self.values[self.owner],projection.source_type,
                                     projection.target_type,value,projection.adjustment,span)
-  if anchored then image:external("titan_value_nil", void, {ptr}, {self:slot(0)}) end
+  if anchored then image:nil_value(self:slot(0)) end
   return converted
 end
 
@@ -79,7 +79,7 @@ local function Flow:put_index(collection: integer, array: boolean, index: intege
   if array then
     case ty
     when array() then
-      image:external("titan_value_map",void,{ptr,ptr,ptr},{self.state,item,value})
+      image:set_value(item, image:byte(tag_table), value)
     end
     image:external("titan_vector_init",void,{ptr,ptr,i32,ptr},
                    {self.state,collection,image:cast(trunc,index,i32),item})
@@ -88,7 +88,7 @@ local function Flow:put_index(collection: integer, array: boolean, index: intege
     -- A map insertion can allocate; anchor the projected value first.
     image:box_carrier(self.state, self:slot(0), ty, value)
     image:helper(abi.Helper.map_store(true),{self.state,collection,key,item,image:int(1)})
-    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+    image:nil_value(self:slot(0))
   end
 end
 
@@ -115,6 +115,6 @@ local function Flow:collect(ty: types.Type, fixed: const {tir.Def}, rest: tir.Ap
     end)
   end
   image:helper(abi.Helper.gc_poll(),{self.state})
-  image:external("titan_values_close",void,{ptr,image.size_type},{self.state,base})
+  image:close_values(self.state, base)
   return collection
 end

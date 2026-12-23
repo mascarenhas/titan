@@ -206,7 +206,7 @@ local function Image:root_at(state: integer, base: integer, depth: integer): int
   if depth > 0 then
     offset = self:binary(add, base, self:size(depth * self.spec.runtime_layout:structure("StackValue").size))
   end
-  return self:external("titan_value_slot", ptr, {ptr, self.size_type}, {state, offset})
+  return self:stack_slot(state, offset)
 end
 
 -- A nested field conversion belongs to the same checked use, not to an
@@ -254,16 +254,15 @@ local function Image:factory(pair: Pair)
   const methods = #pair.witness.methods * self.pointer_bytes
   const object = self:helper(abi.Helper.new_nominal(), {state, self:size(methods), self:int(2 + n),
       self:metatable(module, pair.target.owner), base, self:int(0), self:int(-1)})
-  self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, self:offset(object, self:uv(0)), module})
-  self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, self:offset(object, self:uv(1)), concrete})
+  self:set_value(self:offset(object, self:uv(0)), self:byte(tag_userdata), module)
+  self:set_value(self:offset(object, self:uv(1)), self:byte(tag_userdata), concrete)
   for i = 1, n do
-    self:external("titan_value_copy", void, {ptr, ptr, ptr},
-                  {state, self:offset(object, self:uv(i + 1)), self:root_at(state, base, i)})
+    self:copy_value(self:offset(object, self:uv(i + 1)), self:root_at(state, base, i))
   end
   if methods > 0 then self:copy_bytes(self:payload(object, 0), pair.entries, methods) end
   self:helper(abi.Helper.gc_poll(), {state})
-  self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, output, object})
-  self:external("titan_values_close", void, {ptr, self.size_type}, {state, base})
+  self:set_value(output, self:byte(tag_userdata), object)
+  self:close_values(state, base)
   self:ret()
 end
 

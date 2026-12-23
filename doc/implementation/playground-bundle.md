@@ -94,6 +94,35 @@ compile modules with `titanc --no-source-records` so private `.titan.source`
   `openCompiler({ providers: [{ lock, catalog }] })` and are published
   atomically with deterministic gzip bytes (`< 25 MiB` cap).
 
+### Reusing decoded provider interfaces
+
+When `playground.open_bundle` (`src/titan-compiler/playground/catalog.titan`)
+opens `stdlib_catalog.bin` and any extra provider catalogs, it constructs each
+archive's `objects.Index` through `objects.index_from_envelopes`
+(`src/titan-compiler/objects/lookup.titan`). Validating a catalog upfront
+already decodes every public `TTMD` envelope with `metadata.read_public`, so
+`objects.index_from_envelopes` retains the resulting immutable
+`types.InterfaceSnapshot` map (`views`) alongside `target.triple` on the
+returned `objects.Index`:
+
+- On subsequent `check`, `hover`, `complete`, and `emit` requests,
+  `resolver/providers.titan` (`Providers:claim`) and `resolver/catalog.titan`
+  (`Catalog:dormant`) still run `index:lookup(name)` first to enforce orphan
+  and stem-collision checks, then call `index:cached_view(name, destination)`
+  and fall back to `metadata.read_public` only on a miss.
+- `Index:cached_view(name, destination)` returns a retained snapshot only when
+  `destination.abi_revision == 3`, `destination.triple == self.target_triple`,
+  and `view.abi_key == destination.abi_key`; a different target gets `nil` so
+  the caller decodes against `destination` and rejects target mismatches.
+- Native physical-archive scans (`objects.index` / `scan`) store an empty
+  `target_triple` and empty `views` map, retaining no decoded declaration
+  graphs.
+- Cache lifetime equals the `objects.Index` lifetime inside the opened bundle:
+  replacing or unmounting an archive via `playground.WireHost` (`open`) swaps
+  in a newly built bundle and fresh indexes (while a rejected `open` leaves
+  the previous bundle in service), so stale interfaces cannot outlive an
+  archive change or leak between separate hosts.
+
 ---
 
 ## Offline `.d.ts` bindings

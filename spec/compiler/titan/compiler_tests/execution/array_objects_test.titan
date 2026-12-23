@@ -1,0 +1,181 @@
+-- Compiled accesses to collectable Array elements against the same accesses
+-- made by Lua, and elements that only a gradual view can put in an Array.
+local gc = import "gc"
+local test = import "test"
+local lua = import "lua"
+local arrays = import "compiler_tests.execution.array_objects_mod"
+
+local function run_lua(chunk: string)
+  const fn = lua.load([[
+    local m = require "compiler_tests.execution.array_objects_mod"
+    local function fails(text, f, ...)
+      local ok, err = pcall(f, ...)
+      assert(not ok and tostring(err):find(text, 1, true), tostring(err))
+    end
+    local function set(xs, i, x) xs[i] = x end
+    -- An Array of any values, filled by Lua, which stores Arrays as Tables.
+    local function values(...)
+      local vs = m.new_values()
+      for i, x in ipairs {...} do vs[i] = x end
+      return vs
+    end
+  ]] .. chunk, "=array_objects_test", nil)
+  const _ = fn()
+end
+
+function test_random_edits_match_the_runtime(_: test.Context)
+  run_lua([[
+    local seed = 486
+    local function random(n)
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff
+      return (seed >> 8) % n
+    end
+    local function compare(new, read, write, count, elements)
+      local xs, ys = new(), new()
+      for step = 1, 3000 do
+        local i, x = random(step % 900 < 600 and 24 or 70) - 1, elements[random(#elements + 1)]
+        if i < 1 then
+          fails("Titan array index must be positive", write, xs, i, x)
+          fails("Titan array index must be positive", set, ys, i, x)
+        else
+          write(xs, i, x)
+          ys[i] = x
+        end
+        local n = count(xs)
+        assert(n == #ys and #xs == n and count(ys) == n, "lengths differ at step " .. step)
+        for _, k in ipairs {i, n, n + 1, random(140) - 2} do
+          local want = ys[k]
+          assert(rawequal(read(xs, k), want) and rawequal(xs[k], want) and rawequal(read(ys, k), want),
+                 "elements differ at step " .. step)
+        end
+      end
+    end
+    local long = ("long"):rep(30)
+    compare(m.new_strings, m.read_string, m.write_string, m.count_strings, {"", "short", long, "\0x"})
+    compare(m.new_items, m.read_item, m.write_item, m.count_items, {m.Item.new("a"), m.Item.new("b")})
+    compare(m.new_shapes, m.read_shape, m.write_shape, m.count_shapes, {m.Shape.dot(), m.Shape.line(3)})
+    compare(m.new_rows, m.read_row, m.write_row, m.count_rows, {m.row_of(), m.row_of(1), m.row_of(1, 2, 3)})
+    compare(m.new_mixed_rows, m.read_mixed_row, m.write_mixed_row, m.count_rows,
+            {m.fixed_row_of(), m.fixed_row_of(1, 2)})
+  ]])
+end
+
+-- Slot 0 holds the proxy, a userdata like a record or a union.
+function test_the_proxy_is_not_an_element(_: test.Context)
+  const items, shapes = {arrays.Item("a")}, {arrays.Shape.dot()}
+  const names, rows = {"a"}, {arrays.row_of(1)}
+  for i = -1, 0 do
+    test.assert(arrays.read_item(items, i) == nil and arrays.read_shape(shapes, i) == nil)
+    test.assert(arrays.read_string(names, i) == nil and arrays.read_row(rows, i) == nil)
+  end
+  run_lua([[
+    local vs = values()
+    for _, i in ipairs {-1, 0, 1, 1 << 32} do
+      fails("array_objects_mod.Item but found nil", m.need_item, m.items_in(vs), i)
+      fails("array_objects_mod.Shape but found nil", m.need_shape, m.shapes_in(vs), i)
+      fails("expected string but found nil", m.need_string, m.strings_in(vs), i)
+      fails("but found nil", m.need_row, m.rows_in(vs), i)
+    end
+  ]])
+end
+
+function test_elements_of_another_type_are_rejected(_: test.Context)
+  run_lua([[
+    local item, other, shape, row = m.Item.new("i"), m.Other.new("o"), m.Shape.dot(), m.row_of(1)
+    local vs = values("s", item, other, shape, row, {}, 1, 1.5, true, print)
+    local found = {"string", "Item", "Other", "Shape", "userdata", "table", "number", "number", "boolean", "function"}
+    local views = {
+      {1, m.strings_in(vs), m.read_string, m.need_string}, {2, m.items_in(vs), m.read_item, m.need_item},
+      {4, m.shapes_in(vs), m.read_shape, m.need_shape}, {5, m.rows_in(vs), m.read_row, m.need_row},
+    }
+    for _, view in ipairs(views) do
+      for i, name in ipairs(found) do
+        for r = 3, 4 do
+          if i == view[1] then assert(rawequal(view[r](view[2], i), vs[i]))
+          else
+            local ok, err = pcall(view[r], view[2], i)
+            assert(not ok and tostring(err):sub(-#name) == name, tostring(err))
+          end
+        end
+      end
+    end
+  ]])
+end
+
+-- None of these Tables is the backing of an Array, although the last ones
+-- hold in their own first slot what a backing holds there.
+function test_plain_tables_are_not_nested_arrays(_: test.Context)
+  run_lua([[
+    local row, fixed = m.row_of(1, 2), m.fixed_row_of(1, 2)
+    local plain = {{}, {x = 1}, {1, 2, 3}, {"a"}, {{}}, {m.Item.new("i")}, {row}, {fixed}, {row, fixed}}
+    local vs = values(table.unpack(plain))
+    local mutable, const, view = m.rows_in(vs), m.fixed_rows_in(m.freeze(vs)), m.viewed_rows_in(vs)
+    for i = 1, #plain do
+      fails("but found table", m.read_row, mutable, i)
+      fails("but found table", m.need_row, mutable, i)
+      fails("but found table", m.read_fixed_row, const, i)
+      fails("but found table", m.read_viewed_row, view, i)
+    end
+  ]])
+end
+
+function test_nested_arrays_keep_their_qualifier(_: test.Context)
+  run_lua([[
+    local row, fixed = m.row_of(1, 2), m.fixed_row_of(3, 4)
+    -- By Lua as Tables, and by compiled code as the proxies themselves.
+    local stored = values(row, fixed)
+    local written = m.new_values()
+    m.write_value(written, 1, row)
+    m.write_value(written, 2, fixed)
+    for _, vs in ipairs {stored, written} do
+      local mutable, const, view = m.rows_in(vs), m.fixed_rows_in(m.freeze(vs)), m.viewed_rows_in(vs)
+      assert(rawequal(m.read_row(mutable, 1), row) and rawequal(m.need_row(mutable, 1), row))
+      fails("but found userdata", m.read_row, mutable, 2)
+      assert(rawequal(m.read_fixed_row(const, 2), fixed))
+      fails("but found userdata", m.read_fixed_row, const, 1)
+      assert(rawequal(m.read_viewed_row(view, 1), row) and rawequal(m.read_viewed_row(view, 2), fixed))
+    end
+    local rows = m.fixed_rows_of(fixed, fixed)
+    assert(rawequal(m.read_fixed_row(rows, 1), fixed) and rawequal(m.read_viewed_row(rows, 2), fixed))
+    assert(m.read_fixed_row(rows, 0) == nil and m.read_fixed_row(rows, 3) == nil)
+  ]])
+end
+
+function test_a_row_written_in_line_is_shared(_: test.Context)
+  const rows: {{integer}} = {}
+  const row = arrays.row_of(1, 2)
+  arrays.write_row(rows, 1, row)
+  arrays.write_row(rows, 2, row)
+  row[3] = 3
+  const first, second = arrays.need_row(rows, 1), arrays.need_row(rows, 2)
+  second[1] = 9
+  test.assert(#first == 3 and first[1] == 9 and row[1] == 9 and first == second and first == row)
+  arrays.write_row(rows, 2, nil)
+  test.assert(#rows == 1 and arrays.read_row(rows, 2) == nil)
+end
+
+function test_nested_loops(_: test.Context)
+  const a: {{float}}, b: {{float}} = {{1.0, 2.0}, {3.0, 4.0}}, {{5.0, 6.0}, {7.0, 8.0}}
+  const c = arrays.multiply(a, b, 2)
+  test.assert(c[1][1] == 19.0 and c[1][2] == 22.0 and c[2][1] == 43.0 and c[2][2] == 50.0)
+  test.assert(arrays.spread_strings({"a", "b", "c"}) == "abc")
+end
+
+-- An element written into an Array that the collector has already visited
+-- needs a barrier, or the collector frees it.
+function test_new_elements_survive_every_collector_state(context: test.Context)
+  const was_incremental = gc.incremental()
+  context:cleanup(function() if was_incremental then gc.incremental() else gc.generational() end end)
+  context:run("full", function(_: test.Context)
+    gc.incremental()
+    test.assert(arrays.churn(60, 24, function(r: integer) if r > 0 then gc.collect() end end) == 0)
+  end)
+  context:run("incremental", function(_: test.Context)
+    gc.incremental()
+    test.assert(arrays.churn(4000, 24, function(r: integer) const _ = gc.step(r % 13 * 64) end) == 0)
+  end)
+  context:run("generational", function(_: test.Context)
+    gc.generational()
+    test.assert(arrays.churn(1500, 24, function(r: integer) if r % 3 == 0 then const _ = gc.step(0) end end) == 0)
+  end)
+end

@@ -183,6 +183,37 @@ typedef char titan_array_assert_capacity_fits_lua_integer[
 typedef char titan_array_assert_useful_capacity[
     (TITAN_ARRAY_MAX_CAPACITY >= 2u) ? 1 : -1];
 
+/*
+** Compiled code opens Array elements in line (llvm/arrays.titan). It takes
+** offsets and sizes from target.tpk, but it mirrors these ltable.h macros and
+** the widths of the length and capacity. A macro over a runtime pointer is
+** not a constant expression, so compare the text of its expansion.
+*/
+#define TITAN_ARRAY_TEXT(...) #__VA_ARGS__
+#define TITAN_ARRAY_EXPANSION(...) TITAN_ARRAY_TEXT(__VA_ARGS__)
+typedef char titan_array_assert_tag_address[
+    (__builtin_strcmp(TITAN_ARRAY_EXPANSION(getArrTag(t,k)),
+     "(((lu_byte*)((t)->array)) + sizeof(unsigned) + (k))") == 0) ? 1 : -1];
+typedef char titan_array_assert_value_address[
+    (__builtin_strcmp(TITAN_ARRAY_EXPANSION(getArrVal(t,k)),
+     "((t)->array - 1 - (k))") == 0) ? 1 : -1];
+typedef char titan_array_assert_length_address[
+    (__builtin_strcmp(TITAN_ARRAY_EXPANSION(lenhint(t)),
+     "((unsigned*)((t)->array))") == 0) ? 1 : -1];
+typedef char titan_array_assert_length_width[
+    (sizeof(unsigned int) == 4 && sizeof(((Table *)0)->asize) == 4) ? 1 : -1];
+#undef TITAN_ARRAY_EXPANSION
+#undef TITAN_ARRAY_TEXT
+
+/* A write in line also decides whether luaC_barrierback would act. */
+typedef char titan_array_assert_mark_bits[
+    (bitmask(BLACKBIT) == 0x20 && WHITEBITS == 0x18 &&
+     sizeof(((GCObject *)0)->marked) == 1) ? 1 : -1];
+typedef char titan_array_assert_mark_offset[
+    (offsetof(Table, marked) == offsetof(GCObject, marked) &&
+     offsetof(TString, marked) == offsetof(GCObject, marked) &&
+     offsetof(Udata, marked) == offsetof(GCObject, marked)) ? 1 : -1];
+
 const char *titan_publish_function_type_tag(lua_State *L,
                                             const char *registry_key,
                                             const char *candidate) {

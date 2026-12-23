@@ -128,7 +128,100 @@ function walkFiles(dir) {
 
 const logPath = join(outRoot, 'driver-cli.log');
 
+const usageHint = "Usage: titanc [options] <module>...\nTry 'titanc --help' for more information.\n";
+
 await runCases(logPath, [
+  ['cli.driver.test_help_version_and_usage_hints', () => {
+    // #489: help and version answer on stdout with status 0 before the target,
+    // the SDK or any later argument is examined.
+    const broken = cleanEnv({ TITAN_TARGET: 'bogus', TITAN_ROOT: join(root, 'no-such-sdk'), TITAN_JOBS: 'zero' });
+    const answer = (args, env = cleanEnv()) => {
+      const res = runRaw(args, 0, env);
+      assert.equal(res.stderr, '', args.join(' '));
+      return res.stdout;
+    };
+    const help = answer(['--help']);
+    assert(help.startsWith('Usage: titanc [options] <module>...\n'), help);
+    for (const group of ['General', 'Build and link', 'Target and pack', 'C FFI', 'Test and coverage', 'Lint', 'Inspection']) {
+      assert(help.includes(`\n\n${group}:\n`), `help lacks the '${group}' group`);
+    }
+    assert(help.split('\n').every(line => line.length <= 80), 'help must fit an 80-column terminal');
+
+    const header = readFileSync(join(resolve(linuxPack), 'include/runtime/titan.h'), 'utf8');
+    const [, abi, release] = [...header.matchAll(/^#define TITAN_ABI_VERSION "(\d+)"\n#define TITAN_VERSION "([^"]+)"$/gm)].at(-1);
+    const version = answer(['--version']);
+    assert.equal(version, `titanc ${release} (ABI ${abi})\n`);
+
+    for (const args of [['-h'], ['-h', '--version'], ['app', '-o', 'out', '--help'], ['-q', '-v', '--help'],
+      ['--no-such-option', '--help'], ['--lint', '--print-root', '--help'], ['--help', '--exe']]) {
+      assert.equal(answer(args, broken), help, args.join(' '));
+    }
+    for (const args of [['-V'], ['-V', '--help'], ['app', '--version'], ['-v', '-V']]) {
+      assert.equal(answer(args, broken), version, args.join(' '));
+    }
+
+    // The help lists exactly these options. One run per spelling recognizes them all and
+    // consumes each documented value: only the first unknown option is ever reported.
+    const documented = new Map();
+    for (const line of help.split('\n')) {
+      const entry = line.match(/^  (?:(-\w), )?(--[a-z-]+)(?: (\S+))?/);
+      if (entry) documented.set(entry[2], { short: entry[1], value: entry[3] });
+    }
+    assert.deepEqual([...documented.keys()].sort(), [
+      '--binary-root', '--c-source', '--check-provider', '--compile-only', '--coverage', '--coverage-format',
+      '--coverage-module', '--coverage-output', '--coverage-root', '--define', '--emit-llvm', '--exe',
+      '--export-framework', '--export-lib', '--extra-object', '--help', '--include-dir', '--incremental', '--jobs',
+      '--ldflag', '--library-dir', '--link', '--lint', '--lint-allow', '--lint-deny', '--lint-enable', '--lint-format',
+      '--no-source-records', '--no-uv-bootstrap', '--output', '--pack', '--planned-member', '--print-c-objects',
+      '--print-root', '--provider-root', '--provider-support', '--quiet', '--source-first', '--static',
+      '--support-only', '--target', '--target-pack', '--test', '--test-dir', '--test-exclude', '--tree', '--verbose',
+      '--version',
+    ]);
+    for (const spelling of ['long', 'short']) {
+      const args = [];
+      for (const [long, { short, value }] of documented) {
+        const name = spelling === 'long' ? long : short;
+        if (!name || long === '--help' || long === '--version' || long === '--lint') continue;
+        args.push(name);
+        if (value) args.push(long === '--coverage-format' ? 'lcov' : long === '--coverage-module' ? '*' : '--not-consumed');
+      }
+      const res = runRaw([...args, '--no-such-option'], 2, cleanEnv());
+      assert.equal(res.stderr, `titanc: unknown option: --no-such-option\n${usageHint}`, args.join(' '));
+    }
+    assert.equal(runRaw(['--output'], 2, cleanEnv()).stderr, `titanc: expected an argument for --output\n${usageHint}`);
+
+    // A value or a module name that merely looks like the option is not the option.
+    const literal = runRaw(['--target-pack', resolve(linuxPack), '-o', 'out-literal', '--', '--help', '--version'], 1, cleanEnv());
+    assert.equal(literal.stdout, '');
+    assert.match(literal.stderr, /invalid logical module name '--help'/);
+    const consumed = runRaw(['--exe', '--help'], 1, cleanEnv());
+    assert.equal(consumed.stdout, '');
+
+    // Usage errors keep their status and message, then point at the help.
+    for (const [args, status, message] of [
+      [[], 1, 'at least one module name is required'],
+      [['--no-such-option'], 2, 'unknown option: --no-such-option'],
+      [['--lint', '--no-such-option'], 1, 'unknown option: --no-such-option'],
+      [['-q', '-v', 'app'], 1, '-q/--quiet and -v/--verbose cannot be combined'],
+      [['--print-c-objects', 'app'], 2, '--print-c-objects requires --compile-only'],
+      [['--coverage', '-T', 'browser', '-o', 'out-usage', 'app'], 1, '--coverage is not supported for --target browser'],
+    ]) {
+      const res = runRaw(args, status, cleanEnv());
+      assert.equal(res.stdout, '');
+      assert.equal(res.stderr, `titanc: ${message}\n${usageHint}`);
+    }
+
+    // A failed build is not a usage error, and -v still means --verbose.
+    write('usage-src/app.titan', 'function main(_: {string}): integer return 5 end\n');
+    const absent = runRaw(['--target-pack', resolve(linuxPack), '-t', 'usage-src', '-o', 'out-usage', 'absent'], 1, cleanEnv());
+    assert(!absent.stderr.includes('--help'), absent.stderr);
+    for (const flag of ['-v', '--verbose']) {
+      const built = runRaw(['--target-pack', resolve(linuxPack), '-t', 'usage-src', '-o', 'out-usage', flag, 'app'], 0, cleanEnv());
+      assert.equal(built.stdout, '');
+      assert.match(built.stderr, /^compiled app$/m);
+    }
+  }],
+
   ['cli.driver.test_target_validation_and_empty_roots', () => {
     // #1976 + #2001 + spec/driver_spec.lua L215/L2601/L2615/L2688:
     // Target validation runs before empty-roots refusal, supports -Tdarwin attached form,

@@ -452,7 +452,7 @@ await runCases(logFile, [
     };
     const outVal = join(root, 'out-prof-val');
     const outProd = join(root, 'out-prof-prod');
-    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'pk-src',
+    const valRes = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'pk-src',
       '-o', outVal, 'prog'], 0, webEnv({ WASM_OPT: makeArgWrap('opt-val', profLogVal) }));
     runRaw(['--target-pack', resolve(browserProdPack), '-T', 'browser', '-t', 'pk-src',
       '-o', outProd, 'prog'], 0, webEnv({ WASM_OPT: makeArgWrap('opt-prod', profLogProd) }));
@@ -461,6 +461,10 @@ await runCases(logFile, [
     assert(!valArgs.includes('-O3'), `validation profile should not pass -O3: ${valArgs}`);
     assert(prodArgs.includes('-O3') || prodArgs.includes('-O2') || prodArgs.includes('-Oz'),
       `production profile must optimize via wasm-opt: ${prodArgs}`);
+    assert(valArgs.includes('--coalesce-locals'), `validation profile must share Wasm locals: ${valArgs}`);
+    assert(!prodArgs.includes('--coalesce-locals'), `production profile needs no extra pass: ${prodArgs}`);
+    // Binaryen warns that the pass loses variable locations, which titanc never reads.
+    assert(!valRes.stderr.includes('DWARF'), `unexpected wasm-opt warning:\n${valRes.stderr}`);
     assert.equal((await runBrowserImage(join(outVal, 'prog.mjs'))).code, 11);
     assert.equal((await runBrowserImage(join(outProd, 'prog.mjs'))).code, 11);
   }],

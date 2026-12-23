@@ -44,7 +44,7 @@ end
 
 local function Flow:leave_adoption(disposition: integer)
   const image = self.image
-  if self.base ~= 0 then image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, self.base}) end
+  if self.base ~= 0 then image:close_values(self.state, self.base) end
   image:ret(image:int(disposition))
 end
 

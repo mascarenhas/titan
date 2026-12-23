@@ -136,7 +136,7 @@ local function Image:field_storage(ty: types.Type, field: types.Field): types.St
 end
 
 local function Image:payload(object: integer, offset: integer): integer
-  return self:offset(self:external("titan_value_payload", ptr, {ptr}, {object}), offset)
+  return self:offset(self:udata_payload(object), offset)
 end
 
 -- The presence flag and payload use the target C layout, but ordinary
@@ -153,14 +153,13 @@ local function Image:optional_field(state: integer, object: integer, offset: int
   const present, done = self:block(self.active), self:block(self.active)
   const result = input or self:snapshot()
   if input then
-    const kind = self:external("titan_value_kind", i32, {ptr}, {input})
-    const exists = self:binary(ne, kind, self:int(1))
+    const exists = self:value_present(input)
     self:store(flag_address, self:cast(zext, exists, i32), integer.alignment)
     self:branch(exists, present, done)
     self:position(present)
     self:store(value_address, self:unbox(base, input), alignment)
   else
-    self:external("titan_value_nil", void, {ptr}, {result})
+    self:nil_value(result)
     self:branch(self:binary(ne, self:load(flag_address, i32, integer.alignment), self:int(0)), present, done)
     self:position(present)
     self:box_carrier(state, result, base, self:load(value_address, ty, alignment))
@@ -309,8 +308,8 @@ local function Image:constructor(name: string, plan: RecordPlan): integer
     end
   end
   self:helper(abi.Helper.gc_poll(),{state})
-  self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, result, object})
-  self:external("titan_values_close", void, {ptr, self.size_type}, {state, base})
+  self:set_value(result, self:byte(tag_userdata), object)
+  self:close_values(state, base)
   self:ret()
   return self:address(fn)
 end

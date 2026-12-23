@@ -218,3 +218,62 @@ function effects(op: Op): abi.Effects
   when barrier() then return write
   end
 end
+
+-- Checking an Interface can build a wrapper. Lowering runs before erasure, so
+-- a generic parameter may still turn out to be an Interface.
+local function wraps(ty: types.Type): boolean
+  case ty:required()
+  when parameter() then return true
+  when nominal(owner) then
+    case owner.kind when interface_type() then return true end
+  end
+  return false
+end
+
+local function settled_conversion(plan: types.Conversion): boolean
+  case plan
+  when identity() then return true
+  when present() then return true
+  when test() then return true
+  when int_to_float() then return true
+  when wrap() then return true
+  when foreign() then return true
+  when to_tvalue() then return true
+  when to_udata() then return true
+  when from_tvalue(ty) then return not wraps(ty)
+  when from_udata(ty) then return not wraps(ty)
+  when strict(ty) then return not wraps(ty)
+  when dynamic(ty) then return not wraps(ty)
+  end
+end
+
+local function settled_adjustment(plan: types.Adjustment): boolean
+  case plan
+  when scalar(step) then return settled_conversion(step)
+  when from_foreign() then return true
+  when borrow() then return true
+  when view() then return true
+  when unwrap(concrete) then return not wraps(concrete)
+  when array_check() then return true
+  when optional(absent, _, inner) then
+    case absent when map_absent(step) then if not settled_conversion(step) then return false end end
+    return settled_adjustment(inner)
+  else return false end
+end
+
+--- Whether this operation leaves no garbage when it succeeds, although its
+-- effects allow a collection: it allocates only to raise, or only to grow an
+-- Array that is still in use. A loop of such operations needs no poll.
+function settled(op: Op, outputs: const {Def}): boolean
+  case op
+  when arithmetic() then return true
+  when for_init() then return true
+  when c_index() then return true
+  when from_foreign() then return true
+  when array_set() then return true
+  when array_get() then return not wraps(outputs[1].ty)
+  when convert(_, plan) then return settled_conversion(plan)
+  when adjust(_, _, plan) then return settled_adjustment(plan)
+  end
+  return false
+end

@@ -70,8 +70,8 @@ local function Image:variant_constructor(owner: types.Owner, arms: const {types.
       end
     end
     self:helper(abi.Helper.gc_poll(),{state})
-    self:external("titan_value_userdata",void,{ptr,ptr,ptr},{state,result,object})
-    self:external("titan_values_close",void,{ptr,self.size_type},{state,base})
+    self:set_value(result, self:byte(tag_userdata), object)
+    self:close_values(state, base)
     self:ret()
     self:position(next)
   end

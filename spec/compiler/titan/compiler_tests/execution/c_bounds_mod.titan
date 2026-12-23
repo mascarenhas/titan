@@ -1,0 +1,49 @@
+-- Emitted range checks on C storage: element access and narrowing to float.
+foreign import "c_bounds.h"
+
+function fixed_get(i: integer): integer
+  local box: foreign cb_box = foreign cb_box { before = -1, after = -2 }
+  for j = 0, 3 do box.items[j] = (10 + j) as foreign int end
+  return box.items[i] as integer
+end
+
+function owned_get(count: integer, i: integer): integer
+  const items = foreign int.new_array(count)
+  for j = 0, count - 1 do items[j] = (20 + j) as foreign int end
+  return items[i] as integer
+end
+
+function owned_set(count: integer, i: integer): integer
+  const items = foreign int.new_array(count)
+  items[i] = 7
+  local sum = 0
+  for j = 0, count - 1 do sum = sum + (items[j] as integer) end
+  return sum
+end
+
+-- A raw pointer has no known extent: only NULL is refused.
+function raw_get(start: integer, i: integer): integer
+  local items = foreign int.new_array(8)
+  for j = 0, 7 do items[j] = (30 + j) as foreign int end
+  const middle: foreign *int = items[start] as foreign *int
+  return middle[i] as integer
+end
+
+function null_get(i: integer): integer
+  const missing: foreign *int = nil as foreign *int
+  return missing[i] as integer
+end
+
+function narrow(x: float): float
+  return (x as foreign float) as float
+end
+
+function store(x: float): float
+  local items = foreign float.new_array(1)
+  items[0] = x as foreign float
+  return items[0] as float
+end
+
+function fits(x: float): boolean
+  return x is foreign float
+end

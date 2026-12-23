@@ -126,7 +126,7 @@ re-enters the Lua state associated with an active `titan_scope_token` (see
 3. When accepted, `titan_adopt_invoke` establishes the single `TITAN_SETJMP`
    protection guard, runs the outlined `<prefix>adopt_<ordinal>` body with
    full Titan/Lua access, closes any rooted temporary slots via
-   `titan_values_close` (`Flow:leave_adoption`), and runs the **mandatory**
+   `Image:close_values` (`Flow:leave_adoption`), and runs the **mandatory**
    nested `catch` handler if Titan code raises an error. The optional raw
    `else` branch handles scope refusal or a fault inside the adoption/catch
    boundary (`TITAN_ADOPT_FAULT`).
