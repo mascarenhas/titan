@@ -2749,6 +2749,9 @@ static int titan_trace_pinned(lua_State *L) {
 typedef struct titan_native_frames {
   void *pc[255];
   int count;
+#if !defined(_WIN32)
+  char **symbols;  /* freed by errorhandler, even if the capture raises */
+#endif
 } titan_native_frames;
 #endif
 
@@ -2791,7 +2794,7 @@ static void titan_capture_error(lua_State *L, void *ud) {
   ** plus raw execinfo C frames. Without libbacktrace we cannot splice Titan
   ** frames into the Lua trace. */
   {
-    const titan_native_frames *native = (const titan_native_frames *)ud;
+    titan_native_frames *native = (titan_native_frames *)ud;
     int wrote_any = 0;
     titan_add_raw_lua_trace(&buf, &wrote_any, lua_trace);
 #if defined(_WIN32)
@@ -2802,11 +2805,10 @@ static void titan_capture_error(lua_State *L, void *ud) {
       titan_bt_addframe(&buf, &wrote_any, frame);
     }
 #else
-    char **bt = backtrace_symbols(native->pc, native->count);
-    for (int i = 0; bt != NULL && i < native->count; i++) {
-      titan_bt_addframe(&buf, &wrote_any, bt[i]);
+    native->symbols = backtrace_symbols(native->pc, native->count);
+    for (int i = 0; native->symbols != NULL && i < native->count; i++) {
+      titan_bt_addframe(&buf, &wrote_any, native->symbols[i]);
     }
-    free(bt);
 #endif
   }
 #endif
@@ -2856,8 +2858,12 @@ int errorhandler(lua_State *L) {
   native.count = CaptureStackBackTrace(0, sizeof(native.pc) / sizeof(void *), native.pc, NULL);
 #else
   native.count = backtrace(native.pc, sizeof(native.pc) / sizeof(void *));
+  native.symbols = NULL;
 #endif
   status = titan_uncollected(L, titan_capture_error, &native);
+#if !defined(_WIN32)
+  free(native.symbols);
+#endif
 #endif
   if (status != LUA_OK) luaD_throw(L, (TStatus)status);
   lua_settop(L, top);  /* error obj stays on top */
