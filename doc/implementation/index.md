@@ -71,7 +71,7 @@ Two invariants shape everything downstream of the checker:
 | [Continuous integration and platform validation](continuous-integration.md) | Linux lanes, four-way coverage shards, `browser-toolchain`/`browser-stdlib`/`browser-playwright`/`browser-packaging` jobs, Windows bundled/system OpenSSL cells and caches, sanitizers, and macOS pre-merge gates. |
 | [Experimental Windows build](windows-build.md) | Stock Lua DLL and SDK recipe, import-library OpenSSL DLL discovery, UTF-8 relocation, `titanc.exe` launcher, DLL publication, NTFS test ownership, and Windows runtime limits. |
 | [Native test runner](test-runner.md) | `--test-dir` discovery, certified-object case discovery, synthetic runner, browser stdlib test images, parallel aggregate groups, and regression placement. |
-| [Native source coverage](native-coverage.md) | Lexical marker `#line` conversion, `.coverage` object separation, compiler flags, counter dump/reset, gcov/gcovr reports, and serial Make targets. |
+| [Native source coverage](native-coverage.md) | Built-in LLVM relaxed-atomic line counters (`TLB_ATOMIC_INC`), `.coverage/` object separation, `build/coverage.titan` selection and pure-Titan `coverage.gcov`/LCOV/Cobertura/HTML reporting (zero `gcovr`/Python), and serial Make targets. |
 | [Standard-library implementation rules](standard-library-maintenance.md) | Contributor rules for stdlib modules: declaration ownership, browser subset parity, Titan-first C/Lua/JS layering, call/result modeling, and boundary tests. |
 | [Archived issue benchmarks](benchmark-archives.md) | Index of benchmark pre-release ZIP archives, SHA-256 verification steps, and commit permalinks to retired measurement and audit chapters. |
 
@@ -89,7 +89,7 @@ Two invariants shape everything downstream of the checker:
 | [Union implementation](unions.md) | Parser lowering, variant descriptors, visibility, payload eligibility, `case` checking and non-fallthrough, runtime layout, dispatch, Lua exposure, and schemas. |
 | [Record constructors](record-constructors.md) | Record-call desugaring, custom `new` overrides, private literal construction authority, provider metadata, Lua namespace calls, and stdlib usage. |
 | [Type aliases](type-aliases.md) | Lazy resolution in the type namespace, foreign aliases, serialized `type_members`, and preserved nominal member lookup across providers. |
-| [Named arguments](named-arguments.md) | `ArgsNamed*` parser nodes, declaration `paramnames`, C prototype parameter names, checker normalization, evaluation order, and missing-field synthesis. |
+| [Named arguments](named-arguments.md) | `syntax.ExprKind.named_call` parser nodes, declaration parameter names (`types.Callable`), C prototype parameter names, checker normalization (`checker/calls.titan`), evaluation order, and missing-field synthesis. |
 | [Explicit source-import collaboration interfaces](source-import-visibility.md) | `.titan` import markers, logical identity, loader views, checker staging, inherited C headers, private state sharing, and binary boundary rules. |
 | [Documentation comments](documentation-comments.md) | LDoc comment attachment rules, detached document contract, declaration binding, `Documented` serialization, and language-server hover/completion export. |
 | [Completion analysis](completion.md) | Coordinate-preserving source transforms, foreign type leaves, C struct literal field completion, state-adopting `in` lexical tracking, `M.@` frontier qualification, definite-assignment lexical filtering, detached saved descriptors, and private editor analysis. |
@@ -99,17 +99,17 @@ Two invariants shape everything downstream of the checker:
 | Chapter | Covers |
 | --- | --- |
 | [Code generator: overview](codegen-overview.md) | `tir` → `verifier` → `lower` → `physical` → `llvm` (`TLB\1`/`TLE\2`), Clang C-ABI adapters, ABI 3 calling convention, `abi3_{entry,values,codecs}.c`, module protocol, runtime views, dependency wiring, and Lua upgrades. |
-| [Values and the GC](values-and-gc.md) | `TValue` and Lua stack layout, C types of Titan values, nominal userdata, generational GC invariants, uninitialized-local slot resets and `getslot_or_null` recovery, caller-rooted inputs, and write barriers. |
+| [Values and the GC](values-and-gc.md) | `TValue` and Lua stack layout, inline `llvm/tagged.titan` value/slot operations, C types of Titan values, nominal userdata, generational GC invariants, caller-rooted inputs, and write barriers. |
 | [Native nominal storage](nominal-storage.md) | Traced versus native record/union regions, embedded fixed C objects, trailing buffers, direct fresh construction, exact native options, and callback access. |
 | [Dense Arrays](dense-arrays.md) | Backing/proxy userdata pair, deterministic `lenhint` length, writers, strict reads and writes, `const` snapshot/freeze lowering, and GC barriers. |
-| [Code generator: constructs](codegen-constructs.md) | Per-construct C lowering for locals (including `_codeuninitializeddecl`), assignment order, loops (`coderepeat` `StatTry`/`_until_unreachable`), `coder/flow.lua`, Maps, strings, operators, casts, `is`, calls, and runtime error messages. |
+| [Code generator: constructs](codegen-constructs.md) | Per-construct TIR/LLVM lowering (`lower/` → `physical.titan` → `llvm/`) for locals, assignment order, loops (`lower/loops.titan`, `titan_gc_poll`), Maps, strings, operators, casts (`Image:fits_f32`), C indexing (`Flow:c_index`), `is`, calls, and runtime error messages. |
 | [Closure adjustment wrappers](closure-adjustment-wrappers.md) | Callable shape adaptation, `nil_fill_result`, frozen adapter plans, wrapper eligibility and layout, native adapters, strict relays, and GC rooting. |
 | [Immediately called anonymous functions](immediate-functions.md) | Inline lowering of immediately invoked lambdas: eligibility rules, inline return destinations, result demand, conversion edges, captures, and rooting. |
-| [Variadic parameters](variadic-parameters.md) | `...: T` parser encoding, `varargtype` scoping, `TitanVarg*` descriptor ABI, checked C-scalar boxing into `value` varargs, and payload rooting. |
+| [Variadic parameters](variadic-parameters.md) | `...: T` parser encoding (`syntax.Tail`), checker scoping (`checker/expansion.titan`), `TitanVarg*` descriptor ABI, checked C-scalar boxing into `value` varargs, and payload rooting. |
 | [Flexible returns and contextual `value` calls](flexible-returns.md) | Representation of open return tails, finite/open result demand, callable adjustment, generated result runs, Lua-stack entries, and pending-return lifetimes. |
-| [Spread expressions](spread-expressions.md) | `ExpSpread` ownership, checker planning, generated carrier and result runs, element reads with GC roots, and open-sink preflight. |
+| [Spread expressions](spread-expressions.md) | `syntax.ExprKind.spread`/`subset` ownership, checker planning (`checker/expansion.titan`), generated carrier and result runs (`llvm/run_sinks.titan`), element reads with GC roots, and open-sink preflight. |
 | [Error handling](error-handling.md) | Trace pinning, libbacktrace/fallback/browser trace backends, inline and [outlined protection](error-handling.md#outlined-protection), [logical outline frames](error-handling.md#outlined-protection-frames), pending control actions, volatile recovery spills, and unwind landings. |
-| [Defer](defer.md) | `defer` grammar, iterative AST lowering into `StatTry` `finally` blocks, defer-tail lexical scoping, unified `predeclare_defer_tail`, and diverging-`defer` break retraction. |
+| [Defer](defer.md) | `defer` grammar (`syntax.StmtKind.deferred`), in-place desugaring into nested `StatementKind.protected` regions, iterative `lower/recovery.titan:Builder:storage_in` home promotion, and `return`/`break` checks. |
 
 ### FFI, Lua C API & Browser Runtime
 

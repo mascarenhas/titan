@@ -617,8 +617,7 @@ malformed schemas and discriminators.
 a classified skip) takes an absolute installed SDK prefix and a new absolute
 output directory. It compiles `spec/fixtures/stdlib/native/io_transfer_dup_failure.c`
 into an object, links the `io_transfer_failure_app` fixture with that object
-passed through `-X`, and adds `-Wl,--wrap=dup,--wrap=close` through
-`TITAN_EXTRA_LDFLAGS`. The wrappers fail the second pipe duplication of an
+passed through `-X`, and passes `--ldflag=-Wl,--wrap=dup,--wrap=close`. The wrappers fail the second pipe duplication of an
 armed handoff and can make the close of a staged descriptor report `EINTR`
 after really closing it. The fixture checks write, retry, and close recovery
 of a staged shell pipe, that a terminal close error consumes the staged

@@ -22,8 +22,8 @@ Titan 0.7.0's self-hosted test infrastructure has four ordinary pieces:
 Self-hosted ABI 3 compiler unit suites live under
 `spec/compiler/titan/compiler_tests/` and run identically on native and
 `--target browser` via `titanc --test`, alongside the native/browser standard-
-library suites under `spec/stdlib/titan/`. Note that native `--coverage` is
-not yet enabled in the 0.7.0 LLVM driver.
+library suites under `spec/stdlib/titan/` (and built-in native `--coverage`
+instrumentation via `src/titan-compiler/build/coverage.titan`).
 
 There is no test AST node, special code-generator lowering, runner C runtime,
 registry identity trick, or second compiler pipeline. The synthetic runner is
@@ -32,14 +32,16 @@ module.
 
 ## Resolution and the ordinary standard provider
 
-A test invocation creates a resolver context with `source_first = true`.
-For every ordinary non-root dependency, `defaultloader` first asks the tagged
-folder/flat source resolver. A found source or blocked constituent is terminal;
-only a clean miss enters the existing complete `.so`/`.a` format passes, in the
-order selected by `prefer_static`. Explicit roots remain source-required.
-Ordinary resolver contexts retain their binary-first behavior. This preference
-changes selection only: a written `.titan` import remains the only dependency
-edge that is source-required and collaboration-capable.
+When `Request.test_build` is set, `build.run`
+(`src/titan-compiler/build/build.titan`) constructs `resolver.Options` with
+`source_first = true` and `resolver.Providers` with `static_link` matching
+`Request.product`. For every ordinary non-root dependency, `resolver.resolve`
+first asks `Sources:select`. A found source or `FolderConstituent` error is
+terminal; only `Selection.missing()` enters `Providers:find` (`.so`/`.a` on
+Unix, `.dll` on Windows, `.a` on browser). Explicit roots remain
+source-required. Ordinary builds retain their binary-first behavior. This
+preference changes selection only: a written `.titan` import remains the only
+dependency edge that is source-required and collaboration-capable.
 
 `titan.test` follows this ordinary resolution policy. The compiler neither
 substitutes its source nor creates a separate support translation unit. An
@@ -48,121 +50,108 @@ for other imports, so a static test link retains the standard archive without
 any source overlap. Actual authored source overlaps retain the general
 whole-provider composition checks; test mode does not weaken those checks.
 
-The CLI's `source_overrides` holds any source descriptors returned by
-`testroots.discover` and, at final link time, the generated `titan.test.runner`
-descriptor. The runner's descriptor carries `files`, an in-memory `contents`
-map, and its synthetic `program_output` stem; parsing and checking use the
-ordinary source pipeline. The runner imports `titan.test` publicly. Its
-discovered test owners use explicit `.titan` imports, preserving the
-already-checked source provenance and inheriting the real C headers needed to
-reconstruct their exported native fields. Discovery never supplies binary
-owners to this source-only path. No test-support source is installed with the
-SDK or copied into a test build.
+`tools/titanc.titan` passes the root list returned by `resolver.discover` into
+`build.Request.roots`. After resolving the dependency closure, `build.run`
+synthesizes `titan.test.runner` in memory (`build/test.titan:render_test_runner`),
+checks and emits it through the ordinary compiler pipeline, and imports
+`titan.test` publicly while importing every discovered test owner through an
+explicit `.titan` import (preserving the checked source provenance and any
+inherited C headers needed to reconstruct exported native fields). Discovery
+never supplies binary owners to this source-only path. No test-support source
+is installed with the SDK or copied into a test build.
 
 Ordinary production module code generation is independent of `--test`.
-`driver.test_owner_flags(test_build, test_functions, context)` enables
-`test_runner.TEST_COMPILE_FLAGS` (`-fno-optimize-sibling-calls`) and records
-`codegen.test_flags = true` in the module certificate only when `test_build` is
-true and the module declares discovered `test_` functions. For a browser
-context whose descriptor profile is `production`, it puts `-fno-inline` before
-those flags ([browser test images](browser-target.md#test-images)); the
-descriptor identity carries the profile. Because a module
-with no `test_` functions records `test_flags = false` in both application and
-`--test` builds, application and test executables sharing an output tree reuse
-unchanged certified production objects without recompiling them. Direct private
-imports from tests affect only the consumer's visibility; the producer object
-already carries its source collaboration surface.
+Modules without `test_` functions share identical compilation recipes between
+application and `--test` builds, so application and test executables sharing an
+output tree reuse unchanged certified production objects without recompiling
+them. On `--target browser` under the `production` build profile,
+`build/link.titan:optimizer_flags(profile, preserve_frames)` passes
+`--skip-pass=inlining-optimizing` and
+`--skip-pass=duplicate-function-elimination` to `wasm-opt` when linking a test
+image so test owners retain the frames asserted by the browser trace gate
+([browser test images](browser-target.md#test-images)). Direct private imports
+from tests affect only the consumer's visibility; the producer object already
+carries its source collaboration surface.
 
 ## Automatic test-root discovery
 
-Repeatable `--test-dir DIR` and `--test-exclude MODULE` (`src/titan-compiler/resolver/discovery.titan`)
-are valid only with `--test`, and `--test-exclude`
-requires at least one `--test-dir`. Each `DIR` is resolved relative to the
-invocation working directory via `context.io:stat` and `context.io:realpath`.
-A missing, unreadable, or non-directory `DIR` fails immediately. Every `DIR`
-must lie lexically or physically inside a configured `--tree` source root
-(`driver.TITAN_SOURCE_PATH`), matching symlinked source-tree aliases on both
-POSIX and Windows through `context.io:realpath`; `testroots.discover` selects
-the **first** configured containing `--tree` root in `--tree` order to derive
-the directory's logical module prefix, rather than stripping `DIR`'s basename
-or choosing a longest prefix. Repeated or overlapping `--test-dir` arguments
-deduplicate.
+Repeatable `--test-dir DIR` and `--test-exclude MODULE`
+(`src/titan-compiler/resolver/discovery.titan`) are valid only with `--test`,
+and `--test-exclude` requires at least one `--test-dir`. `Discovery:area`
+validates each `DIR` through `resolver.Files:inspect`, rejecting missing,
+unreadable, or non-directory paths immediately. Every `DIR` must lie lexically
+or physically inside a configured `--tree` source root (`self.sources.roots`),
+matching symlinked source-tree aliases on both POSIX and Windows via canonical
+paths; `Discovery:area` selects the **first** configured containing `--tree`
+root in `--tree` order to derive the directory's logical module prefix, rather
+than stripping `DIR`'s basename or choosing a longest prefix. Repeated
+`--test-dir` paths deduplicate by normalized path key (`path_key`).
 
-For each discovery area, `testroots.discover` walks entries in bytewise order
-with `context.io:list` and `context.io:lstat`, yielding cooperatively through
-`context.io:yield`. Hidden files and directories (names starting with `.`) and
-names that are not valid single module components are skipped. A candidate
-logical root is a module whose final component is `test`, `tests`, `spec`, or
-`specs`, or ends in `_test`, `_tests`, `_spec`, or `_specs`. Symbolic links
-whose name can form a candidate or directory are inspected with
-`context.io:stat`, so broken candidate links fail discovery; file symlinks
-resolve through the ordinary source resolver, while directory symlinks are
-tested at most once as a folder module owner and are not descended into
-recursively (an explicitly passed `--test-dir` directory symlink is traversed).
+For each discovery area, `Discovery:walk` enumerates directories with `fs.list`
+in unsigned-byte order (`sort_names`), checking `cancel` between entries, and
+`Discovery:entry` inspects each non-hidden entry with `fs.lstat`. Hidden files
+and directories (names starting with `.`) and names that fail `discoverable`
+are skipped. A candidate logical root is a module whose final component passes
+`test_component` (`test`, `tests`, `spec`, `specs`, or ending in `_test`,
+`_tests`, `_spec`, or `_specs`). Symbolic links whose name can form a
+candidate or directory are inspected with `fs.stat`, so broken candidate links
+fail discovery; file symlinks resolve through `Sources:select`, while
+directory symlinks are tested at most once as a folder-module owner and are
+not descended recursively (an explicitly passed `--test-dir` directory symlink
+is traversed).
 
 Discovery is [target-aware](target-source-selection.md#test-root-discovery).
-It reads the selection target with `driver.context_target(context)` (the CLI
-has already initialized the platform) and classifies each `*.titan` entry with
-`driver.classify_source_filename`. A variant `<base>.<label>.titan` contributes
-the candidate `<base>` only when its label applies to that target; an inactive
-variant is skipped silently, so platform-only roots need no `--test-exclude`.
-A stacked or mis-cased label fails discovery with `invalid test source
-'<path>': ...`. Other dotted stems are not candidates. The candidate stem names
-the root and `driver.resolve_source` selects its file, so variants of one root
-deduplicate as one descriptor, and a folder root without an applicable main
-resolves to nothing and is skipped.
+`resolver.discover` receives `pack.spec.source_label` directly from
+`tools/titanc.titan` and classifies each `*.titan` entry with
+`SourceLabel:select`. A variant `<base>.<label>.titan` yields
+`Selection.candidate` only when its label applies to that target;
+`Selection.inactive` variants are skipped silently, so platform-only roots
+need no `--test-exclude`. A stacked or mis-cased label fails discovery
+(`MisCasedTarget` / `StackedTargets`). Other dotted stems fail `discoverable`
+and are not candidates. The candidate stem names the logical root and
+`Sources:select` selects its file, so variants of one root deduplicate under
+`self.found[name]`, and a folder root without an applicable main resolves to
+`Selection.missing()` and is skipped.
 
-Each candidate name is resolved both against its containing source root and
-across the full `--tree` path with `driver.resolve_source`. Immediate folder
-contributors (`kind == "blocked"`) and non-folder directories are ignored, while
-nested directories inside a folder module are still traversed for independently
-resolvable modules. If full `--tree` resolution is blocked by an earlier source
-root's folder module or resolves `source.main` outside all requested
-`--test-dir` areas, discovery fails with an explicit shadowing error rather
-than silently running another subtree's tests. If two discovery areas resolve
-the same logical name to different source descriptors, discovery fails with an
-ambiguity error. Discovery reports errors from its own requested-directory
-`stat`/`realpath`, directory `list`, entry `lstat`, and candidate symlink
-`stat`, and reports vanished selected source files; candidate existence checks
-inside `driver.resolve_source` use the shared `regular_file` helper, which on
-POSIX discards a returned `stat` error while probing candidate paths.
+`Discovery:consider` resolves each candidate against both its containing source
+root (`local_sources:select`) and the full `--tree` path (`self.sources:select`).
+Immediate folder contributors (`FolderConstituent`) and non-folder directories
+are ignored, while nested directories inside a folder module are still
+traversed for independently resolvable modules. If full `--tree` resolution is
+blocked by an earlier source root's folder module or resolves
+`unit.files[1].display_path` outside all requested `--test-dir` areas,
+discovery fails with an explicit shadowing error rather than silently running
+another subtree's tests. Discovery reports errors from directory inspection,
+`fs.list`, `fs.lstat`, candidate symlink `fs.stat`, and vanished selected
+source files.
 
-`--test-exclude MODULE` validates `MODULE` as an exact logical module name and
-removes matching names from automatic discovery only. Explicit positional CLI
-roots are deduplicated in command-line order and win over `--test-exclude`;
-remaining discovered roots are sorted with `util.bytewise_less` and appended
-after explicit roots. An empty combined root list fails with `no test modules
-found`. Discovery never reads source bytes, parses, or typechecks: unselected
-malformed `.titan` files are ignored unless reached through the import closure
-of a selected root, while a selected root with zero `test_` functions remains
-legal.
+`--test-exclude MODULE` validates `MODULE` with `valid_name` and removes
+matching names from automatic discovery only. Explicit positional CLI roots
+are deduplicated in command-line order and win over `--test-exclude`; remaining
+discovered roots are sorted with `sort_names` and appended after explicit
+roots. An empty combined root list fails with `no test modules found`.
+Discovery never reads source bytes, parses, or typechecks: unselected malformed
+`.titan` files are ignored unless reached through the import closure of a
+selected root, while a selected root with zero `test_` functions remains legal.
 
 ## Source discovery
 
-Before `test_runner.discover` runs, `build.run` plans and certifies the
-requested source closure. Each module whose source-object certificate hits
-(`incremental.certify_local` and `incremental.verdict`) is restored into
-`driver.imported` by `driver.restore_source_object` with `kind = "source"`,
-`object_metadata`, and saved `test_functions` (`test_runner.function_names`
-recorded when the object was compiled), without parsing or typechecking its
-source. Only certified and restored source records or freshly checked ASTs from
-worker misses enter `driver.imported`.
+After `resolver.resolve` checks the source closure,
+`build/test.titan:discover_tests(graph)` walks `graph.ordered` and inspects
+every authored source-backed module (`not item.unit.installed`) via
+`metadata.test_functions(item.checked:declared_interface())`
+(`src/titan-compiler/metadata/publication.titan`). A candidate is an exported
+non-owner function whose name starts with `test_`, has one fixed parameter and
+no vararg, and takes `titan.test.Context`; return types are unrestricted
+because the generated wrapper calls the function as a statement. Incremental
+object builds (`build/certificates.titan:Job:restore`) verify the saved
+`test_functions` inventory in `.titan.source` (`verify_tests`) alongside the
+object certificate when restoring unchanged `.o` files.
 
-`test_runner.discover` walks source-backed entries in the union of the
-requested roots' dependency closures (`mod.ast` or `mod.kind == "source"` with
-`mod.object_metadata`). On a freshly checked AST, a candidate is a surviving
-nonlocal `Ast.TopLevelFunc` whose name begins with `test_`, has one fixed
-parameter and no `varargtype`, and normalizes that parameter with
-`types.normalize` to `Type.Nominal("titan.test.Context")`; on a restored
-certified object, `mod.test_functions` supplies the function names directly.
-Results are not restricted because the generated wrapper calls the function as
-a statement.
-
-Source module names and then full case names are sorted with
-`util.bytewise_less`; discovery never depends on `pairs` order. It returns both
-the sorted case descriptors and the exact owner-module set. Binary providers
-are never discovered, even when a static provider physically carries other
-logical keys.
+`sort_cases` orders discovered cases by unsigned bytes of `full_name`
+(`owner .. "." .. fn`); discovery never depends on `pairs` order. Binary
+providers are never discovered, even when a static provider physically carries
+other logical keys.
 
 ## Synthetic source and native outputs
 
@@ -189,63 +178,54 @@ because generated source has no exact import spelling for it; a bare name such
 as `math` would instead collide with Lua's `luaopen_math`. The documented
 `*_test`/`*_spec` convention avoids those existing module constraints.
 
-For non-`-c` builds, `titanc` checks the final-link certificate
-(`build/link_cert.native.titan`, `TLC\1`) under `<output>/.titan-links/` before
-compiling the synthetic
-runner or entrypoint, where `<key>` is the SHA-256 digest of the canonical
-sorted final output paths. The link recipe includes the ordered `roots`,
-`test_cases`, compiled module object parts, `--c-source` objects, `-X`
-payloads, selected providers and archives, runtime inputs, link flags,
-toolchain identity, and coverage inventory. On a link hit, `titanc` restores
-any missing public foreign headers, prints `Titan link hit <target>` under
-`-v`, and exits without generating or compiling the runner or entrypoint or
-invoking the linker.
+For non-`-c` builds, `build.run` computes `image_key` (`Job:begin_link_key` in
+`build/certificates.titan`) over the ordered `roots`, rendered
+`titan.test.runner` source, compiled module objects, `--c-source` objects, `-X`
+payloads, selected providers and archives, `target.tpk` build key and assets,
+link/optimizer flags, and coverage configuration, then checks the final-link
+certificate (`build/link_cert.native.titan`, `TLC\1`) under
+`<output>/.titan-links/` before compiling the synthetic runner or launcher. On
+a link hit, `titanc` reuses the existing final executable without compiling the
+runner or launcher or invoking LLD.
 
-On a link miss, `titanc` invalidates `<output>/.titan-links/<key>/record` and
-places the target's synthetic files under
-`<output>/.titan-links/<key>/synthetic/<leaf>__test_runner.titan` (with its
-generated `.c` and `.o`) and
-`<output>/.titan-links/<key>/synthetic/<leaf>__test_entrypoint.c` (and `.o`),
-where `<leaf>` is the final component of the first root's logical name. Giving
-each final output set its own `synthetic/` directory prevents two test targets
-in one output tree that share a first root from overwriting each other's runner
-or entrypoint. Unless `--exe PATH` overrides the destination, the first root
-(`requested_modules[1]` — the first explicit root, or the bytewise-first
-discovered root when no explicit root is given) owns the default executable
-path (`program_output`, including the folder `__main` convention, or
-`<output>/bin/<logical>[__main].exe` on Windows—a single `.exe` with no per-app
-provider DLL). Input application mains do not participate in main selection under
-`--test`. See [output-directory routing](output-directory.md).
+On a link miss, `build.run` compiles `titan.test.runner` and the synthetic
+`titan.launcher` object (`llvm/launcher.titan`) into per-invocation scratch
+storage under `<output>/.titan-stage-*` (`build/stage.titan`), links the
+executable, and publishes it atomically. Unless `--exe PATH` overrides the
+destination, `build/plan.titan:Job:product()` derives the default executable
+path from the first root (`self.roots[1]` — the first explicit root, or the
+bytewise-first discovered root when no explicit root is given), applying the
+folder `__main` convention (or `<output>/bin/<owner>[__main].exe` on Windows—a
+single `.exe` with no per-app provider DLL). Input application mains do not
+participate in main selection under `--test`. See [output-directory
+routing](output-directory.md).
 
 `-c --test` (with or without `--test-dir`) certifies or compiles the source
-closure so test-owner objects receive `test_runner.TEST_COMPILE_FLAGS`
-(`-fno-optimize-sibling-calls`), compiles any `--c-source` nodes, and stops
-before link certification, runner generation, or linking.
+closure and any `--c-source` inputs, stopping before link certification,
+runner generation, or linking.
 
-Before emitting C for the final link, `validate_program_output_paths` checks
-every source, runner, entrypoint, executable, and Darwin dSYM destination in
-both normalized and physical-parent form. It rejects aliases,
-ancestor/descendant conflicts, symlink leaves, and leaves of the wrong kind.
-Generated-parent creation never replaces an occupied path.
+Before compiling or linking, `build/plan.titan` (`Job:plan`) and
+`build/stage.titan` (`protect` / `reserve`) check every source, object,
+executable, compiler metadata path, and Darwin dSYM destination in canonical
+form, rejecting aliases, ancestor/descendant overlaps, symlink leaves, and
+collisions with active `.titan-build.lock` files.
 
 ### Browser test images
 
 `titanc --test --target browser -o out --exe out/tests.mjs <roots>` discovers
 and checks the same test owners, renders the same synthetic runner with its
 public `titan.test` import, and links it through the [browser
-entrypoint](browser-target.md#the-browser-entrypoint) into `out/tests.mjs`
-and `out/tests.wasm` with the link profile's `test` purpose. Under the
-`production` build profile, test owners get `-fno-inline` as well as the
-native test flag, and the link skips Binaryen's `inlining-optimizing` and
-`duplicate-function-elimination` passes, so the test owners keep the exact
-frames the browser trace gate asserts ([browser test
-images](browser-target.md#test-images)). Without `--exe` the image takes the
-first root's `program_output` path with `.mjs` appended; an explicit `--exe`
-must end in
-`.mjs`. `titan.test` comes from the browser standard provider `titan.a` in the
-SDK, so the link first runs the [executing protocol
-check](browser-target.md#the-executing-protocol-runner) under Node. `titanc`
-builds the image and never runs it, exactly as for native tests. The SDK's
+entrypoint](browser-target.md#the-browser-entrypoint) into `out/tests.mjs`,
+`out/tests.wasm`, `out/tests.wasm.trace.gz`, and `out/tests.wasm.map`. Under
+the `production` build profile, `build/link.titan:optimizer_flags` skips
+Binaryen's `inlining-optimizing` and `duplicate-function-elimination` passes,
+so the test owners keep the exact frames the browser trace gate asserts
+([browser test images](browser-target.md#test-images)). Without `--exe` the
+image takes the first root's default executable stem with `.mjs` appended; an
+explicit `--exe` must end in `.mjs`. `titan.test` comes from the browser
+standard provider `titan.a` in the SDK, validated structurally from `TTMD`
+metadata without invoking Node (`titanc` builds the image and never runs it,
+exactly as for native tests). The SDK's
 `titan-browser-run` runs it under Node or headless Chromium, forwards the
 arguments after `--` unchanged to `test.run`, writes the runner's output
 bytes exactly, and exits with the completion status masked to its low byte,

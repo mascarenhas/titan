@@ -25,7 +25,7 @@ The module foreign-imports OpenSSL's public `err.h`, `x509v3.h`, `pem.h`, and
 `ssl.h` directly; the ordinary C FFI reconciles their overlapping declaration
 closures. There is no SSL integration header, hand-written C shim, adapter
 function, native callback, or provider object; the compiler emits only the
-ordinary generated `titan/ssl.c`. Where the FFI cannot name a function-like or
+ordinary compiled `titan.ssl` object. Where the FFI cannot name a function-like or
 inline-only header helper, the Titan source spells its public primitive
 expansion with a comment: `SSL_CTX_ctrl` for the TLS-version floor
 (`configure_context`) and retained chain certificates, `SSL_ctrl` for DNS SNI,

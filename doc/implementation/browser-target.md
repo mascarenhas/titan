@@ -481,7 +481,7 @@ present and absent rows equal to `STDLIB_ROOTS`.
 **Normalization.** `M.members` flattens an interface into name-keyed rows:
 public top-level functions, variables, records, unions, Interfaces, and
 aliases, plus their public fields, variants, methods, and statics. A
-`Type.CFunction` member is a raw `foreign function` export, and a variant's
+`types.Export.raw` member is a raw `foreign function` export, and a variant's
 generated constructor counts once, as the variant. Each row is compared by
 kind, rendered signature, and `types.serialize_semantic`, which excludes
 documentation and keeps parameter names, generic scopes and constraints,
@@ -2817,9 +2817,10 @@ Shell banner with a four-part version; no fixed major is required. A failure
 keeps the path and version found, with a reason such as `headless Chromium not
 found; set TITAN_CHROME to a Chrome executable` or `unrecognized
 Chrome/Chromium version banner`. A spawn or I/O failure is a harness failure,
-never a fabricated capability record. The compiler's `driver.browser_node_ready`
-and the specs' toolchain helper both use this probe rather than a second Node
-or Chrome resolver.
+never a fabricated capability record. The browser test harnesses
+(`spec/browser/runner.test.mjs`, `spec/browser/vfs-durable.test.mjs`) invoke
+this probe rather than implementing a second Node or Chrome resolver (`titanc`
+itself never invokes Node or Chrome).
 
 **Node engine.** The supervisor spawns a separate qualifying Node worker
 (`titan-browser-node-worker.mjs`, run with `--expose-gc`) in its own process

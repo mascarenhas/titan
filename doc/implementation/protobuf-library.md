@@ -288,13 +288,14 @@ bounds the codec's traversal, not stack already consumed by its caller.
 ## Generated nominal codecs
 
 The compiler emits a codec pair for every public record or union that the
-reflective codec could encode (`coder/nominal_codec.lua`): every field or
-variant is public, no member is named `to_transfer_payload` or
-`from_transfer_payload`, and every field or part type is `nil`, a boolean,
-integer, float, string, `value` (including erased generic parameters),
-record, union, Titan Array, a counted `owned T[]` over a supported complete C
-primitive scalar (`types.c_primitive_scalar_info`: 1–64-bit `Type.CInteger`,
-`float`, or `double`), or a foreign integer, float, pointer, complete struct,
+reflective codec could encode (`src/titan-compiler/llvm/codecs.titan`,
+`eligible` / `encodable`): every field or variant is public, no member is
+named `to_transfer_payload` or `from_transfer_payload`, and every field or
+part type is `nil`, a boolean, integer, float, string, `value` (including
+erased generic parameters), record, union, Titan Array, a counted `owned T[]`
+over a supported complete C primitive scalar (`profile`: 1–64-bit
+`cmodel.CType.integer`, `plain_char`, `c_bool`, `f32`, or `f64`), or a foreign
+integer, float, pointer, complete struct,
 or fixed array, or an Option of one of those. Eligibility is per nominal, so
 recursive declarations never depend on declaration order. A nominal with a
 field the reflective codec always rejects (callables, Maps, Interfaces,
@@ -429,8 +430,9 @@ value inspection. Cycle detection consults both the active Map and the path, so
 cycles through mixed frames raise `protobuf: cyclic object graph` exactly as on
 the reflective path, and depth is passed through both sides unchanged. An
 encoding frame with any field that can reach the reflective codec (a handed-off
-field, a `value`, a nested nominal, or a `Type.Array` that may fall back on
-holes) pushes its record onto the Lua stack (`encodes_reflectively`), so a hook
+field, a `value`, a nested nominal, or a Titan Array (`types.Type.array`) that
+may fall back on holes) pushes its record onto the Lua stack
+(`encodes_reflectively`), so a hook
 that drops the last reference to it and collects cannot free the record under
 the frame. Generated nil result and reusable scratch slots are initialized
 through `setnilvalue2s` before advancing the Lua stack top, following the
@@ -477,20 +479,22 @@ primitive `foreign T[N]` arrays also have generated decode fast paths backed by
 fallback `_scratch` slots and per-field `_fast_done_k` flags
 (`has_fallback_result`):
 
-- When `entry->count == 1` and `entry->wire == 2`, a scalar `Type.Array` tries
-  `titan_codec_try_get_packed_array`, allocates the single-resized Array into
-  `_rec->uv[slot.uv].uv` with `luaC_barrierback(L, obj2gco(_rec), &_rec->uv[slot.uv].uv)`
-  and `luaC_checkGC(L)`, pushes `nil` into `_scratch + k`, and sets
+- When `entry->count == 1` and `entry->wire == 2`, a scalar Titan Array
+  (`types.Type.array`) tries `titan_codec_try_get_packed_array`, allocates the
+  single-resized Array into `_rec->uv[slot.uv].uv` with
+  `luaC_barrierback(L, obj2gco(_rec), &_rec->uv[slot.uv].uv)` and
+  `luaC_checkGC(L)`, pushes `nil` into `_scratch + k`, and sets
   `_fast_done_k = 1`.
-- An eligible `Type.COwned` decodes via `titan_codec_decode_owned_c_data` into
-  a fresh counted `Udata` tagged with the module's own cached metatable
-  (`_mod->uv[mt_slot].uv`), installs it in `_rec->uv[slot.uv].uv` with
-  `luaC_barrierback` and `luaC_checkGC`, pushes `nil` into `_scratch + k`, and
+- An eligible `owned T[]` (`types.Type.owned`) decodes via
+  `titan_codec_decode_owned_c_data` into a fresh counted `Udata` tagged with
+  the module's own cached metatable (`_mod->uv[mt_slot].uv`), installs it in
+  `_rec->uv[slot.uv].uv` with `luaC_barrierback` and `luaC_checkGC`, pushes
+  `nil` into `_scratch + k`, and sets `_fast_done_k = 1`.
+- A fixed primitive C array (`cmodel.CType.array` with fixed count `N`)
+  validates framing, exact count `N`, and numeric bounds before writing all
+  `N` C scalars directly into the embedded member via
+  `titan_codec_try_get_packed_c_array`, pushes `nil` into `_scratch + k`, and
   sets `_fast_done_k = 1`.
-- A fixed primitive `Type.CArray` validates framing, exact count `N`, and
-  numeric bounds before writing all `N` C scalars directly into the embedded
-  member via `titan_codec_try_get_packed_c_array`, pushes `nil` into
-  `_scratch + k`, and sets `_fast_done_k = 1`.
 - Whenever fallback is needed (`entry->count != 1`, legacy `items = 1` wire,
   mixed/hole-bearing arrays, wrong fixed-array count, or malformed wire needing
   reflective error replay), `_fast_done_k` stays `0` and the generated decoder

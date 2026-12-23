@@ -933,7 +933,7 @@ before its work item:
 | --- | --- |
 | `lua_state_run_worker` (`titan/lua/background.native.titan`) | each `Lua:run_async` job, then `lua_state_run` |
 | `sqlite_run_worker` (`titan/sqlite3/worker.native.titan`) | each SQLite operation, through `run_foreign` or the cleanup `queue_work` |
-| `thread_worker_main` (`titan/thread/spawn.titan`) | each `thread.spawn` and `Group` thread, once at thread start |
+| `thread_worker_main` (`titan/thread/spawn.native.titan`) | each `thread.spawn` and `Group` thread, once at thread start |
 
 Synchronous `Lua:run` calls `lua_state_run` directly and keeps the calling
 thread's state, including any rounding mode the application chose.
@@ -1237,7 +1237,7 @@ resumes raise as in any finalizer. A cleanup's first await therefore raises,
 and that error is reported as a warning. A cleanup that was itself suspended,
 because the body had already finished, is unwound rather than run again.
 
-The `Thread:task` proxy's cleanup (`titan/thread/spawn.titan`) awaits the
+The `Thread:task` proxy's cleanup (`titan/thread/spawn.native.titan`) awaits the
 native-retirement barrier through `final_wait:wait_cleanup()` and then closes
 it. At state close it skips both, since they would raise outside a Task, and
 only forwards its reason to `Thread:cancel` when the thread has not finished.
