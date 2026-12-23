@@ -2863,6 +2863,22 @@ tail:` followed by the last 8 KiB of trimmed stderr (or `(empty)`). The
 sandbox stays on; `TITAN_BROWSER_ROOT_NO_SANDBOX=1` adds `--no-sandbox` only
 when the runner runs as root, for root containers such as local `act` runs.
 
+On Linux the launch differs in two ways:
+
+- **`chrome-headless-shell` gets `--disable-features=WebAssemblyTrapHandler`.**
+  V8 normally lets an out-of-bounds Wasm access fault and turns the fault into a
+  trap. In the headless shell (seen with 156.0.8078.80) that fault kills the page.
+  With the feature off, V8 checks bounds in code, and the access traps as it does
+  in full Chrome. The runner goes by the resolved file name, because both builds
+  print the same version banner. Full Chrome keeps its trap handler. The checks
+  cost time: a set of compute kernels took about 1.2 times as long on average, and
+  up to 1.5 times. Use full Chrome to measure speed.
+- **Chromium starts with a soft core-file limit of 0.** Chromium reports a crashed
+  page only once its core dump is written. With `systemd-coredump`, the dump of a
+  sandboxed page took over 20 seconds, so the runner timed out instead of
+  reporting the crash. With the limit, `systemd-coredump` writes no dump and the
+  crash is reported in under a second.
+
 **Status mapping.** A monitor classifies the run:
 
 | Event | Exit | Diagnostic |
