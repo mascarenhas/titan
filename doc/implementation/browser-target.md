@@ -2873,11 +2873,14 @@ On Linux the launch differs in two ways:
   print the same version banner. Full Chrome keeps its trap handler. The checks
   cost time: a set of compute kernels took about 1.2 times as long on average, and
   up to 1.5 times. Use full Chrome to measure speed.
-- **Chromium starts with a soft core-file limit of 0.** Chromium reports a crashed
-  page only once its core dump is written. With `systemd-coredump`, the dump of a
-  sandboxed page took over 20 seconds, so the runner timed out instead of
-  reporting the crash. With the limit, `systemd-coredump` writes no dump and the
-  crash is reported in under a second.
+- **On Linux, Chromium starts with a soft core-file limit of 0 and an empty
+  `coredump_filter`.** Chromium reports a crashed page only once its core dump is
+  written. With `systemd-coredump`, the dump of a sandboxed page took 20 seconds or
+  more, so the runner timed out instead of reporting the crash. The limit stops core
+  files, but Linux ignores it when `core_pattern` names a handler. Fedora passes the
+  limit on to `systemd-coredump`; Ubuntu 24.04 passes "unlimited". The empty filter
+  leaves all memory out of the dump, so any handler finishes at once and the crash is
+  reported in under a second.
 
 **Status mapping.** A monitor classifies the run:
 

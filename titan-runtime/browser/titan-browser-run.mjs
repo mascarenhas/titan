@@ -509,9 +509,13 @@ class ChromiumEngine {
         // bounds in code there. Full Chrome prints the same version banner.
         if (linux && basename(binary) === "chrome-headless-shell") args.push("--disable-features=WebAssemblyTrapHandler");
         // Chromium reports a crashed page only once its core dump is written, and
-        // the dump of a sandboxed page can outlast the deadline. So ask for none.
-        // exec keeps the PID and the process group.
-        const command = linux ? ["/bin/sh", "-c", 'ulimit -S -c 0; exec "$0" "$@"', this.chrome.path] : [this.chrome.path];
+        // the dump of a sandboxed page can outlast the deadline. The limit stops core
+        // files. Linux ignores it for a dump handler, and Ubuntu 24.04 doesn't pass it
+        // on to systemd-coredump, so the filter also leaves all memory out of the dump.
+        // exec keeps both, the PID and the process group.
+        const command = linux ? ["/bin/sh", "-c",
+            'ulimit -S -c 0; { echo 0 > /proc/self/coredump_filter; } 2>/dev/null; exec "$0" "$@"', this.chrome.path]
+            : [this.chrome.path];
         const child = this.child = spawnEngine(command[0], [...command.slice(1), ...args],
             this.options.cdp === "pipe" ? ["ignore", "ignore", "pipe", "pipe", "pipe"] : ["ignore", "ignore", "pipe"]);
         diagnostic(`Chromium ${this.chrome.version}; executable ${JSON.stringify(this.chrome.path)}; CDP ${this.options.cdp}; pid ${child.pid}; profile ${JSON.stringify(this.profile)}`);
