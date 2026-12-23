@@ -175,6 +175,9 @@ TITAN_RUNTIME_FUNC Udata *titan_interface_receiver(const TValue *value, Table *i
 TITAN_RUNTIME_FUNC int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringConst *key);
 TITAN_RUNTIME_FUNC void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
     const TitanStringConst *source_key, void (*restore)(lua_State *, Udata *, int), TValue *out);
+TITAN_RUNTIME_FUNC void titan_relay_callable(lua_State *L, Udata *module, const TValue *input,
+    const TitanStringConst *source_key, const TitanStringConst *target_key,
+    void (*restore)(lua_State *, Udata *, int), TValue *out);
 TITAN_RUNTIME_FUNC CClosure *titan_adapter_source(lua_State *L, CClosure *adapter,
     const TitanStringConst *source_key);
 TITAN_RUNTIME_FUNC ptrdiff_t titan_lua_call(lua_State *L, const TValue *value, const TValue *inputs,

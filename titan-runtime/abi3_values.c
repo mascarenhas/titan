@@ -1046,34 +1046,57 @@ int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringCons
     return titan_callable_matches(L, fn, key) ? 1 : 2;
 }
 
-/* A null source key stands for any Titan closure. A relay across a type
- * parameter's constraint uses it, because the closure can still have the
- * signature of generic code that it passed through before, and letting it
- * through unchanged would call it with the wrong carriers. */
-void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
-                           const TitanStringConst *source_key,
-                           void (*restore)(lua_State *, Udata *, int), TValue *out) {
-    int mode = titan_callable_mode(L, input, source_key);
-    if (mode != (source_key ? 1 : 2) ||
-        (source_key && clCvalue(input)->nupvalues >= MAXUPVAL)) {
-        setobj(L, out, input);
-        return;
-    }
-    if (clCvalue(input)->nupvalues >= MAXUPVAL)
-        luaL_error(L, "a callable has too many captures to cross a type constraint");
+static void wrap_callable(lua_State *L, Udata *module, const TValue *input,
+                          void (*restore)(lua_State *, Udata *, int), TValue *out) {
     luaL_checkstack(L, 2, "adjusting a callable");
     ptrdiff_t top = savestack(L, L->top.p);
     titan_value_push(L, input);
     restore(L, module, -1);
     setobj(L, out, s2v(L->top.p - 1));
-    if (!source_key) {
-        /* Crossing back returns the original closure. Its adapters would
-         * otherwise pile up when it goes through generic code in a loop. */
-        CClosure *source = titan_adapter_origin(L, clCvalue(s2v(L->top.p - 2)));
-        const TitanStringConst *target = pvalue(&clCvalue(out)->upvalue[1]);
-        if (source && titan_callable_matches(L, source, target)) setclCvalue(L, out, source);
-    }
     L->top.p = restorestack(L, top);
+}
+
+void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
+                           const TitanStringConst *source_key,
+                           void (*restore)(lua_State *, Udata *, int), TValue *out) {
+    if (titan_callable_mode(L, input, source_key) != 1 ||
+        clCvalue(input)->nupvalues >= MAXUPVAL) {
+        setobj(L, out, input);
+        return;
+    }
+    wrap_callable(L, module, input, restore, out);
+}
+
+/* Adjust a callable across a type parameter's constraint. The closure can still
+ * have the signature of generic code that it passed through before. Letting it
+ * through unchanged would call it with the wrong carriers, so `restore` here
+ * accepts any Titan closure. */
+void titan_relay_callable(lua_State *L, Udata *module, const TValue *input,
+                          const TitanStringConst *source_key, const TitanStringConst *target_key,
+                          void (*restore)(lua_State *, Udata *, int), TValue *out) {
+    int mode = titan_callable_mode(L, input, source_key);
+    if (!mode) {
+        setobj(L, out, input);
+        return;
+    }
+    CClosure *fn = clCvalue(input);
+    CClosure *origin = titan_adapter_origin(L, fn);
+    int crossed = origin && titan_callable_matches(L, origin, target_key);
+    if (mode == 1 && crossed) {
+        /* No checked adjustment converts across a constraint, so an adapter that
+         * turns the target signature into the source's is this relay's inverse. */
+        setclCvalue(L, out, origin);
+        return;
+    }
+    if (crossed || titan_callable_matches(L, fn, target_key)) {
+        /* It already takes the target's carriers. Another kind of adapter must
+         * stay, because its conversions and checks would be lost. */
+        setobj(L, out, input);
+        return;
+    }
+    if (fn->nupvalues >= MAXUPVAL)
+        luaL_error(L, "a callable has too many captures to cross a type constraint");
+    wrap_callable(L, module, input, restore, out);
 }
 
 CClosure *titan_adapter_source(lua_State *L, CClosure *adapter, const TitanStringConst *source_key) {

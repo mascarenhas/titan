@@ -10,11 +10,11 @@ local record Relay
   const strict: Function
   const restore: Function
   const key: integer
-  -- Wrap a source of any signature, not only the plan's. The runtime takes a
-  -- null source key to mean this.
+  -- Wrap a source of any signature, not only the plan's.
   const any: boolean
 end
 
+-- The key that a relay requires of its source, or null if it accepts any.
 local function Image:source_key(relay: Relay): integer
   return relay.any and self:none() or self:call_type(relay.plan.source).key
 end
@@ -40,8 +40,11 @@ local function Image:adjust_callable(state: integer, module: integer, input: int
     self.adjustments[plan], self.relays[#self.relays + 1] = relay, relay
   end
   const result = self:snapshot()
-  self:helper(abi.Helper.adjust_callable(), {state, module, input, self:source_key(relay),
-                                            self:address(relay.restore), result})
+  const key, restore = self:call_type(plan.source).key, self:address(relay.restore)
+  if relay.any then
+    self:external("titan_relay_callable", void, {ptr, ptr, ptr, ptr, ptr, ptr, ptr},
+                  {state, module, input, key, relay.key, restore, result})
+  else self:helper(abi.Helper.adjust_callable(), {state, module, input, key, restore, result}) end
   return result
 end
 

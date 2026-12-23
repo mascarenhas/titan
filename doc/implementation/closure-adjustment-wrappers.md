@@ -107,7 +107,8 @@ A generic call's flexible results can feed a consumer that carries them
 differently again, for example another generic call with another bound. The two
 meet at the applied type between them. `Graph:supply` converts the elements to
 that type and, if the consumer needs more, holds them in a tail buffer of it so
-that each side's conversion is planned on its own.
+that each side's conversion is planned on its own. If the consumer takes the bound's
+own Interface, the elements are already in that wrapper and pass unchanged.
 
 #### Relays that accept any closure
 
@@ -115,19 +116,24 @@ A closure's key can differ from its static type, for example after an optional
 callable went through unconstrained generic code. An ordinary relay leaves such a
 closure alone, which is safe because a later call checks it. A relay across a
 bound can't: the closure would be called with an Interface where it expects the
-concrete value. `physical.crosses_bound` identifies these relays, and they pass a
-null source key:
+concrete value. `physical.crosses_bound` identifies these relays, and they go
+through `titan_relay_callable` (`titan-runtime/abi3_values.c`) instead:
 
-- `titan_adjust_callable` then wraps any Titan closure. A genuine Lua function
-  still passes unchanged.
+- A genuine Lua function passes unchanged.
+- An input with the planned source key that is itself an adapter over a closure
+  with the target key is the opposite relay, and the closure it wraps is
+  returned. A callable that crosses back and forth in a loop keeps its identity
+  and does not collect adapters.
+- Any other closure that has the target key, or is an adapter over one that does,
+  already takes the target's carriers and passes unchanged. Its adapter must stay:
+  it can drop a result, omit a parameter or check an Interface.
+- Every other Titan closure is wrapped. Alternating between constrained code and
+  unconstrained generic code that returns a callable as an optional therefore
+  still adds adapters. They occupy upvalues, so at Lua's limit of 255 the crossing
+  raises.
 - The wrapper (`Image:relay_call`) checks the source's key on each call. The
   planned key gives the direct native call. Any other goes through the closure's
   strict entry, with checked results, as an indirect call would.
-- If the input is itself an adapter over a closure with the target key, the
-  original closure is returned. A callable that crosses back and forth in a loop
-  keeps its identity and does not collect adapters. Alternating with
-  unconstrained generic code that returns it as an optional still adds some.
-  Adapters occupy upvalues, so at Lua's limit of 255 the crossing raises.
 
 ---
 

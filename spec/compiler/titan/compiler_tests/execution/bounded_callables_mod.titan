@@ -218,3 +218,49 @@ function apply_transferred(raw: value): integer
   const step = raw as function (Num): Num
   return step(Num(5)).n * 100 + o.apply(Num(6), step).n
 end
+
+-- A relay may remove only its own inverse. These adapters check or drop
+-- something, so what they wrap must stay hidden.
+function keeps_interface_check(): string
+  const f? = o.as_other<|Num|>(o.held_as_base<|Num|>(add))
+  return f and "called " .. f(Num(1)).n or "absent"
+catch
+  return error as string
+end
+function keeps_dropped_result(): (integer, boolean)
+  const pair = function (x: Num): (Num, integer?) return Num(x.n + 1), 42 end
+  const single: function (Num): Num = pair
+  const f? = o.as_pair<|Num|>(single)
+  if not f then return -1, false end
+  const x, extra? = f(Num(1))
+  return x.n, extra == nil
+end
+function keeps_omitted_parameter(): integer
+  const scaled = function (x: Num, by: integer?): Num return Num(x.n * (by or 1)) end
+  const unary: function (Num): Num = scaled
+  const f? = o.as_scaled<|Num|>(unary)
+  return f and f(Num(2), 5).n or -1
+end
+function keeps_exact_callable(): (boolean, integer, integer)
+  const f?, g? = o.as_base<|Num|>(add), o.as_base<|Num|>(o.free_maybe(add))
+  return f == add, f and f(Num(1)).n or -1, g and g(Num(2)).n or -1
+end
+
+local function sum(...: o.Base): integer
+  local total = 0
+  const xs = {...}
+  for i = 1, #xs do total = total + xs[i]:tag() end
+  return total
+end
+local function sum_present(...: o.Base?): integer
+  const a?, b?, c? = ...
+  return (a and a:tag() or 100) + (b and b:tag() or 20) + (c and c:tag() or 100)
+end
+local function forward(x: Num): (...: o.Base) return o.base_values(x) end
+-- The consumer takes the Interface that already carries the elements.
+function interface_tails(): (integer, integer, integer, integer, integer)
+  const xs: {o.Base} = {Num(1), o.base_values(Num(2))}
+  const indirect = sum
+  return #xs * 10 + xs[3]:tag(), sum(o.base_values(Num(3))), sum(forward(Num(4))), indirect(o.base_values(Num(5))),
+         sum_present(o.maybe_values(Num(6)))
+end

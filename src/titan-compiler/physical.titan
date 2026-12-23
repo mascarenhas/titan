@@ -806,6 +806,9 @@ local function Carriers:adjustment(plan: types.Adjustment, from: types.Type, to:
       end
       return self:erased_step(from, to)
     end
+  -- A constrained call's result is still in the wrapper that this would make.
+  when wrapper(_, iface) then
+    if from:same(to) and from:same(iface) then return types.Adjustment.scalar(types.Conversion.identity()) end
   end
   return plan
 end

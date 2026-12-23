@@ -196,3 +196,12 @@ function call_wide<|T: Base|>(x: T, f: function (T, float, ...: integer): (strin
   return text .. (y and y:tag() or -1) .. "," .. (a or -1) .. "," .. (b or -1)
 end
 function same_step<|T: Base|>(f: function (T): T): function (T): T return f end
+
+-- Generic code can give a `value` a callable type that its closure doesn't have.
+function as_other<|T: Other|>(raw: value): (function (T): T)? return raw as function (T): T end
+function as_base<|T: Base|>(raw: value): (function (T): T)? return raw as function (T): T end
+function as_pair<|T: Base|>(raw: value): (function (T): (T, integer?))? return raw as function (T): (T, integer?) end
+function as_scaled<|T: Base|>(raw: value): (function (T, integer?): T)? return raw as function (T, integer?): T end
+function held_as_base<|T: Base|>(f: function (T): T): value return f end
+
+function maybe_values<|T: Base|>(x: T): (...: T?) return x, nil, x end
