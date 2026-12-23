@@ -1463,6 +1463,9 @@ function test_inspect_tir_module_selection_errors_and_generated_sources(_: test.
 
   const empty = inspect({["notes.txt"] = "x"}, nil)
   test.assert(empty.module_name == "" and #empty.modules == 0 and #empty.diagnostics == 0 and empty.tlb == nil)
+  const absent = inspect({["notes.txt"] = "x"}, "main")
+  assert_refused(absent, "", "unknown project module 'main'")
+  test.assert(#absent.diagnostics == 1 and #absent.modules == 0)
   expect_err(svc:inspect_tir({["../main.titan"] = ""}, nil, never), "invalid project path", "bad path")
 
   -- Every cancellation point answers `cancelled`, then the same service still works.

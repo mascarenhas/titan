@@ -173,7 +173,13 @@ committed writes to the aggregate.
 
 In Titan 0.7.0, speculative multi-process C compilation probes do not exist.
 Instead, `checker/modules.titan:check` batches all pending `cmodel.Query` items
-for a module into one `clang/clang.titan:Client:resolve` call over `TCQ\6`:
+for a module into one `clang/clang.titan:Client:resolve` call over `TCQ\6`.
+
+Every round starts a fresh check, and `State:headers` gives it the answers so
+far. If the module already has an error by then, such as a duplicate declaration,
+a bad import, or a duplicate C alias, `State:headers` returns false and the check
+asks no questions. The same error would stop every later round before its answers
+were loaded. Only the errors found up to that point are reported.
 
 ### Speculative batched acceptance probes
 

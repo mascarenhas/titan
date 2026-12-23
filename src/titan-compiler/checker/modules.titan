@@ -436,8 +436,8 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
   if state:cancelled() then return state, nil end
   state:load_imports(imports)
   if state:cancelled() then return state, nil end
-  state:headers(config, catalog, previous)
-  if not probe then
+  const answerable = state:headers(config, catalog, previous)
+  if answerable and not probe then
     for i = 1, #state.c_imports do state:imported_declarations(state.c_imports[i]) end
   end
   if #state.issues > 0 and not probe then

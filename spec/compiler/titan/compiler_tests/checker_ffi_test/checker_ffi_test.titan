@@ -372,6 +372,41 @@ function make(v: integer): PrivBox return PrivBox(v, ffi.sl_make(v)) end]]), {})
   test.assert(read.environment == nil, "a hidden C field asked for its header")
 end
 
+-- An error found before the C unit opens is the whole report. A question asked
+-- after it would stay unanswered, because every round stops at the same error.
+function test_errors_before_c_answers(_: test.Context)
+  const owner = checked(inspect(parse("owner", [[foreign import "source_layouts.h"
+function make(v: integer): foreign sl_color return ffi.sl_make(v) end
+function red(c: foreign sl_color): integer return ffi.sl_red(c) as integer end]]), {}))
+  const public_owner = checker.Imported.public(owner:declared_interface())
+  const header, import_owner = 'foreign import "source_layouts.h"\n', 'local o = import "owner"\n'
+  const twice = "local record Ring const n: integer end\nlocal record Ring const n: integer end"
+  const only = function(result: checker.Check, label: string, text: string)
+    const problem = rejection(result, label)
+    test.assert(#result.issues == 1 and strings.find(problem.message, text, 1, true) ~= nil, problem.message)
+  end
+  only(inspect(parse("app", header .. import_owner .. twice), {public_owner}),
+       "DuplicateDeclaration", "duplicate declaration for Ring")
+  only(inspect(parse("app", 'local o = import "owner.titan"\n' .. twice), {owner:source_view()}),
+       "DuplicateDeclaration", "duplicate declaration for Ring")
+  only(inspect(parse("app", header .. import_owner .. "foreign type A=int foreign type A=int"), {public_owner}),
+       "DuplicateCAlias", "duplicate foreign type alias for A")
+  only(inspect(parse("app", header .. import_owner .. 'local p = import "plain"'), {public_owner, public_owner}),
+       "ImportMismatch", "incompatible interface for module 'plain'")
+  const service = client()
+  defer service:close()
+  only(ok(checker.check(parse("app", header .. import_owner), {public_owner}, destination().spec, service, running)),
+       "MissingForeignConfig", "foreign imports require a C include environment")
+
+  -- Errors found later still come with those of the imports.
+  only(inspect(parse("app", import_owner), {public_owner}), "ImportedCType", "'foreign sl_color' from module 'owner'")
+  const cyclic = inspect(parse("app", import_owner .. "foreign type A=B foreign type B=A"), {public_owner})
+  rejection(cyclic, "CyclicCAlias")
+  test.assert(#cyclic.issues == 2 and strings.find(message(cyclic.issues[2]), "'foreign sl_color' from module 'owner'", 1, true) ~= nil)
+  only(inspect(parse("app", header .. import_owner .. "foreign type A=B foreign type B=A"), {public_owner}), "CyclicCAlias", "'A'")
+  checked(inspect(parse("app", header .. import_owner .. "function f(): integer return o.red(o.make(1)) end"), {public_owner}))
+end
+
 function test_transitive_copies(_: test.Context)
   const dep = raw_owner()
   const relay = checked(inspect(parse("relay", [[local dep = import "dep.titan"

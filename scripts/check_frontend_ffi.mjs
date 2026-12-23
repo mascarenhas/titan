@@ -32,7 +32,7 @@ const cases = mode
     'stable_subobject_address', 'uncounted_array_views', 'variadic_witness']
   : ['aggregate_plans', 'bool_logic_types', 'c_completion', 'c_ffi_cases', 'c_numeral_operands', 'c_operator_cases', 'callable_c_boundaries',
     'callback_and_aliases', 'character_identity', 'checker_c_cases', 'closed_completion', 'constant_conversion_cases',
-    'counted_string_cases', 'counter_calls', 'declaration_compatibility_cases', 'flexible_provenance',
+    'counted_string_cases', 'counter_calls', 'declaration_compatibility_cases', 'errors_before_c_answers', 'flexible_provenance',
     'foreign_diagnostics', 'foreign_function_cases', 'foreign_type_alias_cases', 'generic_transient_argument',
     'initializer_c_cases', 'interface_c_signatures', 'macro_aggregate_cases', 'named_available', 'named_bad_labels',
     'named_indirect', 'named_positional_arity', 'named_record_omissions', 'named_unavailable', 'named_variadic',

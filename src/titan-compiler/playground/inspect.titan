@@ -349,6 +349,10 @@ local function select_target(items: const {resolver.SourceModule}, roots: const 
   return InspectTarget.ready(items[1])
 end
 
+local function unknown_module(name: string): const {PgDiagnostic}
+  return {PgDiagnostic(nil, nil, nil, "error", "unknown project module '" .. name .. "'")}
+end
+
 local function module_entry(item: resolver.SourceModule): TirModuleEntry
   const paths: {string} = {}
   for i = 1, #item.unit.files do paths[i] = strip_project_prefix(item.unit.files[i].display_path) end
@@ -389,13 +393,17 @@ function Service:inspect_tir(files: {string: string}, module_name: string?,
   end
 
   const graph? = snap.graph
-  if not graph then return finish(snap.diagnostics, {}, {}, nil) end
+  if not graph then
+    if module_name and #module_name > 0 and #snap.diagnostics == 0 then
+      return finish(unknown_module(module_name), {}, {}, nil)
+    end
+    return finish(snap.diagnostics, {}, {}, nil)
+  end
   const items = sorted_modules(graph)
   for i = 1, #items do modules[i] = module_entry(items[i]) end
   local item: resolver.SourceModule
   case select_target(items, snap.roots, module_name)
-  when unknown(name) then
-    return finish({PgDiagnostic(nil, nil, nil, "error", "unknown project module '" .. name .. "'")}, {}, {}, nil)
+  when unknown(name) then return finish(unknown_module(name), {}, {}, nil)
   when unchecked(name) then
     selected = name
     return finish(snap.diagnostics, {}, {}, nil)
