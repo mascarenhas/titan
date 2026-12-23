@@ -14,7 +14,7 @@ import {Destination, compareTrees, files, runBrowser, sha, sourceDigest, sourceF
 import {external, verifyProof} from './bootstrap_stage.mjs';
 import {verifySeed} from './seed_integrity.mjs';
 
-const version = '0.7.0-1';
+const version = '0.7.1-1';
 const packages = ['titan', 'titan-browser'];
 const dir = path => { mkdirSync(path, {recursive: true}); return path; };
 const copy = (from, to) => { dir(dirname(to)); copyFileSync(from, to); };
@@ -180,7 +180,7 @@ function installBoth(output, prefix, tools, rows, rehearsal) {
       const ver = execFileSync(join(prefix, 'bin/titan-dts-gen'), ['--version'], {
         env: {HOME: tools.env.HOME, PATH: '/usr/bin:/bin'}, encoding: 'utf8',
       });
-      assert.equal(ver.trim(), 'titan-dts-gen 0.7.0');
+      assert.equal(ver.trim(), 'titan-dts-gen 0.7.1');
     }
     row.installed = list.length;
     console.log(`${pkg}: ${list.length} installed files verified against the private rock payload`);

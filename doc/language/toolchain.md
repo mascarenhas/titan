@@ -1,6 +1,6 @@
 # The `titanc` toolchain, linking, and coverage
 
-`titanc` is Titan 0.7.0's self-hosted compiler (ABI 3). It compiles dotted
+`titanc` is Titan 0.7.1's self-hosted compiler (ABI 3). It compiles dotted
 Titan module names directly to LLVM IR and object files through LLVM 23.1,
 queries C headers and compiles `--c-source` helpers through Clang 23.1, and
 links standalone executables, test runners, or library providers with LLD

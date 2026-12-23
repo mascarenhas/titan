@@ -144,7 +144,7 @@ local function manifest(bundle)
     end
     local missing = next(required)
     if missing then error("missing seed asset: " .. missing) end
-    return '{"format":1,"compiler":"0.7.0","abi":3,"protocols":["TPK1","TCQ6","TLE2","TLK2"],"files":[' ..
+    return '{"format":1,"compiler":"0.7.1","abi":3,"protocols":["TPK1","TCQ6","TLE2","TLK2"],"files":[' ..
         table.concat(rows, ",") .. "]}\n"
 end
 

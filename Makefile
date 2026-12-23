@@ -1,7 +1,7 @@
 .DELETE_ON_ERROR:
 .DEFAULT_GOAL := all
 
-# Titan 0.7.0 (ABI 3) — self-hosted developer, build, packaging, and test tooling.
+# Titan 0.7.1 (ABI 3) — self-hosted developer, build, packaging, and test tooling.
 #
 # Release and checkout builds delegate ABI 3 SDK construction to scripts/abi3.mk
 # and scripts/bootstrap_sdk.mjs (pinned LLVM/Clang 23.1, LLD, wasi-sdk 34,
@@ -15,7 +15,7 @@ make_shell_quote = '$(subst ','"'"',$(1))'
 make_shell_quote_value = '$(subst ','"'"',$(value $(1)))'
 
 TITAN_ABI_VERSION          := 3
-TITAN_VERSION              := 0.7.0
+TITAN_VERSION              := 0.7.1
 TITAN_ROCK_VERSION         := $(TITAN_VERSION)-1
 TITAN_VERSION_COMPONENTS   := $(subst ., ,$(TITAN_VERSION))
 TITAN_LIBRARY_VERSION      := $(word 1,$(TITAN_VERSION_COMPONENTS)).$(word 2,$(TITAN_VERSION_COMPONENTS))
@@ -287,7 +287,7 @@ bootstrap-update: ## Promote a verified bootstrap bundle into BOOTSTRAP_DEST
 	  BOOTSTRAP_VERIFIED=$(call make_shell_quote,$(BOOTSTRAP_VERIFIED)) \
 	  BOOTSTRAP_PROOF_SHA256=$(call make_shell_quote,$(BOOTSTRAP_PROOF_SHA256))
 
-pack-source-rocks: ## Pack and audit titan-0.7.0-1.src.rock and titan-browser-0.7.0-1.src.rock (Linux x64)
+pack-source-rocks: ## Pack and audit titan-0.7.1-1.src.rock and titan-browser-0.7.1-1.src.rock (Linux x64)
 	$(call make_shell_quote,$(TITAN_NODE)) scripts/pack_source_rocks.mjs pack \
 	  $(call make_shell_quote,$(BOOTSTRAP_ROCKS)) \
 	  $(call make_shell_quote,$(BOOTSTRAP_VERIFIED)) \

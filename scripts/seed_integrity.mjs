@@ -44,7 +44,7 @@ export function verifySeed(bundleDir, manifestPath, expectedDigest) {
   const bytes = readFileSync(manifestPath);
   requireSeed(createHash('sha256').update(bytes).digest('hex') === expectedDigest, 'manifest digest mismatch');
   const manifest = JSON.parse(bytes.toString('utf8'));
-  const header = {format: 1, compiler: '0.7.0', abi: 3, protocols: ['TPK1', 'TCQ6', 'TLE2', 'TLK2']};
+  const header = {format: 1, compiler: '0.7.1', abi: 3, protocols: ['TPK1', 'TCQ6', 'TLE2', 'TLK2']};
   requireSeed(Array.isArray(manifest?.files) && manifest.files.length <= 65535 &&
     bytes.equals(Buffer.from(JSON.stringify({...header, files: manifest.files}) + '\n')), 'format, compiler or protocol mismatch');
   const names = inventory(root);

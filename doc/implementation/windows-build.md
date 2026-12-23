@@ -1,14 +1,14 @@
 # Experimental Windows build
 
-For Titan 0.7.0 (ABI 3), Windows x64 builds target the MSYS2 **CLANG64**
+For Titan 0.7.1 (ABI 3), Windows x64 builds target the MSYS2 **CLANG64**
 environment with **LLVM 23.1**, **Clang 23.1**, **LLD** (`lld-link` /
 `clang -fuse-ld=lld`), **Node 26+** (with JSPI), CMake, Ninja, `pkg-config`,
 OpenSSL 3+, and native GNU Make 4.3+ (`mingw32-make`), with zero Python
 dependencies; browser builds additionally require `wasi-sdk` 34 and Binaryen
-133 (`wasm-opt`). Installed Windows 0.7.0 trees stage `bin/titanc.exe` →
+133 (`wasm-opt`). Installed Windows 0.7.1 trees stage `bin/titanc.exe` →
 `bin/titanc-driver.exe`, `libexec/titan/0.7/{llvm-worker,query}.exe`,
 `lib/titan/0.7/{target.tpk,sdk-files,titan.dll,titan-compiler.dll}`, and
-(when `titan-browser-0.7.0-1` is installed) `lib/titan-browser/0.7/`.
+(when `titan-browser-0.7.1-1` is installed) `lib/titan-browser/0.7/`.
 
 `Makefile.win` builds the native x64 Windows SDK, including controlled Lua,
 native dependency DLLs, and embedded runtime. For the installation and usage
@@ -585,7 +585,7 @@ other native dependency DLLs, unchanged import libraries, and headers.
 mingw32-make -f Makefile.win luarocks PREFIX=/c/Titan/sdk
 export LUAROCKS_CONFIG=C:/Titan/sdk/etc/luarocks/config-5.5.lua
 /c/Titan/sdk/bin/luarocks.exe --lua-version=5.5 \
-  --tree=C:/Titan/sdk make titan-0.7.0-1.rockspec
+  --tree=C:/Titan/sdk make titan-0.7.1-1.rockspec
 ```
 
 Users who already have compatible Lua and LuaRocks installations can run the
