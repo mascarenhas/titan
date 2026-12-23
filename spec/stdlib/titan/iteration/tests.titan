@@ -1,4 +1,5 @@
 local test = import "test"
+local gc = import "gc"
 local iteration = import "iteration"
 local support = import "support.common.titan"
 
@@ -152,4 +153,150 @@ function test_iteration_invalid_control_key(_context: test.Context)
   local key, item? =
     iteration.next<|value, integer|>(map, nil)
   test.assert(key == "answer" and item == 42)
+end
+
+-- Generic code whose parameter has a bound stores that Interface as a Map key
+-- and reads it from one, so a loop's key is not always the stored object.
+interface Tagged
+  function tag(): integer
+end
+interface Named
+  function tag(): integer
+  function name(): string
+end
+record Item
+  n: integer
+end
+function Item:tag(): integer return self.n end
+function Item:name(): string return "item" end
+union Choice
+  number(integer)
+  text(string)
+end
+function Choice:tag(): integer
+  case self when number(n) then return n when text(s) then return #s end
+end
+
+local function fill<|T: Tagged|>(map: {T: integer}, key: T, item: integer) map[key] = item end
+local function fill_named<|T: Named|>(map: {T: integer}, key: T, item: integer) map[key] = item end
+local function total<|T: Tagged|>(map: {T: integer}): (integer, integer)
+  local count, sum = 0, 0
+  for key, item in iteration.pairs(map) do
+    test.assert(key:tag() == item % 10)
+    count, sum = count + 1, sum + item
+  end
+  return count, sum
+end
+local function tagged(item: Tagged): value return item end
+local function named(item: Named): value return item end
+
+function test_iteration_reads_keys_that_generic_code_stored(_: test.Context)
+  const items: {Item: integer}, choices: {Choice: integer} = {}, {}
+  const one, two = Item(1), Item(2)
+  fill(items, one, 11); fill(items, two, 22); fill(items, Item(3), 33)
+  fill(choices, Choice.number(1), 11); fill(choices, Choice.text("ab"), 22)
+  local count, sum, seen = 0, 0, 0
+  for item, n in iteration.pairs(items) do
+    test.assert(item.n == n % 10)
+    if item == one or item == two then seen = seen + 1 end
+    count, sum = count + 1, sum + n
+  end
+  test.assert(count == 3 and sum == 66 and seen == 2)
+  count, sum = 0, 0
+  for choice, n in iteration.pairs(choices) do
+    test.assert(choice:tag() == n % 10)
+    count, sum = count + 1, sum + n
+  end
+  test.assert(count == 2 and sum == 33)
+end
+
+function test_iteration_in_generic_code_over_a_callers_keys(_: test.Context)
+  const items: {Item: integer} = {[Item(1)] = 11, [Item(2)] = 22, [Item(3)] = 33}
+  const count, sum = total(items)
+  test.assert(count == 3 and sum == 66)
+  const choices: {Choice: integer} = {[Choice.number(1)] = 11, [Choice.text("ab")] = 22}
+  const parts, whole = total(choices)
+  test.assert(parts == 2 and whole == 33)
+end
+
+-- One object can be several keys. Each is one entry, in any order.
+function test_iteration_visits_an_object_and_its_wrappers_once(_: test.Context)
+  for round = 1, 40 do
+    const map: {Item: integer} = {}
+    const item = Item(1)
+    if round % 2 == 0 then map[item] = 11; fill(map, item, 21); fill_named(map, item, 31)
+    else fill_named(map, item, 31); fill(map, item, 21); map[item] = 11 end
+    local count, sum = 0, 0
+    for key, n in iteration.pairs(map) do
+      test.assert(key == item and count < 3)
+      count, sum = count + 1, sum + n
+    end
+    test.assert(count == 3 and sum == 63)
+  end
+  -- Code with another bound cannot read the wrapper of the first.
+  const map: {Item: integer} = {}
+  fill_named(map, Item(1), 11)
+  support.assert_raises_contains(function() total(map) end, "Named")
+end
+
+function test_iteration_goes_on_after_the_current_key_is_deleted(_: test.Context)
+  const map: {Item: integer} = {}
+  for i = 1, 9 do fill(map, Item(i), i) end
+  const raw = (map as value) as {value: integer}
+  local count = 0
+  for item, n in iteration.pairs(map) do
+    for key, _ in iteration.pairs(raw) do
+      if key is Item and (key as Item) == item then raw[key] = nil end
+    end
+    gc.collect()
+    test.assert(item.n == n)
+    count = count + 1
+  end
+  test.assert(count == 9 and iteration.next(raw, nil) == nil)
+end
+
+function test_iteration_nests_and_restarts_over_wrapped_keys(_: test.Context)
+  const map: {Item: integer} = {}
+  for i = 1, 4 do fill(map, Item(i), i) end
+  local sum = 0
+  for _, a in iteration.pairs(map) do
+    for _, b in iteration.pairs(map) do sum = sum + a * b end
+  end
+  test.assert(sum == 100)
+
+  local step, state, control, _ = iteration.pairs(map)
+  const first? = step(state, control)
+  step(state, first)
+  const again? = step(state, nil)
+  test.assert(first ~= nil and first == again)
+  local count, key? = 0, again
+  while key do count = count + 1; key = step(state, key) end
+  test.assert(count == 4)
+
+  -- The same function can move to another Map, which starts from its own keys.
+  const other: {Item: integer} = {[Item(7)] = 7}
+  step(state, nil)
+  const only?, seven? = step(other, nil)
+  test.assert(only ~= nil and only.n == 7 and seven == 7 and step(other, only) == nil)
+end
+
+function test_iteration_resumes_only_from_the_same_object(_: test.Context)
+  const item = Item(1)
+  const stored = tagged(item)
+  const map: {value: integer} = {[stored] = 1}
+  local step, state, control, _ = iteration.pairs(map)
+  const refuse = function (key: value)
+    support.assert_raises_contains(function() step(state, key) end, "invalid key to 'next'")
+  end
+  test.assert(step(state, control) == stored)
+  refuse(Item(1))
+  refuse(named(item))
+  refuse(tagged(item))
+  refuse("absent")
+  test.assert(step(state, item) == nil)
+  refuse(item) -- the loop is over, so nothing is left to go on from
+
+  test.assert(step(state, nil) == stored)
+  const other: {value: integer} = {[stored] = 1}
+  support.assert_raises_contains(function() step(other, item) end, "invalid key to 'next'")
 end

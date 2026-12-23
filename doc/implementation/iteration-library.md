@@ -78,8 +78,9 @@ path rather than a guessed sequence of pops.
 
 ## Iterator tuple and option lowering
 
-`pairs` returns `(next, map, nil, nil)`. A nil first result stops a generic
-`for`; false is a valid `K` value and therefore continues. Although a successful
+`pairs` returns `(next, map, nil, nil)`, or a closure in place of `next` when the
+[keys can change carrier](#keys-that-change-carrier). A nil first result stops a
+generic `for`; false is a valid `K` value and therefore continues. Although a successful
 Map traversal always obtains a stored `V`, the direct API returns `V?` because
 exhaustion supplies nil in both result slots. Generic-for can force the first
 `K?` control result and a caller may request either `V?` or a nonnil `V` loop
@@ -92,6 +93,51 @@ produces an ordinary iteration with a nil `T?` item instead of signaling
 exhaustion. Assigning nil at the trailing position changes `#array` and therefore
 the final visited index. Both public helpers return nil close slots because they
 own no resource.
+
+## Keys that change carrier
+
+`lua_next` finds its place by the identity of the control key. A record or a
+union key can lose that identity on its way through a loop:
+
+- In generic code with `K: I`, reading a bare key wraps it, and each read makes a
+  new wrapper.
+- In code where `K` is a record or a union, reading an Interface wrapper [gives
+  the object inside](interfaces.md#reading-a-concrete-type).
+
+The body of `pairs` is erased, so it sees the stored key. It looks at the first
+key only. If that is not a record, a union or an Interface wrapper, then a loop
+whose key type is a nominal raises at once, and a loop with any other key type
+hands back the stored key. In that case `pairs` returns `next` itself, without
+allocating. Otherwise it returns a closure from `resume`, which remembers the Map
+and the last stored key. If the control key differs from that key, the closure
+goes on from the stored key, but only when all of these hold:
+
+- the Map is the one that produced the stored key;
+- one of the two keys is an Interface wrapper, and the other is the object inside
+  it. Two different wrappers never match, even around one object.
+
+Any other control key goes to `lua_next` unchanged and raises for an absent key.
+The closure drops both references when the Map is exhausted. A nil control key
+starts again.
+
+`nominal` reads the brand and the wrapped object with raw operations only. Its
+stack ledger is:
+
+| Operation | Stack effect and obligation |
+| --- | --- |
+| `lmacro_ttype` | Net zero, before any push. Only full userdata goes on. |
+| `lua_gettop`, deferred `lua_settop` | Save and restore the entry height. |
+| `lua_checkstack(L, 4)` | Reserve the key, its metatable, the brand and the wrapped object. |
+| `ffi.lua_pushtvalue(item)` | Push the key. |
+| `lua_getmetatable` | Push the metatable, if there is one. |
+| `lua_rawgetp(TITAN_BRAND)`, `lua_isinteger`, `lua_tointegerx` | Push the raw brand and read it. |
+| `lua_getiuservalue(-3, 2)` | Only for the `TITAN_INTERFACE` brand: push the wrapped object, or nil. |
+| `ffi.lua_totvalue` | Copy the object into a traced local. |
+
+No operation runs a metamethod.
+
+`iteration.next` cannot do the same, because it has no memory between calls. A
+direct `next<|K, V|>(map, key)` with such a key raises `invalid key to 'next'`.
 
 ## Closed projections and polluted storage
 

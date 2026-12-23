@@ -31,12 +31,61 @@ function next<|K, V|>(map: {K: V}, key: K?): (K?, V?)
   return next_key, next_value
 end
 
+-- The brand of a record, a union or an Interface wrapper, or 0 for any other
+-- value, and the object inside a wrapper.
+local function nominal(item: value): (integer, value)
+  -- Implementation notes: doc/implementation/iteration-library.md#keys-that-change-carrier
+  local raw: foreign TValue = item
+  if ffi.lmacro_ttype(raw) ~= ffi.LUA_TUSERDATA then return 0, nil end
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 4) == 0 then
+    raise "cannot reserve Lua stack for map iteration"
+  end
+
+  ffi.lua_pushtvalue(L, item)
+  if ffi.lua_getmetatable(L, -1) == 0 then return 0, nil end
+  ffi.lua_rawgetp(L, -1, ffi.TITAN_BRAND)
+  if ffi.lua_isinteger(L, -1) == 0 then return 0, nil end
+  const brand = ffi.lua_tointegerx(L, -1, nil) as integer
+  if brand == ffi.TITAN_RECORD or brand == ffi.TITAN_UNION then return brand, nil end
+  if brand ~= ffi.TITAN_INTERFACE then return 0, nil end
+  ffi.lua_getiuservalue(L, -3, 2)
+  return brand, ffi.lua_totvalue(L, -1)
+end
+
+local function wraps(outer: value, inner: value): boolean
+  const brand, object = nominal(outer)
+  return brand == ffi.TITAN_INTERFACE and object == inner
+end
+
+-- A Map can hold a record as a key where the loop's type is an Interface, or
+-- the other way around. The loop then hands back another object than the key
+-- that `next` found, so remember that key and go on from it.
+local function resume<|K, V|>(): function ({K: V}, K?): (K?, V?)
+  local owner: value, last: value = nil, nil
+  return function (map: {K: V}, key: K?): (K?, V?)
+    const state: value, control: value = map, key
+    local from? = key
+    if control ~= nil and control ~= last and state == owner
+        and (wraps(control, last) or wraps(last, control)) then
+      from = last
+    end
+    local next_key?, item? = next<|K, V|>(map, from)
+    if next_key == nil then owner, last = nil, nil
+    else owner, last = state, next_key end
+    return next_key, item
+  end
+end
+
 --- Create a generic-for iterator over every key and value in a Map.
 -- @param map Map to traverse; traversal order is unspecified.
 -- @return Iterator, Map state, nil initial control, and nil closer.
 -- @usage standard-library-iteration.md
 function pairs<|K, V|>(map: {K: V}):
     (function ({K: V}, K?): (K?, V?), {K: V}, nil, nil)
+  const first? = next(map, nil)
+  if nominal(first) ~= 0 then return resume<|K, V|>(), map, nil, nil end
   return next, map, nil, nil
 end
 
