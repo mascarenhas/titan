@@ -81,6 +81,14 @@ function test_item58_named_gc_surplus_finally_and_finite_generic(_: test.Context
   ]])
 end
 
+function test_a_raise_keeps_a_collectable_outparam(_: test.Context)
+  _m.check_raises_keep_outparams()
+  _m.check_failed_capture_keeps_outparam()
+  -- A new coroutine has no spare CallInfo, so calling the error handler
+  -- allocates before the handler runs.
+  run_lua("coroutine.wrap(m.check_failed_capture_keeps_outparam)()")
+end
+
 function test_item58_spread_nil_fill_and_variadic_optional_adjust_up(_: test.Context)
   test.assert(_m.opt_decl_i2f(7) == 7.5 and _m.opt_decl_i2f() == -1.0)
   run_lua([[

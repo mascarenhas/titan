@@ -398,6 +398,18 @@ local len = #heap_pkt.items                             -- n (bounds-checked)
 
 Locals and parameters whose mutable C address was exposed (via an out-parameter, pointer-to-pointer out-parameter, or array decay) keep a single stable storage home across `raise` and `catch`. When a C or Titan callee writes through that address before raising, `defer` and `catch` blocks observe those writes rather than a stale pre-call value.
 
+This includes a collectable value that C has just created and that only the out-parameter refers to. Titan captures the traceback with the garbage collector stopped, and it roots `foreign TValue` and `foreign *Udata` storage again before `defer` or `catch` runs. A C function can therefore write the value and call `lua_error` at once, with the error object already on the Lua stack:
+
+```c
+lua_pushliteral(L, "no more items");      /* the error object comes first */
+lua_newuserdatauv(L, size, 0);
+setobj(L, out, s2v(L->top.p - 1));        /* out is the foreign TValue's address */
+lua_pop(L, 1);
+lua_error(L);
+```
+
+C storage is not a root until then. Any other allocation between the write and the raise can collect the value, so keep the value on the Lua stack across it. `luaL_error` is such a case, because it formats its message before it raises. The same applies to code that runs on the way to the function that owns the storage, such as a `defer` in a function between it and the C call.
+
 ## Native C storage in records and unions
 
 Titan records and unions can store native C scalars, pointers, and complete non-GC C structs, unions, and fixed arrays directly inside the nominal userdata without boxing each field as a Lua value.

@@ -110,6 +110,11 @@ typedef struct lua_longjmp {
 typedef void (*titan_protected_body)(lua_State *L, void *env);
 TITAN_RUNTIME_FUNC TITAN_NOINLINE int titan_protect(lua_State *L,
     titan_protected_body body, void *env, int cleanup);
+/* Run an allocating step of a raise with every collection off: until a landing
+** republishes its roots, a collectable value may live only in C storage. The
+** caller throws a returned error status, whose object is on top. */
+TITAN_RUNTIME_FUNC TITAN_COLD int titan_uncollected(lua_State *L,
+    titan_protected_body body, void *env);
 /* For an ordinary error, close at the entry top, protecting a pending
 ** cleanup against abandonment during __close. Returns the possibly
 ** replaced error status, or TITAN_STATUS_UNWIND. On that jump republish

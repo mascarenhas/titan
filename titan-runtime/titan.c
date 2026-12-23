@@ -2744,50 +2744,20 @@ static int titan_trace_pinned(lua_State *L) {
   return pinned;
 }
 
-#ifdef TITAN_TARGET_BROWSER
-/* The entire allocating merge/publication is protected, not only JS capture.
-** Independent states share storage but a nested attempt owns none of it. */
-static void titan_browser_trace_generate(lua_State *L, void *ud) {
-    luaL_Buffer buf;
-    int capture_status = *(int *)ud;
-    lua_pushliteral(L, TITAN_BACKTRACE_KEY);
-    luaL_buffinit(L, &buf);
-    titan_push_unified_trace(L, &buf, capture_status);
-    luaL_pushresult(&buf);
-    lua_rawset(L, LUA_REGISTRYINDEX);
-}
-#endif
-
-/* Implementation notes: doc/implementation/error-handling.md#runtime-trace-model */
-int errorhandler(lua_State *L) {
+/* Everything the error handler allocates. */
+static void titan_capture_error(lua_State *L, void *ud) {
   int top = lua_gettop(L);
+  luaL_Buffer buf;
+  /* luaG_errormsg makes this replacement too, but only after the handler
+  ** returns, when an emergency collection could run again. */
+  if (lua_isnil(L, top)) {
+    lua_pushliteral(L, "<no error object>");
+    lua_replace(L, top);
+  }
   /* Pin discipline (A.5): a pinned slot belongs to a pending re-raise and must
   ** be preserved verbatim; only an unpinned (fresh) error regenerates it. This
   ** replaces the old always-overwrite (last-write-wins) behavior. */
-  if (titan_trace_pinned(L)) {
-    lua_settop(L, top);
-    return 1;  /* keep existing TITAN_BACKTRACE_KEY slot; error obj stays on top */
-  }
-
-#ifdef TITAN_TARGET_BROWSER
-  {
-    CallInfo *ci = L->ci;
-    lu_byte allowhook = L->allowhook;
-    ptrdiff_t errfunc = L->errfunc;
-    int nested = titan_browser_trace_in_use;
-    int capture_status = nested ? 2 : 0;
-    TStatus status;
-    if (!nested) titan_browser_trace_in_use = 1;
-    status = luaD_rawrunprotected(L, titan_browser_trace_generate, &capture_status);
-    if (!nested) titan_browser_trace_in_use = 0;
-    L->ci = ci;
-    L->allowhook = allowhook;
-    L->errfunc = errfunc;
-    if (status != LUA_OK) luaD_throw(L, status);
-    lua_settop(L, top);
-    return 1;
-  }
-#else
+  if (titan_trace_pinned(L)) return;
   /* Regenerate the raw traceback slot. luaL_Buffer lives on the stack from
   ** luaL_buffinit on and must stay at the top while in use, so push everything
   ** else first. */
@@ -2798,13 +2768,15 @@ int errorhandler(lua_State *L) {
   const char *lua_trace = lua_tostring(L, -1);
 #endif
   lua_pushliteral(L, TITAN_BACKTRACE_KEY);
-  luaL_Buffer buf;
   luaL_buffinit(L, &buf);
-#if defined(TITAN_HAVE_LIBBACKTRACE) || defined(TITAN_TARGET_BROWSER)
   /* ONE intermingled, innermost->outer trace: the CallInfo chain
-  ** supplies every Lua frame, libbacktrace supplies the Titan native frames
-  ** spliced at the entry-wrapper boundaries. No separate "C traceback:" section,
-  ** no collapsed [Lua] marker. */
+  ** supplies every Lua frame, the trace backend supplies the Titan native
+  ** frames spliced at the entry-wrapper boundaries. No separate "C traceback:"
+  ** section, no collapsed [Lua] marker. */
+#if defined(TITAN_TARGET_BROWSER)
+  titan_push_unified_trace(L, &buf, *(const int *)ud);
+#elif defined(TITAN_HAVE_LIBBACKTRACE)
+  (void)ud;
   titan_push_unified_trace(L, &buf);
 #else
   /* Fallback (no libbacktrace, e.g. musl/Alpine): store raw Lua traceback lines
@@ -2817,6 +2789,7 @@ int errorhandler(lua_State *L) {
 #if !defined(_WIN32)
     char **bt;
 #endif
+    (void)ud;
     titan_add_raw_lua_trace(&buf, &wrote_any, lua_trace);
 #if defined(_WIN32)
     /* Without libbacktrace, preserve Lua frames and report native addresses. */
@@ -2838,9 +2811,46 @@ int errorhandler(lua_State *L) {
 #endif
   luaL_pushresult(&buf);
   lua_rawset(L, LUA_REGISTRYINDEX);
-  lua_settop(L, top);
-  return 1;
+}
+
+/* GCSTPGC stops ordinary collections and gcstopem emergency ones. Restore both
+** whether the body returns or raises. */
+int titan_uncollected(lua_State *L, titan_protected_body body, void *env) {
+  global_State *g = G(L);
+  CallInfo *ci = L->ci;
+  lu_byte allowhook = L->allowhook;
+  ptrdiff_t errfunc = L->errfunc;
+  lu_byte gcstp = g->gcstp, gcstopem = g->gcstopem;
+  TStatus status;
+  g->gcstp = cast_byte(gcstp | GCSTPGC);
+  g->gcstopem = 1;
+  status = luaD_rawrunprotected(L, body, env);
+  g->gcstp = gcstp;
+  g->gcstopem = gcstopem;
+  L->ci = ci;
+  L->allowhook = allowhook;
+  L->errfunc = errfunc;
+  return status;
+}
+
+/* Implementation notes: doc/implementation/error-handling.md#runtime-trace-model */
+int errorhandler(lua_State *L) {
+  int top = lua_gettop(L);
+  int status;
+#ifdef TITAN_TARGET_BROWSER
+  /* Independent states share the capture storage, but a nested attempt owns
+  ** none of it. */
+  int nested = titan_browser_trace_in_use;
+  int capture_status = nested ? 2 : 0;
+  titan_browser_trace_in_use = 1;
+  status = titan_uncollected(L, titan_capture_error, &capture_status);
+  titan_browser_trace_in_use = nested;
+#else
+  status = titan_uncollected(L, titan_capture_error, NULL);
 #endif
+  if (status != LUA_OK) luaD_throw(L, (TStatus)status);
+  lua_settop(L, top);  /* error obj stays on top */
+  return 1;
 }
 
 /* Keep the only returns-twice call in this live runtime frame. A body can
@@ -2854,6 +2864,10 @@ int titan_protect(lua_State *L, titan_protected_body body, void *env,
   lu_byte allowhook = L->allowhook;
   ptrdiff_t errfunc = L->errfunc;
   lua_longjmp lj;
+  /* Calling the error handler takes a CallInfo. Allocating it at the raise could
+  ** run an emergency collection before the handler can stop the collector, so
+  ** have one ready; a collection always keeps the first spare. */
+  if (L->ci->next == NULL) (void)luaE_extendCI(L, 0);
   lj.previous = previous;
   lj.status = cleanup ? TITAN_STATUS_FINALLY : LUA_OK;
   L->errorJmp = &lj;
