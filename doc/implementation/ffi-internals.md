@@ -137,6 +137,17 @@ lowering are called directly from LLVM IR without generating an adapter shim.
 - **Missing query service:** attempting to typecheck a module with
   `foreign import` when `queries == nil` fails cleanly with `MissingQueries`
   rather than silently degrading C types.
+- **Exported scope storage:** `State:public_type` (`checker/records.titan`)
+  refuses a public record field, union part, or function that holds a
+  `titan_scope` by value (`PrivateCType`), because importers cannot lay it out.
+  A `local` field, a pointer, an `owned *titan_scope`, and a
+  `titan_scope_token` still export. So does a header aggregate that contains a
+  scope, since its importers include the header.
+- **C aggregates in logical operators:** a struct or union has no truth value,
+  so `State:condition` refuses one where a boolean is required
+  (`ConditionType`). `and` with a left side that can be falsy yields `nil`, so
+  `State:logical` also refuses a struct, union, or fixed array on its right
+  (`LogicalType`). An array without an extent is a pointer and stays valid.
 - **Cross-module C type identity:** `cmodel.Origin` tags every `struct`,
   `union`, `enum`, and `typedef` with its logical root-map role and relative
   header path (for example `pack:lobject.h` for Lua's `TValue`/`Udata` vs. a
