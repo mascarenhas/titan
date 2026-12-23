@@ -1,6 +1,7 @@
 local lua = import "lua"
 local test = import "test"
 local m = import "compiler_tests.execution.callable_values_mod"
+local b = import "compiler_tests.execution.bounded_callables_mod"
 
 function test_closures_over_unnamed_imported_nominals(_: test.Context)
   test.assert(m.applied() == "named")
@@ -18,4 +19,34 @@ local ok, err = pcall(f, 42)
 assert(not ok and tostring(err):find("Row", 1, true), tostring(err))
 ]])
   chunk()
+end
+
+function test_callables_convert_constrained_parameters(_: test.Context)
+  test.assert(b.field_result() == 4 and b.field_parameter() == 5 and b.union_part() == 4)
+  const a, c = b.interface_field()
+  test.assert(a == 8 and c == 10)
+  const late, maybe = b.optional_reads()
+  test.assert(late == 7 and maybe == 8)
+  test.assert(b.generic_body() == 6 and b.method_result() == 7 and b.field_write() == 12)
+  const absent, inner, outer = b.optional_field()
+  test.assert(absent == -1 and inner == 4 and outer == 9)
+  const applied, same = b.callback()
+  test.assert(applied == 4 and same)
+  test.assert(b.generic_value() == 6 and b.returned() == 5 and b.nested() == 12)
+  const listed, spread = b.variadic()
+  test.assert(listed == 8 and spread == 8)
+  const once, both, all = b.flexible()
+  test.assert(once == 4 and both == 5 and all == 12)
+  test.assert(b.callback_error() == "boom" and b.under_collection() == 600)
+  const number, text = b.two_applications()
+  test.assert(number == 3 and text == "t")
+end
+
+function test_generic_code_builds_generic_interfaces(_: test.Context)
+  const number, text, count, missing, wrapped = b.generic_witness()
+  test.assert(number == 4 and text == "s" and count == 3 and missing == -1 and wrapped == "w")
+  const method, field, inside = b.constrained_witness()
+  test.assert(method == 4 and field == 4 and inside == 4)
+  const run, rest, step, own = b.witness_callables()
+  test.assert(run == 8 and rest == 9 and step == 2 and own == 5)
 end

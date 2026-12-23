@@ -1,0 +1,128 @@
+-- A constrained parameter is its Interface in generic code and the concrete type
+-- in a caller's. Callables that mention it convert between the two when they
+-- cross, and so do witnesses that generic code builds for its own parameters.
+local gc = import "gc"
+local o = import "compiler_tests.execution.bounded_callables_owner"
+
+-- These read a member of an application that this module never writes.
+function field_result(): integer return o.slot().make(4).n end
+function field_parameter(): integer return o.slot().use(o.slot().make(5)) end
+function union_part(): integer
+  case o.pick()
+  when one(f) then return f(o.Mark<|string|>(3)).n
+  when none() then return -1
+  end
+end
+function optional_reads(): (integer, integer)
+  local a, c = -1, -1
+  const step? = o.late().step
+  if step then a = step(o.Mark<|{integer}|>(6)).n end
+  case o.maybe() when some(f) then if f then c = f(o.Mark<|{string}|>(7)).n end end
+  return a, c
+end
+function interface_field(): (integer, integer)
+  const has: o.HasFn<|o.Mark<|float|>|> = o.fn_box()
+  return o.use_fn(o.fn_box(), 4), has.f(o.Mark<|float|>(5)).n
+end
+
+function generic_body(): integer return o.slot():run(6) end
+function method_result(): integer return o.slot():maker()(7).n end
+function optional_field(): (integer, integer, integer)
+  const slot = o.slot()
+  const absent = slot:maybe(3)
+  slot.both = function (x: o.Mark<|integer|>): o.Mark<|integer|> return o.Mark<|integer|>(x.n + 1) end
+  const both? = slot.both
+  return absent, slot:maybe(3), both and both(o.Mark<|integer|>(8)).n or -1
+end
+function field_write(): integer
+  const slot = o.slot()
+  slot.make = function (n: integer): o.Mark<|integer|> return o.Mark<|integer|>(n * 3) end
+  return slot.make(4).n
+end
+
+local type Flag = o.Mark<|boolean|>
+local function inc(x: Flag): Flag return Flag(x.n + 1) end
+local function dbl(x: Flag): Flag return Flag(x.n * 2) end
+
+function callback(): (integer, boolean)
+  const x = Flag(3)
+  return o.apply(x, inc).n, o.apply(x, function (y: Flag): Flag return y end) == x
+end
+function generic_value(): integer
+  const apply: function (Flag, function (Flag): Flag): Flag = o.apply
+  return apply(Flag(3), dbl).n
+end
+function variadic(): (integer, integer)
+  const steps = {inc, dbl}
+  return o.chain(Flag(3), inc, dbl).n, o.chain(Flag(3), ...steps).n
+end
+function returned(): integer return o.twice(inc)(Flag(3)).n end
+function flexible(): (integer, integer, integer)
+  const once, both = o.pair(inc)
+  const all = {o.pair(dbl)}
+  return once(Flag(3)).n, both(Flag(3)).n, all[2](Flag(3)).n
+end
+function nested(): integer
+  return o.visit(Flag(1), function (f: function (Flag): integer): Flag return Flag(f(Flag(2))) end).n
+end
+function callback_error(): string
+  o.apply(Flag(3), function (_: Flag): Flag raise "boom" end)
+  return "no error"
+catch
+  return error as string
+end
+function under_collection(): integer
+  const step = o.twice(inc)
+  local x = Flag(0)
+  for i = 1, 300 do
+    x = step(x)
+    if i % 50 == 0 then gc.collect() end
+  end
+  return x.n
+end
+
+-- Two applications of one pair of declarations have different adapters.
+function two_applications(): (integer, string)
+  const f = o.through(function (x: o.Holds<|integer|>): o.Holds<|string|> return o.Holds<|string|>("s" .. x.shown, x.n) end,
+                      function (y: o.Holds<|string|>): o.Holds<|integer|> return o.Holds<|integer|>(#y.shown, y.n) end)
+  const number = o.read_with(f(o.Holds<|integer|>(12, 1)), function (x: o.Holds<|integer|>): integer return x.shown end)
+  const text = o.read_with(o.Holds<|string|>("t", 1), function (x: o.Holds<|string|>): string return x.shown end)
+  return number, text
+end
+
+function reads<|U|>(x: o.Holds<|U|>): o.Reads<|U|> return x end
+function shows<|U|>(x: o.Holds<|U|>): o.Shows<|U|> return x end
+function reads_tagged<|U: o.Base|>(x: o.Holds<|U|>): o.Reads<|U|> return x end
+function shows_tagged<|U: o.Base|>(x: o.Holds<|U|>): o.Shows<|U|> return x end
+function read_tag<|U: o.Base|>(x: o.Holds<|U|>): integer
+  const y: o.Reads<|U|> = x
+  return y:read():tag()
+end
+
+record Wrapped<|U|>
+  const held: o.Holds<|U|>
+end
+function Wrapped:get(): U return (self.held as o.Reads<|U|>):read() end
+
+function generic_witness(): (integer, string, integer, integer, string)
+  const list = reads(o.Holds<|{integer}|>({1, 2, 3}, 1)):read()
+  const missing? = reads(o.Holds<|integer?|>(nil, 1)):read()
+  return reads(o.Holds<|integer|>(4, 1)):read(), shows(o.Holds<|string|>("s", 1)).shown, #list, missing or -1,
+         Wrapped<|string|>(o.Holds<|string|>("w", 1)):get()
+end
+local function runs<|U: o.Base|>(x: o.Actor<|U|>): o.Runs<|U|> return x end
+local function steps<|U: o.Base|>(x: o.Actor<|U|>): o.Steps<|U|> return x end
+local function run_inside<|U: o.Base|>(x: o.Actor<|U|>): U
+  const y: o.Runs<|U|> = x
+  return (y:run(x.step))
+end
+function witness_callables(): (integer, integer, integer, integer)
+  const actor = o.Actor<|Flag|>(Flag(4), inc)
+  const first, second = runs(actor):run(dbl, Flag(9))
+  return first.n, second.n, steps(actor).step(Flag(1)).n, run_inside(actor).n
+end
+-- The value comes back as the caller's own type, not as the bound's Interface.
+function constrained_witness(): (integer, integer, integer)
+  const x = o.Holds<|Flag|>(Flag(4), 1)
+  return reads_tagged(x):read().n, shows_tagged(x).shown.n, read_tag(x)
+end

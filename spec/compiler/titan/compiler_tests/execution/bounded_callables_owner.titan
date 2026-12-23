@@ -1,0 +1,106 @@
+-- Declarations whose constrained parameters bounded_callables_mod meets inside
+-- callables, and records it converts to generic Interfaces.
+interface Base
+  function tag(): integer
+end
+interface Reads<|V|>
+  function read(): V
+end
+interface Shows<|V|>
+  shown: V
+end
+
+-- A module proves each Mark<|K|> separately, so one case cannot cover another.
+record Mark<|K|>
+  const n: integer
+end
+function Mark:tag(): integer return self.n end
+
+record Slot<|T: Base|>
+  make: function (integer): T
+  use: function (T): integer
+  both: (function (T): T)?
+end
+function Slot:run(n: integer): integer return self.use(self.make(n)) end
+function Slot:maybe(n: integer): integer
+  const both? = self.both
+  return both and both(self.make(n)):tag() or -1
+end
+function Slot:maker(): function (integer): T return self.make end
+
+union Pick<|T: Base|>
+  one(function (T): T)
+  none()
+end
+interface HasFn<|U: Base|>
+  f: function (U): U
+end
+record FnBox
+  const f: function (Mark<|float|>): Mark<|float|>
+end
+
+function slot(): Slot<|Mark<|integer|>|>
+  return { make = function (n: integer): Mark<|integer|> return Mark<|integer|>(n) end,
+           use = function (x: Mark<|integer|>): integer return x.n end, both = nil }
+end
+function pick(): Pick<|Mark<|string|>|>
+  return Pick<|Mark<|string|>|>.one(function (x: Mark<|string|>): Mark<|string|> return Mark<|string|>(x.n + 1) end)
+end
+function fn_box(): FnBox
+  return FnBox(function (x: Mark<|float|>): Mark<|float|> return Mark<|float|>(x.n * 2) end)
+end
+-- A module that only reads these optional callables still needs their proof.
+record Late<|T: Base|>
+  const step: (function (T): T)?
+end
+union Maybe<|T: Base|>
+  some((function (T): T)?)
+end
+local type Early = Mark<|{integer}|>
+function late(): Late<|Mark<|{integer}|>|>
+  return Late<|Early|>(function (x: Early): Early return Early(x.n + 1) end)
+end
+local type Other = Mark<|{string}|>
+function maybe(): Maybe<|Mark<|{string}|>|>
+  return Maybe<|Other|>.some(function (x: Other): Other return Other(x.n + 1) end)
+end
+
+function use_fn(x: HasFn<|Mark<|float|>|>, n: integer): integer return x.f(Mark<|float|>(n)).n end
+
+function apply<|T: Base|>(x: T, f: function (T): T): T return f(x) end
+function chain<|T: Base|>(x: T, ...: function (T): T): T
+  const steps = {...}
+  for i = 1, #steps do x = steps[i](x) end
+  return x
+end
+function twice<|T: Base|>(f: function (T): T): function (T): T
+  return function (x: T): T return f(f(x)) end
+end
+function pair<|T: Base|>(f: function (T): T): (...: function (T): T) return f, twice(f) end
+function through<|A: Base, B: Base|>(f: function (A): B, g: function (B): A): function (A): A
+  return function (x: A): A return g(f(x)) end
+end
+function visit<|T: Base|>(x: T, f: function (function (T): integer): T): T
+  return f(function (y: T): integer return x:tag() * 10 + y:tag() end)
+end
+function read_with<|V, T: Reads<|V|>|>(x: T, f: function (T): V): V return f(x) end
+
+-- Interfaces that a generic Actor satisfies for each argument.
+interface Runs<|T: Base|>
+  function run(step: function (T): T, ...: T): (...: T)
+end
+interface Steps<|T: Base|>
+  step: function (T): T
+end
+record Actor<|T: Base|>
+  const start: T
+  const step: function (T): T
+end
+function Actor:run(step: function (T): T, ...: T): (...: T) return step(self.start), ... end
+
+record Holds<|V|>
+  const shown: V
+  const n: integer
+end
+function Holds:tag(): integer return self.n end
+function Holds:read(): V return self.shown end

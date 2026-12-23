@@ -74,6 +74,33 @@ cleanly separated:
   strict signature), converting parameters/results according to the frozen
   `adapter` plan before calling the underlying source.
 
+### Callables over a constrained parameter
+
+A parameter `T: I` erases to `I` in its declaration and to the concrete nominal
+in an application, so a callable that mentions it has two carriers. For
+`T = Impl`, `function (T): T` is `function (I): I` in generic code and
+`function (Impl): Impl` in the caller's. Neither signature alone says which
+witness joins them.
+
+`physical.titan` keeps the application (`Applied`: schemes and type arguments)
+next to the declared type wherever a callable crosses: arguments, results,
+fields, union parts, vararg and flexible tails, and generic functions used as
+values. `relay_component` then plans each constrained position as:
+
+- `unwrap(Impl)` where the value leaves generic code, and
+- `wrapper(Impl, I)` where it enters, naming the exact applied pair.
+
+The verifier accepts these two component plans only in physical IR. The checker
+still never lifts an Interface conversion into a callable.
+
+A module needs the `(Impl, I)` witness even to **read** such a member, because
+the callable's parameters travel into generic code.
+`State:require_member` (`checker/interfaces.titan`) records that proof.
+
+An optional callable is relayed only when a bound separates its carriers.
+Otherwise it keeps its identity, and the strict relay checks each call. Callables
+inside Arrays and Maps are never relayed, since the container is shared.
+
 ---
 
 ## Runtime eligibility and fallback

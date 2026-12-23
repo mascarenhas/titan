@@ -12,6 +12,7 @@ end
 
 local record Pair
   const witness: types.Witness
+  const erased: types.Witness -- the mappings its code runs
   const concrete: types.Owner
   const target: InterfacePlan
   const create: Function
@@ -137,6 +138,7 @@ local function Image:emit_interfaces(payload: integer)
 end
 
 local function Image:plan_witnesses(ir: tir.TirModule)
+  const erased = physical.erased_witnesses(ir)
   for i = 1, #ir.witnesses do
     const witness = ir.witnesses[i]
     const actual, expected = owner_of(witness.concrete), owner_of(witness.interface_type)
@@ -161,7 +163,7 @@ local function Image:plan_witnesses(ir: tir.TirModule)
       end
     end
     const entries = self:array(methods as const {integer}, stem .. ".methods")
-    self.pairs[i] = Pair(witness, actual, target, create, entries, adapters)
+    self.pairs[i] = Pair(witness, erased[i], actual, target, create, entries, adapters)
   end
 end
 
@@ -234,21 +236,21 @@ local function Image:wrap_interface(state: integer, module: integer, source_valu
   return self:unbox(to, result)
 end
 
-local function Image:factory(pair: Pair)
+local function Image:factory(pair: Pair, site: source.Span?)
   const fn = pair.create
   self:start(fn)
   const state, module, concrete, output = self:parameter(fn, 0), self:parameter(fn, 1), self:parameter(fn, 2), self:parameter(fn, 3)
-  const n = #pair.witness.fields
+  const n = #pair.erased.fields
   const base = self:helper(abi.Helper.values_open(), {state, self:int(n + 1)})
   for i = 1, n do
-    const item = pair.witness.fields[i]
+    const item = pair.erased.fields[i]
     const plan = self.records[record_name(pair.concrete)]
     const where = plan.storage[item.source.logical_index]
     const field = plan.types[item.source.logical_index]
     const input = self:read_field(state, concrete, where, field)
     const dest = pair.target.fields[i].ty
     const value = self:boundary(fn, state, module, input, field, item.source.ty, item.target.ty,
-                                dest, item.adjustment, pair.site)
+                                dest, item.adjustment, site)
     self:box_carrier(state, self:root_at(state, base, i), dest, value)
   end
   const methods = #pair.witness.methods * self.pointer_bytes
@@ -269,11 +271,11 @@ end
 local function Image:emit_witnesses(fallback: source.Span?)
   for i = 1, #self.pairs do
     const pair = self.pairs[i]
-    self:factory(pair)
+    self:factory(pair, pair.site or fallback)
     for j = 1, #pair.witness.methods do
       const fn? = pair.adapters[j]
       if fn then
-        const mapping = pair.witness.methods[j]
+        const mapping = pair.erased.methods[j]
         const entry? = pair.target.entries[j]
         const site? = pair.site or (entry and entry.span) or fallback
         const display = record_name(pair.target.owner) .. ":" .. mapping.target.name ..

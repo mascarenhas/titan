@@ -121,7 +121,7 @@ local function find_variant(variants: const {types.Variant}, name: string): type
   return nil
 end
 
-local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ctx: types.Substitution?,
+local function Frame:case_binding(owner: types.Owner, variant: types.Variant, whole: types.Type, scheme: types.Scheme?,
                                    written: syntax.CaseBinding, index: integer, named: boolean): CaseBinding?
   local part: types.Field?
   if named then
@@ -145,8 +145,11 @@ local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ct
     end
     return nil
   end
-  local ty = ctx and ctx:rewrite(part.ty) or part.ty
-  if ty ~= part.ty then self.state:require_projection(variant.constructor.erased.inputs[part.logical_index + 1], ty) end
+  local ty = part.ty
+  if scheme then
+    case whole when nominal(_, args) then ty = types.instantiate(scheme, args):rewrite(ty) end
+    if ty ~= part.ty then self.state:require_member(scheme, whole, part.ty, ty, written.name.span) end
+  end
   -- Like a field read, an embedded C part binds a borrowed pointer into the
   -- payload: assigning the binder rebinds the pointer, never the bytes.
   const embedded? = embedded_type(ty)
@@ -155,10 +158,10 @@ local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ct
 end
 
 local function Frame:case_arm(owner: types.Owner, variant: types.Variant, arm: syntax.CaseArm,
-                               ctx: types.Substitution?): CaseArm
+                               whole: types.Type, scheme: types.Scheme?): CaseArm
   const names: {CaseBinding} = {}
   for i = 1, #arm.bindings do
-    const binding? = self:case_binding(owner, variant, ctx, arm.bindings[i], i, arm.is_named)
+    const binding? = self:case_binding(owner, variant, whole, scheme, arm.bindings[i], i, arm.is_named)
     if binding then names[#names + 1] = binding end
   end
   const ctor = variant.constructor
@@ -202,11 +205,10 @@ local function ExitSet:apply(frame: Frame)
 end
 
 local function Frame:dispatch(subject: Expression, shape: types.Export, owner: types.Owner,
-                              variants: const {types.Variant}, total: integer, args: const {types.Type},
+                              variants: const {types.Variant}, total: integer,
                               written: const {syntax.CaseArm}, otherwise: syntax.Block?): StatementKind
   const arms: {CaseArm}, seen: {string: source.Span} = {}, {}
   const scheme? = shape:scheme()
-  const ctx? = scheme and types.instantiate(scheme, args)
   const exits = ExitSet(self.pending, {}, false)
   local matched = 0
   for i = 1, #written do
@@ -223,7 +225,7 @@ local function Frame:dispatch(subject: Expression, shape: types.Export, owner: t
                            "', previous one at " .. location(previous))
       else seen[key], matched = arm.span, matched + 1 end
       const child = self:fork()
-      arms[#arms + 1] = child:case_arm(owner, variant, arm, ctx)
+      arms[#arms + 1] = child:case_arm(owner, variant, arm, subject.ty, scheme)
       exits:add(child)
     end
   end
@@ -253,7 +255,7 @@ local function Frame:case_of(input: syntax.Expr, arms: const {syntax.CaseArm}, o
         const subject? = self.state:adjust(value, ty, "case expression")
         if not subject then return nil end
         self.state:require_entry(owner.module, item)
-        return self:dispatch(subject, item, owner, variants, total, args, arms, otherwise)
+        return self:dispatch(subject, item, owner, variants, total, arms, otherwise)
       end
     elseif self.state:hidden_owner(owner, input.span, "CaseType") then return nil end
   end
