@@ -916,17 +916,17 @@ await runCases(logFile, [
     assert(srcInventory.includes('scripts/titan_install.lua'));
     assert(srcInventory.includes('vendor/libbacktrace/dependencies.tsv'));
     assert(srcInventory.includes('vendor/windows-native/dependencies.tsv'));
-    for (const rsName of ['titan-0.7.0-1.rockspec', 'titan-browser-0.7.0-1.rockspec']) {
+    for (const rsName of ['titan-0.7.1-1.rockspec', 'titan-browser-0.7.1-1.rockspec']) {
       const checkLua = spawnSync(luaBin, [
         '-E', '-e',
         `local env = {}; assert(loadfile(${JSON.stringify(join(repo, rsName))}, "t", env))(); ` +
-        'assert(env.rockspec_format == "3.0" and env.version == "0.7.0-1" and env.hooks.post_install:find("titan_install.lua", 1, true))',
+        'assert(env.rockspec_format == "3.0" and env.version == "0.7.1-1" and env.hooks.post_install:find("titan_install.lua", 1, true))',
       ], { cwd: repo, env: cleanMakeEnv(), encoding: 'utf8' });
       assert.equal(checkLua.status, 0, checkLua.stderr);
     }
     // Live titan_install.lua publish & uninstall preserves unrelated tree files and removes only Titan files
     const lc = join(root, 'lifecycle-1827');
-    const rockPriv = join(lc, 'rocks/titan/0.7.0-1');
+    const rockPriv = join(lc, 'rocks/titan/0.7.1-1');
     const treePref = join(lc, 'tree');
     write(join(rockPriv, 'titan-sdk/include/titan.h'), 'hdr\n');
     write(join(rockPriv, 'titan-sdk/lib/titan/0.7/target.tpk'), 'tpk\n');

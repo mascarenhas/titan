@@ -173,7 +173,7 @@ export async function verifyProof(root, expected) {
   const bytes = readFileSync(join(root, 'proof.json'));
   assert.equal(digest(bytes), expected, 'bootstrap proof digest mismatch');
   const proof = JSON.parse(bytes);
-  assert(proof.format === 1 && proof.compiler === '0.7.0' && proof.abi === 3 &&
+  assert(proof.format === 1 && proof.compiler === '0.7.1' && proof.abi === 3 &&
     proof.transport === 'TS1' && ['validation', 'production'].includes(proof.profile), 'incorrect bootstrap proof');
   for (const key of ['linux', 'browser']) assert.match(proof.targets[key], /^[a-f0-9]{64}$/);
   assert.deepEqual(Object.keys(proof.receipts), order, 'incomplete bootstrap stage ledger');
@@ -239,7 +239,7 @@ async function prove(work, distfiles, image, sourceHash) {
     const prefix = join(root, 'prefix');
     assert.deepEqual(snapshot(prefix), result.files, 'SDK changed before publication');
     const sdk = dir(join(root, 'installed'));
-    const owner = dir(join(root, 'package', browser ? 'titan-browser' : 'titan', '0.7.0-1'));
+    const owner = dir(join(root, 'package', browser ? 'titan-browser' : 'titan', '0.7.1-1'));
     cpSync(prefix, join(owner, 'titan-sdk'), {recursive: true});
     run(lua, ['-E', 'scripts/titan_install.lua', 'publish', owner, sdk, tools, bin(tools, 'luarocks')], src);
     const list = `lib/${browser ? 'titan-browser' : 'titan'}/0.7/sdk-files`;
@@ -277,7 +277,7 @@ async function prove(work, distfiles, image, sourceHash) {
   const candidate = dir(join(work, 'candidate'));
   cpSync(join(w3.root, 'bundle'), join(candidate, 'bundle'), {recursive: true});
   copyFileSync(join(w3.root, 'manifest.json'), join(candidate, 'manifest.json'));
-  const proof = {format: 1, compiler: '0.7.0', abi: 3, profile, source: sourceHash, manifest: w3.result.manifest,
+  const proof = {format: 1, compiler: '0.7.1', abi: 3, profile, source: sourceHash, manifest: w3.result.manifest,
     receipts: admissions, targets: {browser: w3.result.installedKey, linux: s3.result.installedKey},
     transport: 'TS1', host: {node: process.version, arch: process.arch, platform: process.platform}};
   record(join(candidate, 'proof.json'), proof);

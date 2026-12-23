@@ -169,12 +169,12 @@ end
 
 -- Stored and deflated ZIP round-trip plus git_blob_id consistency.
 local files = {
-  { name = "titan-0.7.0-1.rockspec", data = "rock metadata" },
+  { name = "titan-0.7.1-1.rockspec", data = "rock metadata" },
   { name = "dir/source.c", data = "pinned object" },
 }
 local stored = archive_util.write_stored_zip(files)
 local read_s = archive_util.read_zip(stored)
-assert(#read_s == 2 and read_s[1].name == "titan-0.7.0-1.rockspec" and read_s[1]:read() == "rock metadata")
+assert(#read_s == 2 and read_s[1].name == "titan-0.7.1-1.rockspec" and read_s[1]:read() == "rock metadata")
 assert(read_s[2].name == "dir/source.c" and read_s[2]:read() == "pinned object")
 assert(archive_util.git_blob_id(read_s[2]:read()) == archive_util.git_blob_id("pinned object"))
 assert(archive_util.git_blob_id(read_s[2]:read()) ~= archive_util.git_blob_id("different object"))
@@ -185,7 +185,7 @@ for i, rec in ipairs(files) do
 end
 local deflated_zip = archive_util.write_stored_zip(deflated)
 local read_d = archive_util.read_zip(deflated_zip)
-assert(#read_d == 2 and read_d[1].name == "titan-0.7.0-1.rockspec" and read_d[1]:read() == "rock metadata")
+assert(#read_d == 2 and read_d[1].name == "titan-0.7.1-1.rockspec" and read_d[1]:read() == "rock metadata")
 assert(read_d[2].name == "dir/source.c" and read_d[2]:read() == "pinned object")
 
 -- write_file_checked preserves destination on /dev/full write failure.
@@ -205,7 +205,7 @@ local dest_dir = WORK .. "/extracted"
 write_bytes(zip_path, deflated_zip)
 local ext = process.capture({ LUA_BIN, "-E", REPO .. "/scripts/browser_extract_zip.lua", zip_path, dest_dir })
 assert(ext.ok, ext.output)
-assert(read_bytes(dest_dir .. "/titan-0.7.0-1.rockspec") == "rock metadata")
+assert(read_bytes(dest_dir .. "/titan-0.7.1-1.rockspec") == "rock metadata")
 assert(read_bytes(dest_dir .. "/dir/source.c") == "pinned object")
 
 local evil_path = WORK .. "/evil.zip"

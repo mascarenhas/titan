@@ -541,7 +541,7 @@ function test_abi3_mk_publishes_provider_pair_and_prefix_uses_combined_image(_: 
   const tree = path.join(dir, "tree")
   proc.mkdir_p(path.join(tree, "lib", "titan", "0.7"))
   fs.write_file(path.join(tree, "lib", "titan", "0.7", "titan.so"), "prior combined image\n")
-  const priv = path.join(tree, "lib", "luarocks", "rocks-5.5", "titan", "0.7.0-1")
+  const priv = path.join(tree, "lib", "luarocks", "rocks-5.5", "titan", "0.7.1-1")
   const mk = proc.spawn_capture("/usr/bin/make", {
     "--no-print-directory", "-f", path.join(repo, "scripts", "abi3.mk"),
     "ABI3_OUTPUT=" .. stage,
@@ -588,11 +588,11 @@ function test_abi3_mk_publishes_provider_pair_and_prefix_uses_combined_image(_: 
   test.assert(lr_list.code == 0, lr_list.stderr)
   test.assert(strings.find(lr_list.stdout, "luafilesystem\t", 1, true) ~= nil, lr_list.stdout)
   test.assert(strings.find(lr_list.stdout, "luv\t", 1, true) ~= nil, lr_list.stdout)
-  if fs.lstat(path.join(lp, "lib", "luarocks", "rocks-5.5", "titan", "0.7.0-1")) ~= nil then
-    test.assert(strings.find(lr_list.stdout, "titan\t0.7.0-1\t", 1, true) ~= nil, lr_list.stdout)
+  if fs.lstat(path.join(lp, "lib", "luarocks", "rocks-5.5", "titan", "0.7.1-1")) ~= nil then
+    test.assert(strings.find(lr_list.stdout, "titan\t0.7.1-1\t", 1, true) ~= nil, lr_list.stdout)
   end
-  if fs.lstat(path.join(lp, "lib", "luarocks", "rocks-5.5", "titan-browser", "0.7.0-1")) ~= nil then
-    test.assert(strings.find(lr_list.stdout, "titan-browser\t0.7.0-1\t", 1, true) ~= nil, lr_list.stdout)
+  if fs.lstat(path.join(lp, "lib", "luarocks", "rocks-5.5", "titan-browser", "0.7.1-1")) ~= nil then
+    test.assert(strings.find(lr_list.stdout, "titan-browser\t0.7.1-1\t", 1, true) ~= nil, lr_list.stdout)
   end
   test.assert(fs.lstat(path.join(ap, "lib", "titan", "0.7", "titan.a")) ~= nil)
   test.assert(fs.lstat(path.join(ap, "lib", "titan", "0.7", "titan.so")) ~= nil)

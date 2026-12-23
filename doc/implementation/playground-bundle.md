@@ -71,7 +71,7 @@ bundle into `PLAYGROUND_OUT` (default `out/playground`):
      compiler (`tools/titanc_runner.browser.titan`), which delegates `TLB\1` /
      `TLE\2`, `TCQ\6`, and `TLK\2` to host services (`compiler.llvm`,
      `compiler.clang`, `compiler.link`) and ships inside
-     `bootstrap/verified/bundle/` in `titan-0.7.0-1.src.rock`.
+     `bootstrap/verified/bundle/` in `titan-0.7.1-1.src.rock`.
 
 ---
 
@@ -133,5 +133,5 @@ modules (`titan-compiler/dts.lua` + `titan-compiler/dts/*.lua`) into
 so virtual `.d.ts` files in a playground project expand in memory into
 `.browser.titan` and `.bindings.mjs` outputs without leaving the browser. On
 the command line, the same modules ship as `bin/titan-dts-gen` in
-`titan-browser-0.7.0-1.src.rock` (see
+`titan-browser-0.7.1-1.src.rock` (see
 [Offline `.d.ts` binding generator](browser-target.md#offline-dts-binding-generator)).

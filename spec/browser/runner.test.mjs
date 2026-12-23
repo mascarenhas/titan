@@ -1415,7 +1415,8 @@ test("direct invocation through a symlink still runs the runner CLI",
         await symlink(join(root, "titan-runtime/browser/titan-browser-run.mjs"), link);
         const {stderr} = await exec(process.execPath, [link, "--version"]);
         const header = await readFile(join(root, "titan-runtime/titan.h"), "utf8");
-        const release = header.match(/^#define TITAN_VERSION "(\d+\.\d+\.\d+)"$/m);
+        // The last definition is ABI 3's; the first belongs to the ABI 2 bootstrap.
+        const release = [...header.matchAll(/^#define TITAN_VERSION "(\d+\.\d+\.\d+)"$/gm)].at(-1);
         assert.ok(release, "titan.h must declare the package version");
         assert.ok(stderr.includes(`Titan ${release[1]} browser runner`), stderr);
     } finally { await rm(directory, {recursive: true, force: true}); }
