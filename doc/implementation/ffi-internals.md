@@ -58,7 +58,9 @@ function clang.decode_answer(destination: target.TargetSpec, questions: const {c
   encoding must also change `answer_format`.
 - **Refusals:** truncated or altered bytes, another format or target, and an
   answer to different questions each return one `foreign` issue. The encoder
-  refuses an answer that the decoder would not restore exactly.
+  refuses facts that the format would lose or change. It does not repeat the
+  protocol's other checks, because a query service has already made them: an
+  answer built by hand that breaks one is refused by `decode_answer`.
 - **What the caller must key:** the bytes don't identify the
   `cmodel.Environment` or the questions' spans. Store an answer under its
   environment and questions, and before using it check that every

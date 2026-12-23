@@ -50,26 +50,41 @@ function impl(x: HasImpl): integer return x.item.code end
 function took(x: Takes<|Impl|>): integer return x:take(Impl("g", 55)) end
 
 -- Applications of a constrained parameter that a caller only ever infers.
+-- A caller proves each Mark<|K|> separately, so one case cannot cover another.
+record Mark<|K|>
+  const name: string
+  const code: integer
+end
 interface HasBase<|U: Base|> item: U end
 interface MayHaveBase<|U: Base|> item: U? end
 interface Makes<|U: Base|>
   function make(): U
 end
-record PlainBox const item: Impl end
-record OptionBox const item: Impl? end
+record PlainBox const item: Mark<|integer|> end
+record OptionBox const item: Mark<|string|>? end
 record Maker const code: integer end
 record Slot<|T: Base|> item: T end
-function Maker:make(): Impl return Impl("made", self.code) end
+record Pair<|T: Base, U|>
+  item: T
+  extra: U
+end
+record Group<|U|> list: {Pair<|Mark<|Impl|>, U|>} end
+function Maker:make(): Mark<|boolean|> return Mark("made", self.code) end
 function Constrained:take(x: T): integer return #x.name end
 
-function has(x: HasBase<|Impl|>): integer return x.item.code end
-function may(x: MayHaveBase<|Impl|>): integer
+function has(x: HasBase<|Mark<|integer|>|>): integer return x.item.code end
+function may(x: MayHaveBase<|Mark<|string|>|>): integer
   const item? = x.item
   return item and item.code or -1
 end
-function makes(x: Makes<|Impl|>): string
+function makes(x: Makes<|Mark<|boolean|>|>): string
   const item = x:make()
   return item.name .. item.code
 end
-function slot(): Slot<|Impl|> return Slot(Impl("s", 1)) end
-function fill(x: Slot<|Impl|>): integer return x.item.code end
+function source(): Constrained<|Mark<|float|>|> return Constrained(Mark("c", 99)) end
+function sourced(x: HasBase<|Mark<|float|>|>): integer return x.item.code end
+function slot(): Slot<|Mark<|{integer}|>|> return Slot(Mark("s", 1)) end
+function fill(x: Slot<|Mark<|{string}|>|>): integer return x.item.code end
+function fixed<|U|>(x: Pair<|Mark<|{float}|>, U|>): integer return x.item.code end
+function open<|U|>(x: Pair<|Mark<|U|>, U|>): integer return x.item.code end
+function grouped<|U|>(x: Group<|U|>): integer return x.list[1].item.code + #x.list end

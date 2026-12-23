@@ -81,12 +81,14 @@ local function Frame:record_literal(span: source.Span, written: const {syntax.In
   end
   if not valid then return nil end
   const kind = ExpressionKind.record_literal(owner, actuals as const {Actual}, slots as const {Slot})
-  if not use then
-    self.state:require_application(self.state:owner_scheme(owner), ty, span)
-    return Expression(ty, span, kind)
+  local built = ty
+  if use then
+    use:default(ty)
+    built = use:known(ty)
   end
-  use:default(ty)
-  return Expression(use:known(ty), span, kind)
+  -- An enclosing call proves only its own parameters, not Impl in Slot<|Impl, U|>.
+  self.state:require_application(self.state:owner_scheme(owner), built, span)
+  return Expression(built, span, kind)
 end
 
 local function State:map_key(ty: types.Type, span: source.Span, closing: string?): boolean
