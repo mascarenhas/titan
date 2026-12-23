@@ -309,7 +309,11 @@ Their result type follows the operands and surrounding context:
 7. **`and` with a `boolean`, Option, or `value` left operand.** Apart from two
    booleans, the result has the right operand's Option type (`T?`), and a
    falsy left operand produces `nil` rather than `false` (`b and 1.0` yields
-   `nil` when `b` is `false`).
+   `nil` when `b` is `false`). A C pointer is no exception, although it could
+   hold `NULL`: `b and p` has type `(foreign *T)?`. `const q = b and p` drops
+   that Option like [any other declaration](statements.md#local-and-const-declarations), so it
+   raises when `b` is `false`. Write `const q? = b and p` to keep the `nil`, or
+   `b and p or other` to choose a pointer.
 8. **Mismatched `or` operands.** Any other combination—such as `integer?`
    beside `string`—is a compile-time error.
 
