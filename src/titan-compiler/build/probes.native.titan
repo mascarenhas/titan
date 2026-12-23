@@ -1,0 +1,131 @@
+-- Ask this host's tools, environment and file system where its C toolchain is.
+
+local record Uncancelled end
+function Uncancelled:cancelled(): boolean return false end
+
+-- The absolute path a tool prints on one line, or "" when it prints anything
+-- else or cannot run. A build resolves its tools through Titan's Lua support
+-- module; a host that only analyzes may not have one, so this does not.
+local function probe_directory(program: string, args: {string}, browser: boolean?): string
+  const options: {os.SpawnOption} = {}
+  if browser then
+    for i = 1, #browser_ambient_env do
+      const name = browser_ambient_env[i]
+      if os.getenv(name) then options[#options + 1] = os.with_env(name, "") end
+    end
+  end
+  const text? = probe_tool(program, args, options, Uncancelled())
+  if not text then return "" end
+  local last = #text
+  while last > 0 do
+    const b = strings.byte(text, last)
+    if b ~= 10 and b ~= 13 then break end
+    last = last - 1
+  end
+  const dir = strings.sub(text, 1, last)
+  return path.is_absolute(dir) and dir or ""
+end
+
+local function is_directory(files: resolver.Files, dir: string): boolean
+  case files:inspect(dir) when ok(entry) then
+    case entry when directory() then return true end
+  end
+  return false
+end
+
+-- The order of a clean `clang -E -x c -v` on Linux.
+local const linux_includes: const {string} = {
+  "/usr/local/include",
+  "/usr/include/x86_64-linux-gnu",
+  "/usr/include",
+}
+
+-- This host's libc headers for `spec`, when it is the host's own target.
+local function default_includes(spec: target.TargetSpec, files: resolver.Files, clang: string,
+                                resources: string): const {string}
+  const found: {string} = {}
+  const add = function(dir: string): boolean
+    if not path.is_absolute(dir) or not is_directory(files, dir) then return false end
+    found[#found + 1] = dir
+    return true
+  end
+  case spec.source_label
+  when linux() then
+    if is_directory(files, "/usr/include") then
+      for i = 1, #linux_includes do add(linux_includes[i]) end
+    end
+  when darwin() then
+    local sdk = setting("SDKROOT") or ""
+    if not path.is_absolute(sdk) then sdk = probe_directory("xcrun", {"--show-sdk-path"}) end
+    if #sdk == 0 then sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" end
+    add(path.join(sdk, "usr", "include"))
+  when windows() then
+    const roots: const {string} = {
+      setting("MINGW_PREFIX") or "",
+      path.dirname(path.dirname(clang)),
+      path.dirname(path.dirname(path.dirname(resources))),
+      "C:/msys64/clang64",
+    }
+    for i = 1, #roots do if add(path.join(roots[i], "include")) then break end end
+  end
+  return found as const {string}
+end
+
+--- The Clang resource directory `clang` reports, or "" when it reports none.
+-- A plain "clang" falls back to `cc`. `browser` blanks the ambient include and
+-- library variables, which describe the host, for the query.
+function clang_resources(clang: string, browser: boolean?): string
+  const found = probe_directory(clang, {"-print-resource-dir"}, browser)
+  if #found == 0 and clang == "clang" then return probe_directory("cc", {"-print-resource-dir"}, browser) end
+  return found
+end
+
+--- Extra directories where this host keeps the native libraries of `spec`,
+-- such as Homebrew's OpenSSL on macOS. They are never recorded in provider
+-- metadata or a target pack.
+function library_dirs(spec: target.TargetSpec, files: resolver.Files): const {string}
+  case spec.source_label when darwin() then else return {} end
+  const found: {string}, seen: {string: boolean} = {}, {}
+  const add = function(dir: string)
+    if not path.is_absolute(dir) or seen[dir] or not is_directory(files, dir) then return end
+    seen[dir] = true
+    found[#found + 1] = dir
+  end
+  const prefix? = setting("OPENSSL_PREFIX")
+  if prefix then add(path.join(prefix, "lib")) end
+  add(probe_directory(setting("OPENSSL_PKG_CONFIG") or "pkg-config", {"--variable=libdir", "openssl"}))
+  const brew = probe_directory("brew", {"--prefix", "openssl@3"})
+  if #brew > 0 then add(path.join(brew, "lib")) end
+  add("/opt/homebrew/opt/openssl@3/lib")
+  add("/usr/local/opt/openssl@3/lib")
+  return found as const {string}
+end
+
+local function is_program(file: string): boolean
+  const info? = fs.stat(file)
+  return info ~= nil and info.kind == "file" and (path.separator == "\\" or (info.mode & 73) ~= 0)
+catch
+  return false
+end
+
+-- "34" or "34.x" on the first line that is not blank.
+local const wasi_version = strings.compile_regex("^\\s*34[.\r\n]")
+
+--- The root of the first WASI SDK 34 whose Clang is on PATH, or nil.
+function wasi_sdk(files: resolver.Files): string?
+  const search? = setting("PATH")
+  if not search then return nil end
+  const windows = path.separator == "\\"
+  for entry in strings.split(search, windows and ";" or ":") do
+    if #entry > 0 and is_program(path.join(entry, windows and "clang.exe" or "clang")) then
+      const bin = path.normalize(path.is_absolute(entry) and entry or path.join(os.cwd(), entry))
+      const root = path.normalize(path.join(bin, ".."))
+      if root ~= bin then
+        case files:read(path.join(root, "VERSION"), 4096) when ok(text) then
+          if wasi_version:match(text .. "\n") then return root end
+        end
+      end
+    end
+  end
+  return nil
+end

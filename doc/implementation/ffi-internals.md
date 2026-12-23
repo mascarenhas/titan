@@ -40,6 +40,35 @@ subsystem has four cleanly separated layers:
 
 ---
 
+## Stored query answers
+
+A long-lived host can keep C answers between runs. `clang/answer.titan` encodes
+one `cmodel.Answer` and restores it without loss:
+
+```titan
+function clang.encode_answer(destination: target.TargetSpec, questions: const {cmodel.Query},
+                             answer: cmodel.Answer): diagnostic.Result<|string|>
+function clang.decode_answer(destination: target.TargetSpec, questions: const {cmodel.Query},
+                             bytes: string): diagnostic.Result<|cmodel.Answer|>
+```
+
+- **Format:** `TCA\1`, a SHA-256 of the rest, the target's ABI key, the origin
+  roots, then the answer as `TCQ\6` encodes it. The same `Reader` in
+  `clang/decode.titan` reads both, with the same limits. A change to that
+  encoding must also change `answer_format`.
+- **Refusals:** truncated or altered bytes, another format or target, and an
+  answer to different questions each return one `foreign` issue. The encoder
+  refuses facts that the format would lose or change. It does not repeat the
+  protocol's other checks, because a query service has already made them: an
+  answer built by hand that breaks one is refused by `decode_answer`.
+- **What the caller must key:** the bytes don't identify the
+  `cmodel.Environment` or the questions' spans. Store an answer under its
+  environment and questions, and before using it check that every
+  `Observation` still holds: a resolved header has the same digest, and a
+  missing one is still missing.
+
+---
+
 ## Ordered C environments and virtual `.ffi.h` origins
 
 `cmodel.Environment` collects a module's ordered `cmodel.Header` directives
@@ -110,6 +139,17 @@ lowering are called directly from LLVM IR without generating an adapter shim.
 - **Missing query service:** attempting to typecheck a module with
   `foreign import` when `queries == nil` fails cleanly with `MissingQueries`
   rather than silently degrading C types.
+- **Exported scope storage:** `State:public_type` (`checker/records.titan`)
+  refuses a public record field, union part, or function that holds a
+  `titan_scope` by value (`PrivateCType`), because importers cannot lay it out.
+  A `local` field, a pointer, an `owned *titan_scope`, and a
+  `titan_scope_token` still export. So does a header aggregate that contains a
+  scope, since its importers include the header.
+- **C aggregates in logical operators:** a struct or union has no truth value,
+  so `State:condition` refuses one where a boolean is required
+  (`ConditionType`). `and` with a left side that can be falsy yields `nil`, so
+  `State:logical` also refuses a struct, union, or fixed array on its right
+  (`LogicalType`). An array without an extent is a pointer and stays valid.
 - **Cross-module C type identity:** `cmodel.Origin` tags every `struct`,
   `union`, `enum`, and `typedef` with its logical root-map role and relative
   header path (for example `pack:lobject.h` for Lua's `TValue`/`Udata` vs. a

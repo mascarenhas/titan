@@ -15,3 +15,26 @@ function generic_snapshot(): integer return owner.secret(owner.box()) end
 function downcast(): boolean return owner.plain() is LocalOnly end
 function constrained_snapshot(): integer return owner.impl(owner.constrained()) end
 function direct_generic_slot(): integer return owner.took(Handler(1)) end
+
+-- #488: none of these write the constrained type they build or convert to,
+-- so each must prove for itself that its Mark implements the bound.
+function constrained_field(): integer return owner.has(owner.PlainBox(owner.Mark("p", 21))) end
+function constrained_option(): integer
+  return owner.may(owner.OptionBox(owner.Mark("o", 30))) + owner.may(owner.OptionBox(nil))
+end
+function constrained_result(): string return owner.makes(owner.Maker(7)) end
+function constrained_source(): integer return owner.sourced(owner.source()) end
+function constrained_store(): integer
+  const slot = owner.slot()
+  slot.item = owner.Mark("n", 12)
+  return slot.item.code
+end
+function constrained_literal(): integer return owner.fill({item = owner.Mark("l", 33)}) end
+-- These calls infer U, but only the literal knows the Mark beside it.
+function constrained_fixed_argument(): integer return owner.fixed({item = owner.Mark("f", 41), extra = 7}) end
+function constrained_open_argument(): integer
+  return owner.open({item = owner.Mark<|{boolean}|>("u", 42), extra = {true}})
+end
+function constrained_nested_literals(): integer
+  return owner.grouped({list = {{item = owner.Mark("a", 43), extra = 1}, {item = owner.Mark("b", 0), extra = 2}}})
+end

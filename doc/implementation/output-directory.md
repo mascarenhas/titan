@@ -21,31 +21,27 @@ compiler metadata preflight covering `.titan-build.lock`, `.titan-target`,
 ## One source identity, separate artifact locations
 
 The selected flat or folder source keeps its original filenames and constituent
-list. Those identities drive diagnostics, `#line`, source content digests and
-folder-membership certificates, quoted authored-header resolution, coverage
-source lines, and source-private import permissions. Only native output and
-program output paths move. Folder contributors still form one generated module
-owned by the canonical main. Any companion C-ABI adapter `.o` files derive
-from the same mapped stem ([object
-anatomy](codegen-overview.md#anatomy-of-a-generated-object)) and are recorded
-in the primary `<stem>.o`'s `.titan.source` metadata.
+list (`resolver.Unit.files`). Those identities drive diagnostics, DWARF source
+locations, source content digests and folder-membership certificates, quoted
+authored-header resolution, coverage source lines, and source-private import
+permissions. Only compiled object and executable/provider output paths move.
+Folder contributors still form one generated module owned by the canonical
+main. Any companion C-ABI adapter `.o` files derive from the same mapped stem
+([object anatomy](codegen-overview.md#anatomy-of-a-generated-object)) and are
+recorded in the primary `<stem>.o`'s `.titan.source` metadata.
 
-
-The resolver sets `native_output` on every filesystem source descriptor to the
-canonical logical path in the selected source root, `<root>/P.titan` or
-`<root>/P/B.titan`, whether or not that file exists; a selected [target
-variant](target-source-selection.md#logical-output-stems) such as
-`P.linux.titan` stays in `main` and `files` only. The resolver's `output_root`
-option maps that canonical source-root-relative path to `native_output` and
-`program_output` (`driver.relocate_source_output`; other generated files use
-`driver.generated_output_path`). The stem is the logical name with dots
-replaced by slashes, plus the repeated final component for a folder module.
-Every stem consumer derives its names through `driver.module_output_stem`
-(`src/titan-compiler/resolver/sources.titan`), so no compiled object or
-
-executable name carries a target label.
-Incremental object lookup and missing-header restoration consume that mapped
-stem, so they never pick up source-adjacent objects from another configuration.
+`Sources:select` (`src/titan-compiler/resolver/sources.titan`) sets
+`Unit.output_stem` to the canonical logical stem—`P` for a flat module or
+`P/B` for a folder module—whether or not a default `.titan` file exists; a
+selected [target variant](target-source-selection.md#logical-output-stems)
+such as `P.linux.titan` stays in `Unit.files` only. `build/coverage.titan`
+(`object_filename`) derives `<stem>.o` (or `<dir>/.coverage/<base>.o` under
+`--coverage`), `build/stage.titan` reroots it under `Request.output`, and
+`build/plan.titan` (`Job:product`) and `build/link.titan` (`Transaction:library`)
+derive executable and provider paths from the logical name and form, so no
+compiled object or executable name carries a target label. Incremental object
+lookup (`Job:restore` in `build/certificates.titan`) consumes that mapped stem,
+so it never picks up source-adjacent objects from another configuration.
 Without an output root the resolver keeps the source-adjacent canonical paths,
 except when a build selects an installed `.titan` source through the read-only
 implicit SDK source fallback (`<root>/lib/titan/0.7`)—including when a library
@@ -126,13 +122,13 @@ generated object, program/provider output, and compiler metadata path
 and rejects overlaps with inputs, objects, or compiler metadata
 ([Pre-dispatch output preflight](build-coordinator.md#pre-dispatch-output-preflight)).
 
-Native source coverage is not yet enabled in the 0.7.0 LLVM driver
-([Native source coverage](native-coverage.md)); when added, it will keep the same
-
-source-relative hierarchy while separating coverage objects from ordinary
-incremental objects. Unless `--coverage-output` overrides it, the report goes
-to `<output-root>/.coverage/report` (`coverage.prepare`). Source and counter
-inventories keep absolute paths.
+Built-in native source coverage ([Native source coverage](native-coverage.md))
+uses `build/coverage.titan:coverage_object_stem` to keep the same
+source-relative hierarchy while separating instrumented `.o` files under a
+`.coverage/` sibling directory from ordinary incremental objects. Unless
+`--coverage-output` overrides it, `tools/titanc.titan` routes coverage reports
+to `<output-root>/.coverage/report`. Source and counter inventories keep
+canonical source paths.
 
 The repository Makefiles invoke one `titanc --incremental --output ...` command
 per target (`out` for `stdlib`/`stdlib-objects`, `out/tests` for
@@ -152,8 +148,8 @@ and the ABI 3 CLI harnesses
 cover mapping, directory preparation, and compilation/execution of external
 source trees,
 libraries, folder modules, and test runners with output paths that contain
-spaces. Incremental cases verify reuse
-and header restoration in the selected tree, and coverage cases verify the
-relocated `.coverage` artifacts and default report directory. Packaging specs
+spaces. Incremental cases verify object and final-link reuse in the selected tree, and
+coverage cases verify the relocated `.coverage` artifacts and default report
+directory. Packaging specs
 check that publication and invalidation consume the output stage. The native
 Linux, macOS, and Windows gates exercise real toolchain paths.

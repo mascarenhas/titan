@@ -40,10 +40,11 @@ Folder-source assembly remains a property of one logical module; see
 
 ## Provider selection for a library invocation
 
-After typechecking and exact `main` detection, library mode deduplicates the
-requested CLI roots while preserving their first occurrence and takes their
-longest common sequence of complete dotted components
-(`driver.common_module_provider`). That prefix is the physical provider name:
+After resolution and exact `main` detection, library mode deduplicates the
+requested CLI roots while preserving their first occurrence (`unique_roots`)
+and takes their longest common sequence of complete dotted components
+(`common_prefix` in `src/titan-compiler/build/plan.titan`). That prefix is the
+physical provider name:
 
 | Requested roots | Provider | Outputs |
 | --- | --- | --- |
@@ -68,7 +69,8 @@ that program and no provider prefix is derived.
 
 ## Compiled-module candidate search
 
-For logical module `a.b.c`, `driver.module_binary_candidates` returns:
+For logical module `a.b.c`, `candidates` (`src/titan-compiler/resolver/providers.titan`)
+returns (for extension `.so`, `.dll`, or `.a`):
 
 ```text
 a.so
@@ -76,110 +78,73 @@ a/b.so
 a/b/c.so
 ```
 
-The exact location is therefore the final candidate. The compiler first
+The exact location is therefore the final candidate. `tools/titanc.titan` first
 expands the selected `TITAN_PATH_0_7`/`TITAN_PATH` with the [shared `;;` and
 `!` grammar](driver.md#module-names-and-the-search-paths).
-It then searches **root-major**
-(`driver.find_dynamic_interface`; `driver.find_static_interface` is the `.a`
-pass described in [Static compiled modules](static-compiled-modules.md#resolver-state-and-format-passes)):
+`Providers:find` then searches **root-major** through `Providers:pass` (`.dll`
+on COFF/Windows, `.a` on Wasm/browser, and `.so` then `.a` on Unix ELF/Mach-O
+unless `--static` selects `.a` only; see
+[Static compiled modules](static-compiled-modules.md#resolver-state-and-format-passes)):
 all shallow-to-exact candidates in the first path root, then all candidates in
 the second root, and so on.
 
 An occupied relative candidate shadows the same relative name in later roots.
-The driver marks it occupied as soon as `lstat` finds any pathname, before
-opening or inspecting metadata. A missing candidate remains available in a
-later root. Consequently a local exact `./a/b/c.so` can still beat a shallow
-installed `a.so`, while an earlier root's unrelated `a.so` prevents a later
-root's `a.so` from being selected. Generated runtime imports reproduce the same
-relative-path precedence without embedding an absolute compiler-machine path,
-and the run-time [Titan package searcher](driver.md#the-titan-package-searcher)
-applies the same root-major, shadowing, and claim rules to `require`. Only the
-defaults differ: the compiler searches `.;<root>/lib/titan/0.7`, while
-programs and Lua hosts search `!;!/../lib/titan/0.7` and then the lazy SDK
-fallback.
+`Providers:pass` marks `relative_path` occupied as soon as `files:inspect`
+finds an existing file, before opening or inspecting metadata (a directory at a
+candidate path fails with `ProviderKind`). A missing candidate remains
+available in a later root. Consequently a local exact `./a/b/c.so` can still
+beat a shallow installed `a.so`, while an earlier root's unrelated `a.so`
+prevents a later root's `a.so` from being selected. Generated runtime imports
+reproduce the same relative-path precedence without embedding an absolute
+compiler-machine path, and the run-time
+[Titan package searcher](driver.md#the-titan-package-searcher) applies the same
+root-major, shadowing, and claim rules to `require`. Only the defaults differ:
+the compiler searches `.;<root>/lib/titan/0.7`, while programs and Lua hosts
+search `!;!/../lib/titan/0.7` and then the lazy SDK fallback.
 
 ### Claim and terminal-error states
 
-An existing candidate is inspected with `titan._loadlib`, the compiler-only
-`RTLD_LAZY | RTLD_LOCAL` helper (`titan-runtime/ltitanlib.c` `lazyload`). On
-Windows the ABI marker is first read through the plain-C `_abivalue` query; see
-[Windows loader boundary](windows-build.md#windows-loader-boundary). Membership
-in logical module `a.b.c` is the ordinary symbol pair:
+In Titan 0.7.0, the compiler never `dlopen`s, `LoadLibrary`s, or executes
+candidate providers during resolution. `Providers:image` reads the candidate's
+bytes through `resolver.Files:read` (bounded by `max_provider_bytes` and
+`max_job_bytes`), indexes its embedded `TTMD` metadata sections statically via
+`objects.index` (`.titan.meta` on ELF, `__TEXT,__titanmeta` on Mach-O,
+`.ttmeta` on COFF, and named data segments on Wasm), and caches the parsed
+`objects.Index` and SHA-256 digest by normalized path. `Providers:claim` calls
+`image.index:lookup(name)` and decodes the claimed `TTMD` envelope into an
+immutable `types.InterfaceSnapshot` via `metadata.read_public` (or reuses a
+validated snapshot via `Index:cached_view` in playground bundles):
 
-```text
-a_b_c_abi
-a_b_c_types
-```
+* `Claim.absent()` on an **ancestor** candidate is a clean nonclaim so the
+  search continues to deeper candidates;
+* an exact candidate with `Claim.absent()` fails immediately with
+  `MissingMarkers` (`exact compiled module has no claim for '…'`) instead of
+  falling through to source;
+* orphan claims, mangled-stem collisions, container-kind mismatches, invalid
+  `TTMD` framing, ABI revision mismatches (expected ABI 3), target `abi_key`
+  mismatches, or malformed interfaces are terminal failures;
+* a valid `Claim.public(envelope)` claims the logical module and ends the
+  search without scanning later roots.
 
-The states are deliberately strict:
-
-* neither symbol present is a clean nonclaim for an **ancestor** candidate;
-* exactly one symbol present is a terminal corrupt-claim error (`compiled
-  container '…' claims module '…' but is missing metadata symbol '…'`);
-* an open failure is terminal;
-* once both symbols exist, a call failure, result-count/type error, ABI
-  mismatch, malformed serialized type, or logical-name mismatch is terminal;
-* both valid symbols claim the logical module and end the search;
-* after that semantic claim, native compilation additionally requires a valid
-  `<mangled>_layouts` string (missing or malformed physical layouts are
-  terminal), whereas analysis-only queries skip `<mangled>_layouts` and do not
-  expose layouts;
-* after ABI/type validation (and, in native compilation, after layout
-  validation), both native and analysis-only queries probe optional
-  `<mangled>_source_requirements` and `<mangled>_dynamic_providers` (clean
-  `stage == "init"` absence when omitted; open/call/decode failure is terminal;
-  no module initialization runs, and `<mangled>_compatibility` is not queried
-  during compiler DSO lookup);
-* an exact candidate with neither symbol retains the markerless-binary error
-  instead of falling through to source.
-
-The ABI marker must return exactly one string equal to `TITAN_ABI_VERSION`;
-otherwise the claim fails with `compiled module '…' has no compatible Titan ABI
-marker (expected 2)` before any type decoding. The types entry must return
-exactly one serialized `Type.Module` for the requested logical name, with a
-canonical public schema. The loader does not scan later images after a claim;
-visible duplicate providers are resolved by ordinary first match, not by
-ambiguity detection.
-
-Each logical module still receives its own `driver.imported[M]` entry. The
-entry's `filename` is the normalized absolute candidate used by the compiler,
-so several logical entries may share one compiler-side native handle. The
-module type receives a different, relocatable value:
-
-```lua
-modtype.file = "a/b.so"
-```
-
-`Type.Module.file` defaults to the exact `a/b/c.so` path when the type is
-constructed. Rehydration overwrites it with the selected relative provider.
-It is intentionally omitted from `types.serialize`: physical deployment is a
-property of this lookup, not part of the module's public type interface.
+Each logical module receives its own `resolver.Binding(name, provider)` entry
+on `resolver.Graph.bindings`, where `resolver.Provider` holds the decoded
+`types.InterfaceSnapshot`, the relocatable slash-normalized `relative_path`
+(such as `"a/b.so"`), the host `canonical_path`, the SHA-256 `digest`, and
+whether it is a shared provider. Several logical modules from one provider
+share its cached `objects.Index` without re-reading the file. Physical
+deployment paths are intentionally omitted from `TTMD` public interfaces.
 
 ## Runtime imports reuse canonical logical modules
 
-The coder uses `node._type.file` (the relative provider selected above) as the
-fallback provider filename—or `""` (empty string) when a library build emits a
-forwarded external obligation (`check_only_sources` or `check_only_binaries`),
-disabling the library's own fallback so the consuming application's
-[linked provider set](codegen-overview.md#the-linked-provider-set) supplies the
-selected owner; compiled modules never repeat candidate probing. An import of
-`a.b.c` selected from `a/b.so` emits:
-
-```c
-TitanModuleProvider a_b_c_provider =
-    titan_module_provider(L, "a.b.c", "a/b.so");
-titan_check_module_abi(L, a_b_c_provider, "a_b_c_abi", "a/b.so");
-titan_check_module_compatibility(L, a_b_c_provider, "a_b_c_compatibility", "a/b.so",
-    verifier_source, verifier_length);
-```
-
-Generated dynamic imports declare one `TitanModuleProvider` variable per
-logical compiled module, even when several local aliases import it. Only the
-declaration is shared: every alias keeps its own module slot and still elects
-and checks the provider, calls initialization, and rechecks the canonical
-provider afterward. Deduplication is by logical module, not provider filename,
-so two logical imports from one provider reuse one runtime handle while
-resolving different mangled symbols.
+`build/plan.titan` records each shared compiled dependency's relocatable
+`provider.relative_path` on `backend.Module` (leaving it `nil` for statically
+linked dependencies or forwarded external obligations, so the consuming
+application's [linked provider set](codegen-overview.md#the-linked-provider-set)
+supplies the selected owner; compiled modules never repeat candidate probing).
+During module initialization, LLVM-emitted ABI 3 code binds each imported
+module through `titan_runtime_import` (`titan-runtime/titan.c`), passing the
+logical name, fallback relative provider filename, and compile-time
+`TitanRuntimeImport` compatibility descriptor (`TAK\1` keys).
 
 Registry-first selection, native preloads, the executable's linked provider
 set, the `loadlib` fallback, and per-state bindings are described in
@@ -213,12 +178,13 @@ programs, `--test` images, and browser protocol probes. Native `-X` objects and
 archives keep command-line order; see [Native
 composition](static-compiled-modules.md#native-composition).
 
-Before code generation, `titanc` preflights every logical module in the link
-union. It rejects the reserved name `titan`, distinct logical names that map to
-one C prefix (`driver.mangle_module_name`, for example through dot/dash
-replacement: `cannot link logical modules '…' and '…': both use C symbol prefix
-'…'`), and any two modules whose externally visible symbols
-(mangled module symbols checked in `build/plan.titan`) coincide. Real collisions are therefore reported by name
+Before code generation, `build/plan.titan` (`Job:plan`) and
+`resolver/providers.titan` (`Providers:validate`) preflight every logical
+module in the closure. `resolver/sources.titan` (`valid_name`) rejects the
+reserved name `titan`, and `mangle` / `mangle_name` rejects distinct logical
+names that map to one C symbol prefix (for example through dot/dash
+replacement: `SymbolCollision`, `modules '…' and '…' have the same native symbol`).
+Real collisions are therefore reported by name
 instead of as an opaque duplicate-symbol linker error. The `ℳ`/`ℱ` separators
 that keep module `a` function `b_c` distinct from module `a.b` function `c` are
 described in [Anatomy of a generated
@@ -261,9 +227,10 @@ validation](static-compiled-modules.md#three-way-validation) and [Publication
 and installation](static-compiled-modules.md#publication-and-installation).
 
 The provider pair (plus the Darwin dSYM) is the whole published set.
-`driver.provider_output_path(provider, output_root)` returns the DSO path for
-a provider prefix below the output root, or `nil, "invalid library provider
-name '…'"`. No Lua loader is planned, generated, validated for ownership,
+`Transaction:library` (`src/titan-compiler/build/link.titan`) derives the
+output stem `path.join(self.root, slash(common_prefix(roots)))` below the
+output root (producing `.so` + `.a` on Unix, `.dll` on Windows, and `.a` on
+browser). No Lua loader is planned, generated, validated for ownership,
 retired, or published, so a published library is consumable from Lua exactly
 where it is consumable from Titan: on the Titan path.
 
@@ -345,21 +312,15 @@ and are never copied into `titan.a`. The provider carries no `ltitanlib.o`:
 the DSO exports exactly the twenty-six logical Lua entries and no
 `luaopen_titan`, both forms define the twenty-six logical protocols, and the
 archive advertises exactly twenty-six metadata keys.
-`OPENSSL_MODE` defaults to `system`. Static consumers then pass the ordered
-`pkg-config --libs openssl` result through `TITAN_EXTRA_LDFLAGS`; both the
-executable-context archive probe and the final program link append those
-inputs after the consumer and provider objects. Foreign headers provide
-declarations, not link directives, so a direct application FFI call such as
-`SHA256` needs the same system inputs even when no TLS operation makes an
-OpenSSL reference reachable from `titan.ssl`.
-The private LPegLabel archive and its headers remain source-build inputs; they
-are not installed in the compiler/runtime SDK. The generated `.titan.h`
-companions of `titan.coroutine`, `titan.uv`, `titan.async`, `titan.http`,
-`titan.sqlite3`, `titan.lua`, `titan.protobuf`, `titan.transfer`, and
-`titan.thread` (`Makefile` `STDLIB_GENERATED_FOREIGN_HEADERS`) are
-likewise generated source-build intermediates: they are available before the
-standard objects compile but never become provider members, publication-stage
-artifacts, or installed headers.
+`OPENSSL_MODE` defaults to `system`, recording the system OpenSSL link inputs
+in the provider's exported link metadata (`--export-lib`) and target-pack link
+inputs so static consumers link them automatically (or pass additional library
+flags with `-L`/`-l`/`--ldflag`). Foreign headers provide declarations, not
+link directives, so a direct application FFI call such as `SHA256` needs those
+system link inputs even when no TLS operation makes an OpenSSL reference
+reachable from `titan.ssl`. The private LPegLabel archive and its headers
+remain source-build inputs and are not installed in the compiler/runtime SDK.
+Titan 0.7.0 emits no on-disk `.titan.h` or `.ffi.h` companions.
 
 The canonical installed files are the provider pair, plus the DSO's macOS
 dSYM, and the separately built support module:

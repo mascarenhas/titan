@@ -136,39 +136,30 @@ zero values.
 Direct calls lower as a compiler intrinsic across three passes without calling
 the exported entry or boxing the argument into `value`:
 
-1. **Checker recognition (`src/titan-compiler/checker/calls.titan`).** Inside
-   direct call elaboration, `gc.keep_alive` is recognized and marked
-   `node._keep_alive_intrinsic = true` when the callee is an `Ast.ExpVar`
-   resolving to `Type.ModuleMember` `titan.gc.keep_alive` (or `Ast.TopLevelFunc`
-   `keep_alive` within `titan.gc` itself) outside a `foreign function` body
-   (`_foreign_function_depth == 0`). Type-argument checking and
-   `types.transient_roundtrip` admission still run through the ordinary generic
-   scheme path, so direct and first-class calls accept and reject the exact
-   same types (rejecting borrowed raw C pointers, fixed C arrays, C structs and
-   unions, C function pointers, and `foreign void`; a zero-result call passed
-   as `v` fails ordinary value demand, while surplus positional arguments
-   evaluate for effect and are discarded).
-2. **Generic lowering (`src/titan-compiler/lower/expressions.titan`).** Because no
-   erased entry is called, `keep_alive_argument_signature` peels generic
-   ingress (`generic_peel_generic_ingress`) on argument 1 and lowers it against
-   `types.erase(ingress._type)` instead of the erased signature's `value`
-   formal. Reading the carrier after ingress avoids `value` boxing while
-   preserving ordinary unconstrained generic transport: passing a raw `value`
-   to `gc.keep_alive<|integer|>` (positional or named) transports without
-   reinstating a strict `integer` guard, whereas a written cast (`raw as
-   integer`) still checks its operand.
-3. **Code generation (`src/titan-compiler/physical.titan`, `llvm/body.titan`).**
-   Lowers `keep_alive` directly by evaluating arguments in source order (preserving
-   positional, named, surplus, and raising-argument order. It then pins the
-   statement's slot depth (`ctx.pin_stmt_slots = true`) so statement-scoped
-   temporary reuse cannot reclaim its borrowed slot, emits `(void)(<name>);`,
-   and yields `((void)0)`. Unboxed locals and parameters already root their
-   values in the frame (`has_stable_root`), and referencing them keeps them
-   live through the call point under optimizing C compilers; any other
-   GC-bearing argument (such as a boxed local, module variable, or record field
-   read that reentrant code could overwrite) is stabilized in a borrowed frame
-   slot until the enclosing block exits
+1. **Checker recognition (`src/titan-compiler/checker/calls.titan`).** When
+   resolving a direct call callee (`Callee.direct(direct)`), a direct call to
+   non-owner `titan.gc.keep_alive` sets `self.current.retains_owner = true`.
+   Type-argument checking and generic admission still run through the ordinary
+   generic scheme path, so direct and first-class calls accept and reject the
+   exact same types (rejecting borrowed raw C pointers, fixed C arrays, C
+   structs and unions, C function pointers, and `foreign void`; a zero-result
+   call passed as `v` fails ordinary value demand, while surplus positional
+   arguments evaluate for effect and are discarded).
+2. **Intrinsic lowering (`src/titan-compiler/lower/expressions.titan`,
+   `lower/runs.titan`).** When lowering a non-vararg direct call to
+   `titan.gc.keep_alive`, `Builder` evaluates every actual argument in source
+   order (preserving positional, named, surplus, and raising-argument order),
+   uses `skip_keep_alive_conversion` / `skip_keep_alive_projection` to avoid
+   boxing the kept argument into `value`, emits `tir.Op.keep_alive(kept)`, and
+   anchors any traced non-pinned argument (`abi.traced(kept.ty)` and not
+   `Builder:keep_alive_pinned`) into a frame `tir.HomeKind.root_slot()` until
+   the enclosing block exits
    ([home roots and borrowed copies](values-and-gc.md#2-home-roots-shadow-slots-and-borrowed-c-copies)).
+3. **Physical lowering and LLVM emission (`src/titan-compiler/physical.titan`,
+   `llvm/body.titan`).** `tir.Op.keep_alive(input)` carries a read effect on
+   its operand (`tir/effects.titan`) through physical lowering into
+   `llvm/body.titan`, preventing earlier release or dead-root elimination of
+   the kept value without emitting any external call or `value` boxing.
 In the standard library, `titan/uv` (`stream_owners.titan`, `udp.titan`, and
 `uv.native.titan`) pairs `const` bindings with `gc.keep_alive` after callback
 delivery so retired request buffers and strings stay rooted across reentrant

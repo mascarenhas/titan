@@ -393,13 +393,19 @@ function test_browser_stdlib_closure_external_wait_absent_modules_and_sqlite_ser
   -- L100: every absent standard module rejected at compile time on --target browser.
   const abs_src = path.join(dir, "abs-src")
   proc.mkdir_p(abs_src)
-  for _, absent in iter.ipairs({"net", "ssl", "uv"}) do
+  const reasons: {string: string} = {
+    ["net"] = "requires native sockets",
+    ["ssl"] = "requires OpenSSL and native sockets",
+    ["uv"] = "requires libuv",
+  }
+  for absent, reason in iter.pairs(reasons) do
     const mod = "use_" .. absent
     fs.write_file(path.join(abs_src, mod .. ".titan"),
                   'local m = import "' .. absent .. '"\nfunction f(): integer return 1 end\n')
     const r = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-c", "-t", abs_src, "-o", path.join(dir, "abs-" .. absent), mod},
                                  abi3_browser_env())
-    test.assert(r.code ~= 0 and strings.find(r.stdout .. r.stderr, "module 'titan." .. absent .. "' not found") ~= nil,
+    test.assert(r.code ~= 0 and strings.find(r.stdout .. r.stderr, "module 'titan." .. absent ..
+                "' is not available for target 'browser': " .. reason .. "\n") ~= nil,
                 "absent module " .. absent .. " mismatch: " .. r.stdout .. r.stderr)
   end
 

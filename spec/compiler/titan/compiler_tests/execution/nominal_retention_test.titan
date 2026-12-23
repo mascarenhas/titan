@@ -15,6 +15,18 @@ function test_witnesses_over_unnamed_records(_: test.Context)
   test.assert(m.direct_generic_slot() == 56)
 end
 
+function test_inferred_applications_of_constrained_types(_: test.Context)
+  test.assert(m.constrained_field() == 21)
+  test.assert(m.constrained_option() == 29)
+  test.assert(m.constrained_result() == "made7")
+  test.assert(m.constrained_source() == 99)
+  test.assert(m.constrained_store() == 12)
+  test.assert(m.constrained_literal() == 33)
+  test.assert(m.constrained_fixed_argument() == 41)
+  test.assert(m.constrained_open_argument() == 42)
+  test.assert(m.constrained_nested_literals() == 45)
+end
+
 function test_downcast_from_an_unnamed_interface(_: test.Context)
   test.assert(not m.downcast())
 end

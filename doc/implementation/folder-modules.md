@@ -18,47 +18,52 @@ contributor" mean the selected member of the family.
 
 ## Tagged source resolution
 
-Source lookup uses an internal result that makes representation and privacy
+`Sources:select` (`src/titan-compiler/resolver/sources.titan`) returns
+`diagnostic.Result<|resolver.Selection|>`, making representation and privacy
 decisions explicit:
 
-```lua
--- selected source
-{
-    kind = "flat" | "folder",
-    main = "<selected main filename>",
-    files = { "<main>", "<sorted selected contributor>", ... },
-    native_output = "<canonical logical P.titan or P/B.titan>",
-    program_output = "<module-relative executable path>",
-}
+```titan
+record Member
+  const display_path: string
+  const canonical_path: string
+end
 
--- an apparent flat child is a constituent of its parent folder module
-{
-    kind = "blocked",
-    owner = "<parent logical module>",
-    main = "<an existing file of the parent's main family>",
-    contributor = "<requested flat filename>",
-}
+record Unit
+  const name: string
+  const files: const {Member} -- main first, followed by bytewise-sorted contributors
+  const output_stem: string   -- canonical logical "P" (flat) or "P/B" (folder)
+  const installed: boolean
+end
+
+union Selection
+  missing()
+  selected(Unit)
+end
 ```
 
-`nil` means a clean miss. Failure to enumerate an already selected folder is
-returned separately as a hard error. These distinctions matter because a
-selected or blocked result must not silently fall through to a flat candidate
-or a later source root.
+`Selection.missing()` means a clean miss. An apparent flat child whose
+immediate parent directory holds any member of the parent's main family fails
+with a `FolderConstituent` diagnostic (naming the parent logical module, the
+existing parent main file, and the requested flat constituent), and failure to
+enumerate an already selected folder returns a hard `diagnostic.Result.failed`
+error. These distinctions matter because a selected or blocked result must not
+silently fall through to a flat candidate or a later source root.
 
-For each source-root entry, resolution (`src/titan-compiler/resolver/sources.titan`):
+For each source-root entry, `Sources:select`:
 
-1. probes the folder main family (`P/B.<label>.titan` for each label of the
-   target's row, then `P/B.titan`) for a regular file;
-2. if one is selected, enumerates its directory, classifies every immediate
-   regular `.titan` name (a stacked or mis-cased label is a hard error),
-   removes the whole main family, selects one member per remaining logical
-   filename, drops families with no applicable member, sorts the selected
-   logical filenames with `util.bytewise_less`, and returns main followed by
+1. probes the folder main family (`P/B.<suffix>.titan` in
+   `SourceLabel:suffixes(false)` order) for a regular file;
+2. if one is selected, calls `Sources:folder` to enumerate its directory,
+   classify every immediate regular `.titan` name with `SourceLabel:select`
+   (a stacked or mis-cased label is a hard error), remove the whole main
+   family, select the highest-priority member per remaining logical filename,
+   drop `Selection.inactive` families, sort the selected logical filenames with
+   `sort_names` (unsigned-byte heap sort), and return main followed by
    contributors;
 3. otherwise probes the flat family of `P.titan`;
 4. before accepting a nested flat source, probes its immediate parent's main
-   family with every label, applicable or not; if any member exists the flat
-   source is a constituent and the result is `blocked`;
+   family with `SourceLabel:suffixes(true)` (every label, applicable or not);
+   if any member exists the lookup fails with `FolderConstituent`;
 5. otherwise accepts the flat source or proceeds to the next root.
 
 Testing the requested folder form before the flat form is what permits a real
@@ -70,105 +75,81 @@ any-label parent check keeps a folder's default contributors private on a
 target for which the folder has no main and is itself absent.
 
 The source resolver runs only after ordinary compiled-module lookup for a
-dependency has missed, so compiled providers keep precedence. `titanc` marks
-command-line modules as explicit source roots, so they skip binary selection
-but otherwise use the same folder/flat resolver. An import AST marked
-`source_required` takes the same canonical resolver path under its stripped
-logical name, but a clean miss is terminal and no compiled lookup or fallback
-occurs. The in-memory `driver.tableloader` is a one-entry, one-source loader;
-filesystem folder semantics do not leak into checker fixtures or embeddings.
+dependency has missed (unless `--source-first` or `--test` is active), so
+compiled providers keep precedence. Explicit CLI roots pass
+`explicit_root = true` so they skip binary selection and the implicit SDK
+source fallback, using the same folder/flat resolver over authored `--tree`
+roots. An import marked `source_required` (written with `.titan`) takes the
+same canonical resolver path under its stripped logical name, but a clean miss
+is terminal and no compiled lookup or fallback occurs. In-memory test and
+embedding hosts use `resolver.memory(...)`, which feeds the same
+`resolver.Sources` logic over virtual file maps.
 
 ## Source descriptors are not AST nodes
 
-The `kind`, `main`, and `files` fields are temporary driver metadata. There is
-no `Ast.SourceUnit`, per-file wrapper, or contributor namespace. The driver
-calls `parser.parse(filename, input)` independently and sequentially for each
-file, using its real filename, then appends the returned ordinary root nodes
-to one dense numeric AST list.
+`resolver.Unit` is resolution metadata; there is no contributor namespace or
+per-file scoping wrapper in `syntax.ModuleSyntax`. `Sources:parse` calls the
+reentrant `parser.parse(source_file)` independently for each `Member` using
+its real `display_path` and `canonical_path`, producing one
+`syntax.FileSyntax` per file, and hands the array to `checker.assemble`.
 
-Independent parsing preserves line and column coordinates and prevents token
-or comment boundaries from flowing between files. Sequential calls also
-preserve the parser's non-reentrant `THIS_FILENAME` contract: one
-parse finishes completely before the next begins.
+Independent parsing preserves exact `source.Span` coordinates and prevents
+token or comment boundaries from flowing between files.
 
 Assembly order (`src/titan-compiler/checker/modules.titan`, `checker.assemble`) is:
 
-1. main-source roots in their parser order, temporarily excluding its final
-   parser-marked module initializer when present;
-2. contributor roots in numeric-byte order of their logical filenames
+1. `main.declarations` in parser order;
+2. contributor declarations in unsigned-byte order of their logical filenames
    (`.titan` included, target label removed) and their parser order;
-3. the saved main initializer, appended once at the end.
+3. `main.initializer` stored once as `ModuleSyntax.initializer`.
 
-The parser annotates that root role with `_module_initializer`, because a
-plain initializer is an `Ast.StatBlock` while one with a `catch` trailer is an
-`Ast.StatTry`. The driver uses the role annotation, rather than guessing from
-the statement tag, to extract the main initializer and reject an initializer
-from a contributor at its `do` location (`module initializer is only allowed in
-the folder main source '…'`). Nested block statements
-are ordinary descendants and remain legal. Parser desugarings stay in their
-original per-file order: a record keeps its `_record_constructor` static
-adjacent, and a union keeps all `_union_constructor` statics adjacent in
-variant order. Later checker staging recognizes those markers rather than
-relying on spellings.
+`parser.parse` stores a module's trailing `do ... end` (or `do ... catch ... end`)
+initializer directly in `syntax.FileSyntax.initializer`. `checker.assemble`
+rejects any contributor whose `tree.initializer` is non-nil at its `do` span
+with `ContributorInitializer` (`module initializer is only allowed in the
+folder main source '…'`). Nested block statements remain ordinary descendants
+inside function bodies.
 
-The numeric-byte comparator compares `string.byte` values and shorter
-prefixes, not locale collation. It is also used for keyed interface maps whose
-serialization must be reproducible. Ordered interface data remains ordered:
-module-member, record-field, and union-variant arrays are never alphabetized.
+The unsigned-byte comparator (`earlier` / `sort_names` in
+`resolver/sources.titan`) compares `string.byte` values and shorter prefixes,
+not locale collation. Ordered interface data remains ordered: module-member,
+record-field, and union-variant arrays are never alphabetized.
 
 ## One checker invocation and one identity
 
-After assembly, `driver.defaultloader` installs the usual `CIRCULAR_MARK` for
-logical name `M` and calls `checker.check` exactly once with:
+After assembly, `resolver/graph.titan` marks logical name `M` as
+`State.visiting()` for cycle detection and calls `checker.check` once with the
+assembled `syntax.ModuleSyntax`, its resolved `checker.Imported` inputs,
+`target.TargetSpec`, and optional `cmodel.Queries`.
 
-- module name `M`;
-- the combined dense AST;
-- the main source text and filename;
-- the ordinary recursive loader.
+This produces one immutable `checker.CheckedModule` (stored in
+`resolver.SourceModule(unit, tree, checked)` on `resolver.Graph.ordered`): one
+scope, one declared/erased interface, one nominal-owner set, one dependency
+closure, and one `main` decision. A top-level `local` declaration is
+consequently module-private across all contributors, never file-private. An
+import in any contributor enters the one direct-dependency set. Circularity
+and graph identity remain keyed solely by `M`.
 
-This produces one symbol table, module scope, module type, nominal-owner
-owner, dependency closure, and `has_main` decision. A top-level `local`
-declaration is consequently module-private across all contributors, never
-file-private. An import in any contributor enters the one direct-dependency
-set. Circularity and cache identity remain keyed solely by `M`.
+The selected main's directory (`unit.files[1]`) remains the checker's base
+directory for quoted `foreign import`s. Because every contributor is an
+immediate sibling of the main, a quoted `foreign import` from any contributor
+resolves relative to that shared directory.
 
-The main filename also remains the checker's source directory. Because every
-contributor is an immediate sibling of the main, a quoted `foreign import`
-from any contributor resolves relative to that shared directory.
+Every syntax node keeps its own `source.Span` (pointing to its originating
+`source.SourceFile`), so duplicate-declaration diagnostics in
+`checker/modules.titan` (`State:reserve_name`) cite the exact
+`display_path:line:col` of both the later and earlier declarations across
+files.
 
-The source cache entry is:
-
-```lua
-driver.imported[M] = {
-    kind = "source",
-    ast = combined_ast,
-    type = module_type,
-    filename = source.main,
-    source_files = source.files,
-    native_output = source.native_output,
-    program_output = source.program_output,
-    deps = direct_deps,
-    -- plus generated-header and C-header dependency state:
-    -- headers, c_header_dependencies, source_manifest
-}
-```
-
-The entry keeps the constituent filenames (`source_files`) for timestamps and
-coverage, but no per-file AST wrapper. Source filenames survive on each node's
-`loc` value. Duplicate-declaration diagnostics use those locations for both the
-later declaration and the full `filename:line:column` location of the earlier
-one.
-
-The checker records declaration order in `checker/declarations.titan` and resolves duplicate winners in
-combined order. It then precollects aliases before reserving surviving ordinary
-names and visiting imports, alias targets, records/unions and their synthesized
-constructors, callable signatures, and nominal members in dependency order.
-Module variables and bodies follow. This visitation schedule makes nominal
-owners, aliases, functions, methods, and nominal functions visible across file
-boundaries regardless of placement. For each module variable,
-`st.initializer_order` and `symtab:hidden_from_initializer` mask imports and
-module variables at or beyond that combined-order frontier. Folder composition
-therefore supplies the order but no new visibility mechanism.
+The checker reserves declarations in combined order (`State:reserve` in
+`checker/modules.titan` and `checker/declarations.titan`), rejecting
+duplicates in combined order before resolving types, imports, aliases,
+records/unions, callable signatures, nominal members, module variables, and
+bodies. This visitation schedule makes nominal owners, aliases, functions,
+methods, and static functions visible across file boundaries regardless of
+placement, while module-variable initializers still enforce combined-order
+initialization frontiers. Folder composition therefore supplies the order but
+no new visibility mechanism.
 
 ## One code-generation pass
 
@@ -176,9 +157,8 @@ The LLVM backend receives the assembled `CheckedModule` and emits one compiled
 [object](codegen-overview.md#anatomy-of-a-generated-object) (plus optional
 C-ABI adapter companions), never one unit per contributor.
 
-Whole-root-list allocation and emission passes use `ipairs`, making the
-declared composition order explicit. Internal maps and sets whose order is
-immaterial may use `pairs`.
+Declaration-list passes iterate in index order (`1 .. #decls`), making the
+declared composition order explicit.
 
 Checker declaration staging never rearranges this list. Consequently duplicate
 precedence, ordered interface members, module slots, module-variable
@@ -198,57 +178,53 @@ attribution](codegen-overview.md#mixed-source-line-attribution).
 
 ## C, library, and program paths
 
-`build/plan.titan` derives its `.o` path from `unit.output_stem`,
-which is the canonical main's logical path even when a
-main variant is selected. With `-o` that stem
-is rerooted under the output directory (see [output-directory
-routing](output-directory.md)); the table shows paths relative to the source
-root or output root:
+`build/coverage.titan:object_filename` derives a module's `.o` path from
+`unit.output_stem`, which is the canonical main's logical path even when a
+main variant is selected. With `-o`, `build/stage.titan` reroots that stem
+under the output directory (see [output-directory
+routing](output-directory.md)); the table shows paths relative to the output
+root:
 
-| Form for `foo.bar` | Cached filename | C/object | Foreign companion when needed |
+| Form for `foo.bar` | Canonical `output_stem` | Compiled object | Companion C-ABI adapters when needed |
 | --- | --- | --- | --- |
-| flat | `foo/bar.titan` | `foo/bar.c`, `foo/bar.o` | `foo/bar.titan.h` |
-| folder | `foo/bar/bar.titan` | `foo/bar/bar.c`, `foo/bar/bar.o` | `foo/bar/bar.titan.h` |
+| flat | `foo/bar` | `foo/bar.o` | `foo/bar.<adapter>.o` |
+| folder | `foo/bar/bar` | `foo/bar/bar.o` | `foo/bar/bar.<adapter>.o` |
 
-Only one compile call is made, so contributors produce no standalone C,
-object, generated header, or provider artifacts. Foreign declarations
-from the combined AST share the canonical main's companion; all companions for
-an invocation are planned and written before the first object is compiled. In
-library mode the logical module's object joins the invocation-wide source
-union, and only logical `foo.bar` has a `luaopen_foo_bar` entry in the provider (see
+Only one compile job runs per logical module, so contributors produce no
+standalone object, generated header, or provider artifacts (Titan 0.7.0 emits
+no on-disk `.c`, `.titan.h`, or `.ffi.h` files). In library mode the logical
+module's object set joins the invocation-wide source union, and only logical
+`foo.bar` has a `luaopen_foo_bar` entry in the provider (see
 [Multi-module libraries](multi-module-libraries.md#provider-selection-for-a-library-invocation)
 for provider naming). The provider and program link paths create their output
 parent directories, so a dotted module under an external `--tree` does not
 depend on source-shaped directories already existing in the working directory.
-Archive metadata belongs to the one logical module object, never to its
+Archive `TTMD` metadata belongs to the one logical module object, never to its
 contributors; see [Static compiled modules](static-compiled-modules.md).
 
-Standalone entrypoint generation is logical-name based: the entrypoint is
-`foo/bar__entrypoint.c` and embeds `luaopen_foo_bar`. Only the executable path
-depends on the form (`source_resolution_in_root` sets `program_output`):
+Standalone entrypoint generation is logical-name based: `llvm/launcher.titan`
+emits the synthetic `titan.launcher` object referencing `luaopen_foo_bar`
+directly. Only the default executable path depends on the form
+(`build/plan.titan:Job:product()` compares `unit.output_stem ~= slash(owner)`):
 
-- flat source: `foo/bar`;
-- folder source: `foo/bar__main`.
+- flat source: `foo/bar` (or `foo/bar.mjs` on browser, `bin/foo.bar.exe` on Windows);
+- folder source: `foo/bar__main` (or `foo/bar__main.mjs` on browser, `bin/foo.bar__main.exe` on Windows).
 
-`titanc` passes that cached `program_output` to `driver.compile_program` (see
-[Linking a standalone
-program](driver.md#linking-a-standalone-program)); when it
-is absent the dotted-name mapping applies.
- The `__main` sibling avoids
-colliding with the folder `foo/bar/`, including when `--tree` is outside the
-current directory.
+See [Linking a standalone program](driver.md#linking-a-standalone-program).
+The `__main` sibling avoids colliding with the folder `foo/bar/`, including
+when `--tree` is outside the current directory.
 
 ## Interface determinism and compatibility
 
-Folder modules add no AST tag, `Type.*` variant, serialized descriptor field,
-native function parameter, module-state slot category, or runtime DSO lookup
-rule.
+Folder modules add no AST tag, `types.Type` variant, serialized descriptor
+field, native function parameter, module-state slot category, or runtime DSO
+lookup rule.
 
-Interfaces are reproducible because `types.serialize` emits keyed maps (module
-`type_members`, record/union method and static-function maps) in
-`util.bytewise_less` name order; Lua insertion order is never a contract.
-Ordered module members, record fields, and union variants keep source order
-because they define module slots, field slots, and absolute tags.
+Interfaces are reproducible because `src/titan-compiler/metadata/` encodes
+ordered `types.InterfaceSnapshot` tables deterministically in unsigned-byte
+order; Lua table iteration order is never a contract. Ordered module members,
+record fields, and union variants keep source order because they define module
+slots, field slots, and absolute tags.
 
 A language `interface` declaration may appear in the main or any immediate
 contributor. Because the files become one dense AST before checking, it shares

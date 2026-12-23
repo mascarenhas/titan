@@ -1,5 +1,6 @@
 -- Version 6 of the local service protocol. This transient format does not
 -- describe provider metadata. All lengths and indexes are little-endian u32.
+-- Stored answers share the answer encoding: change `answer_format` with it.
 local record Reader
   const data: string
   const roots: const {string}
@@ -137,16 +138,20 @@ local function Reader:enum_carrier(): cmodel.CInteger
   raise Failure("ClangProtocol", "invalid C enum representation")
 end
 
-local function Reader:tag_type(): cmodel.CType
-  const origin, tag, complete = self:origin(), self:tag(), self:flag()
-  local builtin: cmodel.Builtin?
+local function scope_role(origin: cmodel.Origin, tag: cmodel.TagKind, complete: boolean): cmodel.Builtin?
   if complete and origin.relative_path == "titan/scope.h" and origin.scope == "file" and
      strings.sub(origin.root, 33, 37) == "pack:" then
     case tag when c_struct() then
-      if origin.name == "titan_scope" then builtin = cmodel.Builtin.scope_storage()
-      elseif origin.name == "titan_scope_token" then builtin = cmodel.Builtin.scope_token() end
+      if origin.name == "titan_scope" then return cmodel.Builtin.scope_storage() end
+      if origin.name == "titan_scope_token" then return cmodel.Builtin.scope_token() end
     end
   end
+  return nil
+end
+
+local function Reader:tag_type(): cmodel.CType
+  const origin, tag, complete = self:origin(), self:tag(), self:flag()
+  const builtin? = scope_role(origin, tag, complete)
   local carrier: cmodel.CInteger?
   case tag when c_enum() then if complete then carrier = self:enum_carrier() end end
   return cmodel.CType.tag(origin, tag, complete, builtin, carrier)

@@ -158,6 +158,26 @@ local function PrivateOnly:render():string return "hidden" end
 function exported(item:Box<|PrivateOnly|>) end]], "public module interface is not recoverable")
 end
 
+-- #488: a literal proves its own arguments, but the call that inferred a bad
+-- one is what reports it.
+function test_a_failed_bound_is_reported_once(_: test.Context)
+  const prefix = [[interface Show function render():string end
+record Bad n:integer end
+record Slot<|T:Show|> item:T end
+function open<|T:Show|>(s:Slot<|T|>) end
+function both<|T:Show|>(a:T,s:Slot<|T|>) end
+]]
+  const calls: const {string} = {"open({item=Bad(1)})", "both(Bad(1),{item=Bad(1)})"}
+  for i = 1, #calls do
+    const result = check(prefix .. "function use() " .. calls[i] .. " end", nil, nil)
+    local mismatches = 0
+    for j = 1, #result.issues do
+      if strings.find(located(result.issues[j]).message, "does not implement interface", 1, true) then mismatches = mismatches + 1 end
+    end
+    test.assert(not result.checked and mismatches == 1, calls[i])
+  end
+end
+
 function test_rigid_constraint_identity(_: test.Context)
   const prefix = [[interface J function j():integer end
 interface I<|A|> function i(item:A):integer end

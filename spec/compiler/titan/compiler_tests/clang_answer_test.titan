@@ -1,0 +1,183 @@
+-- Stored C query answers: every fact survives, and nothing else is accepted.
+local json = import "json"
+local strings = import "string"
+local test = import "test"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+
+local const key = strings.rep("K", 32)
+local const pack_root = key .. "pack:1"
+local const user_root = strings.rep("E", 32) .. "include:1"
+
+local function spec(abi_key: string): target.TargetSpec
+  const runtime = target.RuntimeLayout("lua-5.5.1", "glibc", "", "c", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "generic", {}, "e", target.ObjectFormat.elf(),
+                           64, 64, true, 3, target.Profile.validation(), runtime, abi_key)
+end
+
+local function where(): source.Span
+  return source.Span(source.SourceFile("q.titan", "/q.titan", "x", 1), 1, 2)
+end
+
+local function origin(root: string, file: string, namespace: c.Namespace, name: string): c.Origin
+  return c.Origin(root, file, namespace, "file", name)
+end
+
+local function tag(name: string, kind: c.TagKind, complete: boolean, carrier: c.CInteger?): c.CType
+  return c.CType.tag(origin(user_root, "m.h", c.Namespace.tag(), name), kind, complete, nil, carrier)
+end
+
+local function int(): c.CType return c.CType.integer(3, 32, true) end
+
+-- One answer that uses every variant and optional part of the model.
+local function sample(): (const {c.Query}, c.Answer)
+  const at = where()
+  const ordinary, macro = c.Namespace.ordinary(), c.Namespace.macro()
+  const conventions: const {c.CallConv} = {c.CallConv.c(), c.CallConv.stdcall(), c.CallConv.fastcall(),
+                                         c.CallConv.vectorcall(), c.CallConv.win64(), c.CallConv.sysv64()}
+  local callbacks = c.CType.void_type()
+  for i = 1, #conventions do
+    const attributes: {string} = i == 3 and {"noreturn", "nonnull(1)"} or {}
+    const proto = c.Prototype({callbacks, c.CType.plain_char(i % 2 == 0)}, {"next", ""}, c.CType.pointer(callbacks), i == 2,
+                              conventions[i], attributes as const {string})
+    callbacks = c.CType.pointer(c.CType.function_type(proto))
+  end
+  const node = tag("node", c.TagKind.c_struct(), true)
+  const choice = tag("choice", c.TagKind.c_union(), false)
+  const flags = tag("flags", c.TagKind.c_enum(), true, c.CInteger(1, 8, false))
+  const row = c.CType.typedef(origin("module:owner", "owner.ffi.h", ordinary, "Row"),
+                              c.CType.array(c.CType.qualified(c.CType.c_bool(), true, false), 4))
+  const scope = c.CType.tag(origin(pack_root, "titan/scope.h", c.Namespace.tag(), "titan_scope"), c.TagKind.c_struct(),
+                            true, c.Builtin.scope_storage())
+  const token = c.CType.tag(origin(pack_root, "titan/scope.h", c.Namespace.tag(), "titan_scope_token"), c.TagKind.c_struct(),
+                            true, c.Builtin.scope_token())
+  const projected = c.Macro(origin(user_root, "m.h", macro, "sec"), strings.rep("P", 32))
+  const layout = c.CRecordLayout(40, 8, {
+    c.CField("next", c.CType.pointer(node), 0, nil, 8, false),
+    c.CField("bits", int(), 64, 3, 4, false),
+    c.CField("tail", c.CType.array(c.CType.floating(c.FloatKind.f64()), nil), 128, nil, 8, true),
+    c.CField("sec", c.CType.floating(c.FloatKind.long_double()), 96, nil, 8, false,
+             {c.FieldStep(1, nil, 64, false), c.FieldStep(0, "inner", 32, true)}, projected),
+  }, {
+    c.BlockedField("a", "1 + 1", c.BlockedFieldKind.unsupported()),
+    c.BlockedField("b", "x.y", c.BlockedFieldKind.missing_segment("y", node)),
+    c.BlockedField("d", "x.z", c.BlockedFieldKind.non_aggregate("z", int())),
+    c.BlockedField("e", "x.w", c.BlockedFieldKind.incomplete_owner("w", choice)),
+  })
+  const at_file = origin(user_root, "m.h", ordinary, "make")
+  const define = origin("environment", "", macro, "LIMIT")
+  const declarations: const {c.Declaration} = {
+    c.Declaration(origin(user_root, "m.h", c.Namespace.tag(), "node"), node, layout, nil),
+    c.Declaration(at_file, callbacks, nil, nil, c.CValue.function_decl()),
+    c.Declaration(define, int(), nil, "\1\0\0\0", c.CValue.constant(), c.Macro(define, strings.rep("M", 32))),
+    c.Declaration(origin(user_root, "m.h", ordinary, "SET"), int(), nil, "\2\0\0\0", c.CValue.constant(), nil, flags),
+    c.Declaration(origin(user_root, "m.h", ordinary, "shared"), c.CType.floating(c.FloatKind.f32()), nil, nil, c.CValue.lvalue(false)),
+    c.Declaration(origin(user_root, "m.h", ordinary, "fixed"), token, nil, nil, c.CValue.lvalue(true)),
+    c.Declaration(origin("module:owner", "owner.ffi.h", ordinary, "Row"), row, nil, nil),
+    c.Declaration(origin(user_root, "m.h", ordinary, "both"), c.CType.pointer(choice), nil, nil, c.CValue.rvalue()),
+    c.Declaration(origin(pack_root, "titan/scope.h", c.Namespace.tag(), "titan_scope"), scope, c.CRecordLayout(32, 8, {}), nil),
+  }
+  const questions: const {c.Query} = {
+    c.Query("node", c.Namespace.tag(), at), c.Query.value_name("make", at), c.Query("LIMIT", macro, at),
+    c.Query.value_name("SET", at), c.Query("shared", ordinary, at), c.Query("fixed", ordinary, at),
+    c.Query.type_name("Row", at), c.Query.value_name("both", at),
+  }
+  return questions, c.Answer(declarations, {
+    c.Observation("/include/m.h", "/real/m.h", strings.rep("O", 32)),
+    c.Observation("/include/missing.h", nil, nil),
+  })
+end
+
+local function get<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason when external(_, _, message) then raise message else raise "unexpected issue" end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function refusal<|T|>(result: diagnostic.Result<|T|>): string
+  case result when failed(issues) then
+    test.assert(#issues == 1)
+    case issues[1].reason when external(_, _, message) then return message end
+  end
+  raise "expected one refusal"
+end
+
+local function facts(answer: c.Answer): string
+  return json.encode(answer, json.EncodeOption.max_depth(200))
+end
+
+function test_every_fact_survives_storage(_: test.Context)
+  const questions, answer = sample()
+  const bytes = get(clang.encode_answer(spec(key), questions, answer))
+  const restored = get(clang.decode_answer(spec(key), questions, bytes))
+  test.assert(facts(restored) == facts(answer), facts(restored))
+  test.assert(get(clang.encode_answer(spec(key), questions, restored)) == bytes)
+  test.assert(restored.declarations[1].layout:lookup("sec").alias ~= nil)
+  -- An answer without questions still carries its header observations.
+  const empty = c.Answer({}, answer.observations)
+  test.assert(facts(get(clang.decode_answer(spec(key), {}, get(clang.encode_answer(spec(key), {}, empty))))) == facts(empty))
+end
+
+function test_damaged_bytes_never_become_facts(_: test.Context)
+  const questions, answer = sample()
+  const bytes = get(clang.encode_answer(spec(key), questions, answer))
+  for n = 0, #bytes - 1 do
+    refusal(clang.decode_answer(spec(key), questions, strings.sub(bytes, 1, n)))
+  end
+  for i = 1, #bytes do
+    const flipped = strings.char(strings.byte(bytes, i) ~ (1 << (i % 8)))
+    refusal(clang.decode_answer(spec(key), questions, strings.sub(bytes, 1, i - 1) .. flipped .. strings.sub(bytes, i + 1)))
+  end
+  test.assert(refusal(clang.decode_answer(spec(key), questions, bytes .. "\0")) == "damaged stored C query answer")
+  test.assert(refusal(clang.decode_answer(spec(key), questions, "TCA\2" .. strings.sub(bytes, 5))) ==
+              "unsupported stored C query answer")
+end
+
+function test_an_answer_belongs_to_its_target_and_questions(_: test.Context)
+  const questions, answer = sample()
+  const bytes = get(clang.encode_answer(spec(key), questions, answer))
+  test.assert(refusal(clang.decode_answer(spec(strings.rep("L", 32)), questions, bytes)) ==
+              "stored C query answer belongs to another target")
+  const fewer: {c.Query}, renamed: {c.Query} = {}, {}
+  for i = 1, #questions do
+    if i > 1 then fewer[#fewer + 1] = questions[i] end
+    renamed[i] = i == 1 and c.Query("edge", c.Namespace.tag(), where()) or questions[i]
+  end
+  test.assert(refusal(clang.decode_answer(spec(key), fewer as const {c.Query}, bytes)) == "wrong C declaration count")
+  test.assert(refusal(clang.decode_answer(spec(key), renamed as const {c.Query}, bytes)) == "unexpected C declaration in reply")
+  -- Scope identity comes from the target's pack, so another target's is refused.
+  test.assert(refusal(clang.encode_answer(spec(strings.rep("L", 32)), questions, answer)) ==
+              "C query answer belongs to another target")
+end
+
+function test_facts_the_format_cannot_carry_are_refused(_: test.Context)
+  const at = where()
+  const file = origin(user_root, "m.h", c.Namespace.ordinary(), "x")
+  const refuse = function(item: c.Declaration, message: string)
+    const answer = c.Answer({item}, {})
+    test.assert(refusal(clang.encode_answer(spec(key), {c.Query("x", c.Namespace.ordinary(), at)}, answer)) == message)
+  end
+  local deep = int()
+  for _ = 1, 49 do deep = c.CType.pointer(deep) end
+  refuse(c.Declaration(file, deep, nil, nil), "C type nesting exceeds 48")
+  refuse(c.Declaration(file, c.CType.integer(256, 32, true), nil, nil), "C query answer exceeds a byte field")
+  refuse(c.Declaration(file, c.CType.array(int(), -1), nil, nil), "negative C size or offset in C query answer")
+  refuse(c.Declaration(file, tag("e", c.TagKind.c_enum(), true), nil, nil), "inconsistent C tag 'e'")
+  refuse(c.Declaration(file, int(), nil, nil, nil, c.Macro(file, key)), "inconsistent C macro 'x'")
+  const forged = c.CType.tag(origin(user_root, "m.h", c.Namespace.tag(), "titan_scope"), c.TagKind.c_struct(), true,
+                             c.Builtin.scope_storage())
+  refuse(c.Declaration(file, forged, nil, nil), "inconsistent C tag 'titan_scope'")
+  const nested = c.Declaration(origin(user_root, "m.h", c.Namespace.tag(), "other"), tag("e", c.TagKind.c_struct(), true),
+                               c.CRecordLayout(4, 4, {}), nil)
+  test.assert(refusal(clang.encode_answer(spec(key), {}, c.Answer({nested}, {}))) == "inconsistent nested C layout 'other'")
+  test.assert(refusal(clang.encode_answer(spec(key), {}, c.Answer({}, {c.Observation("a.h", "a.h", nil)}))) ==
+              "a resolved header needs its digest in C query answer")
+  test.assert(refusal(clang.encode_answer(spec(key), {c.Query("x", c.Namespace.ordinary(), at)}, c.Answer({}, {}))) ==
+              "C query answer has too few declarations")
+end

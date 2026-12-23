@@ -472,62 +472,47 @@ A test is `<owner>.<case>` as the runner reports it (subtests joined by `.`),
 `os.browser_tests:<name>` for a case of the program-mode OS stream harness, or
 a whole `<owner>`, which only implemented members of core modules may name.
 `absent:*` and `type-only` rows name no test: the gate is their test.
-`M.absent_modules`, the browser-only module set, and the comparison's
-omissions are all derived from this file, and
+The absent-module list, the browser-only module set, and the per-member status
+table all live in `scripts/browser_stdlib_inventory.lua`, and
 `spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`
-keeps its present and browser-only rows equal to `BROWSER_STDLIB_ROOTS` and its
-present and absent rows equal to `STDLIB_ROOTS`.
+keeps its `present` + `browser-only` rows aligned with `BROWSER_STDLIB_ROOTS`
+(24 modules) and its `present` + `absent` rows aligned with `STDLIB_ROOTS`
+(26 native modules; 27 inventory rows total: 23 `present`, 3 `absent`, and 1
+`browser-only`).
 
-**Normalization.** `M.members` flattens an interface into name-keyed rows:
-public top-level functions, variables, records, unions, Interfaces, and
-aliases, plus their public fields, variants, methods, and statics. A
-`Type.CFunction` member is a raw `foreign function` export, and a variant's
-generated constructor counts once, as the variant. Each row is compared by
-kind, rendered signature, and `types.serialize_semantic`, which excludes
-documentation and keeps parameter names, generic scopes and constraints,
-alias targets, field order, types and constness, `custom_constructor`, and
-module-variable constness. Serialization records a record's total field count
-and each public field's physical index, and the same for union variants, so
-`M.normalize` first rewrites a copy of each declaration: a record keeps one
-hidden field exactly when it has private fields and no custom constructor
-(the checker's literal rule in `checker/records.titan`), a union keeps
-one hidden variant exactly when it has private ones (the coverage rule in
-`checker/unions.titan`), public fields and variants are renumbered from 0,
+**Member collection.** In `browser_stdlib_audit_test.native.titan`,
+`collect_public_members(view)` flattens each module's decoded
+`types.InterfaceSnapshot.exports` into public inventory names: top-level
+functions, methods, and statics (`func`, formatted via
+`callable_inventory_name`), raw `foreign function` exports (`raw`), module
+variables (`variable`), records (`record_type`, plus `<Name>.new` when a
+literal or custom constructor is public), unions (`union_type`), Interfaces
+(`interface_type`), and aliases (`alias`). Private layout details and machine
+layouts stay outside the public inventory comparison.
 
-module members are sorted, and the native owners of absent methods and
-statics drop them. Private layout therefore never reaches the comparison,
-while the capabilities it decides do. Interface members are never dropped:
-a different method set is a different Interface. Machine layouts are
-separate provider metadata and stay unchecked here.
+**Parity and status checks.**
+`test_browser_stdlib_inventory_parity_and_test_references` decodes both
+installed `titan.a` archives (`lib/titan/0.7/titan.a` and
+`lib/titan-browser/0.7/titan.a`) through `objects.index` → `Index:lookup` +
+`metadata.read_public` and audits them against
+`scripts/browser_stdlib_inventory.lua`:
 
-**Checks.** `M.inventory` and `M.check_status` apply:
-
-* A, subset: every compared browser module (every one not marked
-  `browser-only`) is native, and every browser row is identical after
-  normalization, so a browser module cannot add a public declaration that
-  its native module lacks.
-* B, absence: every native row of a present module missing from the browser
-  has an `absent:*` row, a stale row fails, and the classification is
-  checked: an owner is `absent:typed` when its own fields, payloads, or
-  generic scope name an absent module, a method or static when its own
-  signature does, and a member of an `absent:typed` owner inherits that.
-* C, absent modules: the native modules missing from the browser are exactly
-  the `absent` rows.
-* D, statuses: `implemented`, `raise`, and `type-only` members exist in the
-  browser and name tests as above; a raw foreign function is only
-  `implemented` or absent; only instance methods of a `type-only` owner are
-  `type-only`; and a `type-only` owner can be built neither from a literal nor
-  from public variants, and no declaration of any browser module except a
-  `raise` member and its own instance methods and fields can produce one. The
-  reachability walk treats results, readable fields, variant payloads, const
-  variables, and parameters of function-typed parameters as positive, and
-  mutable Arrays, Maps, generic arguments, and mutable variables as both.
-* E, browser-only modules: `titan.browser` has no native module and is not
-  compared, and its raw exports are not native raw-export rows.
-
-**C facts.** `CInteger` spelling, signedness, rank, and bits all compare
-exactly. No browser public signature uses an ABI-width C type today; one that
-does fails the gate until the policy is decided.
+* **Module parity:** all 27 rows are unique; every `present` module (23)
+  exists in both native and browser `titan.a` with a non-empty `inv.members`
+  table; every `absent` module (3: `titan.net`, `titan.ssl`, `titan.uv`)
+  exists in native `titan.a`, is absent from browser `titan.a`, and carries a
+  non-empty `reason`; the `browser-only` module (`titan.browser`) exists only
+  in browser `titan.a`.
+* **Member parity and statuses:** across all 23 shared modules, every row in
+  `inv.members` must exist in the native `TTMD` export set; `implemented`,
+  `raise`, and `type-only` rows must exist in the browser `TTMD` export set
+  while `absent:typed` and `absent:native-only` rows must be absent from it;
+  and every browser `TTMD` export must appear in `inv.members` (except a
+  record's inherited `<Name>.new` when `<Name>` is recorded).
+* **Test references:** `implemented` and `raise` rows must name a real test
+  reference verified against `spec/stdlib/titan/**` or
+  `spec/fixtures/browser_scheduler/os-streams.mjs`, while `absent:*` and
+  `type-only` rows must carry no test reference.
 
 **Test evidence.** In Titan 0.7.0,
 `spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`
@@ -554,9 +539,19 @@ delivered.
 
 The shipping ABI 3 browser SDK (`lib/titan-browser/0.7/`) does not install an
 `absent-modules` metadata file: native-only modules (`titan.uv`, `titan.net`,
-`titan.ssl`) have no browser main or provider in `titan.a`, so importing them
-under `--target browser` fails cleanly in `resolver` (verified by
-`browser_stdlib_audit_test.native.titan`).
+`titan.ssl`) have no browser main or provider in `titan.a`. When an import of
+one of them fails under `--target browser`, `browser_absence` in
+`resolver/graph.titan` supplies the reason:
+
+```text
+module 'titan.net' is not available for target 'browser': requires native sockets
+```
+
+Only an ordinary import that finds neither source nor a provider gets the
+reason, so a project or provider may still supply a module with that name. A
+source-only import or a root reports that the source module was not found.
+`browser_stdlib_audit_test.native.titan` checks that the reasons are those of
+`scripts/browser_stdlib_inventory.lua`; change both together.
 
 
 ### Inventory record
@@ -2807,9 +2802,10 @@ Shell banner with a four-part version; no fixed major is required. A failure
 keeps the path and version found, with a reason such as `headless Chromium not
 found; set TITAN_CHROME to a Chrome executable` or `unrecognized
 Chrome/Chromium version banner`. A spawn or I/O failure is a harness failure,
-never a fabricated capability record. The compiler's `driver.browser_node_ready`
-and the specs' toolchain helper both use this probe rather than a second Node
-or Chrome resolver.
+never a fabricated capability record. The browser test harnesses
+(`spec/browser/runner.test.mjs`, `spec/browser/vfs-durable.test.mjs`) invoke
+this probe rather than implementing a second Node or Chrome resolver (`titanc`
+itself never invokes Node or Chrome).
 
 **Node engine.** The supervisor spawns a separate qualifying Node worker
 (`titan-browser-node-worker.mjs`, run with `--expose-gc`) in its own process

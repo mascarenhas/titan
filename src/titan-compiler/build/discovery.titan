@@ -1,0 +1,94 @@
+-- Choose the C tools a target pack needs from the caller's environment. The
+-- host contributors run the probes; a browser host has nothing to probe.
+
+local function setting(name: string): string?
+  const text? = os.getenv(name)
+  if text and #text > 0 then return text end
+  return nil
+end
+
+local function browser_spec(spec: target.TargetSpec): boolean
+  case spec.source_label when browser() then return true end
+  return false
+end
+
+-- A CPATH entry is relative to the working directory, and its spelling is
+-- preserved exactly as Clang would receive it.
+local function search_entry(cwd: string, entry: string): string
+  if #entry == 0 then return cwd end
+  if path.is_absolute(entry) then return entry end
+  const last = strings.sub(cwd, #cwd, #cwd)
+  if last == path.separator or last == "/" then return cwd .. entry end
+  return cwd .. path.separator .. entry
+end
+
+--- The absolute system include directories for a native pack that carries no
+-- sysroot, or nil when the pack brings its own or none is found. CPATH and
+-- C_INCLUDE_PATH come first, then TITAN_SYSTEM_INCLUDES (separated by ';') or
+-- this host's defaults. `clang` and `resources` locate a Windows toolchain.
+-- An invalid setting returns nil and a message.
+function system_includes(pack: target.TargetPack, files: resolver.Files, clang: string,
+                         resources: string): ((const {string})?, string?)
+  -- Never pass the running machine's headers to a cross-target Clang job.
+  if pack.sysroot ~= "" or browser_spec(pack.spec) then return nil, nil end
+  const roots: {string}, seen: {string: boolean} = {}, {}
+  const add = function(dir: string)
+    if seen[dir] then return end
+    seen[dir] = true
+    roots[#roots + 1] = dir
+  end
+  const names: const {string} = {"CPATH", "C_INCLUDE_PATH"}
+  for i = 1, #names do
+    const text? = setting(names[i])
+    if text then
+      const cwd = os.cwd()
+      for entry in strings.split(text, path.separator == "\\" and ";" or ":") do add(search_entry(cwd, entry)) end
+    end
+  end
+  const written? = setting("TITAN_SYSTEM_INCLUDES")
+  if written then
+    for entry in strings.split(written, ";") do
+      if not path.is_absolute(entry) then return nil, "TITAN_SYSTEM_INCLUDES expects absolute directories" end
+      add(path.normalize(entry))
+    end
+  else
+    const defaults = default_includes(pack.spec, files, clang, resources)
+    for i = 1, #defaults do add(defaults[i]) end
+  end
+  if #roots == 0 then return nil, nil end
+  return roots as const {string}, nil
+end
+
+--- Select the C tools for `pack` from the Titan installation at `root`, as
+-- `titanc` does: WASI_SDK_PATH for a browser pack, then TITAN_CLANG,
+-- TITAN_LLD and TITAN_AR, then a WASI SDK 34 found on PATH, then the tools'
+-- plain names. TITAN_CLANG_RESOURCES and TITAN_CLANG_WORKER override the Clang
+-- resource directory and the installed query worker. Nothing is compiled, and
+-- a missing tool is reported by the first job that needs it. An invalid
+-- setting returns nil and a message.
+function discover_toolchain(pack: target.TargetPack, root: string,
+                            files: resolver.Files): (target.Toolchain?, string?)
+  const suffix = path.separator == "\\" and ".exe" or ""
+  const browser = browser_spec(pack.spec)
+  const clang?, linker?, archiver? = setting("TITAN_CLANG"), setting("TITAN_LLD"), setting("TITAN_AR")
+  local cc = clang or "clang"
+  local ld = linker or ""
+  local ar = archiver or "llvm-ar"
+  case pack.spec.source_label when linux() then if not linker then ld = "ld.lld" end end
+  if browser then
+    const sdk? = setting("WASI_SDK_PATH")
+    local found? = sdk
+    if not sdk and not clang then found = wasi_sdk(files) end
+    if found then
+      const bin = path.join(found, "bin")
+      cc = path.join(bin, "clang" .. suffix)
+      if sdk or not linker then ld = path.join(bin, "wasm-ld" .. suffix) end
+      if not archiver then ar = path.join(bin, "llvm-ar" .. suffix) end
+    end
+  end
+  const resources = setting("TITAN_CLANG_RESOURCES") or clang_resources(cc, browser)
+  const system?, problem? = system_includes(pack, files, cc, resources)
+  if problem then return nil, problem end
+  const worker = setting("TITAN_CLANG_WORKER") or path.join(root, "libexec", "titan", "0.7", "query" .. suffix)
+  return target.Toolchain(cc, worker, ld, ar, "llvm-ranlib", resources, pack.build_key, system), nil
+end

@@ -455,5 +455,52 @@ local function body_after_imports(): integer
 end
 ]],
     [[]])
+  -- #488: a C struct or union always counts as true, so it may be the left
+  -- operand or a selected result, but never a tested or an optional value.
+  out:module([[foreign import "semantics.h"
+local function f(p: foreign da_pair, q: foreign da_pair, n: integer?, v: value)
+    local both = p and q
+    local first = p or q
+    local count = p and n
+    local kept = p or v
+    local fields = p.x and q.y
+end
+]],
+    [[]])
+  out:module([[foreign import "semantics.h"
+local function f(p: foreign da_pair, u: foreign da_num, b: boolean, n: integer?, s: string?, r: foreign *da_pair, c: foreign bool,
+                 w: foreign da_const_arr_field)
+    local a1 = b and p
+    local a2 = n and p
+    local a3 = s and u
+    local a4 = r and p
+    local a5 = c and p
+    local a6 = b and w.xs
+end
+]],
+    [[test.titan:4:22: type error: right hand side of 'and' cannot have type 'foreign da_pair': a falsy left hand side yields nil, and this type cannot be optional; use an 'if' statement
+test.titan:5:22: type error: right hand side of 'and' cannot have type 'foreign da_pair': a falsy left hand side yields nil, and this type cannot be optional; use an 'if' statement
+test.titan:6:22: type error: right hand side of 'and' cannot have type 'foreign da_num': a falsy left hand side yields nil, and this type cannot be optional; use an 'if' statement
+test.titan:7:22: type error: right hand side of 'and' cannot have type 'foreign da_pair': a falsy left hand side yields nil, and this type cannot be optional; use an 'if' statement
+test.titan:8:22: type error: right hand side of 'and' cannot have type 'foreign da_pair': a falsy left hand side yields nil, and this type cannot be optional; use an 'if' statement
+test.titan:9:22: type error: right hand side of 'and' cannot have type 'foreign const int[3]': a falsy left hand side yields nil, and this type cannot be optional; use an 'if' statement
+]])
+  out:module([[foreign import "semantics.h"
+local function f(p: foreign da_pair, u: foreign da_num, b: boolean, n: integer?)
+    local o1 = p or b
+    local o2 = b or u
+    local o3: boolean = n and p
+    local o4 = not p
+    if u then end
+    while p do end
+end
+]],
+    [[test.titan:3:16: type error: a C struct or union has no truth value: 'foreign da_pair' cannot be a condition or an operand that must be boolean; test one of its fields
+test.titan:4:21: type error: a C struct or union has no truth value: 'foreign da_num' cannot be a condition or an operand that must be boolean; test one of its fields
+test.titan:5:31: type error: a C struct or union has no truth value: 'foreign da_pair' cannot be a condition or an operand that must be boolean; test one of its fields
+test.titan:6:20: type error: a C struct or union has no truth value: 'foreign da_pair' cannot be a condition or an operand that must be boolean; test one of its fields
+test.titan:7:8: type error: a C struct or union has no truth value: 'foreign da_num' cannot be a condition or an operand that must be boolean; test one of its fields
+test.titan:8:11: type error: a C struct or union has no truth value: 'foreign da_pair' cannot be a condition or an operand that must be boolean; test one of its fields
+]])
   if out.text ~= "" then raise out.text end
 end

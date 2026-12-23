@@ -160,6 +160,21 @@ local function State:dispatch_slots(owner: types.Owner, required: const {types.C
   return slots as const {types.MethodMapping}, nil
 end
 
+-- A constrained parameter is stored and passed as its Interface. The module
+-- that wrote an application proved its bounds; one that only inferred it needs
+-- the same witnesses before it can convert an argument to that Interface. A
+-- bound that fails is reported where the application was written or inferred.
+local function State:require_application(scheme: types.Scheme?, ty: types.Type, at: source.Span)
+  if not scheme then return end
+  case ty when nominal(_, args) then
+    const applied = types.instantiate(scheme, args)
+    for i = 1, #args do
+      const bound? = scheme.parameters[i].constraint
+      if bound then self:wrapper(args[i], applied:rewrite(bound), at, true, true) end
+    end
+  end
+end
+
 local function State:witness(pair: PendingPair, actual: types.Owner, expected: types.Owner,
                              at: source.Span, publish: boolean): (types.Witness?, string?)
   const shape?, target_shape? = self:shape(actual), self:shape(expected)
@@ -175,12 +190,17 @@ local function State:witness(pair: PendingPair, actual: types.Owner, expected: t
       self:require_entry(actual.module, shape)
       self:require_entry(expected.module, target_shape)
     end
+    if publish then
+      self:require_application(shape:scheme(), pair.concrete, at)
+      self:require_application(target_shape:scheme(), pair.interface_type, at)
+    end
     return types.Witness(pair.concrete, pair.interface_type, snapshots, slots), nil
   end
   return nil, nil
 end
 
-local function State:wrapper(from: types.Type, to: types.Type, at: source.Span, publish: boolean): types.Adjustment?
+local function State:wrapper(from: types.Type, to: types.Type, at: source.Span, publish: boolean,
+                             quiet: boolean?): types.Adjustment?
   const actual?, expected? = nominal_owner(from), nominal_owner(to)
   if not actual or not expected or is_interface(actual) or not is_interface(expected) then return nil end
   -- A witness chosen under a source capability cannot discharge a public proof.
@@ -202,7 +222,7 @@ local function State:wrapper(from: types.Type, to: types.Type, at: source.Span, 
   const witness?, reason? = self:witness(pair, actual, expected, at, publish)
   self.checking_pairs[next] = nil
   if not witness then
-    if reason and not self.defs.public_shapes then
+    if reason and not quiet and not self.defs.public_shapes then
       self:problem(at, "InterfaceMismatch", owner_kind(actual) .. " '" .. from:display() ..
                    "' does not implement interface '" .. to:display() .. "': " .. reason)
     end

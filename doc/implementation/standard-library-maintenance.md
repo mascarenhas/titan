@@ -126,12 +126,12 @@ browser builds, with one narrow carve-out for `titan/sqlite3/*.browser.h`
 C APIs).
 
 The browser provider's other target-specific module, `titan.browser`
-(`titan/browser.browser.titan`), is the one reviewed browser-only exception.
-It has no native placeholder or native interface, so the gate does not
-compare it. It imports only `gc`, defines its native entry points as foreign
-functions in `titan/browser.browser.titan`, and must not gain a native-only
-dependency either. A native module must not import it; see [browser bridge
-runtime](browser-bridge.md).
+(`titan/browser/browser.browser.titan` and its `.browser.titan` contributors),
+is the one reviewed browser-only exception. It has no native placeholder or
+native interface, so the gate does not compare it. It imports only `gc`,
+defines its native entry points as foreign functions in `titan/browser/`, and
+must not gain a native-only dependency either. A native module must not import
+it; see [browser bridge runtime](browser-bridge.md).
 
 ## Use existing typed storage and narrow foreign boundaries
 
@@ -187,7 +187,7 @@ host boundary.
    - *Called through a function pointer* (libuv callbacks, `__gc` and other
      `lua_CFunction`s): a `local foreign function`, address taken.
    - *Called by name where any C symbol works*: a public `foreign function`; C
-     callers use the generated `.titan.h` (or the mangled declaration).
+     callers declare the mangled C-ABI symbol.
    - *A private helper of such an entry, or a C-only critical interval* (a body
      that holds a native mutex, performs an atomic handoff, or moves a native
      resource between two owners, where nothing may raise, collect, or grow the
@@ -238,7 +238,7 @@ host boundary.
    - *Test-only C*: stays in test fixtures.
 
    ```text
-   -- In titan/browser.browser.titan: public foreign function called by the
+   -- In titan/browser/browser.browser.titan: public foreign function called by the
    -- compiler-emitted `titan_browser_invoke` forward in llvm/launcher.titan.
    foreign function invoke(
        raw_id: unsigned long long, raw_token: unsigned int,
@@ -261,16 +261,17 @@ host boundary.
 
    `titan_entry_error_message` with native `main`) and one-line weak forwards
    (`titan_browser_invoke`, `titan_browser_release_callable`) to public
-   `foreign function`s in `titan/browser.browser.titan`. Its state record is
-   Titan-owned module storage finalized by an ordinary function through
-   `gc.finalizable`; `mark_closing` and the entry trampolines remain foreign
-   functions, and the cross-state token map lives in the JavaScript registry.
-   The libuv callbacks are local `foreign function`s whose one C helper,
-   `titan_uv_push_owner` in `titan/uv/callback.h`, wraps the `setuvalue` macro
-   that the FFI cannot spell ([foreign functions and state
+   `foreign function`s in `titan/browser/browser.browser.titan`. Its state
+   record is Titan-owned module storage finalized by an ordinary function
+   through `gc.finalizable`; `mark_closing` and the entry trampolines remain
+   foreign functions, and the cross-state token map lives in the JavaScript
+   registry. The libuv callbacks are local `foreign function`s whose one C
+   helper, `titan_uv_push_owner` in `titan/uv/callback.h`, wraps the
+   `setuvalue` macro that the FFI cannot spell ([foreign functions and state
    scopes](foreign-functions.md#state-scopes)).
-   `channel_try_enqueue_native` in `titan/thread/channel.titan` is a `local
-   foreign function` holding the channel mutex around enqueue; `reserve_resource`
+   `channel_try_enqueue_native` in `titan/thread/channel.native.titan` is a
+   `local foreign function` holding the channel mutex around enqueue;
+   `reserve_resource`
    in `titan/transfer.titan` is an ordinary function; `titan_probe_parent_stdio`
    in `titan/os/os_platform.h` is a `static inline` platform helper returning a
    status while `titan.os` keeps the classification.
@@ -306,7 +307,8 @@ host boundary.
    `restore_trace`) to rebuild the message and trace that a Titan `catch` has
    as `error` and `traceback`. *Right*: `timer_callback` and its handler
    `timer_deliver` in `titan/uv/uv.native.titan`, and `invoke` / `invoke_entry`
-   and `release_callable` / `release_entry` in `titan/browser.browser.titan`.
+   and `release_callable` / `release_entry` in
+   `titan/browser/browser.browser.titan`.
 
 4. **Pinning.** Per-state roots live in a module variable (a Map or Array) or
    in an owner record's field, as `loop.handles` does in `titan.uv`, never in
@@ -320,7 +322,7 @@ host boundary.
    sets and `timer_closed` clears ([public native
    owners](libuv-extension-guide.md#public-native-owners)), and the per-state
    `pins_by_slot` Array, `pins_by_fn` Map, and `gc.finalizable` state record in
-   `titan/browser.browser.titan`.
+   `titan/browser/browser.browser.titan`.
 
 5. **Rooting.** A Titan parameter is rooted by its caller until the call
    returns, wherever the caller read the argument from, and a local by its
@@ -395,7 +397,7 @@ and `48b26b75`; rules 2 and 5 are specific to C and the Lua stack.
 - **Rule 3 — Protected work belongs in Titan.** *Right*: `importResponse`
   catches a binding's exception at the import, keeps the thrown value in a
   slot, and fills `titan_browser_response`; `check_response` in
-  `titan/browser.browser.titan` raises `BrowserError` after the import
+  `titan/browser/browser.browser.titan` raises `BrowserError` after the import
   returns. A trusted import never throws into Wasm; a synchronous callback
   that ends by a JavaScript exception poisons the instance (`callbacksLeft`).
 - **Rule 4 — Pinning and data placement.** *Wrong* (`titan-browser.mjs` at
@@ -405,7 +407,8 @@ and `48b26b75`; rules 2 and 5 are specific to C and the Lua stack.
   notifications (`pendingNotifications`, `holdsReleased`) to decide when
   Titan's holds on `completion` and `failure` could drop. *Right*: the pin
   table and its hold counts are module variables of
-  `titan/browser.browser.titan` (`pins_by_slot`, `Pin.holds`, `RequestHolds`),
+  `titan/browser/browser.browser.titan` (`pins_by_slot`, `Pin.holds`,
+  `RequestHolds`),
   while the loader holds one wrapper object per pin and the slot table of
   JavaScript values. Where the loader needs a Titan fact, Titan passes it with
   the call: `relinquish` passes `WAIT_HELD` instead of `WAIT` while

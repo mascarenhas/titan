@@ -8,10 +8,10 @@ code calls a reviewed set of raw operations under the discipline in this
 chapter. That exception is an implementation technique, not public API.
 
 The inventory of trusted sites is the code: every `ffi.lua_*` and `ffi.luaL_*`
-call under `titan/`. Such calls appear in `titan/{async,coroutine,gc,iteration,reflect,test,transfer}.titan`,
-`titan/browser.browser.titan`, `titan/http/parser.native.titan`, `titan/lua/{lua,worker}.titan`,
+call under `titan/`. Such calls appear in `titan/async/*.titan`, `titan/{coroutine,gc,iteration,reflect,test,transfer}.titan`,
+`titan/browser/browser.browser.titan`, `titan/http/parser.native.titan`, `titan/lua/{lua,worker}.titan`,
 `titan/peg/native.titan`, `titan/protobuf/protobuf.titan`,
-`titan/string/{string,format}.titan`, `titan/thread/{spawn,thread}.titan`, and
+`titan/string/{string,format}.titan`, `titan/thread/spawn.{native,browser}.titan`, and
 several `titan/uv/*.titan` files. Module-specific ledgers live with their
 module:
 
@@ -105,7 +105,7 @@ follows these rules:
   through the callback trampoline (rules 1 and 3), and no manual protected call
   wraps a C function that Lua never sees (rule 2). The only manual `lua_pcallk` sites are
   `titan/lua/worker.titan` `lua_state_open` and `lua_state_run` (independent
-  state open and execution) and `titan/thread/spawn.titan`
+  state open and execution) and `titan/thread/spawn.native.titan`
   `thread_worker_main` (thread bootstrap). Each uses a nil continuation and has
   an explicit result ledger and owned cleanup. Restricted foreign bodies have no
   Titan `catch`/`defer` or implicit `L`, and a remote state's error must never

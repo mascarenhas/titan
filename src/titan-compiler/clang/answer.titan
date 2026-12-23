@@ -1,0 +1,329 @@
+-- A stored answer outlives the query service that produced it. Its body is the
+-- answer part of a TCQ reply, so one decoder defines both formats, preceded by
+-- the origin roots that a live job supplies out of band. The digest covers
+-- everything after it: a damaged record is an error, never other C facts.
+local const answer_format = "TCA\1"
+
+local record Writer
+  const out: strings.StringWriter
+  const abi_key: string
+  const roots: {string}
+  const indices: {string: integer}
+end
+
+local function Writer:flag(set: boolean)
+  self.out:write(set and "\1" or "\0")
+end
+
+local function Writer:byte(n: integer)
+  if n < 0 or n > 255 then raise Failure("ClangAnswer", "C query answer exceeds a byte field") end
+  self.out:write(strings.pack("<B", n))
+end
+
+local function Writer:word(n: integer)
+  if n < 0 or n > 0xffffffff then raise Failure("ClangAnswer", "C query answer exceeds a 32-bit field") end
+  self.out:write(strings.pack("<I4", n))
+end
+
+local function Writer:wide(n: integer)
+  if n < 0 then raise Failure("ClangAnswer", "negative C size or offset in C query answer") end
+  self.out:write(strings.pack("<I8", n))
+end
+
+local function Writer:count(n: integer)
+  if n > 65535 then raise Failure("ClangAnswer", "too many items in C query answer") end
+  self:word(n)
+end
+
+local function Writer:text(text: string)
+  self:word(#text)
+  self.out:write(text)
+end
+
+local function Writer:digest(digest: string)
+  if #digest ~= 32 then raise Failure("ClangAnswer", "expected a 32-byte digest in C query answer") end
+  self.out:write(digest)
+end
+
+local function Writer:origin(origin: cmodel.Origin)
+  const root = origin.root
+  local index = 0
+  if root ~= "environment" then
+    const known? = self.indices[root]
+    if known then index = known
+    else
+      index = #self.roots + 1
+      self.roots[index], self.indices[root] = root, index
+    end
+  end
+  if origin.relative_path == "titan/scope.h" and strings.sub(root, 33, 37) == "pack:" and
+     strings.sub(root, 1, 32) ~= self.abi_key then
+    raise Failure("ClangAnswer", "C query answer belongs to another target")
+  end
+  self:word(index)
+  self:text(origin.relative_path)
+  self:byte(namespace_code(origin.namespace))
+  self:text(origin.scope)
+  self:text(origin.name)
+end
+
+local function Writer:prototype(proto: cmodel.Prototype, depth: integer)
+  case proto.convention
+  when c() then self:byte(0)
+  when stdcall() then self:byte(1)
+  when fastcall() then self:byte(2)
+  when vectorcall() then self:byte(3)
+  when win64() then self:byte(4)
+  when sysv64() then self:byte(5)
+  end
+  self:flag(proto.variadic)
+  self:ctype(proto.result, depth + 1)
+  if #proto.names ~= #proto.inputs then raise Failure("ClangAnswer", "unpaired C parameter names") end
+  self:count(#proto.inputs)
+  for i = 1, #proto.inputs do
+    self:text(proto.names[i])
+    self:ctype(proto.inputs[i], depth + 1)
+  end
+  self:count(#proto.attributes)
+  for i = 1, #proto.attributes do self:text(proto.attributes[i]) end
+end
+
+local function same_role(a: cmodel.Builtin?, b: cmodel.Builtin?): boolean
+  if not a or not b then return a == b end
+  case a
+  when scope_storage() then case b when scope_storage() then return true end
+  when scope_token() then case b when scope_token() then return true end
+  end
+  return false
+end
+
+local function Writer:tag_type(ty: cmodel.CType)
+  case ty
+  when tag(origin, kind, complete, builtin, carrier) then
+    self:origin(origin)
+    local enumeration = false
+    case kind
+    when c_struct() then self:byte(0)
+    when c_union() then self:byte(1)
+    when c_enum() then self:byte(2); enumeration = true
+    end
+    self:flag(complete)
+    -- The decoder derives the role from the origin rather than trusting a flag.
+    if not same_role(builtin, scope_role(origin, kind, complete)) or
+       (carrier ~= nil) ~= (enumeration and complete) then
+      raise Failure("ClangAnswer", "inconsistent C tag '" .. origin.name .. "'")
+    end
+    if carrier then
+      if carrier.rank == 0 then
+        if carrier.bits ~= 8 or carrier.signed then
+          raise Failure("ClangAnswer", "invalid C enum representation")
+        end
+        self:byte(1)
+      elseif carrier.rank == 1 and carrier.bits == 8 then
+        self:byte(10)
+        self:flag(carrier.signed)
+      else
+        self:byte(2)
+        self:byte(carrier.rank)
+        self:word(carrier.bits)
+        self:flag(carrier.signed)
+      end
+    end
+  else raise Failure("ClangAnswer", "expected a C tag type") end
+end
+
+local function Writer:ctype(ty: cmodel.CType, depth: integer)
+  if depth > 48 then raise Failure("ClangAnswer", "C type nesting exceeds 48") end
+  case ty
+  when void_type() then self:byte(0)
+  when c_bool() then self:byte(1)
+  when integer(rank, bits, signed) then self:byte(2); self:byte(rank); self:word(bits); self:flag(signed)
+  when floating(format) then
+    self:byte(3)
+    case format
+    when f32() then self:byte(0)
+    when f64() then self:byte(1)
+    when long_double() then self:byte(2)
+    end
+  when pointer(pointee) then self:byte(4); self:ctype(pointee, depth + 1)
+  when qualified(base, immutable, volatile) then
+    self:byte(5)
+    self:flag(immutable)
+    self:flag(volatile)
+    self:ctype(base, depth + 1)
+  when array(element, count) then
+    self:byte(6)
+    self:flag(count ~= nil)
+    if count then self:wide(count) end
+    self:ctype(element, depth + 1)
+  when tag() then self:byte(7); self:tag_type(ty)
+  when typedef(origin, base) then self:byte(8); self:origin(origin); self:ctype(base, depth + 1)
+  when function_type(proto) then self:byte(9); self:prototype(proto, depth)
+  when plain_char(signed) then self:byte(10); self:flag(signed)
+  end
+end
+
+local function Writer:macro(macro: cmodel.Macro)
+  self:origin(macro.origin)
+  self:digest(macro.digest)
+end
+
+local function Writer:layout(layout: cmodel.CRecordLayout?)
+  self:flag(layout ~= nil)
+  if not layout then return end
+  self:wide(layout.size)
+  self:word(layout.alignment)
+  self:count(#layout.fields)
+  for i = 1, #layout.fields do
+    const field = layout.fields[i]
+    self:text(field.name)
+    self:ctype(field.ty, 0)
+    self:wide(field.bit_offset)
+    const width? = field.bit_width
+    self:flag(width ~= nil)
+    if width then self:word(width) end
+    self:word(field.alignment)
+    self:flag(field.is_flexible)
+    self:count(#field.path)
+    for j = 1, #field.path do
+      const step = field.path[j]
+      self:word(step.ordinal)
+      self:text(step.name or "")
+      self:wide(step.bit_offset)
+      self:flag(step.owner_union)
+    end
+    const alias? = field.alias
+    self:flag(alias ~= nil)
+    if alias then self:macro(alias) end
+  end
+  self:count(#layout.blocked)
+  for i = 1, #layout.blocked do
+    const item = layout.blocked[i]
+    self:text(item.name)
+    self:text(item.expansion)
+    case item.kind
+    when unsupported() then self:byte(0)
+    when missing_segment(segment, owner) then self:byte(1); self:text(segment); self:ctype(owner, 0)
+    when non_aggregate(segment, owner) then self:byte(2); self:text(segment); self:ctype(owner, 0)
+    when incomplete_owner(segment, owner) then self:byte(3); self:text(segment); self:ctype(owner, 0)
+    end
+  end
+end
+
+local function Writer:category(category: cmodel.CValue?)
+  if not category then self:byte(0); return end
+  case category
+  when constant() then self:byte(1)
+  when lvalue(readonly) then self:byte(readonly and 3 or 2)
+  when rvalue() then self:byte(4)
+  when function_decl() then self:byte(5)
+  end
+end
+
+local function same_origin(a: cmodel.Origin, b: cmodel.Origin): boolean
+  return a == b or (a.root == b.root and a.relative_path == b.relative_path and a.scope == b.scope and
+                    a.name == b.name and namespace_code(a.namespace) == namespace_code(b.namespace))
+end
+
+local function Writer:answer(questions: const {cmodel.Query}, answer: cmodel.Answer)
+  const declarations = answer.declarations
+  if #declarations < #questions then raise Failure("ClangAnswer", "C query answer has too few declarations") end
+  self:count(#questions)
+  for i = 1, #questions do
+    const item = declarations[i]
+    self:origin(item.origin)
+    self:ctype(item.ty, 0)
+    self:layout(item.layout)
+    const bits? = item.constant_bits
+    self:flag(bits ~= nil)
+    if bits then self:text(bits) end
+    self:category(item.category)
+    const macro? = item.macro
+    if (macro ~= nil) ~= (namespace_code(item.origin.namespace) == 2) or
+       (macro and not same_origin(macro.origin, item.origin)) then
+      raise Failure("ClangAnswer", "inconsistent C macro '" .. item.origin.name .. "'")
+    end
+    if macro then self:digest(macro.digest) end
+    const owner? = item.enum_owner
+    self:flag(owner ~= nil)
+    if owner then self:tag_type(owner) end
+  end
+  self:count(#declarations - #questions)
+  -- The rest are layouts of tags the questions reach. Only the tag names one.
+  for i = #questions + 1, #declarations do
+    const item = declarations[i]
+    self:tag_type(item.ty)
+    case item.ty when tag(origin) then
+      if not same_origin(origin, item.origin) or item.constant_bits or item.category or item.macro or item.enum_owner then
+        raise Failure("ClangAnswer", "inconsistent nested C layout '" .. item.origin.name .. "'")
+      end
+    end
+    self:layout(item.layout)
+  end
+  self:count(#answer.observations)
+  for i = 1, #answer.observations do
+    const item = answer.observations[i]
+    self:text(item.candidate)
+    const resolved?, digest? = item.resolved, item.digest
+    if (resolved ~= nil) ~= (digest ~= nil) then
+      raise Failure("ClangAnswer", "a resolved header needs its digest in C query answer")
+    end
+    self:flag(resolved ~= nil)
+    if resolved and digest then self:text(resolved); self:digest(digest) end
+  end
+end
+
+local function answer_issues(problem: Failure): const {diagnostic.Issue}
+  return {diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(),
+                           diagnostic.Reason.external(nil, problem.label, problem.message))}
+end
+
+--- Encode an answer that a query service for `destination` gave to `questions`,
+-- so another process can restore it with `decode_answer`. The bytes identify
+-- the target but not the C environment or header contents: key a store by the
+-- environment and the questions, and check the restored `observations` against
+-- the files before use.
+function encode_answer(destination: targets.TargetSpec, questions: const {cmodel.Query},
+                       answer: cmodel.Answer): diagnostic.Result<|string|>
+  if #destination.abi_key ~= 32 then raise Failure("ClangAnswer", "expected a 32-byte target ABI key") end
+  const body, head = strings.writer(), strings.writer()
+  defer body:close()
+  defer head:close()
+  const writer = Writer(body, destination.abi_key, {}, {})
+  writer:answer(questions, answer)
+  head:write(destination.abi_key)
+  string_list(head, writer.roots as const {string})
+  const payload = head:drain() .. body:drain()
+  if #payload > limit then raise Failure("ClangAnswer", "C query answer exceeds frame budget") end
+  return diagnostic.Result.ok(answer_format .. sha256.digest(payload) .. payload)
+catch
+  if not (error is Failure) then raise end
+  return diagnostic.Result.failed(answer_issues(error as Failure))
+end
+
+--- Restore an answer from `encode_answer`. Truncated, altered or older bytes,
+-- another target, and an answer to different questions all fail with an issue.
+function decode_answer(destination: targets.TargetSpec, questions: const {cmodel.Query},
+                       bytes: string): diagnostic.Result<|cmodel.Answer|>
+  const start = #answer_format + 33
+  if #bytes < start or #bytes >= start + limit or strings.sub(bytes, 1, #answer_format) ~= answer_format then
+    raise Failure("ClangAnswer", "unsupported stored C query answer")
+  end
+  const payload = strings.sub(bytes, start)
+  if sha256.digest(payload) ~= strings.sub(bytes, #answer_format + 1, start - 1) then
+    raise Failure("ClangAnswer", "damaged stored C query answer")
+  end
+  const table = Reader(payload, {}, destination.abi_key, {}, 1)
+  if table:bytes(32) ~= destination.abi_key then
+    raise Failure("ClangAnswer", "stored C query answer belongs to another target")
+  end
+  const roots: {string} = {}
+  for i = 1, table:count() do roots[i] = table:text() end
+  const reader = Reader(payload, roots as const {string}, destination.abi_key, {}, table.cursor)
+  const answer = reader:answer(questions)
+  if reader.cursor ~= #payload + 1 then raise Failure("ClangProtocol", "trailing C query answer bytes") end
+  return diagnostic.Result.ok(answer)
+catch
+  if not (error is Failure) then raise end
+  return diagnostic.Result.failed(answer_issues(error as Failure))
+end

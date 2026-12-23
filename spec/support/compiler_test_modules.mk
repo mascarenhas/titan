@@ -44,7 +44,8 @@ TITAN_COMPILER_TEST_POSIX_HOST_ROOTS := \
 	compiler_tests.execution.error_native_test \
 	compiler_tests.execution.foreign_dso_test \
 	compiler_tests.execution.nom_provider_test \
-	compiler_tests.execution.patch066_cli_test
+	compiler_tests.execution.patch066_cli_test \
+	compiler_tests.toolchain_discovery_test
 
 TITAN_COMPILER_TEST_LINUX_HOST_ROOTS := \
 	compiler_tests.abi_runtime_test \

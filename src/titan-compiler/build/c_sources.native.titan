@@ -265,10 +265,11 @@ local function resolve_posix_tool(program: string, cancel: diagnostic.Cancel): (
   return nil, nil, nil
 end
 
-local function probe_tool_version(program: string, cancel: diagnostic.Cancel, scrub: boolean?): string?
+-- The standard output of a short tool query, or nil when the tool cannot run,
+-- fails or prints more than any query answers.
+local function probe_tool(program: string, args: {string}, options: {os.SpawnOption}, cancel: diagnostic.Cancel): string?
   checkpoint(cancel)
-  const run_prog, run_args, opts = clean_env_command(program, {"--version"}, cancel, scrub)
-  const child = os.spawn(run_prog, run_args, ...opts)
+  const child = os.spawn(program, args, ...options)
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   child.stdin:close()
   const stdout, stderr = child.stdout, child.stderr
@@ -342,7 +343,8 @@ local function resolve_tool(files: resolver.Files, program: string, cancel: diag
   const selected?, canonical?, info? = resolve_posix_tool(program, cancel)
   if not selected or not canonical or not info then return nil end
   const physical_digest = tool_physical_digest(files, selected, canonical, info)
-  const version? = probe_tool_version(selected, cancel, scrub)
+  const run_prog, run_args, opts = clean_env_command(selected, {"--version"}, cancel, scrub)
+  const version? = probe_tool(run_prog, run_args, opts, cancel)
   if not version then return nil end
   const hash = sha256.Context()
   token(hash, "titan.native.c.tool.2")
