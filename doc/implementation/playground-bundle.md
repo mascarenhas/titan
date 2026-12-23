@@ -125,6 +125,66 @@ returned `objects.Index`:
 
 ---
 
+## Inspecting SSA TIR
+
+`openCompiler().inspect_tir(files, moduleName = '')` shows how the compiler
+lowered one project module: the control-flow graph of every function in
+Semantic and Physical SSA TIR, storage-home counts, the counters of the emitted
+`TLB\1` command stream, and stage timings. `playground.Service:inspect_tir`
+(`src/titan-compiler/playground/inspect.titan`) implements it. It runs only when
+called, and it reuses the snapshot of an earlier `check`, `hover` or `complete`
+of the same files.
+
+**Module selection.** An empty `moduleName` selects `main`, or the first checked
+module by name when the project has no `main`. Every reply lists the modules that
+checked, with their source paths, in `modules`:
+
+| Selected module | Reply |
+|---|---|
+| Checked | `semantic`, `physical` and `tlb` are filled. `diagnostics` repeats those of `check`, which can concern only other modules or be warnings. |
+| Failed to check, itself or through an import | `module_name` names it, `diagnostics` repeats those of `check`, and there are no graphs. |
+| Not a project module | `module_name` is `""` and `diagnostics` holds one `unknown project module` error. |
+| Failed in a later stage | `module_name` names it, `diagnostics` holds the errors of that stage, and there are no graphs. |
+
+`tlb` is `null` whenever there are no graphs. Invalid project paths reject the
+request, as they do for `check`.
+
+**Function graphs.** Block and region IDs are the 1-based numbers in
+`TirModule:dump()`; a `scope_id` of 0 means that the block is in no region. Each
+function's `dump` is its exact slice of that text, and each block's `dump` is the
+slice from its label through its terminator. A closure is named after the source
+function that contains it, as in `adder [lambda#2]`. `homes.total` also counts
+external homes, which have no counter of their own.
+
+| `term_kind` | Outgoing edges: `kind` (`label`) |
+|---|---|
+| `jump` | `normal` |
+| `branch` | `true` (`T`), `false` (`F`) |
+| `variant` | one `variant` (variant name) per arm, `false` (`else`) |
+| `invoke` | `normal` (`ok`), optional `error` (`err`), optional `cleanup` (`abdn`, an abandoned coroutine) |
+| `raise` | optional `error` (`raise`) |
+| `leave` | `cleanup` (`leave rN`) |
+| `dispatch` | `normal` (`continue`), `cleanup` (`return`, `break`, `unwind`), `error` (`error`) |
+| `adopt` | optional `normal` (`done`), optional `normal` (`ret`), `error` (`refused`) |
+| `ret`, `adopt_done`, `propagate`, `unwind`, `unreachable` | none |
+
+**Source spans.** The `span` of a function or block is
+`{ path, from, to, line, col }`, or `null` for code outside the project. On the
+wire, `from` and `to` are 0-based UTF-8 byte offsets. The adapter converts them
+to UTF-16 offsets into the matching entry of `files`. A module generated from a
+`.d.ts` file has no such entry, so its spans contain only `path`, `line` and
+`col`. `line` and `col` are always the 1-based line and byte column of the start.
+
+**Timings.** Each `timings` field is in milliseconds, and a stage that did not
+run is 0. `physical_ms` includes the Semantic verification that Physical
+lowering repeats. `total_ms` covers the whole request, including building the
+graphs, so it exceeds the sum of the stages.
+
+The wire request is `["inspect_tir", module, path, bytes, ...]`, and the reply is
+`["ok", json]` with sorted object keys and the field names shown above.
+
+---
+
 ## Offline `.d.ts` bindings
 
 `scripts/playground_sdk.mjs` bundles the pure-Lua offline `.d.ts` bindgen

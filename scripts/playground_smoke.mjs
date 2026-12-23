@@ -343,6 +343,71 @@ end
     },
   ],
   [
+    'cli.playground_smoke.test_inspect_tir_graphs_spans_and_generated_modules',
+    async () => {
+      const main = `-- α 👀
+local io = import "io"
+local api = import "api"
+local moons = import "moons"
+
+function main(args: {string}): integer
+  defer io.print("bye\\nfunc main.fake entry b1")
+  if #args > 0 then raise "é" end
+  for i = 1, 3 do io.print("☾ " .. api.scale(1.0) .. moons.count(i)) end
+  return 0
+end
+`;
+      const moons = 'function count(n: integer): integer\n  return n + 274\nend\n';
+      const files = {
+        'api.d.ts': 'declare function scale(x: number): number;\n', 'main.titan': main, 'moons.titan': moons,
+      };
+      assert.deepEqual(await sharedCompiler.check(files), []);
+      const seen = await sharedCompiler.inspect_tir(files);
+      assert.deepEqual(seen.diagnostics, []);
+      assert.equal(seen.module_name, 'main');
+      assert.deepEqual(seen.modules, [
+        { name: 'api', paths: ['api.browser.titan'] },
+        { name: 'main', paths: ['main.titan'] },
+        { name: 'moons', paths: ['moons.titan'] },
+      ]);
+      for (const functions of [seen.semantic, seen.physical]) {
+        const fn = functions.find((f) => f.name === 'main');
+        assert.equal(fn.role, 'body');
+        assert.equal(fn.dump, fn.dump.slice(0, fn.dump.indexOf('\n') + 1) + fn.blocks.map((b) => b.dump).join(''));
+        assert.ok(fn.blocks.every((b, at) => b.id === at + 1) && fn.regions > 0 && fn.homes.total > 0);
+        for (const kind of ['normal', 'true', 'false', 'error', 'cleanup']) {
+          assert.ok(fn.edges.some((e) => e.kind === kind), `main has no ${kind} edge`);
+        }
+        // Spans arrive as UTF-16 offsets although multibyte text precedes and fills the function.
+        assert.equal(main.slice(fn.span.from, fn.span.to), main.slice(main.indexOf('function main'), main.lastIndexOf('end') + 3));
+        assert.deepEqual([fn.span.path, fn.span.line, fn.span.col], ['main.titan', 6, 1]);
+        const raised = fn.blocks.find((b) => b.span && main.slice(b.span.from, b.span.to) === 'raise "é"');
+        assert.ok(raised && raised.span.line === 8 && raised.span.col === 21, JSON.stringify(fn.blocks.map((b) => b.span)));
+      }
+      const { units } = await sharedCompiler.emit(files, '0'.repeat(64));
+      const payload = units.find((unit) => unit.name === 'main').payload;
+      assert.equal(seen.tlb.sha256, sha256Hex(payload));
+      assert.equal(seen.tlb.bytes, payload.length);
+      assert.ok(seen.timings.llvm_ms > 0 && seen.timings.total_ms >= seen.timings.llvm_ms);
+
+      // A generated source is not in `files`, so its spans carry no editor offsets.
+      const api = await sharedCompiler.inspect_tir(files, 'api');
+      const generated = api.semantic.find((fn) => fn.name === 'scale').span;
+      assert.deepEqual(Object.keys(generated), ['path', 'line', 'col']);
+      assert.equal(generated.path, 'api.browser.titan');
+
+      const unknown = await sharedCompiler.inspect_tir(files, 'nope');
+      assert.deepEqual(unknown.diagnostics, [{ message: "unknown project module 'nope'", severity: 'error' }]);
+      assert.deepEqual([unknown.modules, unknown.semantic, unknown.physical, unknown.tlb], [seen.modules, [], [], null]);
+      const broken = { ...files, 'moons.titan': moons.replace('n + 274', '"many"') };
+      const failed = await sharedCompiler.inspect_tir(broken, 'moons');
+      assert.equal(failed.module_name, 'moons');
+      assert.deepEqual([failed.diagnostics[0].at.path, failed.semantic], ['moons.titan', []]);
+      await assert.rejects(sharedCompiler.inspect_tir(files, null), TypeError);
+      await assert.rejects(sharedCompiler.inspect_tir({ '../main.titan': '' }), /invalid project path/);
+    },
+  ],
+  [
     'cli.playground_smoke.test_storage_and_thread_runtime_companions',
     async () => {
       // L924: VFS + Process (via titan.lua) and SQLite3 companions; L976: Threads alone and alongside storage!

@@ -348,6 +348,20 @@ export async function openCompiler(options) {
     return result;
   };
 
+  // Offsets into a generated `.browser.titan` file would index text the caller
+  // did not supply, so such a span keeps only its line and byte column.
+  const inspectedSpan = (known, value) => {
+    if (value === null) return null;
+    const { path, line, col } = value;
+    return { path, ...span(known, value), line, col };
+  };
+
+  const inspectedFunction = (known, fn) => ({
+    ...fn,
+    blocks: fn.blocks.map((block) => ({ ...block, span: inspectedSpan(known, block.span) })),
+    span: inspectedSpan(known, fn.span),
+  });
+
   const cursorArguments = (known, at) => {
     if (!at || typeof at !== 'object') throw new TypeError('cursor must be { path, offset }');
     const text = known.get(at.path);
@@ -411,6 +425,20 @@ export async function openCompiler(options) {
         launcher: { name: value.launcher, payload: launcherPayload },
         units,
         providers: value.providers.map((p) => ({ name: p.name, archiveSha256: p.archive_sha256 })),
+      };
+    },
+
+    // One module's Semantic and Physical SSA TIR. Fields keep their wire names;
+    // `tlb` and any `span` may be null.
+    async inspect_tir(files, moduleName = '') {
+      if (typeof moduleName !== 'string') throw new TypeError('inspect_tir module name must be a string');
+      const known = texts(files);
+      const { value } = await rpc(['inspect_tir', moduleName, ...fileArguments(known)]);
+      return {
+        ...value,
+        diagnostics: value.diagnostics.map((item) => diagnostic(known, item)),
+        semantic: value.semantic.map((fn) => inspectedFunction(known, fn)),
+        physical: value.physical.map((fn) => inspectedFunction(known, fn)),
       };
     },
 
