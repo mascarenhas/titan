@@ -621,6 +621,18 @@ visits the active payload only; ordinary protobuf's all-public type flag still
 rejects private variants anywhere on that nominal declaration. Portable codecs
 instead validate the public schema at creation.
 
+Where the declared type is a record or a union, the value can be an Interface
+wrapper around one, stored by [constrained generic
+code](generics.md#focused-cast-and-adapter-insertion). A generated
+codec does not recognize the wrapper's metatable and hands the field to
+`Encoder:field`. There `inspect_declared` removes one wrapper, before the hook
+lookup, the comparison of nominal names and cycle detection, and the object is
+then encoded reflectively. `Encoder:resource_field` does the same for a packet
+resource. A bare object with a generated codec never gets that far, so it pays
+nothing. In a slot with no declared type (`value`, an erased generic
+parameter, or an Array that is itself the root of a transfer) the wrapper is the
+value, and it is rejected.
+
 All wire accumulation writes into a pluggable, expandable native buffer,
 `titan_protobuf_buffer` (`data`, `length`, `capacity`, a `context` pointer and a
 `grow` callback). The buffer, its writers and the fixed64/double readers live in

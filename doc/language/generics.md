@@ -377,7 +377,7 @@ This holds wherever a record or a union is expected: container elements, fields,
 
 Only a typed read looks inside the wrapper. Keep in mind:
 
-- **Untyped code sees the wrapper.** This includes `==` between two `value`s, Lua code that reads the container, and `reflect.inspect`. `json.encode` writes only the Interface's fields, and `protobuf` and `transfer` refuse the wrapper. To store the object itself, let the caller store it, or leave the parameter unconstrained if the body does not need the Interface.
+- **Untyped code sees the wrapper.** This includes `==` between two `value`s, Lua code that reads the container, and `reflect.inspect`. `json.encode` writes only the Interface's fields. `protobuf.serialize` and `TransferValue.from_value` encode the object where a field or a union part has a type such as `Item` or `{Item}`. They refuse the wrapper where no type is declared: in a `value`, in a field of a generic parameter's type, or in an Array that you send on its own or capture in a closure that you send. To store the object itself, let the caller store it, or leave the parameter unconstrained if the body does not need the Interface.
 - **Map keys stay wrappers.** After generic code runs `map[key] = item` with `key: T`, looking up your own object in the Map finds nothing, because a Map compares keys by identity. See [Wrapper identity and Map keys](interfaces.md#wrapper-identity-and-map-keys).
 - **Another constraint does not match.** Generic code with `T: Tagged` cannot read an element that code with `T: Other` stored. One Interface never converts to another.
 
