@@ -10,7 +10,7 @@ instantiation boundaries. In Titan 0.7.0, generics span:
   `types.Type.parameter`, `types.erase`),
 - `src/titan-compiler/checker/generics.titan`, `checker/equations.titan`, and
   `checker/reconstruction.titan`,
-- `src/titan-compiler/physical.titan` (`Graph:erase`, erased boundary guards),
+- `src/titan-compiler/physical.titan` (`Carriers:erase`, erased boundary guards),
 - `src/titan-compiler/llvm/adjustments.titan`, `llvm/projections.titan`, and
   `llvm/reflection.titan`.
 
@@ -67,6 +67,9 @@ erased types meet:
   back to the caller's instantiated concrete type (`Image:component`), or
   constructs an adjustment wrapper when the instantiated type is a callable or
   interface.
+- **Callables over a constrained parameter:** are relayed at the exact applied
+  witness, as described in
+  [closure adjustment wrappers](closure-adjustment-wrappers.md#callables-over-a-constrained-parameter).
 - **Generic closures (`llvm/provider.titan`):** captured bindings inside a
   generic function erase their capture types via `types.erase(capture.ty,
   outer, member)` before emitting `TitanTransferEntry` descriptors.

@@ -333,7 +333,7 @@ end
 For a constrained parameter `T: I`, storing a `value` checks the `value -> I` Interface boundary immediately.
 
 - **Shallow casts and containers:** `raw as Box<|integer|>` and `raw is Box<|integer|>` verify only the outer `Box` record identity, never its type arguments or current field contents. Do not rely on phantom type parameters for runtime security across `value` or Lua boundaries. An Array created inside generic code with unconstrained element `T` uses the permissive `{value}` Lua writer while retaining strict reads when viewed as `{integer}`.
-- **Callbacks:** Passing a concrete function into a generic parameter (such as the lambda passed to `foldl`) automatically adapts arguments and results across the erased boundary; closure identity is not preserved across such adapted boundaries.
+- **Callbacks:** Passing a concrete function into a generic parameter (such as the lambda passed to `foldl`) automatically adapts arguments and results across the erased boundary; closure identity is not preserved across such adapted boundaries. For a constrained `T: I`, generic code passes the callback an `I` and a Titan callback receives your concrete value, not the wrapper. A function written in Lua is not adapted, so it receives the wrapper, which shows only the members of `I`.
 - **From Lua:** Lua has no type-argument syntax and always sees the erased declaration—unconstrained parameters and fields behave as `value`, constrained ones expect the erased Interface, and non-generic parameters and fields keep their ordinary Lua boundary checks.
 
 ### Optional Arrays and Maps

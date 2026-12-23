@@ -3620,6 +3620,12 @@ CClosure *titan_checked_callable(lua_State *L, const TValue *boxed,
     return fn;
 }
 
+/* The closure that an adapter wraps, or NULL for any other closure. */
+CClosure *titan_adapter_origin(lua_State *L, CClosure *fn) {
+    const TitanTransferEntry *entry = titan_callable_entry(L, fn, 1);
+    return entry->coercive ? NULL : clCvalue(&fn->upvalue[fn->nupvalues - 2]);
+}
+
 /* ABI 3 reflection. A descriptor is compiler-generated image data, not a
 ** serial format. Authenticate the image at activation, then check its local
 ** graph once, on demand. No lookup here loads a module or runs a decoder. */
@@ -4316,7 +4322,13 @@ void titan_transfer_restore_adapter(lua_State *L, Udata *mod, int capture_base,
                                     lua_CFunction strict) {
 #ifdef TITAN_BUILD_ABI3
   TValue source_value = titan_capture_value(L, capture_base);
-  CClosure *source = titan_checked_callable(L, &source_value, source_tag);
+  CClosure *source;
+  if (source_tag) source = titan_checked_callable(L, &source_value, source_tag);
+  else {
+    if (!ttisCclosure(&source_value)) luaL_error(L, "expected a Titan callable");
+    source = clCvalue(&source_value);
+    (void)titan_callable_entry(L, source, 1);
+  }
   Udata *guard = titan_callable_owner(L, mod, 1);
   const TitanTransferEntry *entry = titan_callable_row(L, guard, native);
   if (source->nupvalues >= MAXUPVAL || entry->coercive ||

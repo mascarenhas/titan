@@ -47,3 +47,48 @@ end
 function fits(x: float): boolean
   return x is foreign float
 end
+
+-- `b and p` is an Option although a pointer could hold NULL. Only a `?`
+-- declaration keeps the nil.
+local function optional_array(b: boolean, items: foreign int[]): integer
+  const chosen? = b and items
+  return chosen and (chosen[1] as integer) or -1
+end
+
+local function chosen_array(b: boolean, items: foreign int[], other: foreign int[]): integer
+  const chosen = b and items or other
+  return chosen[1] as integer
+end
+
+local function optional_pointer(b: boolean, item: foreign *int): integer
+  const chosen? = b and item
+  return chosen and (chosen[0] as integer) or -1
+end
+
+local function chosen_pointer(b: boolean, item: foreign *int, other: foreign *int): integer
+  const chosen = b and item or other
+  return chosen[0] as integer
+end
+
+local function required_pointer(b: boolean, item: foreign *int): integer
+  const chosen = b and item
+  return chosen[0] as integer
+end
+
+function arrays(b: boolean): string
+  local left, right = foreign int.new_array(2), foreign int.new_array(2)
+  left[1], right[1] = 2, 4
+  return optional_array(b, left) .. " " .. chosen_array(b, left, right)
+end
+
+function pointers(b: boolean): string
+  local left, right = foreign int.new_array(1), foreign int.new_array(1)
+  left[0], right[0] = 1, 3
+  return optional_pointer(b, left as foreign *int) .. " " .. chosen_pointer(b, left as foreign *int, right as foreign *int)
+end
+
+function required(b: boolean): integer
+  local item = foreign int.new_array(1)
+  item[0] = 1
+  return required_pointer(b, item as foreign *int)
+end

@@ -144,17 +144,24 @@ end
 -- actual call both use erased carriers. Keep all three conversions distinct:
 -- typing an integer as value never permits a TValue* to stand for a Udata*.
 local function Image:boundary(fn: Function, state: integer, module: integer, value: integer,
-                              source_type: types.Type, from: types.Type, to: types.Type,
-                              target: types.Type, plan: types.Adjustment?, span: source.Span?): integer
-  const logical = self:component(fn, state, module, source_type, from, value, nil, span)
-  const adjusted = self:component(fn, state, module, from, to, logical, plan, span)
-  return self:component(fn, state, module, to, target, adjusted, nil, span)
+                              source_type: types.Type, target: types.Type, step: physical.Crossing,
+                              span: source.Span?): integer
+  const logical = self:component(fn, state, module, source_type, step.from, value, step.take, span)
+  const adjusted = self:component(fn, state, module, step.from, step.to, logical, step.plan, span)
+  return self:component(fn, state, module, step.to, target, adjusted, step.store, span)
+end
+
+local function crossing(known: {integer: physical.Crossing}?, action: integer, from: types.Type,
+                        to: types.Type, plan: types.Adjustment?): physical.Crossing
+  const step? = known and known[action]
+  return step or physical.Crossing(from, to, nil, plan, nil)
 end
 
 local function Image:adapter_component(fn: Function, state: integer, module: integer, index: integer,
                                       sources: const {types.Type}, target: types.Type, inputs: {integer},
                                       applied: const {types.Type}, destination: types.Type,
-                                      actions: (const {types.AdapterAction})?, span: source.Span?): integer
+                                      actions: (const {types.AdapterAction})?,
+                                      crossings: {integer: physical.Crossing}?, span: source.Span?): integer
   local at = index
   local plan: types.Adjustment?
   if actions then
@@ -167,23 +174,28 @@ local function Image:adapter_component(fn: Function, state: integer, module: int
       else return self:wrap(state,types.Type.nil_type(),target,self:int(0)) end
     else raise Failure("LLVMAdjustment", "invalid fixed adapter action") end
   end
-  return self:boundary(fn, state, module, inputs[at], sources[at], applied[at],
-                       destination, target, plan, span)
+  return self:boundary(fn, state, module, inputs[at], sources[at], target,
+                       crossing(crossings, index, applied[at], destination, plan), span)
 end
 
-local function Image:method_adapter(fn: Function, mapping: types.MethodMapping, span: source.Span?,
+local function Image:method_adapter(fn: Function, mapping: types.MethodMapping,
+                                    crossings: physical.MethodCrossings?, span: source.Span?,
                                     scope: integer?, label: string?)
   -- The checker alpha-aligns the adapter's method parameters to the
   -- required declaration. Without a plan, the original binder still owns them.
   local scheme? = mapping.source.scheme
   if mapping.adapter then scheme = mapping.target.scheme end
-  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil, span, scheme, scope, label)
+  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil, span, scheme, scope, label,
+                  crossings)
 end
 
 local function Image:adaptation(fn: Function, source_sig: types.Signature, target: types.Signature,
                                adapter: types.CallableAdapter?, method: types.Callable?, relay: Relay?, site: source.Span?,
-                               scheme: types.Scheme?, scope: integer?, label: string?)
+                               scheme: types.Scheme?, scope: integer?, label: string?,
+                               crossings: physical.MethodCrossings?)
   self:start(fn)
+  const incoming_steps? = crossings and crossings.inputs
+  const outgoing_steps? = crossings and crossings.results
   const state, module = self:parameter(fn, 0), self:parameter(fn, 1)
   const active_scope? = relay and relay.scope or scope
   const span? = relay and relay.span or site
@@ -195,7 +207,9 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
   local next_root = fixed_roots
   local applied_source = adapter and adapter.source or method and method.declared or source_sig
   local applied_target = adapter and adapter.target or applied_source
-  if scheme then
+  -- Known crossings name their own types. The checker's may still mention a
+  -- parameter of the generic code that made the conversion.
+  if scheme and not crossings then
     applied_source = types.erase_signature(applied_source, nil, scheme)
     applied_target = types.erase_signature(applied_target, nil, scheme)
   end
@@ -216,7 +230,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     args[4] = self:parameter(fn, 3)
   else
     const source_type = self:call_type(source_sig)
-    const closure = self:helper(abi.Helper.adapter_source(), {state, self:parameter(fn, 2), source_type.key})
+    const closure = self:helper(abi.Helper.adapter_source(), {state, self:parameter(fn, 2), self:source_key(relay)})
     const data = self:field("TValue", "value_")
     source_fn = source_type.witness
     args[2], args[3] = self:pointer(closure, self:upvalue(0) + data), closure
@@ -233,10 +247,11 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     if i > #target.inputs and target.vararg then
       const at = self:binary(add,start,self:integer(i - #target.inputs - 1))
       value = self:fixed_from_tail(fn,state,module,varargs,at,target.vararg,ty,
-                                  applied_target.vararg,applied_source.inputs[i],adapter.inputs[i],span,adapter_label,i,false)
+                                  applied_target.vararg,applied_source.inputs[i],adapter.inputs[i],incoming_steps,
+                                  span,adapter_label,i,false)
     else
       value = self:adapter_component(fn, state, module, i, target.inputs, ty, actuals,
-                      applied_target.inputs, applied_source.inputs[i], adapter and adapter.inputs, span)
+                      applied_target.inputs, applied_source.inputs[i], adapter and adapter.inputs, incoming_steps, span)
     end
     if abi.traced(ty) then self:box(state, self:root_at(state, base, i - 1), ty, value) end
     args[#args + 1] = value
@@ -248,7 +263,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     self:init_tail(desc,element,want)
     const root = self:binary(add,base,self:size(next_root * self.spec.runtime_layout:structure("StackValue").size))
     next_root = next_root + 200
-    const items = AdapterTail(fn,state,module,root,span,adapter and adapter.inputs,element,applied_source.vararg,
+    const items = AdapterTail(fn,state,module,root,span,adapter and adapter.inputs,incoming_steps,element,applied_source.vararg,
                               desc,want,false)
     self:adapt_tail(items,target.inputs,actuals,applied_target.inputs,#source_sig.inputs,target.vararg,
                     applied_target.vararg,varargs,start)
@@ -274,7 +289,9 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     args[#args + 1],args[#args + 2] = incoming,budget
   end
   if active_scope and span then self:location(active_scope, span) end
-  const call = self:call(source_fn, args as const {integer}, pointer)
+  local call: integer
+  if relay and relay.any then call = self:relay_call(fn, relay, source_fn, args as const {integer}, pointer)
+  else call = self:call(source_fn, args as const {integer}, pointer) end
   const produced: {integer} = {}
   if first == 2 then produced[1] = call end
   for i = first, #source_sig.results do
@@ -299,10 +316,11 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     local value: integer
     if i > #source_sig.results and source_sig.flex then
       value = self:fixed_from_tail(fn,state,module,incoming,self:integer(i - #source_sig.results - 1),source_sig.flex,ty,
-                                  applied_source.flex,applied_target.results[i],adapter.outputs[i],span,adapter_label,i,true)
+                                  applied_source.flex,applied_target.results[i],adapter.outputs[i],outgoing_steps,
+                                  span,adapter_label,i,true)
     else
       value = self:adapter_component(fn, state, module, i, source_sig.results, ty, produced,
-                      applied_source.results, applied_target.results[i], adapter and adapter.outputs, span)
+                      applied_source.results, applied_target.results[i], adapter and adapter.outputs, outgoing_steps, span)
     end
     const index = #source_sig.inputs + #source_sig.results + i - 1
     if abi.traced(ty) then self:box(state, self:root_at(state, base, index), ty, value) end
@@ -311,7 +329,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
   end
   if target.flex then
     const root = self:binary(add,base,self:size(next_root * self.spec.runtime_layout:structure("StackValue").size))
-    const items = AdapterTail(fn,state,module,root,span,adapter and adapter.outputs,target.flex,applied_target.flex,
+    const items = AdapterTail(fn,state,module,root,span,adapter and adapter.outputs,outgoing_steps,target.flex,applied_target.flex,
                               self:parameter(fn,outgoing),requested,true)
     self:adapt_tail(items,source_sig.results,produced,applied_source.results,#target.results,source_sig.flex,
                     applied_source.flex,incoming,self:integer(0))

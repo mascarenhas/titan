@@ -175,6 +175,14 @@ local function State:require_application(scheme: types.Scheme?, ty: types.Type, 
   end
 end
 
+-- Reading a member recovers its applied type from the carrier it is stored in.
+-- A callable's parameters travel the other way, so they need the proof too.
+local function State:require_member(scheme: types.Scheme, owner: types.Type, declared: types.Type,
+                                    applied: types.Type, at: source.Span)
+  self:require_projection(types.erase(declared, scheme, nil), applied)
+  case declared:required() when callable() then self:require_application(scheme, owner, at) end
+end
+
 local function State:witness(pair: PendingPair, actual: types.Owner, expected: types.Owner,
                              at: source.Span, publish: boolean): (types.Witness?, string?)
   const shape?, target_shape? = self:shape(actual), self:shape(expected)

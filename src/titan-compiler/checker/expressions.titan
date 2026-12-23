@@ -223,7 +223,7 @@ local function Frame:field_access(base: Expression, owner: types.Owner, args: co
       local ty = scheme and types.instantiate(scheme, args):rewrite(field.ty) or field.ty
       if ty ~= field.ty then
         if write then self.state:require_application(scheme, base.ty:required(), name.span)
-        else self.state:require_projection(types.erase(field.ty, scheme, nil), ty) end
+        else self.state:require_member(scheme, base.ty:required(), field.ty, ty, name.span) end
       end
       const embedded? = embedded_type(ty)
       if embedded and not write then ty = types.Type.foreign(cmodel.CType.pointer(embedded)) end

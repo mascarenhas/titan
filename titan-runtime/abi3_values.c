@@ -22,7 +22,8 @@ _Static_assert(LUA_VNIL == 0 && novariant(0xFF) == 0x0F, "nil is any tag whose b
 _Static_assert(LUA_VFALSE == 0x01 && LUA_VTRUE == (LUA_VFALSE | 1 << 4), "boolean tags");
 _Static_assert(LUA_VNUMINT == 0x03 && LUA_VNUMFLT == 0x13, "number tags");
 _Static_assert(LUA_TSTRING == 4 && BIT_ISCOLLECTABLE == 0x40, "a string's tag is its object variant, marked collectable");
-_Static_assert(ctb(LUA_VTABLE) == 0x45 && ctb(LUA_VUSERDATA) == 0x47, "table and userdata tags");
+_Static_assert(ctb(LUA_VTABLE) == 0x45 && ctb(LUA_VUSERDATA) == 0x47 && ctb(LUA_VCCL) == 0x66,
+               "table, userdata and C closure tags");
 _Static_assert(LUA_VLIGHTUSERDATA == 0x02, "light userdata tag");
 _Static_assert(udatamemoffset(0) == offsetof(Udata0, bindata) &&
                udatamemoffset(2) == offsetof(Udata, uv) + 2 * sizeof(UValue), "userdata payload offsets");
@@ -1045,14 +1046,8 @@ int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringCons
     return titan_callable_matches(L, fn, key) ? 1 : 2;
 }
 
-void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
-                           const TitanStringConst *source_key,
-                           void (*restore)(lua_State *, Udata *, int), TValue *out) {
-    if (titan_callable_mode(L, input, source_key) != 1 ||
-        clCvalue(input)->nupvalues >= MAXUPVAL) {
-        setobj(L, out, input);
-        return;
-    }
+static void wrap_callable(lua_State *L, Udata *module, const TValue *input,
+                          void (*restore)(lua_State *, Udata *, int), TValue *out) {
     luaL_checkstack(L, 2, "adjusting a callable");
     ptrdiff_t top = savestack(L, L->top.p);
     titan_value_push(L, input);
@@ -1061,9 +1056,54 @@ void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
     L->top.p = restorestack(L, top);
 }
 
+void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
+                           const TitanStringConst *source_key,
+                           void (*restore)(lua_State *, Udata *, int), TValue *out) {
+    if (titan_callable_mode(L, input, source_key) != 1 ||
+        clCvalue(input)->nupvalues >= MAXUPVAL) {
+        setobj(L, out, input);
+        return;
+    }
+    wrap_callable(L, module, input, restore, out);
+}
+
+/* Adjust a callable across a type parameter's constraint. The closure can still
+ * have the signature of generic code that it passed through before. Letting it
+ * through unchanged would call it with the wrong carriers, so `restore` here
+ * accepts any Titan closure. */
+void titan_relay_callable(lua_State *L, Udata *module, const TValue *input,
+                          const TitanStringConst *source_key, const TitanStringConst *target_key,
+                          void (*restore)(lua_State *, Udata *, int), TValue *out) {
+    int mode = titan_callable_mode(L, input, source_key);
+    if (!mode) {
+        setobj(L, out, input);
+        return;
+    }
+    CClosure *fn = clCvalue(input);
+    CClosure *origin = titan_adapter_origin(L, fn);
+    int crossed = origin && titan_callable_matches(L, origin, target_key);
+    if (mode == 1 && crossed) {
+        /* No checked adjustment converts across a constraint, so an adapter that
+         * turns the target signature into the source's is this relay's inverse. */
+        setclCvalue(L, out, origin);
+        return;
+    }
+    if (crossed || titan_callable_matches(L, fn, target_key)) {
+        /* It already takes the target's carriers. Another kind of adapter must
+         * stay, because its conversions and checks would be lost. */
+        setobj(L, out, input);
+        return;
+    }
+    if (fn->nupvalues >= MAXUPVAL)
+        luaL_error(L, "a callable has too many captures to cross a type constraint");
+    wrap_callable(L, module, input, restore, out);
+}
+
 CClosure *titan_adapter_source(lua_State *L, CClosure *adapter, const TitanStringConst *source_key) {
     if (adapter->nupvalues < 6) luaL_error(L, "invalid adjusted closure");
-    return titan_checked_callable(L, &adapter->upvalue[adapter->nupvalues - 2], source_key);
+    const TValue *source = &adapter->upvalue[adapter->nupvalues - 2];
+    if (!source_key && ttisCclosure(source)) return clCvalue(source); /* the caller checks its key */
+    return titan_checked_callable(L, source, source_key);
 }
 
 /* Only a descriptor or collection sink may narrow a selected range. In

@@ -50,6 +50,28 @@ interface is elaborated once by the checker into explicit
 `types.Adjustment.unwrap(concrete)` nodes. Downstream `physical.titan` and
 `llvm/adjustments.titan` never re-run structural type inference.
 
+### Witnesses that generic code builds
+
+A generic body can convert `Box<|U|>` to `Reads<|U|>` for its own parameter
+`U`. The `types.Witness` keeps `U`, because plans find a pair by its applied
+types, but there is no runtime schema for `U`. `physical.witness_crossings`
+therefore tells `llvm/interfaces.titan` how each slot moves. A `Crossing` has
+three steps, which `Image:boundary` runs in order:
+
+1. **take:** from the giver's stored carrier to its applied type;
+2. **plan:** the checker's adjustment, at the types that `U` erases to;
+3. **store:** from the applied type to the taker's stored carrier.
+
+The outer steps are
+[relays](closure-adjustment-wrappers.md#callables-over-a-constrained-parameter),
+present only for a callable whose two carriers a bound separates. Each is
+planned from its own declaration, because the two can bound a parameter
+differently or not at all. This also applies to a closed witness between
+declarations with a constrained parameter.
+
+A slot that both declarations type and store alike skips all three. A caller that
+knows `U` then gets its own value back and not the bound's wrapper.
+
 ---
 
 ## Wrapper representation
