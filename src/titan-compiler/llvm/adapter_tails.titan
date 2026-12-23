@@ -7,6 +7,7 @@ local record AdapterTail
   const roots: integer
   const span: source.Span?
   const actions: (const {types.AdapterAction})?
+  const crossings: {integer: physical.Crossing}?
   const element: types.Type
   const applied: types.Type
   const destination: integer
@@ -25,9 +26,8 @@ local function Image:adapter_room(tail: AdapterTail, count: integer, skip: integ
 end
 
 local function Image:adapted_tail_value(tail: AdapterTail, index: integer, actual: integer,
-                                       from: types.Type, applied: types.Type, plan: types.Adjustment?)
-  const value = self:boundary(tail.fn,tail.state,tail.module,actual,from,applied,
-                              tail.applied,tail.element,plan,tail.span)
+                                       from: types.Type, step: physical.Crossing)
+  const value = self:boundary(tail.fn,tail.state,tail.module,actual,from,tail.element,step,tail.span)
   if abi.traced(tail.element) then
     self:box(tail.state,self:dynamic_root(tail.state,tail.roots,index),tail.element,value)
   end
@@ -49,7 +49,7 @@ local function Image:adapt_tail(tail: AdapterTail, fixed: const {types.Type}, ac
       when into_tail(_, item) then plan = item
       else raise Failure("LLVMAdjustment", "missing fixed-to-tail adjustment") end
     end
-    self:adapted_tail_value(tail,used,actuals[i],fixed[i],applied[i],plan)
+    self:adapted_tail_value(tail,used,actuals[i],fixed[i],crossing(tail.crossings,i,applied[i],tail.applied,plan))
     self:jump(done)
     self:position(done)
     used = self:binary(add,used,available)
@@ -61,6 +61,9 @@ local function Image:adapt_tail(tail: AdapterTail, fixed: const {types.Type}, ac
       when tail(item) then plan = item
       else raise Failure("LLVMAdjustment", "missing tail projection") end
     end
+    -- Without actions both sides have the same fixed slots.
+    const at = tail.actions and #tail.actions or #fixed + 1
+    const step = crossing(tail.crossings,at,source_applied,tail.applied,plan)
     local skip = start
     -- Fixed slots consume a prefix on either side of the call. The
     -- caller's input slice may itself begin partway into its descriptor.
@@ -69,7 +72,7 @@ local function Image:adapt_tail(tail: AdapterTail, fixed: const {types.Type}, ac
     const prior, base, incoming = used, skip, source_tail
     self:each_index(tail.fn,length,function(index:integer)
       const actual = self:tail_load(source,incoming,self:binary(add,base,index))
-      self:adapted_tail_value(tail,self:binary(add,prior,index),actual,incoming,source_applied,plan)
+      self:adapted_tail_value(tail,self:binary(add,prior,index),actual,incoming,step)
     end)
     used = self:binary(add,used,length)
   end
@@ -79,7 +82,7 @@ end
 local function Image:fixed_from_tail(fn: Function, state: integer, module: integer, source: integer,
                                      at: integer, element: types.Type, target: types.Type,
                                      applied: types.Type, expected: types.Type, action: types.AdapterAction,
-                                     span: source.Span?, label: string, position: integer, is_result: boolean): integer
+                                     crossings: {integer: physical.Crossing}?, span: source.Span?, label: string, position: integer, is_result: boolean): integer
   case action
   when from_tail(_, plan, absent) then
     const present, missing, join = self:block(fn), self:block(fn), self:block(fn)
@@ -98,7 +101,8 @@ local function Image:fixed_from_tail(fn: Function, state: integer, module: integ
       self:jump(join)
     end
     self:position(present)
-    const result = self:boundary(fn,state,module,self:tail_load(source,element,at),element,applied,expected,target,plan,span)
+    const result = self:boundary(fn,state,module,self:tail_load(source,element,at),element,target,
+                                 crossing(crossings,position,applied,expected,plan),span)
     self:store_result(state,slot,target,result)
     self:jump(join)
     self:position(join)

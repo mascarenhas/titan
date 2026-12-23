@@ -49,15 +49,16 @@ statically at check time.
 `llvm/relays.titan:Image:adjust_callable` emits an internal adapter carrying
 a target-tagged **native body** and **strict relay** (`_titanentry_strict`)
 stamped with the target signature's counted `TAK\1` callable key, backed by
-`titan_adjust_callable` (`titan-runtime/abi3_values.c:878–899`):
+`titan_adjust_callable` (`titan-runtime/abi3_values.c`):
 
 - If `adapter.source:same(adapter.target)`, no wrapper is emitted (`return input`).
-- At runtime, `titan_adjust_callable` checks the input closure's brand/key and
+- At runtime, `titan_adjust_callable` checks the input closure's brand/key and,
+  except for [relays across a constraint](#relays-that-accept-any-closure),
   leaves any nonmatching or unbranded input (such as a foreign Lua function or
   `__call` table) unchanged rather than wrapping it.
 - For a matching Titan closure, the realized wrapper **reuses the source's
   coercive Lua entry** (`closure->f = source->f`, preserved across transfer by
-  `titan_transfer_restore_adapter` in `titan-runtime/titan.c:4280`) while
+  `titan_transfer_restore_adapter` in `titan-runtime/titan.c`) while
   stamping the target `TAK\1` key, target native body, and target strict relay.
 
 ### Source Lua entry and target strict relay
@@ -97,9 +98,36 @@ A module needs the `(Impl, I)` witness even to **read** such a member, because
 the callable's parameters travel into generic code.
 `State:require_member` (`checker/interfaces.titan`) records that proof.
 
-An optional callable is relayed only when a bound separates its carriers.
-Otherwise it keeps its identity, and the strict relay checks each call. Callables
+An optional callable is relayed only when a bound separates its carriers, whether
+it crosses on its own or inside another callable. Otherwise it keeps its
+identity, and the strict relay checks each call. Callables
 inside Arrays and Maps are never relayed, since the container is shared.
+
+A generic call's flexible results can feed a consumer that carries them
+differently again, for example another generic call with another bound. The two
+meet at the applied type between them. `Graph:supply` converts the elements to
+that type and, if the consumer needs more, holds them in a tail buffer of it so
+that each side's conversion is planned on its own.
+
+#### Relays that accept any closure
+
+A closure's key can differ from its static type, for example after an optional
+callable went through unconstrained generic code. An ordinary relay leaves such a
+closure alone, which is safe because a later call checks it. A relay across a
+bound can't: the closure would be called with an Interface where it expects the
+concrete value. `physical.crosses_bound` identifies these relays, and they pass a
+null source key:
+
+- `titan_adjust_callable` then wraps any Titan closure. A genuine Lua function
+  still passes unchanged.
+- The wrapper (`Image:relay_call`) checks the source's key on each call. The
+  planned key gives the direct native call. Any other goes through the closure's
+  strict entry, with checked results, as an indirect call would.
+- If the input is itself an adapter over a closure with the target key, the
+  original closure is returned. A callable that crosses back and forth in a loop
+  keeps its identity and does not collect adapters. Alternating with
+  unconstrained generic code that returns it as an optional still adds some.
+  Adapters occupy upvalues, so at Lua's limit of 255 the crossing raises.
 
 ---
 

@@ -98,7 +98,7 @@ local function Module:component(from: types.Type, to: types.Type, plan: types.Ad
   when unwrap() then valid = self.physical
   when wrapper() then valid = self.physical
   when optional(absent, wrap, inner) then
-    if self.physical and wrap and from ~= from:required() then
+    if self.physical and wrap and from ~= from:required() and to ~= to:required() then
       case absent
       when keep_nil() then self:component(from:required(), to:required(), inner, test_only, span); return
       end

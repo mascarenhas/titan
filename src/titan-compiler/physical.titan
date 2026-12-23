@@ -593,7 +593,8 @@ local function Applied:bound(declared: types.Type): types.Type?
   when parameter(binder, ordinal) then
     local declaration? = self.callable
     if not declaration or not binder:same(declaration.binder) then declaration = self.owner end
-    const bound? = declaration and declaration.parameters[ordinal + 1].constraint
+    if not declaration or not binder:same(declaration.binder) then return nil end
+    const bound? = declaration.parameters[ordinal + 1].constraint
     if bound then return self:rewrite(bound) end
   end
   return nil
@@ -620,11 +621,12 @@ local function relay_component(from: types.Type, to: types.Type, use: Component?
       if to == to:required() then return step end
       return types.Adjustment.optional(types.Absence.keep_nil(), true, step)
     end
+    return applied_callable(from, to, use.declared, use.applied, use.from_declared) or types.Adjustment.view(to)
   end
   case from
   when callable(source_sig) then
     case to
-    when callable(target_sig) then return types.Adjustment.callable(relay_plan(source_sig, target_sig, use))
+    when callable(target_sig) then return types.Adjustment.callable(relay_plan(source_sig, target_sig))
     end
   end
   return types.Adjustment.view(to)
@@ -858,133 +860,88 @@ local function results(declared: types.Signature, applied: types.Signature, stor
   return mapping_side(declared.results, applied.results, stored.results, declared.flex, applied.flex, stored.flex, use)
 end
 
-local record WitnessSlot
+--- How a slot moves between two declarations: out of the giver's storage, by the
+-- checker's plan, then into the taker's. The outer steps relay a callable
+-- whose two carriers a bound separates; other carriers convert by their types.
+record Crossing
   const from: types.Type
   const to: types.Type
-  const plan: types.Adjustment
-  const relayed: boolean
+  const take: types.Adjustment?
+  const plan: types.Adjustment?
+  const store: types.Adjustment?
 end
 
--- The plan between two declarations' own carriers, if one exists. A value that
--- both type and store alike passes through: a bound's Interface would hide it
--- from code that knows the type. A callable relays when a bound separates its
--- two carriers.
-local function Carriers:stored_slot(giver: Place, from: Applied, taker: Place, to: Applied): WitnessSlot?
-  const stored, target = giver.stored, taker.stored
-  if giver.applied:same(taker.applied) and stored:same(target) then
-    return WitnessSlot(stored, target, types.Adjustment.scalar(types.Conversion.identity()), false)
-  end
-  if self:erase(giver.applied):same(target) then
-    const relay? = applied_callable(stored, target, giver.declared, from, true)
-    if relay and crosses_bound(relay) then return WitnessSlot(stored, target, relay, true) end
-  end
-  if stored:same(self:erase(taker.applied)) then
-    const relay? = applied_callable(stored, target, taker.declared, to, false)
-    if relay and crosses_bound(relay) then return WitnessSlot(stored, target, relay, true) end
-  end
+--- The crossings of a method, by the position of each adapter action.
+record MethodCrossings
+  const inputs: {integer: Crossing}
+  const results: {integer: Crossing}
+end
+
+record WitnessCrossings
+  const fields: const {Crossing}
+  const methods: const {MethodCrossings}
+end
+
+-- The relay for a callable, if a bound separates its two carriers.
+local function bound_relay(from: types.Type, to: types.Type, declared: types.Type, applied: Applied,
+                           from_declared: boolean): types.Adjustment?
+  const relay? = applied_callable(from, to, declared, applied, from_declared)
+  if relay and crosses_bound(relay) then return relay end
   return nil
 end
 
-local function Carriers:slot(giver: Place, from: Applied, taker: Place, to: Applied, plan: types.Adjustment): WitnessSlot
-  const own? = self:stored_slot(giver, from, taker, to)
-  if own then return own end
+-- A value that both declarations type and store alike passes through: a bound's
+-- Interface would hide it from code that knows the type.
+local function Carriers:crossing(giver: Place, from: Applied, taker: Place, to: Applied, plan: types.Adjustment): Crossing
+  if giver.applied:same(taker.applied) and giver.stored:same(taker.stored) then
+    return Crossing(giver.stored, taker.stored, nil, nil, nil)
+  end
   const source_type, target_type = self:erase(giver.applied), self:erase(taker.applied)
-  return WitnessSlot(source_type, target_type, self:adjustment(plan, source_type, target_type), false)
+  return Crossing(source_type, target_type, bound_relay(giver.stored, source_type, giver.declared, from, true),
+                  self:adjustment(plan, source_type, target_type),
+                  bound_relay(target_type, taker.stored, taker.declared, to, false))
 end
 
-local record MappedSlots
-  const from: const {types.Type}
-  const from_tail: types.Type?
-  const to: const {types.Type}
-  const to_tail: types.Type?
-  const actions: const {types.AdapterAction}
-  const relayed: boolean
-end
-
--- The two places that a step touching a tail joins.
-local function tail_step(action: types.AdapterAction, giver: MappingSide, taker: MappingSide): (Place?, Place?)
+-- The places an adapter action joins; an action that only fills or drops has none.
+local function joined(action: types.AdapterAction, giver: MappingSide, taker: MappingSide): (Place?, Place?, types.Adjustment?)
   case action
-  when into_tail(i) then return giver.fixed[i], taker.tail
-  when from_tail(i) then return giver.tail, taker.fixed[i]
-  when tail() then return giver.tail, taker.tail
-  else return nil, nil end
+  when slot(i, plan) then return giver.fixed[i], taker.fixed[i], plan
+  when into_tail(i, plan) then return giver.fixed[i], taker.tail, plan
+  when from_tail(i, plan) then return giver.tail, taker.fixed[i], plan
+  when tail(plan) then return giver.tail, taker.tail, plan
+  else return nil, nil, nil end
 end
 
-local function matching_steps(side: MappingSide): const {types.AdapterAction}
+local function matching_actions(side: MappingSide): const {types.AdapterAction}
   const identity = types.Adjustment.scalar(types.Conversion.identity())
-  const steps: {types.AdapterAction} = {}
-  for i = 1, #side.fixed do steps[i] = types.AdapterAction.slot(i, identity) end
-  if side.tail then steps[#steps + 1] = types.AdapterAction.tail(identity) end
-  return steps as const {types.AdapterAction}
+  const actions: {types.AdapterAction} = {}
+  for i = 1, #side.fixed do actions[i] = types.AdapterAction.slot(i, identity) end
+  if side.tail then actions[#actions + 1] = types.AdapterAction.tail(identity) end
+  return actions as const {types.AdapterAction}
 end
 
-local function Carriers:mapped(giver: MappingSide, taker: MappingSide, actions: (const {types.AdapterAction})?): MappedSlots
-  const steps = actions or matching_steps(giver)
-  const from: {types.Type}, to: {types.Type}, slots: {types.AdapterAction} = {}, {}, {}
-  for i = 1, #giver.fixed do from[i] = self:erase(giver.fixed[i].applied) end
-  for i = 1, #taker.fixed do to[i] = self:erase(taker.fixed[i].applied) end
-  -- A tail has one carrier, so its declared one needs every step to accept it.
-  local own_tail = true
-  for i = 1, #steps do
-    const a?, b? = tail_step(steps[i], giver, taker)
-    if a and b and not self:stored_slot(a, giver.use, b, taker.use) then own_tail = false end
+local function Carriers:crossings(giver: MappingSide, taker: MappingSide,
+                                  written: (const {types.AdapterAction})?): {integer: Crossing}
+  const actions = written or matching_actions(giver)
+  const result: {integer: Crossing} = {}
+  for i = 1, #actions do
+    const a?, b?, plan? = joined(actions[i], giver, taker)
+    if a and b and plan then result[i] = self:crossing(a, giver.use, b, taker.use, plan) end
   end
-  local relayed = false
-  const step = function(a: Place, b: Place, plan: types.Adjustment, own: boolean): WitnessSlot
-    if own then
-      const result = self:slot(a, giver.use, b, taker.use, plan)
-      relayed = relayed or result.relayed
-      return result
-    end
-    const source_type, target_type = self:erase(a.applied), self:erase(b.applied)
-    return WitnessSlot(source_type, target_type, self:adjustment(plan, source_type, target_type), false)
-  end
-  local from_tail?, to_tail? = giver.tail and self:erase(giver.tail.applied), taker.tail and self:erase(taker.tail.applied)
-  if own_tail then from_tail, to_tail = giver.tail and giver.tail.stored, taker.tail and taker.tail.stored end
-  for i = 1, #steps do
-    const action = steps[i]
-    case action
-    when slot(k, plan) then
-      const slot = step(giver.fixed[k], taker.fixed[k], plan, true)
-      from[k], to[k] = slot.from, slot.to
-      slots[i] = types.AdapterAction.slot(k, slot.plan)
-    when fill_nil(k) then slots[i] = types.AdapterAction.fill_nil(k, to[k])
-    when into_tail(k, plan) then
-      const rest = taker.tail
-      const slot = step(giver.fixed[k], rest, plan, own_tail)
-      from[k] = slot.from
-      slots[i] = types.AdapterAction.into_tail(k, slot.plan)
-    when from_tail(k, plan, absent) then
-      const rest = giver.tail
-      const slot = step(rest, taker.fixed[k], plan, own_tail)
-      to[k] = slot.to
-      slots[i] = types.AdapterAction.from_tail(k, slot.plan, absent)
-    when tail(plan) then
-      const rest, target = giver.tail, taker.tail
-      slots[i] = types.AdapterAction.tail(step(rest, target, plan, own_tail).plan)
-    else slots[i] = action end
-  end
-  return MappedSlots(from as const {types.Type}, from_tail, to as const {types.Type}, to_tail,
-                     slots as const {types.AdapterAction}, relayed)
+  return result
 end
 
-local function Carriers:method_mapping(mapping: types.MethodMapping, known: types.Callable?, required: types.Callable,
-                                       from: Applied, to: Applied): (types.MethodMapping, boolean)
+local function Carriers:method_crossings(mapping: types.MethodMapping, known: types.Callable?, required: types.Callable,
+                                         from: Applied, to: Applied): MethodCrossings
   const source, target, adapter? = mapping.source, mapping.target, mapping.adapter
   local actual, expected = source.declared, target.declared
   if adapter then actual, expected = adapter.source, adapter.target end
   const written = known and known.declared or actual
-  const inputs = self:mapped(parameters(required.declared, expected, target.erased, to),
-                             parameters(written, actual, source.erased, from), adapter and adapter.inputs)
-  const outputs = self:mapped(results(written, actual, source.erased, from),
-                              results(required.declared, expected, target.erased, to), adapter and adapter.outputs)
-  const source_sig = types.Signature(inputs.to, inputs.to_tail, outputs.from, outputs.from_tail)
-  const target_sig = types.Signature(inputs.from, inputs.from_tail, outputs.to, outputs.to_tail)
-  return types.MethodMapping(
-    types.Callable(source.module, source.owner, source.name, source.names, source.receiver, source_sig, source.erased, nil),
-    types.Callable(target.module, target.owner, target.name, target.names, target.receiver, target_sig, target.erased, nil),
-    types.CallableAdapter(source_sig, target_sig, inputs.actions, outputs.actions), mapping.direct),
-    inputs.relayed or outputs.relayed
+  const inputs = self:crossings(parameters(required.declared, expected, target.erased, to),
+                                parameters(written, actual, source.erased, from), adapter and adapter.inputs)
+  const outputs = self:crossings(results(written, actual, source.erased, from),
+                                 results(required.declared, expected, target.erased, to), adapter and adapter.outputs)
+  return MethodCrossings(inputs, outputs)
 end
 
 local function field_named(fields: const {types.Field}, name: string): types.Field
@@ -1004,19 +961,14 @@ local function Owners:application(ty: types.Type): (Shape, Applied)
   raise "witness of a nonnominal type"
 end
 
--- An erased mapping changes what a witness runs, not what it proves.
-local function Carriers:witness(witness: types.Witness, owners: Owners): (types.Witness, boolean)
+local function Carriers:witness(witness: types.Witness, owners: Owners): WitnessCrossings
   const source_shape, from = owners:application(witness.concrete)
   const target_shape, to = owners:application(witness.interface_type)
-  const fields: {types.FieldMapping}, methods: {types.MethodMapping} = {}, {}
-  local relayed = false
+  const fields: {Crossing}, methods: {MethodCrossings} = {}, {}
   for i = 1, #witness.fields do
     const item = witness.fields[i]
-    const a, b = item.source, item.target
-    const slot = self:slot(field_place(source_shape, a), from, field_place(target_shape, b), to, item.adjustment)
-    fields[i] = types.FieldMapping(types.Field(a.name, slot.from, a.is_const, a.logical_index),
-                                   types.Field(b.name, slot.to, b.is_const, b.logical_index), slot.plan)
-    relayed = relayed or slot.relayed
+    fields[i] = self:crossing(field_place(source_shape, item.source), from, field_place(target_shape, item.target), to,
+                              item.adjustment)
   end
   for i = 1, #witness.methods do
     const mapping = witness.methods[i]
@@ -1033,11 +985,9 @@ local function Carriers:witness(witness: types.Witness, owners: Owners): (types.
       inner = Carriers(self.outer, self.member, types.instantiate(scheme, bounds as const {types.Type}), {})
     end
     const known? = owners.calls[mapping.source.module .. "\0" .. mapping.source:qualified_name()]
-    const mapped, relays = inner:method_mapping(mapping, known, target_shape.methods[i], from, to)
-    methods[i], relayed = mapped, relayed or relays
+    methods[i] = inner:method_crossings(mapping, known, target_shape.methods[i], from, to)
   end
-  return types.Witness(witness.concrete, witness.interface_type, fields as const {types.FieldMapping},
-                       methods as const {types.MethodMapping}), relayed
+  return WitnessCrossings(fields as const {Crossing}, methods as const {MethodCrossings})
 end
 
 local function constrained(shape: Shape): boolean
@@ -1048,15 +998,16 @@ local function constrained(shape: Shape): boolean
   return false
 end
 
---- The witnesses of a module as its adapters and field snapshots run them.
--- Generic code can convert `Box<|U|>` to `Reads<|U|>` for its own `U`. The pair
--- keeps that name, which is how a plan finds it, but its mappings move values in
--- the carriers that `U` erases to. A declaration that stores callables over a
--- constrained parameter needs its applied callables relayed. Other witnesses are
--- returned unchanged.
-function erased_witnesses(ir: tir.TirModule): const {types.Witness}
-  if #ir.witnesses == 0 then return ir.witnesses end
-  const result: {types.Witness} = {}
+--- How the slots of a module's witnesses move, by witness. One that is absent
+-- runs the checker's plans at its own types.
+--
+-- Generic code can convert `Box<|U|>` to `Reads<|U|>` for its own `U`. The
+-- witness keeps that name, which is how a plan finds it, but values move in the
+-- carriers that `U` erases to. A closed witness needs this too if either
+-- declaration has a constrained parameter, for the callables that mention it.
+function witness_crossings(ir: tir.TirModule): {integer: WitnessCrossings}
+  const result: {integer: WitnessCrossings} = {}
+  if #ir.witnesses == 0 then return result end
   const owners = collect(ir)
   for i = 1, #ir.witnesses do
     const witness = ir.witnesses[i]
@@ -1064,13 +1015,11 @@ function erased_witnesses(ir: tir.TirModule): const {types.Witness}
     free_binders(witness.concrete, binders)
     free_binders(witness.interface_type, binders)
     const source_shape, target_shape = owners:application(witness.concrete), owners:application(witness.interface_type)
-    result[i] = witness
     if #binders > 0 or constrained(source_shape) or constrained(target_shape) then
-      const mapped, relayed = scope_carriers(ir, binders):witness(witness, owners)
-      if #binders > 0 or relayed then result[i] = mapped end
+      result[i] = scope_carriers(ir, binders):witness(witness, owners)
     end
   end
-  return result as const {types.Witness}
+  return result
 end
 
 -- One body sees at most its owner's parameters and its own.
@@ -1096,7 +1045,10 @@ local function Graph:application(symbol: types.Callable, app: types.Application)
   return Applied(scope, app.owner_args, symbol.scheme, app.function_args)
 end
 
-local function crosses_bound(plan: types.Adjustment): boolean
+--- Whether a relay converts between an Interface and an implementation. Such a
+-- relay has to run for every callable: one that it let through would be called
+-- with the other carrier. The rest only save a strict call.
+function crosses_bound(plan: types.Adjustment): boolean
   case plan
   when unwrap() then return true
   when wrapper() then return true
@@ -1118,19 +1070,20 @@ end
 -- A callable crossing between its declaration and an application. Its component
 -- plans need both; other carriers convert on their own. An optional callable
 -- keeps its identity and is checked when called, unless a bound separates the
--- carriers: neither side of such a call could name the other's nominal.
+-- carriers.
 local function applied_callable(from: types.Type, to: types.Type, declared: types.Type, applied: Applied,
                                 from_declared: boolean): types.Adjustment?
-  case from:required()
+  const source_type, target_type = from:required(), to:required()
+  case source_type
   when callable(source_sig) then
-    case to:required()
+    case target_type
     when callable(target_sig) then
-      if from:required():same(to:required()) then return nil end
+      if source_type:same(target_type) then return nil end
       const use = Component(declared, applied, from_declared)
       const relay = types.Adjustment.callable(relay_plan(source_sig, target_sig, use))
-      if from == from:required() and to == to:required() then return relay end
+      if from == source_type and to == target_type then return relay end
       if not crosses_bound(relay) then return nil end
-      const wrap = to ~= to:required()
+      const wrap = to ~= target_type
       const absent = wrap and types.Absence.keep_nil() or types.Absence.require_present()
       return types.Adjustment.optional(absent, wrap, relay)
     end
@@ -1199,19 +1152,43 @@ local function Graph:projected(p: types.Projection, source_override: types.Type?
   return types.Projection(from, to, self.carriers:adjustment(p.adjustment, from, to), p.nil_fill)
 end
 
-local function Graph:suffix(rest: tir.Append?, target_override: types.Type?, direct: DirectTail?): tir.Append?
-  if not rest then return nil end
+local function Graph:suffix(rest: tir.Append, to: types.Type?, direct: DirectTail?): tir.Append
   const plan = rest.plan
   const run = self:run(rest.run)
+  return tir.Append(run, types.OpenRun(self:projected(plan.element, run.element, to, direct), plan.first))
+end
+
+-- Feed a run to a tail that carries its elements as `target`. The elements of a
+-- generic call's results first become the type of its application. If the
+-- consumer carries them differently again, for example because it is a generic
+-- call with another bound, they pass through a buffer of that type.
+local function Graph:supply(segment: Segment, rest: tir.Append?, target: types.Type?, direct: DirectTail?,
+                            span: source.Span): tir.Append?
+  if not rest then return nil end
   const element?, applied? = self:tail_result(rest.run)
-  if element and applied then
-    const p = plan.element
-    const to = target_override or self:erase(p.target_type)
-    -- Two generic calls back to back meet at the applied type between them.
-    const relay? = not direct and applied_callable(run.element, to, element, applied, true)
-    if relay then return tir.Append(run, types.OpenRun(types.Projection(run.element, to, relay, p.nil_fill), plan.first)) end
+  if not element or not applied then return self:suffix(rest, target, direct) end
+  const run, between = self:run(rest.run), self:erase(rest.run.element)
+  const from = run.element
+  const to = target or self:erase(rest.plan.element.target_type)
+  if from:same(between) or from:same(to) or
+     not applied:bound(element) and not applied_callable(from, between, element, applied, true) then
+    return self:suffix(rest, target, direct)
   end
-  return tir.Append(run, types.OpenRun(self:projected(plan.element, run.element, target_override, direct), plan.first))
+  const recovered = types.Projection(from, between, relay_component(from, between, Component(element, applied, true)), nil)
+  const taken = tir.Append(run, types.OpenRun(recovered, rest.plan.first))
+  if between:same(to) then return taken end
+  const roots = tir.Home(between, tir.HomeKind.tail_roots(200), span)
+  const home = tir.Home(between, tir.HomeKind.tail_backing(roots), span)
+  self.homes[#self.homes + 1] = roots
+  self.homes[#self.homes + 1] = home
+  self.storage[home] = home
+  self:perform(segment, tir.Op.pack(home, {}, taken), span)
+  const first, count = physical_def(types.Type.integer(), span), physical_def(types.Type.integer(), span)
+  const origin = tir.RunSource.buffer(home)
+  segment.code[#segment.code + 1] = tir.Inst({first, count}, tir.Op.run_range(origin, between, nil, nil), span)
+  self.defs[first], self.defs[count] = first, count
+  const held = tir.Run(origin, rest.run.element, first, count)
+  return self:suffix(tir.Append(held, types.OpenRun(rest.plan.element, 1)), target, direct)
 end
 
 local function Graph:budget(result: tir.Flex?): tir.Flex?
@@ -1468,6 +1445,13 @@ local function Graph:project(segment: Segment, input: tir.Def, output: tir.Def, 
   return output
 end
 
+-- Run an operation that has no result and may raise.
+local function Graph:perform(segment: Segment, op: tir.Op, span: source.Span)
+  const next = self:extra(span)
+  segment:finish(tir.Term.invoke(op, tir.ExitEdge({}, tir.Edge(next, {})), self:failure(segment.scope, span), nil, span))
+  segment.block, segment.parameters, segment.code, segment.clear_after = next, {}, {}, 0
+end
+
 local function Graph:adapt(segment: Segment, input: tir.Def, expected: types.Type, span: source.Span): tir.Def
   if input.ty:same(expected) then return input end
   return self:project(segment, input, physical_def(expected, span), span)
@@ -1561,7 +1545,7 @@ local function Graph:invoke(op: tir.Op, normal: tir.ExitEdge, segment: Segment, 
                                   self:application(direct.symbol, direct.application), values[i].span)
       else items[i] = self:adapt(segment, actual, dest.ty, values[i].span) end
     end
-    return tir.Op.pack(dest, items as const {tir.Def}, self:suffix(rest, dest.ty, direct))
+    return tir.Op.pack(dest, items as const {tir.Def}, self:supply(segment, rest, dest.ty, direct, span))
   when collect(ty, prefix, rest) then
     const erased = self:erase(ty)
     local elem: types.Type?
@@ -1569,18 +1553,18 @@ local function Graph:invoke(op: tir.Op, normal: tir.ExitEdge, segment: Segment, 
     when array(_, item) then elem = item
     when map(_, item) then elem = item
     end
-    return tir.Op.collect(erased, self:transfer(prefix, instructions), self:suffix(rest, elem, nil))
+    return tir.Op.collect(erased, self:transfer(prefix, instructions), self:supply(segment, rest, elem, nil, span))
   when flex_push(home, input, plan) then
     const dest = self.storage[home]
     const actual = self:pass(input, instructions)
     return tir.Op.flex_push(dest, actual, self:projected(plan, actual.ty, dest.ty, nil))
   when flex_append(home, rest) then
     const dest = self.storage[home]
-    return tir.Op.flex_append(dest, self:suffix(rest, dest.ty, nil))
+    return tir.Op.flex_append(dest, self:supply(segment, rest, dest.ty, nil, span))
   when indirect(callee, signature, inputs, request, input, output, raw_tail) then
     const erased = self.carriers:signature(signature)
     return tir.Op.indirect(self.defs[callee], erased, self:transfer(inputs, instructions), request,
-                           input and self.storage[input], self:budget(output), self:suffix(raw_tail, erased.vararg, nil))
+                           input and self.storage[input], self:budget(output), self:supply(segment, raw_tail, erased.vararg, nil, span))
   when direct(symbol, receiver, arguments, application, input, output) then
     const values: {tir.Def} = {}
     for i = 1, #arguments do

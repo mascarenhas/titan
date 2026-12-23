@@ -126,3 +126,95 @@ function constrained_witness(): (integer, integer, integer)
   const x = o.Holds<|Flag|>(Flag(4), 1)
   return reads_tagged(x):read().n, shows_tagged(x).shown.n, read_tag(x)
 end
+
+local type Num = o.Mark<|integer|>
+local function add(x: Num): Num return Num(x.n + 1) end
+local function bounded(): o.Bounded<|Num|> return o.Bounded<|Num|>(Num(4), add) end
+
+function optional_parameter(): (integer, integer)
+  const use = function (f: (function (Num): Num)?): Num if f then return f(Num(5)) end return Num(-1) end
+  return o.call_maybe(Num(1), use, add).n, o.call_maybe(Num(1), use, nil).n
+end
+function optional_result(): (integer, boolean)
+  const some?, none? = o.return_maybe(add, true)(), o.return_maybe(add, false)()
+  return some and some(Num(6)).n or -1, none == nil
+end
+function optional_in_witness(): integer
+  const x: o.MaybeRuns<|Num|> = bounded()
+  return x:maybe(function (f: (function (Num): Num)?): Num if f then return f(Num(7)) end return Num(-1) end).n
+end
+
+function same_bound(): (integer, integer)
+  const x: o.RunsBase<|Num|> = bounded()
+  return x:run(add).n, x.step(Num(1)).n
+end
+function other_bound(): (integer, integer)
+  const x: o.RunsOther<|Num|> = bounded()
+  return x:run(add).n, x.step(Num(1)).n
+end
+function bound_to_free(): (integer, integer)
+  const x: o.RunsFree<|Num|> = bounded()
+  return x:run(add).n, x.step(Num(1)).n
+end
+function free_to_bound(): (integer, integer)
+  const x: o.RunsBase<|Num|> = o.Free<|Num|>(Num(4), add)
+  return x:run(add).n, x.step(Num(1)).n
+end
+function mixed_parameters(): string
+  const x: o.Maps<|string|> = o.Mixed<|Num, string|>(Num(4))
+  return x:map(function (y: Num): string return "n" .. y.n end)
+end
+function widened_members(): (integer, integer, integer)
+  const x: o.Loose, y: o.LooseField = bounded(), bounded()
+  const step? = x.step
+  const made = x:maker() as function (Num): Num
+  const held = y.step as function (Num): Num
+  return step and step(Num(1)).n or -1, made(Num(2)).n, held(Num(3)).n
+end
+
+function chained_tails(): (integer, integer, integer)
+  return o.run_other(Num(1), o.base_steps(add)).n, o.run_other(Num(2), o.free_steps(add)).n,
+         o.run_free(Num(3), o.base_steps(add)).n
+end
+function chained_values(): (integer, integer)
+  return o.last_free(Num(1), o.base_values(Num(2))).n, o.sum_other(Num(1), o.base_values(Num(2)))
+end
+
+function after_free_code(): (integer, string, string)
+  const step? = o.free_maybe(add)
+  const wide? = o.free_wide(function (x: Num, n: float, ...: integer): (string, Num?, ...: integer)
+    const rest = {...}
+    if x.n == 0 then return "none", nil, ...rest end
+    return "n" .. n .. "#" .. #rest .. ":", Num(x.n + 1), ...rest
+  end)
+  if not step or not wide then return -1, "", "" end
+  return o.apply(Num(3), step).n, o.call_wide(Num(4), wide), o.call_wide(Num(0), wide)
+end
+function free_code_error(): string
+  const step? = o.free_maybe(function (_: Num): Num raise "strict boom" end)
+  if step then o.apply(Num(3), step) end
+  return "no error"
+catch
+  return error as string
+end
+-- Crossing back gives the same closure, so a loop doesn't collect adapters.
+function repeated_crossings(): (boolean, integer)
+  local step: function (Num): Num = add
+  const same = o.same_step(step) == step
+  for i = 1, 600 do step = o.same_step(step) end
+  for i = 1, 20 do
+    const next? = o.free_maybe(o.same_step(step))
+    if next then step = next end
+  end
+  return same, step(Num(1)).n
+end
+-- Its adapters include one that calls a closure of another signature.
+function transferable(): function (o.Mark<|integer|>): o.Mark<|integer|>
+  const step? = o.free_maybe(add)
+  if not step then raise "lost a callable" end
+  return o.twice(step)
+end
+function apply_transferred(raw: value): integer
+  const step = raw as function (Num): Num
+  return step(Num(5)).n * 100 + o.apply(Num(6), step).n
+end

@@ -1,5 +1,6 @@
 local lua = import "lua"
 local test = import "test"
+local transfer = import "transfer"
 local m = import "compiler_tests.execution.callable_values_mod"
 local b = import "compiler_tests.execution.bounded_callables_mod"
 
@@ -49,4 +50,54 @@ function test_generic_code_builds_generic_interfaces(_: test.Context)
   test.assert(method == 4 and field == 4 and inside == 4)
   const run, rest, step, own = b.witness_callables()
   test.assert(run == 8 and rest == 9 and step == 2 and own == 5)
+end
+
+local function both(what: string, a: integer, c: integer, want_a: integer, want_c: integer)
+  test.assert(a == want_a and c == want_c, what .. ": " .. a .. " " .. c)
+end
+
+function test_optional_callables_inside_callables(_: test.Context)
+  const some, none = b.optional_parameter()
+  both("parameter", some, none, 6, -1)
+  const result, absent = b.optional_result()
+  test.assert(result == 7 and absent)
+  test.assert(b.optional_in_witness() == 8)
+end
+
+function test_witnesses_join_differently_constrained_callables(_: test.Context)
+  const a, c = b.same_bound()
+  both("same bound", a, c, 5, 2)
+  const d, e = b.other_bound()
+  both("other bound", d, e, 5, 2)
+  const f, g = b.bound_to_free()
+  both("bound to free", f, g, 5, 2)
+  const h, i = b.free_to_bound()
+  both("free to bound", h, i, 5, 2)
+  test.assert(b.mixed_parameters() == "n4")
+  const step, made, held = b.widened_members()
+  test.assert(step == 2 and made == 3 and held == 4)
+end
+
+function test_generic_tails_meet_at_the_applied_type(_: test.Context)
+  const across, from_free, to_free = b.chained_tails()
+  test.assert(across == 4 and from_free == 5 and to_free == 6)
+  const last, sum = b.chained_values()
+  both("values", last, sum, 2, -5)
+end
+
+function test_a_relay_accepts_a_callable_from_unconstrained_code(_: test.Context)
+  const applied, wide, absent = b.after_free_code()
+  test.assert(applied == 4 and wide == "n1.5#2:5,7,8" and absent == "none-1,7,8", wide .. " " .. absent)
+  test.assert(b.free_code_error() == "strict boom")
+  const same, stepped = b.repeated_crossings()
+  test.assert(same and stepped == 2)
+end
+
+function test_a_relay_of_another_signature_moves_between_states(_: test.Context)
+  const state = lua.new()
+  defer state:close()
+  const step: transfer.TransferValue = state:run("return require('compiler_tests.execution.bounded_callables_mod').transferable()")
+  case step
+  when is_closure() then test.assert(b.apply_transferred(step:to_value()) == 708)
+  else raise "expected a transferred closure" end
 end

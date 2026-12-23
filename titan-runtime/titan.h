@@ -1050,6 +1050,7 @@ static l_inline ptrdiff_t titan_lua_entry_pad_args(lua_State *L,
 #ifdef TITAN_BUILD_ABI3
 /* Non-allocating on success. `boxed` is rooted across this check and the
 ** subsequent call. No function or key pointer in it is trusted on input. */
+TITAN_RUNTIME_FUNC CClosure *titan_adapter_origin(lua_State *L, CClosure *fn);
 TITAN_RUNTIME_FUNC CClosure *titan_checked_callable(
     lua_State *L, const TValue *boxed, const TitanStringConst *key);
 

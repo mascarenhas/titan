@@ -8,6 +8,7 @@ local const tag_integer = 0x03
 local const tag_float = 0x13
 local const tag_table = 0x45
 local const tag_userdata = 0x47
+local const tag_closure = 0x66
 local const tag_collectable = 0x40
 local const tag_boolean_shift = 4
 local const type_bits = 0x0F

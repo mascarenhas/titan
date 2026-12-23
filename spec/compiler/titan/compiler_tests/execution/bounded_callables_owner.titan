@@ -3,6 +3,9 @@
 interface Base
   function tag(): integer
 end
+interface Other
+  function other(): integer
+end
 interface Reads<|V|>
   function read(): V
 end
@@ -15,6 +18,7 @@ record Mark<|K|>
   const n: integer
 end
 function Mark:tag(): integer return self.n end
+function Mark:other(): integer return -self.n end
 
 record Slot<|T: Base|>
   make: function (integer): T
@@ -60,9 +64,9 @@ local type Early = Mark<|{integer}|>
 function late(): Late<|Mark<|{integer}|>|>
   return Late<|Early|>(function (x: Early): Early return Early(x.n + 1) end)
 end
-local type Other = Mark<|{string}|>
+local type Texts = Mark<|{string}|>
 function maybe(): Maybe<|Mark<|{string}|>|>
-  return Maybe<|Other|>.some(function (x: Other): Other return Other(x.n + 1) end)
+  return Maybe<|Texts|>.some(function (x: Texts): Texts return Texts(x.n + 1) end)
 end
 
 function use_fn(x: HasFn<|Mark<|float|>|>, n: integer): integer return x.f(Mark<|float|>(n)).n end
@@ -104,3 +108,91 @@ record Holds<|V|>
 end
 function Holds:tag(): integer return self.n end
 function Holds:read(): V return self.shown end
+
+-- The two declarations of one conversion can bound a parameter differently.
+record Bounded<|T: Base|>
+  const start: T
+  const step: function (T): T
+end
+function Bounded:run(f: function (T): T): T return f(self.start) end
+function Bounded:maybe(f: function ((function (T): T)?): T): T return f(self.step) end
+function Bounded:maker(): function (T): T return self.step end
+record Free<|V|>
+  const start: V
+  const step: function (V): V
+end
+function Free:run(f: function (V): V): V return f(self.start) end
+record Mixed<|T: Base, V|>
+  const start: T
+end
+function Mixed:map(f: function (T): V): V return f(self.start) end
+
+interface RunsBase<|T: Base|>
+  step: function (T): T
+  function run(f: function (T): T): T
+end
+interface RunsOther<|T: Other|>
+  step: function (T): T
+  function run(f: function (T): T): T
+end
+interface RunsFree<|V|>
+  step: function (V): V
+  function run(f: function (V): V): V
+end
+interface Maps<|V|>
+  function map(f: function (Mark<|integer|>): V): V
+end
+interface MaybeRuns<|T: Base|>
+  function maybe(f: function ((function (T): T)?): T): T
+end
+interface Loose
+  step: (function (Mark<|integer|>): Mark<|integer|>)?
+  function maker(): value
+end
+interface LooseField
+  step: value
+end
+
+function call_maybe<|T: Base|>(x: T, f: function ((function (T): T)?): T, inner: (function (T): T)?): T return f(inner) end
+function return_maybe<|T: Base|>(f: function (T): T, wanted: boolean): function (): (function (T): T)?
+  return function (): (function (T): T)? if wanted then return f end return nil end
+end
+
+-- One generic call's results feed the next one's arguments.
+function base_steps<|T: Base|>(f: function (T): T): (...: function (T): T) return f, f, f end
+function free_steps<|V|>(f: function (V): V): (...: function (V): V) return f, f, f end
+function base_values<|T: Base|>(x: T): (...: T) return x, x end
+function run_other<|T: Other|>(x: T, ...: function (T): T): T
+  const steps = {...}
+  for i = 1, #steps do x = steps[i](x) end
+  return x
+end
+function run_free<|V|>(x: V, ...: function (V): V): V
+  const steps = {...}
+  for i = 1, #steps do x = steps[i](x) end
+  return x
+end
+function last_free<|V|>(x: V, ...: V): V
+  const all = {...}
+  if #all == 0 then return x end
+  return all[#all]
+end
+function sum_other<|T: Other|>(x: T, ...: T): integer
+  local sum = x:other()
+  const all = {...}
+  for i = 1, #all do sum = sum + all[i]:other() end
+  return sum
+end
+
+-- Unconstrained generic code hands an optional callable on as it is, with a
+-- signature that the caller's type doesn't show.
+function free_maybe<|V|>(f: function (V): V): (function (V): V)? return f end
+function free_wide<|V|>(f: function (V, float, ...: integer): (string, V?, ...: integer)):
+    (function (V, float, ...: integer): (string, V?, ...: integer))?
+  return f
+end
+function call_wide<|T: Base|>(x: T, f: function (T, float, ...: integer): (string, T?, ...: integer)): string
+  const text, y?, a?, b? = f(x, 1.5, 7, 8)
+  return text .. (y and y:tag() or -1) .. "," .. (a or -1) .. "," .. (b or -1)
+end
+function same_step<|T: Base|>(f: function (T): T): function (T): T return f end

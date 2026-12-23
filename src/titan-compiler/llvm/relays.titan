@@ -10,6 +10,13 @@ local record Relay
   const strict: Function
   const restore: Function
   const key: integer
+  -- Wrap a source of any signature, not only the plan's. The runtime takes a
+  -- null source key to mean this.
+  const any: boolean
+end
+
+local function Image:source_key(relay: Relay): integer
+  return relay.any and self:none() or self:call_type(relay.plan.source).key
 end
 
 local function Image:adjust_callable(state: integer, module: integer, input: integer,
@@ -28,13 +35,95 @@ local function Image:adjust_callable(state: integer, module: integer, input: int
     const strict = self:declare(name .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
     const restore = self:declare(name .. "_restore", internal, void, {ptr, ptr, i32}, uwtable)
     const key = self:call_type(plan.target).key
-    relay = Relay(plan, span, display, native, scope, strict, restore, key)
+    relay = Relay(plan, span, display, native, scope, strict, restore, key,
+                  physical.crosses_bound(types.Adjustment.callable(plan)))
     self.adjustments[plan], self.relays[#self.relays + 1] = relay, relay
   end
   const result = self:snapshot()
-  self:helper(abi.Helper.adjust_callable(), {state, module, input, self:call_type(plan.source).key,
+  self:helper(abi.Helper.adjust_callable(), {state, module, input, self:source_key(relay),
                                             self:address(relay.restore), result})
   return result
+end
+
+-- Call the source of a relay that accepts any signature. With the planned one
+-- this is a native call. Otherwise it is what an indirect call would do: pass
+-- boxed values to the strict entry and check the results.
+local function Image:relay_call(fn: Function, relay: Relay, source_fn: Function, args: const {integer}, pointer: integer?): integer
+  const state, module, closure = args[1], self:parameter(fn, 1), args[3]
+  const sig = relay.plan.source
+  const n, results = #sig.inputs, #sig.results
+  const callee = self:snapshot()
+  self:set_value(callee, self:byte(tag_closure), closure)
+  const mode = self:helper(abi.Helper.callable_mode(), {state, callee, self:call_type(sig).key})
+  const first = source_fn.result == void and 1 or 2
+  const before = 3 + n + (sig.vararg and 2 or 0)
+  const slots: {integer} = {}
+  if first == 2 then slots[1] = self:result_slot(sig.results[1]) end
+  for i = first, results do slots[i] = args[before + i - first + 1] end
+  const native, strict, join = self:block(fn), self:block(fn), self:block(fn)
+  self:branch(self:binary(eq, mode, self:int(1)), native, strict)
+  self:position(native)
+  self:location(relay.scope, relay.span)
+  const direct = self:call(source_fn, args, pointer)
+  if first == 2 then self:store_result(state, slots[1], sig.results[1], direct) end
+  self:jump(join)
+  self:position(strict)
+  self:location(relay.scope, relay.span)
+  const blocked? = nonboxable_signature(sig)
+  if blocked then
+    self:helper(abi.Helper.value_error(), {state, self:c_string(blocked)})
+    self:command(25, "")
+  else
+    const tag = self.spec.runtime_layout:structure("TValue")
+    const stride = self.spec.runtime_layout:structure("StackValue").size
+    local values, count = self:none(), self:int(n)
+    if n > 0 or sig.vararg then
+      values = self:storage(tag.size * (n + (sig.vararg and 200 or 0)), tag.alignment)
+      for i = 1, n do self:box(state, self:offset(values, (i - 1) * tag.size), sig.inputs[i], args[i + 3]) end
+    end
+    if sig.vararg then
+      const element, desc = sig.vararg, args[n + 4]
+      const start, extra = self:offset(values, n * tag.size), self:tail_count(desc)
+      self:each_index(fn, extra, function(i: integer)
+        self:box(state, self:index(start, i, tag.size), element, self:tail_load(desc, element, i))
+      end)
+      count = self:binary(add, count, self:cast(trunc, extra, i32))
+    end
+    const base = self:helper(abi.Helper.lua_call(), {state, callee, values, count, self:int(sig.flex and -1 or results), mode})
+    const take = function(ty: types.Type, at: integer): integer
+      const value = self:snapshot()
+      self:external("titan_lua_result", void, {ptr, self.size_type, i32, i32, ptr},
+                    {state, at, self:int(lua_result_kind(ty)), mode, value})
+      const checked = self:checked(fn, state, module, ty, value, relay.span, relay.scope, false, true)
+      -- Checking a later result can allocate, so keep this one on the stack.
+      if abi.traced(ty) then self:box(state, self:stack_slot(state, at), ty, checked) end
+      return checked
+    end
+    local extra = 0
+    if sig.flex then
+      extra = self:helper(abi.Helper.open_results(), {state, base, self:int(results), args[#args]})
+    end
+    for i = 1, results do
+      const at = self:binary(add, base, self:size((i - 1) * stride))
+      self:store_result(state, slots[i], sig.results[i], take(sig.results[i], at))
+    end
+    if sig.flex then
+      const element, desc = sig.flex, args[#args - 1]
+      const start = self:binary(add, base, self:size(results * stride))
+      self:each_index(fn, extra, function(i: integer)
+        local offset = self:binary(37, i, self:integer(stride))
+        if self.size_type == i32 then offset = self:cast(trunc, offset, i32) end
+        self:tail_store(state, desc, element, i, take(element, self:binary(add, start, offset)))
+      end)
+      self:set_count(desc, extra)
+    end
+    self:close_values(state, base)
+    self:jump(join)
+  end
+  self:position(join)
+  self:location(relay.scope, relay.span)
+  if first == 2 then return self:load_result(slots[1], sig.results[1]) end
+  return 0
 end
 
 local function Image:relay_entry(relay: Relay, payload: integer): integer
@@ -56,7 +145,7 @@ local function Image:relay_entry(relay: Relay, payload: integer): integer
   const restore = relay.restore
   self:start(restore)
   self:helper(abi.Helper.restore_adapter(), {self:parameter(restore, 0), self:parameter(restore, 1),
-        self:parameter(restore, 2), self:call_type(plan.source).key, relay.key, native, strict})
+        self:parameter(restore, 2), self:source_key(relay), relay.key, native, strict})
   self:ret()
   return self:structure({native, strict, self:int(1), self:address(project), self:address(restore), self:none(), relay.key})
 end
