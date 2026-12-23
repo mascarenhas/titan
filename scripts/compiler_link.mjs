@@ -244,7 +244,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = pr
           '-Wl,--start-group', pack.runtime[0], ...archives, '-Wl,--end-group', ...pack.runtime.slice(1)]
           : [...inputs, ...pack.runtime];
         run(browser ? join(wasi, 'bin', `clang${exe}`) : clang,
-          [...target, '-o', output, ...pack.startup, ...payload, ...extra, ...extraLinkFlags, ...pack.libs]);
+          [...target, '-o', output, ...payload, ...extra, ...extraLinkFlags, ...pack.startup, ...pack.libs]);
       }
       if (op === 4) {
         expect(browser && inputs.length === 1, 'invalid optimizer inputs');

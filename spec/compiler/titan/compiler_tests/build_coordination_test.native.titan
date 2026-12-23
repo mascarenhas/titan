@@ -5,6 +5,7 @@
 --     symlink convergence, two-domain ordering, substituted lock leaf refusal)
 local async = import "async"
 local fs = import "fs"
+local iteration = import "iteration"
 local lua = import "lua"
 local os = import "os"
 local path = import "path"
@@ -65,16 +66,16 @@ local function rm_rf(dir: string)
   run_cmd("rm", {"-rf", dir})
 end
 
-local function make_pack(): target.TargetPack
+local function make_pack(label: target.SourceLabel?): target.TargetPack
   const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
-  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+  const spec = target.TargetSpec(label or target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
       "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
   return target.TargetPack(spec, "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
 end
 
-local function make_tools(): build.Tools
+local function make_tools(label: target.SourceLabel?): build.Tools
   const chain = target.Toolchain("cc", "", "", "ar", "", "", strings.rep("i", 32), nil)
-  return build.tools(make_pack(), chain, "", "")
+  return build.tools(make_pack(label), chain, "", "")
 end
 
 -- L816: native _stat_precise reports missing ENOENT/code 2, integer nanosecond
@@ -980,4 +981,154 @@ function test_deferred_stage_directories_and_clean_rollback(_: test.Context)
     when ok() then else raise "clean publish failed" end
   else raise "clean lock failed" end
   test.assert(fs.read_file(path.join(out, "sub/deep/mod.o")) == "nested-bytes")
+end
+
+local function lock_output(tools: build.Tools, dir: string): build.Stage
+  case tools:lock(dir, build.Product.objects(), active)
+  when ok(stage) then return stage
+  when failed(issues) then raise "lock failed: " .. dump_issues(issues)
+  when cancelled() then raise "lock cancelled" end
+end
+
+local function stage_object(stage: build.Stage, name: string, bytes: string)
+  const view = types.InterfaceSnapshot("mod", strings.rep("a", 32), {}, {}, {}, {}, {})
+  case stage:object(view, backend.ObjectSet(backend.ObjectFile(name, bytes), {}), nil, false)
+  when ok() then
+  when failed(issues) then raise "stage failed: " .. dump_issues(issues)
+  when cancelled() then raise "stage cancelled" end
+end
+
+local function publish_and_close(stage: build.Stage)
+  defer stage:close()
+  case stage:publish(active)
+  when ok() then
+  when failed(issues) then raise "publish failed: " .. dump_issues(issues)
+  when cancelled() then raise "publish cancelled" end
+end
+
+local function stages_in(dir: string): {string}
+  const found: {string} = {}
+  const names = fs.list(dir)
+  for i = 1, #names do
+    if strings.sub(names[i], 1, 13) == ".titan-stage-" then found[#found + 1] = path.join(dir, names[i]) end
+  end
+  return found
+end
+
+-- Return the staging directories of a build that was killed: one in `out` and
+-- one in `out/sub`, each with a backup and a staged bundle.
+local function abandon_build(tools: build.Tools, out: string): (string, string)
+  const stage = lock_output(tools, out)
+  stage_object(stage, "top.o", "new")
+  stage_object(stage, "sub/nested.o", "new")
+  const top, nested = stages_in(out)[1], stages_in(path.join(out, "sub"))[1]
+  const form = strings.compile_regex("^\\.titan-stage-[0-9a-f]{12}-[A-Za-z0-9]{6}$")
+  test.assert(form:match(path.basename(top)) ~= nil and form:match(path.basename(nested)) ~= nil,
+    "a staging directory does not name its lock: " .. top)
+  stage:close()
+  test.assert(fs.lstat(top) == nil and fs.lstat(nested) == nil, "a closed build left its staging directories")
+  for _, dir in iteration.ipairs({top, nested}) do
+    fs.mkdir(dir)
+    fs.write_file(path.join(dir, "old"), "backup")
+    fs.mkdir(path.join(dir, "new"))
+    fs.write_file(path.join(dir, "new", "app"), "staged")
+  end
+  return top, nested
+end
+
+function test_the_next_build_reclaims_abandoned_stages(_: test.Context)
+  const root = make_temp("reclaim")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+  const out = path.join(root, "out")
+  fs.mkdir(out)
+  fs.mkdir(path.join(out, "sub"))
+  const top, nested = abandon_build(tools, out)
+
+  -- None of these is a staging directory of this output.
+  const kept = path.join(root, "kept")
+  fs.mkdir(kept)
+  fs.write_file(path.join(kept, "file"), "kept")
+  const link, file = top .. "-link", top .. "-file"
+  run_cmd("ln", {"-s", kept, link})
+  fs.write_file(file, "kept")
+  const foreign_stage = path.join(out, ".titan-stage-titan-fs-abcdef")
+  fs.mkdir(foreign_stage)
+
+  const stage = lock_output(tools, out)
+  stage_object(stage, "sub/nested.o", "bytes")
+  publish_and_close(stage)
+  test.assert(fs.read_file(path.join(out, "sub/nested.o")) == "bytes")
+  test.assert(fs.lstat(top) == nil, "stale staging directory in the output root survived")
+  test.assert(fs.lstat(nested) == nil, "stale staging directory in a subdirectory survived")
+  test.assert(fs.lstat(link) ~= nil and fs.read_file(path.join(kept, "file")) == "kept", "followed a link")
+  test.assert(fs.read_file(file) == "kept", "deleted a file")
+  test.assert(fs.lstat(foreign_stage) ~= nil, "deleted a staging directory of unknown owner")
+end
+
+-- A build with its own lock on a subdirectory finds the outer build's stages there.
+function test_a_nested_output_leaves_a_live_stage_alone(_: test.Context)
+  const root = make_temp("live")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+  const out = path.join(root, "out")
+  const sub = path.join(out, "sub")
+  fs.mkdir(out)
+  fs.mkdir(sub)
+  const outer = lock_output(tools, out)
+  defer outer:close()
+  stage_object(outer, "sub/outer.o", "outer")
+  const inner = lock_output(tools, sub)
+  stage_object(inner, "inner.o", "inner")
+  publish_and_close(inner)
+  test.assert(#stages_in(sub) == 1, "the nested build deleted a live staging directory")
+  publish_and_close(outer)
+  test.assert(#stages_in(sub) == 0)
+  test.assert(fs.read_file(path.join(sub, "outer.o")) == "outer" and fs.read_file(path.join(sub, "inner.o")) == "inner")
+end
+
+-- Stands in for the backup of a running program, which Windows won't delete.
+function test_an_undeletable_backup_waits_for_a_later_build(_: test.Context)
+  const root = make_temp("busy")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+  const stage = lock_output(tools, root)
+  stage_object(stage, "a.o", "a")
+  stage_object(stage, "b.o", "b")
+  const dirs = stages_in(root)
+  test.assert(#dirs == 2)
+  for i = 1, #dirs do
+    const busy = path.join(dirs[i], "busy")
+    fs.mkdir(busy)
+    fs.write_file(path.join(busy, "old"), "running")
+    run_cmd("chmod", {"555", busy})
+    fs.write_file(path.join(dirs[i], "sibling"), "idle")
+  end
+  defer do for i = 1, #dirs do if fs.lstat(dirs[i]) then run_cmd("chmod", {"-R", "u+w", dirs[i]}) end end end
+  publish_and_close(stage)
+  test.assert(fs.read_file(path.join(root, "a.o")) == "a" and fs.read_file(path.join(root, "b.o")) == "b")
+  for i = 1, #dirs do
+    test.assert(fs.lstat(path.join(dirs[i], "sibling")) == nil, "an undeletable file kept its siblings")
+    if fs.lstat(dirs[i]) then run_cmd("chmod", {"-R", "u+w", dirs[i]}) end -- root ignores modes
+  end
+  lock_output(tools, root):close()
+  test.assert(#stages_in(root) == 0, "the next build did not reclaim the backup")
+end
+
+function test_a_refused_output_keeps_its_stages(_: test.Context)
+  const root = make_temp("refused")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+  fs.mkdir(path.join(root, "sub"))
+  const top, nested = abandon_build(tools, root)
+  const browser_tools = make_tools(target.SourceLabel.browser())
+  defer browser_tools:close()
+  case browser_tools:lock(root, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "OutputTarget", dump_issues(issues))
+  else raise "a browser build accepted a nonempty directory without a marker" end
+  test.assert(fs.lstat(top) ~= nil and fs.lstat(nested) ~= nil, "a refused build deleted files")
 end

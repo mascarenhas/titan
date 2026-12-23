@@ -79,9 +79,10 @@ end
 
 -- At most two domains: --output and the explicit --exe parent. If a tree was
 -- replaced while waiting, drop the old identities and order the new set.
-local function acquire(domains: {string}, cancel: diagnostic.Cancel): (function(), {string: boolean})
+local function acquire(domains: {string}, cancel: diagnostic.Cancel): (function(), {string: boolean}, {string: string})
   while true do
     const locks: {Lock} = {}
+    const prefixes: {string: string} = {}
     local committed = false
     const release = function()
       for i = #locks, 1, -1 do locks[i]:close() end
@@ -89,6 +90,7 @@ local function acquire(domains: {string}, cancel: diagnostic.Cancel): (function(
     defer do if not committed then release() end end
     for i = 1, #domains do
       const lock = open_lock(path.join(domains[i], lock_name))
+      prefixes[domains[i]] = stage_prefix(lock.identity)
       if i == 2 and locks[1].identity == lock.identity then lock:close() else locks[i] = lock end
     end
     if #locks == 2 and locks[2].identity < locks[1].identity then locks[1], locks[2] = locks[2], locks[1] end
@@ -98,7 +100,7 @@ local function acquire(domains: {string}, cancel: diagnostic.Cancel): (function(
       const ids: {string: boolean} = {}
       for i = 1, #locks do ids[locks[i].identity] = true end
       committed = true
-      return release, ids
+      return release, ids, prefixes
     end
   end
 end
@@ -584,10 +586,11 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     when wasm() then
     else if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end end
     append_args(args, program_flags(pack.spec.object_format))
-    self:pack_assets(args, pack.startup)
     self:program_inputs(inputs, providers, args)
     link_flags(args, exported)
     native_link_flags(args, extra)
+    -- After the caller's inputs: LLD keeps the first of two default manifests.
+    self:pack_assets(args, pack.startup)
     if not is_wasm_format(pack.spec.object_format) then
       for i = 1, #host.host_lib_dirs do args[#args + 1] = "-L" .. host.host_lib_dirs[i] end
     end

@@ -1,0 +1,4 @@
+// A neutral language marks a default manifest: LLD drops it when the program
+// brings its own.
+LANGUAGE 0, 0
+1 24 "titan-app.manifest"

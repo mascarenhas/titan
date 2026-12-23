@@ -281,10 +281,13 @@ When `build.Product` is `Product.program(path, static_link)` (or
    `titan_browser_initialize` / `titan_browser_entry` / `titan_browser_trace_identity`
    exports.
 2. `build/host.native.titan` (or `build/host.browser.titan`) links the pack's
-   startup and runtime archives, launcher object, Titan objects, `--c-source`
+   runtime archives, launcher object, Titan objects, `--c-source`
    objects, `-X` objects, external provider archives, exported provider link
    inputs (`--export-lib` / `--export-framework`), CLI `-L`/`-l`/`--ldflag`
-   arguments, and pack link inputs with LLD (`clang -fuse-ld=lld` / `wasm-ld`).
+   arguments, pack startup objects, and pack link inputs with LLD
+   (`clang -fuse-ld=lld` / `wasm-ld`). On Windows the only startup object is the
+   [default manifest](windows-build.md#relocation-and-native-library-loading), which has to
+   follow the caller's inputs.
 3. On `--target browser`, `wasm-opt` (Binaryen 133) optimizes the linked Wasm
    image, `browsertrace.build` derives `<stem>.wasm`, `<stem>.wasm.map`, and
    deterministically gzip-compressed `<stem>.wasm.trace.gz` in pure Titan, and

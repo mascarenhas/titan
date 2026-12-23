@@ -100,10 +100,20 @@ Windows output layout and limits:
 - **Two test binaries in one `-o`:** Because Windows test builds link a single
   `.exe` with no per-app provider DLL, test binaries sharing a first root can
   share one `-o` directory when given distinct `--exe` paths.
-- **Staging directories:** Interrupted links may leave a `.titan-stage-*`
-  directory in the output root or beside the `--exe` path; later builds do not
-  remove leftover stage directories automatically, so delete them manually once
-  no build is running.
+- **UTF-8 and long paths:** Every program gets a default manifest that selects the
+  UTF-8 code page, so command-line arguments and Windows ANSI APIs use UTF-8, and
+  that declares support for long paths. (Paths of 260 characters or more also need
+  the `LongPathsEnabled` setting in Windows, which is off by default.)
+  To use your own manifest, compile it with
+  `llvm-rc` and pass the result, for example `--ldflag=app.res`; it replaces the
+  default. Resources without a manifest, such as an icon, are added to the default.
+- **Rebuilding a running program:** `titanc` can replace a program while it runs.
+  The old one keeps running, and its file stays in a `.titan-stage-*` directory
+  beside the new one until you build again after it exits. Close programs that use
+  a provider DLL before replacing the DLL.
+- **Staging directories:** An interrupted build may also leave `.titan-stage-*`
+  directories. The next build with the same output removes them. Directories left
+  by Titan 0.7.0 have to be deleted by hand, once no build is running.
 - **Packaging and uninstalling:** Run `mingw32-make -f Makefile.win binary-rock
   PREFIX=/c/Titan/sdk` to package a Titan binary rock, and `titan-uninstall`
   (after closing Titan consumers) to remove Titan while preserving Lua and

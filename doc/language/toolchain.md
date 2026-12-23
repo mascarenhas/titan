@@ -329,7 +329,7 @@ switches (never shell-tokenized `TITAN_EXTRA_*` strings):
 1. Target-pack target triple, CPU/feature flags, sysroot, profile flags, and pack defines.
 2. Command-line `-D` and `-I` switches in written order.
 3. Target-pack and Clang resource `-isystem` directories, followed by host system includes (on native packs without a sysroot).
-4. For final links: pack startup/runtime archives, invocation inputs (Titan objects, `--c-source` objects, `-X` payloads), external provider archives, exported provider link inputs (`--export-lib` / `--export-framework`), command-line `-L`, `-l`, and `--ldflag` switches in written order, and pack link inputs last.
+4. For final links: invocation inputs (Titan objects, `--c-source` objects, `-X` payloads), external provider and pack runtime archives, exported provider link inputs (`--export-lib` / `--export-framework`), command-line `-L`, `-l`, and `--ldflag` switches in written order, pack startup objects for programs, and pack link inputs last.
 
 ## Output directories
 

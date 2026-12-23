@@ -208,6 +208,16 @@ const hostSpecs = {
   },
 };
 
+// The default manifest of every Windows program that Titan links. An object
+// yields to a caller's manifest in a .res file as well as in an object.
+export function windowsManifest(bin, root) {
+  const relative = 'lib/titan-app-manifest.o';
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  execFileSync(join(bin, `llvm-windres${exe}`), ['-F', 'pe-x86-64', '-O', 'coff', 'titan-app.rc', join(root, relative)],
+    { cwd: resolve('vendor/windows-compiler') });
+  return relative;
+}
+
 export function createTargetPack(root, label, profile, probe, runtimeDir = resolve('titan-runtime'), basePrefix) {
   const { LIBBT_DIR = 'libbacktrace' } = process.env;
   // Component tests may borrow their base from S0. An ABI 3 staging job
@@ -368,6 +378,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
       }
     }
   }
+  const startup = windows ? [windowsManifest(bin, root)] : [];
   const linker = wasm ? join(wasi, `bin/wasm-ld${exe}`)
     : darwin ? execFileSync('xcrun', ['-f', 'ld'], { encoding: 'utf8' }).trim()
     : windows ? (process.env.LD_LLD || join(bin, 'ld.lld.exe'))
@@ -376,7 +387,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     wasm ? resolveWasmOpt() : join(bin, `llvm-objcopy${exe}`)];
   const identity = toolIdentity(tools);
   return writePack(root, facts, {
-    profile, identity, sysroot, includes, defines, startup: [], runtime, providers: [], headers: Buffer.concat(headers),
+    profile, identity, sysroot, includes, defines, startup, runtime, providers: [], headers: Buffer.concat(headers),
     linkInputs: wasm ? ['-lc-printscan-long-double', '-lsetjmp', '-lwasi-emulated-process-clocks'] : host.linkInputs,
   });
 }

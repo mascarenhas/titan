@@ -88,7 +88,23 @@ explicit `--exe` parent directory) serialize on `.titan-build.lock`:
   transaction succeeds (missing destination subdirectories are created only
   during publication and removed on rollback; `TLC\1` records are then
   persisted separately via `.titan-links/.tmp-*` rename); any failure or
-  cancellation removes the staging directory via `defer`.
+  cancellation removes the staging directory via `defer`. Once outputs are
+  published or rolled back, a file that can't be deleted never fails the build:
+  `discard` skips it and removes the rest.
+- **Leftover staging directories:** a killed build leaves its staging directories
+  behind, and on Windows so does replacing a running program. Their names are
+  `.titan-stage-<owner>-<nonce>`, where `<owner>` is 12 hex digits of the SHA-256
+  of an output lock's file identity: the lock of the directory itself if the build
+  holds one there, otherwise the lock of `--output`. When a build closes, and
+  before it releases its locks, `Transaction:reclaim` looks in its locked
+  directories and in every directory where it staged, and deletes the staging
+  directories whose owner is a lock it holds. Holding the lock proves that their
+  build is gone. (A linker that a killed build left running then fails to write its
+  output, which nothing reads.) The location doesn't prove it: `-o out` stages `a.b`
+  in `out/a`, where a concurrent `-o out/a` holds a different lock. If a build was
+  killed while publishing, the backup of an old output goes too. Links, regular
+  files, and directories with another owner or none are left alone, including those
+  of Titan 0.7.0, which has no owner in the name.
 
 ---
 

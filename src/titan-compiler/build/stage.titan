@@ -187,6 +187,7 @@ local record Transaction
   const cancel: diagnostic.Cancel
   const release: function()
   const lock_ids: {string: boolean}
+  const stage_prefixes: {string: string} -- by locked directory
   const temporary: {string}
   const created_dirs: {string}
   const pending: {Pending}
@@ -213,6 +214,15 @@ end
 
 local const lock_name = ".titan-build.lock"
 local const marker_name = ".titan-target"
+local const stage_name = ".titan-stage-"
+
+-- A staging directory is named for the output lock that its build holds, so
+-- the next build to hold that lock knows it was abandoned. Its location proves
+-- nothing: a build also stages in subdirectories that may be another build's
+-- locked output.
+local function stage_prefix(lock_identity: string): string
+  return stage_name .. hex(strings.sub(sha256.digest(lock_identity), 1, 6)) .. "-"
+end
 
 local function marker_owner(bytes: string): string?
   if bytes == "linux\n" then return "linux" end
@@ -276,7 +286,7 @@ function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel):
       const other = try_realpath(other_raw) or path.normalize(other_raw)
       if other ~= root then domains[2] = other end
     end
-    const release, lock_ids = acquire(domains, cancel)
+    const release, lock_ids, stage_prefixes = acquire(domains, cancel)
     local committed = false
     defer do if not committed then release() end end
     case product
@@ -288,7 +298,8 @@ function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel):
     end
     for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
     checkpoint(cancel)
-    const tx = Transaction(self, root, cancel, release, lock_ids, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+    const tx = Transaction(self, root, cancel, release, lock_ids, stage_prefixes,
+                           {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
                            LinkCertState(nil, nil, nil, false), {}, {}, nil, false, false)
     committed = true
     return tx
@@ -302,7 +313,8 @@ local function Transaction:scratch(parent: string): string
   -- when an interrupted prior process left its own staging area behind.
   const probe = fs.tmpname()
   defer fs.unlink(probe)
-  const dir = path.join(real_parent, ".titan-stage-" .. path.basename(probe))
+  const prefix = self.stage_prefixes[real_parent] or self.stage_prefixes[self.root] or stage_name
+  const dir = path.join(real_parent, prefix .. strings.sub(probe, -6)) -- tmpname's random part
   fs.mkdir(dir)
   self.temporary[#self.temporary + 1] = dir
   return dir
@@ -498,6 +510,22 @@ local function remove_tree(dir: string)
   fs.rmdir(dir)
 end
 
+-- Delete as much as the system allows. Windows refuses to delete a running
+-- program, which is what the backup of a replaced executable may be.
+local function discard(name: string)
+  const info? = fs.lstat(name)
+  if not info then return end
+  if info.kind == "directory" then
+    const entries = fs.list(name)
+    for i = 1, #entries do discard(path.join(name, entries[i])) end
+    fs.rmdir(name)
+  else fs.unlink(name) end
+catch
+  if not (error is async.OperationError) then raise end
+  const code = (error as async.OperationError).name
+  if code ~= "EACCES" and code ~= "EBUSY" and code ~= "EPERM" and code ~= "ENOTEMPTY" and code ~= "ENOENT" then raise end
+end
+
 local function try_rmdir(dir: string)
   fs.rmdir(dir)
 catch
@@ -520,12 +548,37 @@ local function Transaction:rollback()
   end
 end
 
+-- Remove what interrupted builds left in `dir` while holding our locks.
+local function Transaction:reclaim(dir: string)
+  const names = fs.list(dir)
+  for i = 1, #names do
+    for _, prefix in iteration.pairs(self.stage_prefixes) do
+      if strings.sub(names[i], 1, #prefix) == prefix then
+        const name = path.join(dir, names[i])
+        const info? = fs.lstat(name)
+        if info and info.kind == "directory" then discard(name) end
+        break
+      end
+    end
+  end
+catch
+  -- Leftovers never fail a build, not even in a directory that can't be listed.
+  if not (error is async.OperationError) then raise end
+end
+
 function Transaction:close()
   if self.closed then return end
   self.closed = true
   defer self.release()
+  -- If this fails, the staging directories hold the only copy of old outputs.
   if not self.published then self:rollback() end
-  for i = #self.temporary, 1, -1 do remove_tree(self.temporary[i]) end
+  const parents: {string: boolean} = {}
+  for dir in iteration.pairs(self.stage_prefixes) do parents[dir] = true end
+  for i = #self.temporary, 1, -1 do
+    discard(self.temporary[i])
+    parents[path.dirname(self.temporary[i])] = true
+  end
+  for dir in iteration.pairs(parents) do self:reclaim(dir) end
 end
 
 function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
