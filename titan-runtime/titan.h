@@ -237,7 +237,7 @@ TITAN_RUNTIME_FUNC void titan_scope_unpublish(lua_State *L, titan_scope *place,
 #define TITAN_LIBRARY_VERSION_SUFFIX "_0_6"
 #else
 #define TITAN_ABI_VERSION "3"
-#define TITAN_VERSION "0.7.1"
+#define TITAN_VERSION "0.7.2"
 #define TITAN_LIBRARY_VERSION "0.7"
 #define TITAN_LIBRARY_VERSION_SUFFIX "_0_7"
 #endif

@@ -1,5 +1,5 @@
 -- Native regressions migrating:
---   1. spec/compiler/bundled_deps_suite.lua (all 9 rows, 0.7.1-1 rockspecs)
+--   1. spec/compiler/bundled_deps_suite.lua (all 9 rows, 0.7.2-1 rockspecs)
 --   2. spec/lpeglabel_build_spec.lua (7 retained rows; L341 Make mtime retired)
 --   3. Retained ABI 3 vendor-pin, DSO/archive symbol privacy, stdlib source/TTMD facade,
 --      and Windows libbacktrace allocator receipt invariants from spec/libuv_build_spec.lua.
@@ -90,7 +90,7 @@ local function sha256_hex(bytes: string): string
 end
 
 -- ===========================================================================
--- 1. spec/compiler/bundled_deps_suite.lua (all 9 rows, 0.7.1-1 rockspecs)
+-- 1. spec/compiler/bundled_deps_suite.lua (all 9 rows, 0.7.2-1 rockspecs)
 -- ===========================================================================
 function test_check_bundled_deps_all_nine_cases(_: test.Context)
   const dir = proc.temp_dir()

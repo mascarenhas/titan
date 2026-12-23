@@ -1,9 +1,9 @@
 rockspec_format = "3.0"
 package = "titan"
-version = "0.7.1-1"
+version = "0.7.2-1"
 source = {
-   url = "file://titan-0.7.1-1.tar.gz",
-   dir = "titan-0.7.1-1"
+   url = "file://titan-0.7.2-1.tar.gz",
+   dir = "titan-0.7.2-1"
 }
 description = {
    summary = "The native Titan compiler, runtime and standard library",
