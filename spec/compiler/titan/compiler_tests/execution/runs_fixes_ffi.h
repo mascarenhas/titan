@@ -80,7 +80,9 @@ static void *rf_refuse(void *data, void *block, size_t old_size, size_t size) {
 }
 
 static inline void rf_accept_allocations(lua_State *state) {
-    if (rf_allocator) lua_setallocf(state, rf_allocator, rf_allocator_data);
+    if (!rf_allocator) return;
+    lua_setallocf(state, rf_allocator, rf_allocator_data);
+    rf_allocator = NULL;
 }
 
 static inline void rf_raise_refusing(lua_State *state, void *out) {
