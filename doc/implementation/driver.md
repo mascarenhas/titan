@@ -153,6 +153,39 @@ while a request is suspended marks the session closed, triggers its
 `Cancellation` token, and defers releasing `queries` / `emitter` / `tools`
 until the active call unwinds.
 
+### Host C toolchain discovery
+
+A host that analyzes or builds modules with C imports needs a
+`target.Toolchain`. `titanc` and embedding hosts get theirs from
+`titan-compiler.build`, so both read the same settings
+(`build/discovery.titan`; the probes are in `build/probes.native.titan` and
+`build/probes.browser.titan`):
+
+```titan
+function build.discover_toolchain(pack: target.TargetPack, root: string,
+                                  files: resolver.Files): (target.Toolchain?, string?)
+function build.system_includes(pack: target.TargetPack, files: resolver.Files, clang: string,
+                               resources: string): ((const {string})?, string?)
+function build.clang_resources(clang: string, browser: boolean?): string
+function build.library_dirs(spec: target.TargetSpec, files: resolver.Files): const {string}
+function build.wasi_sdk(files: resolver.Files): string?
+```
+
+- `discover_toolchain` applies the `TITAN_CLANG`, `TITAN_LLD`, `TITAN_AR`,
+  `TITAN_CLANG_RESOURCES`, `TITAN_CLANG_WORKER` and `WASI_SDK_PATH` settings
+  [listed below](#reference-environment-variables-paths-and-flags). `root` is
+  the Titan installation that holds `libexec/titan/0.7/query`. For a browser
+  pack with neither `WASI_SDK_PATH` nor `TITAN_CLANG`, it uses the first
+  `wasi-sdk` 34 on `PATH`.
+- An invalid setting returns `nil` and a message. A missing tool does not: the
+  first job that needs the tool reports it.
+- `system_includes` returns `nil` for a browser pack or one with its own
+  sysroot. Otherwise it lists `CPATH`, then `C_INCLUDE_PATH`, then
+  `TITAN_SYSTEM_INCLUDES` or the host's defaults.
+- The native probes may run `clang`, `xcrun`, `pkg-config` or `brew`, so call
+  these functions inside a Task and keep the result. On a browser host they
+  find nothing and run nothing.
+
 ### Browser analysis target
 
 Passing the browser `TargetSpec` (loaded from `lib/titan-browser/0.7/target.tpk`,
@@ -436,11 +469,11 @@ requires regenerating `target.tpk` and rebuilding all providers.
 | `TITAN_BROWSER_SDK` | `titanc.titan` | Override `<root>/lib/titan-browser/0.7` browser SDK directory. |
 | `TITAN_BUILD_PROFILE` | SDK / rock build | `production` (default, LLVM `-O2`) or `validation` (LLVM `-O0`). |
 | `TITAN_JOBS` | `titanc.titan` | Default `--jobs` concurrency cap (fallback `4`). |
-| `TITAN_SYSTEM_INCLUDES` | `titanc.titan` | Semicolon-separated absolute host system include directories for native packs without a sysroot. |
-| `TITAN_CLANG`, `TITAN_LLD`, `TITAN_AR` | `titanc.titan` | Override Clang, LLD, and `llvm-ar`. On `--target browser` with `WASI_SDK_PATH` set, `$WASI_SDK_PATH/bin/{clang,wasm-ld}` win over `TITAN_CLANG`/`TITAN_LLD`. |
-| `TITAN_CLANG_RESOURCES` | `titanc.titan` | Override Clang resource directory (`clang -print-resource-dir`). |
-| `TITAN_LLVM_WORKER`, `TITAN_CLANG_WORKER` | `titanc.titan` | Override `libexec/titan/0.7/llvm-worker` and `libexec/titan/0.7/query`. |
-| `WASI_SDK_PATH` | `titanc.titan`, `target_pack.mjs` | Active `wasi-sdk` 34 root (`$WASI_SDK_PATH/bin/{clang,wasm-ld,llvm-ar}`). |
+| `TITAN_SYSTEM_INCLUDES` | `build/discovery.titan` | Semicolon-separated absolute host system include directories for native packs without a sysroot. |
+| `TITAN_CLANG`, `TITAN_LLD`, `TITAN_AR` | `build/discovery.titan` | Override Clang, LLD, and `llvm-ar`. On `--target browser` with `WASI_SDK_PATH` set, `$WASI_SDK_PATH/bin/{clang,wasm-ld}` win over `TITAN_CLANG`/`TITAN_LLD`. |
+| `TITAN_CLANG_RESOURCES` | `build/discovery.titan` | Override Clang resource directory (`clang -print-resource-dir`). |
+| `TITAN_LLVM_WORKER`, `TITAN_CLANG_WORKER` | `titanc.titan`, `build/discovery.titan` | Override `libexec/titan/0.7/llvm-worker` and `libexec/titan/0.7/query`. |
+| `WASI_SDK_PATH` | `build/discovery.titan`, `target_pack.mjs` | Active `wasi-sdk` 34 root (`$WASI_SDK_PATH/bin/{clang,wasm-ld,llvm-ar}`). |
 | `BINARYEN_ROOT`, `WASM_OPT` | `titanc.titan` | Active Binaryen `version_133` `wasm-opt` executable for `--target browser`. |
 | `TITAN_NODE` | Bootstrap, `titan-browser-run` | Node 26+ JSPI executable (never invoked by `titanc`). |
 

@@ -40,6 +40,33 @@ subsystem has four cleanly separated layers:
 
 ---
 
+## Stored query answers
+
+A long-lived host can keep C answers between runs. `clang/answer.titan` encodes
+one `cmodel.Answer` and restores it without loss:
+
+```titan
+function clang.encode_answer(destination: target.TargetSpec, questions: const {cmodel.Query},
+                             answer: cmodel.Answer): diagnostic.Result<|string|>
+function clang.decode_answer(destination: target.TargetSpec, questions: const {cmodel.Query},
+                             bytes: string): diagnostic.Result<|cmodel.Answer|>
+```
+
+- **Format:** `TCA\1`, a SHA-256 of the rest, the target's ABI key, the origin
+  roots, then the answer as `TCQ\6` encodes it. The same `Reader` in
+  `clang/decode.titan` reads both, with the same limits. A change to that
+  encoding must also change `answer_format`.
+- **Refusals:** truncated or altered bytes, another format or target, and an
+  answer to different questions each return one `foreign` issue. The encoder
+  refuses an answer that the decoder would not restore exactly.
+- **What the caller must key:** the bytes don't identify the
+  `cmodel.Environment` or the questions' spans. Store an answer under its
+  environment and questions, and before using it check that every
+  `Observation` still holds: a resolved header has the same digest, and a
+  missing one is still missing.
+
+---
+
 ## Ordered C environments and virtual `.ffi.h` origins
 
 `cmodel.Environment` collects a module's ordered `cmodel.Header` directives

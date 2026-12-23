@@ -57,6 +57,24 @@ local function llvm_tool(name: string): string
   return name
 end
 
+-- #488: the compiler explains an absent module with the inventory's reason.
+function test_absent_module_reasons_match_the_inventory(_: test.Context)
+  const bsdk = path.join(proc.abi3_prefix(), "lib", "titan-browser", "0.7")
+  const spec = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk)).spec
+  const row = [[\{ "(titan\.\w+)", "absent", reason = "([^"]+)" \}]]
+  local count = 0
+  for name, reason in strings.matches(fs.read_file("scripts/browser_stdlib_inventory.lua"), row) do
+    count = count + 1
+    const files = resolver.memory({["src/use.titan"] = 'local m = import "' .. name .. '"\n'})
+    const issues = ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"use"}, {}), nil, running)):diagnostics()
+    test.assert(#issues == 1, name)
+    case issues[1].reason when located(problem) then
+      test.assert(problem.message == "module '" .. name .. "' is not available for target 'browser': " .. (reason or ""), problem.message)
+    else raise "unlocated absence of " .. name end
+  end
+  test.assert(count == 3, "expected 3 absent modules, got " .. count)
+end
+
 -- L69, L92, L157, L183: 25 portable browser test owners, 24 browser initializer fixtures,
 -- and native C dependency isolation in scripts/abi3_base.mjs.
 function test_browser_stdlib_root_inventories_fixtures_and_recipe_isolation(_: test.Context)

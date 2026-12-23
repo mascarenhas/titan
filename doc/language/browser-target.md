@@ -769,7 +769,7 @@ C target differences on WebAssembly (`wasm32`): `size_t` and C `long` are 4 byte
 
 ### Modules that are not available
 
-Three native standard-library modules are absent on the browser target and fail at compile time with `"module 'titan.<name>' not found"`:
+Three native standard-library modules are absent on the browser target and fail at compile time with `module 'titan.<name>' is not available for target 'browser': <reason>`:
 
 | Module | Reason |
 | --- | --- |

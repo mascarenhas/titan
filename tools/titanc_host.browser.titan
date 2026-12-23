@@ -1,5 +1,3 @@
-local resolver = import "titan-compiler.resolver"
-
 function host_target(): string?
   return nil
 end
@@ -32,20 +30,4 @@ end
 function compiler_root(override: string?): (string?, string?)
   if override and #override > 0 then return override, nil end
   return "/sdk", nil
-end
-
-function default_system_includes(_: resolver.Files, _: string, _: string, _: string): (const {string})?
-  return nil
-end
-
-function default_library_dirs(_: resolver.Files, _: string): const {string}
-  return {}
-end
-
-function wasi_sdk_from_path(_: resolver.Files): string?
-  return nil
-end
-
-function clang_resources(_: string, _: boolean?): string
-  return ""
 end

@@ -587,10 +587,11 @@ await runCases(logPath, [
     write('std-check/use_br.titan', 'local b = import "titan.browser"\nfunction f(): integer return 0 end\n');
     write('std-check/use_uv_tcp.titan', 'local t = import "titan.uv.tcp"\nfunction f(): integer return 0 end\n');
 
-    for (const [m, mod] of [['use_net', 'titan.net'], ['use_ssl', 'titan.ssl'], ['use_uv', 'titan.uv']]) {
+    for (const [m, mod, reason] of [['use_net', 'titan.net', 'requires native sockets'],
+      ['use_ssl', 'titan.ssl', 'requires OpenSSL and native sockets'], ['use_uv', 'titan.uv', 'requires libuv']]) {
       const r = runRaw(['--target-pack', resolve(browserPack), '-T', 'browser',
         '-t', `std-check;${resolve(stdlibRoot)}`, '--lint', m], 1, stdEnv());
-      assert.match(r.stderr, new RegExp(`module '${mod.replace('.', '\\.')}' not found`));
+      assert(r.stderr.includes(`module '${mod}' is not available for target 'browser': ${reason}\n`), r.stderr);
     }
     const linBr = runRaw(['--target-pack', resolve(linuxPack),
       '-t', `std-check;${resolve(stdlibRoot)}`, '--lint', 'use_br'], 1, stdEnv());

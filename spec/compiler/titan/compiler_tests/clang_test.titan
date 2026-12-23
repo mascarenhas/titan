@@ -39,9 +39,35 @@ local function pack(browser: boolean): target.TargetPack
   return target.TargetPack(spec, config("ROOT"), "", {}, {"FROM_PACK=4"}, {}, {}, {}, {}, strings.rep("\0k", 16))
 end
 
+-- Answer with facts that went through storage, so every check below also
+-- covers `encode_answer` and `decode_answer` on what Clang really reports.
+local record Stored
+  const inner: c.Queries
+end
+
+local function stored<|T|>(result: diagnostic.Result<|T|>): T
+  case result when ok(item) then return item end
+  raise "an answer from Clang could not be stored"
+end
+
+function Stored:resolve(destination: target.TargetSpec, environment: c.Environment, questions: const {c.Query},
+                        cancel: diagnostic.Cancel): diagnostic.Result<|c.Answer|>
+  const result = self.inner:resolve(destination, environment, questions, cancel)
+  case result when ok(answer) then
+    const bytes = stored(clang.encode_answer(destination, questions, answer))
+    const copy = stored(clang.decode_answer(destination, questions, bytes))
+    test.assert(stored(clang.encode_answer(destination, questions, copy)) == bytes, "storage changed an answer")
+    return diagnostic.Result.ok(copy)
+  end
+  return result
+end
+
+function Stored:destination(): target.TargetSpec return self.inner:destination() end
+function Stored:close() self.inner:close() end
+
 local function service(p: target.TargetPack): c.Queries
   const tools = target.Toolchain(config("DRIVER"), config("WORKER"), "", "", "", config("RESOURCES"), config("VERSION"))
-  return clang.open(p, tools)
+  return Stored(clang.open(p, tools))
 end
 
 local function environment(): c.Environment
@@ -83,7 +109,7 @@ local function scope_header(browser: boolean)
   end
   const tools = target.Toolchain(config("DRIVER"), config("WORKER"), "", "", "", config("RESOURCES"),
                                 config("VERSION"), system as const {string})
-  const service = clang.open(selected, tools)
+  const service: c.Queries = Stored(clang.open(selected, tools))
   defer service:close()
   const headers: const {c.Header} = {
     c.Header("", "titan/scope.h", false), c.Header("", "math.h", false),

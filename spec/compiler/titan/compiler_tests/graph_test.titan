@@ -340,6 +340,34 @@ end
 
 -- completion_spec.lua @70: folder contributor imports are discovered through the
 -- parser across all contributors with stdlib shorthand normalization.
+local function complaint(files: {string: string}, spec: target.TargetSpec, root: string): string
+  const issues = ok(resolver.resolve(resolver.memory(files), {"src"}, spec, analysis.Request({root}, {}), nil, After(nil))):diagnostics()
+  if #issues == 0 then return "" end
+  case issues[1].reason
+  when located(problem) then return problem.label .. ": " .. problem.message
+  when external(_, code, message) then return code .. ": " .. message
+  end
+end
+
+function test_browser_explains_modules_it_never_has(_: test.Context)
+  const files: {string: string} = {
+    ["src/plain.titan"] = 'local uv = import "uv"\n',
+    ["src/written.titan"] = 'local net = import "titan.net.titan"\n',
+    ["src/other.titan"] = 'local missing = import "missing"\n',
+  }
+  const browser = wasm_destination()
+  test.assert(complaint(files, browser, "plain") ==
+              "MissingImport: module 'titan.uv' is not available for target 'browser': requires libuv")
+  -- A root and a source import look for source alone, so a provider may have these.
+  test.assert(complaint(files, browser, "written") == "MissingImport: source module 'titan.net' not found")
+  test.assert(complaint(files, browser, "titan.ssl") == "MissingModule: source module 'titan.ssl' not found")
+  test.assert(complaint(files, browser, "other") == "MissingImport: module 'missing' not found")
+  test.assert(complaint(files, destination(), "plain") == "MissingImport: module 'titan.uv' not found")
+  -- A project may supply the module; only a failed lookup is explained.
+  files["src/titan/uv.browser.titan"] = "function now(): integer return 1 end\n"
+  test.assert(complaint(files, browser, "plain") == "")
+end
+
 function test_folder_contributor_import_discovery(_: test.Context)
   const result = graph({
     ["src/titan/math.titan"] = "function abs(n: integer): integer return n end\n",

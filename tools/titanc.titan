@@ -644,55 +644,6 @@ local function raw_absolute(cwd: string, entry: string): string
   return cwd .. sep .. entry
 end
 
-local function append_env_include_paths(roots: {string}, seen: {string: boolean}, name: string)
-  const raw? = variable(name)
-  if not raw then return end
-  const sep = path.separator == "\\" and ";" or ":"
-  const cwd = os.cwd()
-  for entry in strings.split(raw, sep) do
-    const dir = raw_absolute(cwd, entry)
-    if not seen[dir] then
-      seen[dir] = true
-      roots[#roots + 1] = dir
-    end
-  end
-end
-
--- Only a native pack without a sysroot may use host libc headers. Never pass
--- the running machine's default search to a cross-target Clang job.
-local function system_roots(pack: target.TargetPack, files: resolver.Files,
-                            cc: string, resources: string): (const {string})?
-  if pack.sysroot ~= "" or label(pack.spec) == "browser" then return nil end
-  const roots: {string} = {}
-  const seen: {string: boolean} = {}
-  append_env_include_paths(roots, seen, "CPATH")
-  append_env_include_paths(roots, seen, "C_INCLUDE_PATH")
-  const setting? = variable("TITAN_SYSTEM_INCLUDES")
-  if not setting then
-    const defaults? = installation.default_system_includes(files, label(pack.spec), cc, resources)
-    if defaults then
-      for i = 1, #defaults do
-        const dir = defaults[i]
-        if not seen[dir] then
-          seen[dir] = true
-          roots[#roots + 1] = dir
-        end
-      end
-    end
-  else
-    for directory in strings.split(setting, ";") do
-      if not path.is_absolute(directory) then raise Usage("TITAN_SYSTEM_INCLUDES expects absolute directories") end
-      const dir = path.normalize(directory)
-      if not seen[dir] then
-        seen[dir] = true
-        roots[#roots + 1] = dir
-      end
-    end
-  end
-  if #roots == 0 then return nil end
-  return roots as const {string}
-end
-
 local function settings(config: Options, spec: target.TargetSpec, root: string, system: (const {string})?): resolver.Options
   const input = strings.writer()
   defer input:close()
@@ -713,40 +664,9 @@ local record Inputs
 end
 
 local function inputs(config: Options, pack: target.TargetPack, files: resolver.Files, root: string): Inputs
-  const tool = path.join(root, "libexec", "titan", "0.7")
-  const exe_ext = path.separator == "\\" and ".exe" or ""
-  const target_label = label(pack.spec)
-  const browser = target_label == "browser"
-  local sdk: string? = nil
-  if browser then sdk = variable("WASI_SDK_PATH") end
-  const explicit_cc? = variable("TITAN_CLANG")
-  const explicit_ld? = variable("TITAN_LLD")
-  const explicit_ar? = variable("TITAN_AR")
-  local path_sdk: string? = nil
-  if browser and not sdk and not explicit_cc then path_sdk = installation.wasi_sdk_from_path(files) end
-  const default_linker = target_label == "linux" and "ld.lld" or ""
-  local cc = "clang"
-  local linker = default_linker
-  local ar = "llvm-ar"
-  if sdk then
-    cc = path.join(sdk, "bin", "clang" .. exe_ext)
-    linker = path.join(sdk, "bin", "wasm-ld" .. exe_ext)
-    ar = path.join(sdk, "bin", "llvm-ar" .. exe_ext)
-  else
-    if explicit_cc then cc = explicit_cc end
-    if explicit_ld then linker = explicit_ld end
-    if path_sdk then
-      if not explicit_cc then cc = path.join(path_sdk, "bin", "clang" .. exe_ext) end
-      if not explicit_ld then linker = path.join(path_sdk, "bin", "wasm-ld" .. exe_ext) end
-      ar = path.join(path_sdk, "bin", "llvm-ar" .. exe_ext)
-    end
-  end
-  if explicit_ar then ar = explicit_ar end
-  local resources = variable("TITAN_CLANG_RESOURCES") or ""
-  if #resources == 0 then resources = installation.clang_resources(cc, browser) end
-  const system? = system_roots(pack, files, cc, resources)
-  const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query" .. exe_ext), linker,
-      ar, "llvm-ranlib", resources, pack.build_key, system)
+  const browser = label(pack.spec) == "browser"
+  const chain?, problem? = build.discover_toolchain(pack, root, files)
+  if not chain then raise Usage(problem or "cannot select the C toolchain") end
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")
   const binaries: {string} = {}
   for i = 1, #config.binaries do binaries[#binaries + 1] = config.binaries[i] end
@@ -779,7 +699,7 @@ local function inputs(config: Options, pack: target.TargetPack, files: resolver.
     binaries[#binaries + 1] = path.join(root, "lib", "titan", "0.7")
   end
   if browser then binaries[#binaries + 1] = browser_root end
-  return Inputs(chain, settings(config, pack.spec, root, system), browser_root, binaries as const {string})
+  return Inputs(chain, settings(config, pack.spec, root, chain.system_includes), browser_root, binaries as const {string})
 end
 
 local record Selected
@@ -828,8 +748,7 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
   const queries = clang.open(pack, job.chain)
   const binaryen? = variable("BINARYEN_ROOT")
   const optimizer = variable("WASM_OPT") or (binaryen and path.join(binaryen, "bin", "wasm-opt" .. exe_ext)) or "wasm-opt"
-  const host_libs = installation.default_library_dirs(files, label(pack.spec))
-  const tools = build.tools(pack, job.chain, optimizer, job.browser_root, host_libs)
+  const tools = build.tools(pack, job.chain, optimizer, job.browser_root, build.library_dirs(pack.spec, files))
   local transferred = false
   defer do if not transferred then queries:close(); emitter:close(); tools:close() end end
   const services = build.Services(pack, emitter, tools)

@@ -67,10 +67,27 @@ local function located(edge: Import, label: string, message: string): diagnostic
   return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(), diagnostic.Reason.located(problem))
 end
 
-local function missing(name: string, edge: Import?): diagnostic.Issue
+-- Native standard modules without a browser main or provider. The reasons
+-- are those of scripts/browser_stdlib_inventory.lua, which the browser
+-- standard-library audit compares with these.
+local function browser_absence(name: string): string?
+  if name == "titan.net" then return "requires native sockets" end
+  if name == "titan.ssl" then return "requires OpenSSL and native sockets" end
+  if name == "titan.uv" then return "requires libuv" end
+  return nil
+end
+
+local function missing(name: string, edge: Import?, destination: target.TargetSpec): diagnostic.Issue
   if not edge then return issue(nil, "MissingModule", "source module '" .. name .. "' not found") end
-  const prefix = edge.source_required and "source module '" or "module '"
-  return located(edge, "MissingImport", prefix .. name .. "' not found")
+  if edge.source_required then return located(edge, "MissingImport", "source module '" .. name .. "' not found") end
+  -- Only an ordinary import has searched the providers as well as the sources.
+  case destination.source_label when browser() then
+    const reason? = browser_absence(name)
+    if reason then
+      return located(edge, "MissingImport", "module '" .. name .. "' is not available for target 'browser': " .. reason)
+    end
+  end
+  return located(edge, "MissingImport", "module '" .. name .. "' not found")
 end
 
 local union Input
@@ -125,7 +142,7 @@ local function Job:open(name: string, edge: Import?)
   case selection
   when missing() then
     self.selected[name] = State.failed()
-    const problem = missing(name, edge)
+    const problem = missing(name, edge, self.target)
     if edge then
       const frame = self.stack[#self.stack]
       frame.issues[#frame.issues + 1] = problem
@@ -152,7 +169,7 @@ local function Job:dependency(frame: Frame, edge: Import)
     frame.issues[#frame.issues + 1] = located(edge, "DependencyFailed", "cannot check imported module '" .. edge.name .. "'")
   when compiled(provider) then
     if edge.source_required then
-      frame.issues[#frame.issues + 1] = missing(edge.name, edge)
+      frame.issues[#frame.issues + 1] = missing(edge.name, edge, self.target)
     elseif #frame.issues == 0 then frame.imports[frame.next_edge] = checker.Imported.public(provider.view) end
   when checked(module) then
     -- Permission belongs to the written edge, not to the graph node. A sibling

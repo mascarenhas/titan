@@ -1,0 +1,152 @@
+-- The C toolchain `titanc` and other compiler hosts select from the caller's
+-- environment, probed with scripts that stand in for Clang.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+local build = import "titan-compiler.build"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+
+local const settings: const {string} = {
+  "TITAN_CLANG", "TITAN_LLD", "TITAN_AR", "TITAN_CLANG_RESOURCES", "TITAN_CLANG_WORKER", "TITAN_SYSTEM_INCLUDES",
+  "WASI_SDK_PATH", "CPATH", "C_INCLUDE_PATH", "PATH",
+}
+
+-- Run `body` with exactly these settings, whatever the test runner inherited.
+local function with_settings(chosen: {string: string}, body: function())
+  const saved: {string: string} = {}
+  for i = 1, #settings do
+    const name = settings[i]
+    const old?, new? = os.getenv(name), chosen[name]
+    if old then saved[name] = old end
+    if new then os.setenv(name, new) elseif name ~= "PATH" then os.unsetenv(name) end
+  end
+  defer do
+    for i = 1, #settings do
+      const old? = saved[settings[i]]
+      if old then os.setenv(settings[i], old) else os.unsetenv(settings[i]) end
+    end
+  end
+  body()
+end
+
+local function pack(browser: boolean, sysroot: string): target.TargetPack
+  const label = browser and target.SourceLabel.browser() or target.SourceLabel.linux()
+  const format = browser and target.ObjectFormat.wasm() or target.ObjectFormat.elf()
+  const bits = browser and 32 or 64
+  const runtime = target.RuntimeLayout("lua-5.5.1", "libc", "", "c", "unwind", "loader", {}, {})
+  const spec = target.TargetSpec(label, "triple", "generic", {}, "e", format, bits, bits, true, 3,
+                                 target.Profile.validation(), runtime, strings.rep("K", 32))
+  return target.TargetPack(spec, "/pack", sysroot, {}, {}, {}, {}, {}, {}, strings.rep("B", 32))
+end
+
+local function script(file: string, body: string): string
+  proc.mkdir_p(path.dirname(file))
+  fs.write_file(file, "#!/bin/sh\n" .. body .. "\n")
+  const made = proc.spawn_capture("/bin/chmod", {"0755", file})
+  test.assert(made.code == 0, made.stderr)
+  return file
+end
+
+local function select(item: target.TargetPack): target.Toolchain
+  const chain?, problem? = build.discover_toolchain(item, "/titan", resolver.filesystem())
+  if not chain then raise problem or "no toolchain" end
+  return chain
+end
+
+local function listed(items: (const {string})?): string
+  if not items then return "none" end
+  const out = strings.writer()
+  for i = 1, #items do out:write(items[i] .. "\n") end
+  return out:drain()
+end
+
+function test_native_settings_and_probes(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const clang = script(path.join(dir, "clang"), "[ \"$1\" = -print-resource-dir ] && echo " .. dir .. "/resources")
+  with_settings({["TITAN_CLANG"] = clang}, function()
+    const chain = select(pack(false, ""))
+    test.assert(chain.clang == clang and chain.resource_dir == dir .. "/resources")
+    test.assert(chain.linker == "ld.lld" and chain.archiver == "llvm-ar" and chain.ranlib == "llvm-ranlib")
+    test.assert(chain.bridge == "/titan/libexec/titan/0.7/query" and chain.identity == strings.rep("B", 32))
+    -- The defaults are the headers this machine really has; macOS has none here.
+    const headers = strings.find(listed(chain.system_includes), "/usr/include\n") ~= nil
+    test.assert(headers == (fs.lstat("/usr/include") ~= nil), listed(chain.system_includes))
+    -- A pack with its own libc never searches this machine's headers.
+    test.assert(select(pack(false, "/sysroot")).system_includes == nil)
+  end)
+  with_settings({["TITAN_CLANG"] = clang, ["TITAN_LLD"] = "/t/ld", ["TITAN_AR"] = "/t/ar", ["TITAN_CLANG_RESOURCES"] = "/t/res",
+                 ["TITAN_CLANG_WORKER"] = "/t/query"}, function()
+    const chain = select(pack(false, ""))
+    test.assert(chain.linker == "/t/ld" and chain.archiver == "/t/ar" and chain.resource_dir == "/t/res" and chain.bridge == "/t/query")
+  end)
+end
+
+function test_include_settings_keep_their_order(_: test.Context)
+  const cwd = os.cwd()
+  with_settings({["TITAN_CLANG_RESOURCES"] = "/r", ["CPATH"] = "/one:rel/../two:", ["C_INCLUDE_PATH"] = "/three:/one",
+                 ["TITAN_SYSTEM_INCLUDES"] = "/four/x/..;/three"}, function()
+    -- CPATH spellings reach Clang untouched; an empty entry is the directory itself.
+    test.assert(listed(select(pack(false, "")).system_includes) ==
+                "/one\n" .. cwd .. "/rel/../two\n" .. cwd .. "\n/three\n/four\n")
+  end)
+  with_settings({["TITAN_CLANG_RESOURCES"] = "/r", ["TITAN_SYSTEM_INCLUDES"] = "/four;relative"}, function()
+    const chain?, problem? = build.discover_toolchain(pack(false, ""), "/titan", resolver.filesystem())
+    test.assert(chain == nil and problem == "TITAN_SYSTEM_INCLUDES expects absolute directories")
+    -- Neither kind of pack that ignores host headers reads the setting.
+    test.assert(select(pack(false, "/sysroot")).system_includes == nil and select(pack(true, "")).system_includes == nil)
+  end)
+end
+
+function test_wasi_sdk_selection(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const sdk = function(name: string, version: string): string
+    const root = path.join(dir, name)
+    script(path.join(root, "bin", "clang"), "[ -z \"$CPATH\" ] && echo " .. root .. "/lib")
+    fs.write_file(path.join(root, "VERSION"), version)
+    return root
+  end
+  const old, near, new, other = sdk("old", "33.0\n"), sdk("near", "340.1\n"), sdk("new", "34.0\nwasi-libc: x\n"), sdk("other", "34\n")
+  const search = old .. "/bin:" .. near .. "/bin:" .. new .. "/bin:" .. other .. "/bin:" .. (os.getenv("PATH") or "")
+  with_settings({["PATH"] = search, ["CPATH"] = "/host"}, function()
+    const chain = select(pack(true, ""))
+    test.assert(chain.clang == new .. "/bin/clang" and chain.linker == new .. "/bin/wasm-ld" and chain.archiver == new .. "/bin/llvm-ar")
+    -- Host include settings are hidden from the WASI Clang and from its jobs.
+    test.assert(chain.resource_dir == new .. "/lib" and chain.system_includes == nil, chain.resource_dir)
+    test.assert(build.wasi_sdk(resolver.filesystem()) == new)
+  end)
+  with_settings({["PATH"] = search, ["TITAN_LLD"] = "/t/ld", ["TITAN_AR"] = "/t/ar"}, function()
+    const chain = select(pack(true, ""))
+    test.assert(chain.clang == new .. "/bin/clang" and chain.linker == "/t/ld" and chain.archiver == "/t/ar")
+  end)
+  with_settings({["PATH"] = search, ["TITAN_CLANG"] = old .. "/bin/clang"}, function()
+    const chain = select(pack(true, ""))
+    test.assert(chain.clang == old .. "/bin/clang" and chain.linker == "" and chain.archiver == "llvm-ar")
+  end)
+  with_settings({["PATH"] = search, ["WASI_SDK_PATH"] = other, ["TITAN_CLANG"] = "/t/clang", ["TITAN_LLD"] = "/t/ld"}, function()
+    const chain = select(pack(true, ""))
+    test.assert(chain.clang == other .. "/bin/clang" and chain.linker == other .. "/bin/wasm-ld")
+  end)
+end
+
+function test_a_failed_probe_reports_no_directory(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const bodies: const {string} = {"echo /found; exit 3", "echo relative", "exit 0", "yes /found | head -c 5000", "echo /found >&2"}
+  for i = 1, #bodies do
+    const tool = script(path.join(dir, "t" .. i), bodies[i])
+    test.assert(build.clang_resources(tool) == "", bodies[i])
+  end
+  test.assert(build.clang_resources(path.join(dir, "absent")) == "")
+  test.assert(build.clang_resources(script(path.join(dir, "ok"), "echo noise >&2; printf '/found\\r\\n'")) == "/found")
+end
+
+function test_library_directories_are_only_for_macos(_: test.Context)
+  test.assert(#build.library_dirs(pack(false, "").spec, resolver.filesystem()) == 0)
+  test.assert(#build.library_dirs(pack(true, "").spec, resolver.filesystem()) == 0)
+end

@@ -554,9 +554,19 @@ delivered.
 
 The shipping ABI 3 browser SDK (`lib/titan-browser/0.7/`) does not install an
 `absent-modules` metadata file: native-only modules (`titan.uv`, `titan.net`,
-`titan.ssl`) have no browser main or provider in `titan.a`, so importing them
-under `--target browser` fails cleanly in `resolver` (verified by
-`browser_stdlib_audit_test.native.titan`).
+`titan.ssl`) have no browser main or provider in `titan.a`. When an import of
+one of them fails under `--target browser`, `browser_absence` in
+`resolver/graph.titan` supplies the reason:
+
+```text
+module 'titan.net' is not available for target 'browser': requires native sockets
+```
+
+Only an ordinary import that finds neither source nor a provider gets the
+reason, so a project or provider may still supply a module with that name. A
+source-only import or a root reports that the source module was not found.
+`browser_stdlib_audit_test.native.titan` checks that the reasons are those of
+`scripts/browser_stdlib_inventory.lua`; change both together.
 
 
 ### Inventory record

@@ -1,0 +1,20 @@
+-- A browser host has no C tools, system headers or native libraries of its own.
+
+local function default_includes(_: target.TargetSpec, _: resolver.Files, _: string, _: string): const {string}
+  return {}
+end
+
+--- The Clang resource directory `clang` reports, or "" when it reports none.
+function clang_resources(_: string, _: boolean?): string
+  return ""
+end
+
+--- Extra directories where this host keeps the native libraries of `spec`.
+function library_dirs(_: target.TargetSpec, _: resolver.Files): const {string}
+  return {}
+end
+
+--- The root of the first WASI SDK 34 whose Clang is on PATH, or nil.
+function wasi_sdk(_: resolver.Files): string?
+  return nil
+end
