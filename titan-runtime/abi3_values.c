@@ -659,18 +659,23 @@ void titan_recovery_keys(lua_State *L, ptrdiff_t first) {
     setsvalue2s(L, restorestack(L, first) + 2, key);
 }
 
+static void pin_trace(lua_State *L, void *trace) {
+    lua_pushliteral(L, TITAN_BACKTRACE_KEY);
+    setsvalue2s(L, L->top.p, (TString *)trace);
+    L->top.p++;
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    lua_pushliteral(L, TITAN_TRACE_PINNED);
+    lua_pushboolean(L, 1);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+}
+
 /* Preserve the throw PC in generated code: this helper only sets up Lua's
  * single error operand and optional original trace, never calls lua_error. */
 void titan_recovery_raise(lua_State *L, const TValue *error, TString *trace) {
     TValue saved = *error;
     if (trace) {
-        lua_pushliteral(L, TITAN_BACKTRACE_KEY);
-        setsvalue2s(L, L->top.p, trace);
-        L->top.p++;
-        lua_rawset(L, LUA_REGISTRYINDEX);
-        lua_pushliteral(L, TITAN_TRACE_PINNED);
-        lua_pushboolean(L, 1);
-        lua_rawset(L, LUA_REGISTRYINDEX);
+        int status = titan_uncollected(L, pin_trace, trace);
+        if (status != LUA_OK) luaD_throw(L, (TStatus)status);
     }
     titan_value_push(L, &saved);
 }

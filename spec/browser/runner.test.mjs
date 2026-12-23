@@ -581,6 +581,7 @@ for (const engine of ["node", "chromium"]) {
             const imageArg = image && relative(directory, image).split(sep).join("/");
             const cases = [
                 ["trap", 71, /titan-browser-run: trap:/],
+                ["out-of-bounds", 71, /titan-browser-run: trap: memory access out of bounds/],
                 ["abort", 70, /titan-browser-run: abort:/],
                 ["caught-abort", 70, /titan-browser-run: abort:/],
                 ["abort-hang", 72, /titan-browser-run: timed out after 1500 ms/],
@@ -956,6 +957,30 @@ for (const cdp of ["pipe", "port"]) {
                 await cleanChromium(result);
             } finally { await cleanupTrackedRun(execution, files, directory); }
         });
+    });
+
+    test(`a crashed page fails long before the deadline (${cdp})`,
+        { skip: windows && "platform: finds the page process with ps and signals it" }, async t => {
+        if (!await chromium(t)) return;
+        const execution = launch(["--engine", "chromium", "--cdp", cdp, "--timeout", "30000",
+            "--grace", "0", "--root", root, "--js-test", fixture, "--", "timeout"]);
+        let crashed;
+        try {
+            await until(() => execution.stdout().includes(Buffer.from("hang-entered\n")));
+            const leader = /\bpid (\d+); profile/.exec(execution.stderr().toString())[1];
+            const { stdout } = await exec("ps", ["-axo", "pid=,pgid=,args="]);
+            const pages = stdout.split("\n").map(line => line.trim().split(/\s+/))
+                .filter(([, group, ...args]) => group === leader && args.includes("--type=renderer"));
+            assert.ok(pages.length > 0, "no page process in Chromium's group");
+            crashed = performance.now();
+            // SIGSEGV also dumps core where the host allows it, which must not delay the report.
+            for (const [pid] of pages) process.kill(Number(pid), "SIGSEGV");
+        } finally { if (crashed === undefined) execution.child.kill("SIGTERM"); }
+        const result = await execution.result;
+        assert.equal(result.status, 75, result.stderr.toString());
+        assert.match(result.stderr.toString(), /titan-browser-run: harness failure: Chromium target crashed/);
+        assert.ok(performance.now() - crashed < 10000, "the crash was reported late");
+        await cleanChromium(result);
     });
 
     test(`SIGINT and SIGTERM retire Chromium while real Wasm is busy (${cdp})`,

@@ -54,7 +54,7 @@ Lua 5.5.1's `longjmp` / Wasm-EH `exnref` error unwinding without emitting
 `lower/recovery.titan` and `llvm/protection.titan` eliminate all direct
 `setjmp` calls from LLVM-generated code by **outlining** every protected
 region into a separate LLVM helper function called through `titan_protect`
-(`titan-runtime/titan.c:2818–2829`).
+(`titan-runtime/titan.c`).
 
 ### Outlined protection
 
@@ -84,7 +84,7 @@ For every `tir.Region` in a function (`llvm/protection.titan`):
    cleanup outline). Parent and outline **never** exchange SSA registers: all
    shared state flows through the activation buffer (native cells) and
    `L->stack` offsets (GC-traced homes).
-3. **Runtime guard (`titan-runtime/titan.c:2818–2829`):** `titan_protect`
+3. **Runtime guard (`titan-runtime/titan.c`):** `titan_protect`
    runs its own `TITAN_SETJMP` guard and returns cleanly to the parent LLVM
    function on error.
 
@@ -131,6 +131,38 @@ error is raised:
   runtime/trampoline frames and attributing each Titan frame to its original
   `.titan` file, line, and qualified function name.
 
+### No collection between a raise and its landing
+
+A C or Titan callee can write a new collectable value through the address of a
+`foreign TValue` or `foreign *Udata` local and then raise. Until the landing
+runs `Flow:sync_protect_mirrors` (`llvm/protection.titan`), which copies such
+storage back to its rooted slots, nothing else may refer to that value. Three
+steps in between allocate, and none of them may collect:
+
+- **The error handler.** `errorhandler` runs its whole body
+  (`titan_capture_error`) through `titan_uncollected`. That sets `GCSTPGC` in
+  `g->gcstp`, which stops ordinary collections, and `g->gcstopem`, which stops
+  emergency ones. It then calls the body with `luaD_rawrunprotected` and
+  restores both fields whether the body returns or raises. The body includes the
+  pin lookup, which interns its key. It also replaces a `nil` error object with
+  `<no error object>`, because `luaG_errormsg` would otherwise allocate that
+  string after the handler returns. Without `libbacktrace`, `errorhandler` first
+  walks the native stack itself, so that the trace starts at its own frame. That
+  allocates nothing in Lua.
+- **The call to the error handler.** `precallC` allocates a `CallInfo` when the
+  thread has no spare one, before the handler can stop anything. `titan_protect`
+  therefore allocates a spare before it enters the body, and `luaE_shrinkCI`
+  always keeps the first one. This covers a raise in the `CallInfo` that entered
+  the protected region, which Titan and C calls share. A raise from a deeper Lua
+  or C function call can still allocate one, but only an emergency collection
+  can run there.
+- **Pinning a trace.** `titan_recovery_raise` stores the trace and its pin for a
+  bare `raise` or `raise err, trace`, also through `titan_uncollected`.
+
+`titan_protect_snapshot` allocates nothing, and it runs after the copy. With
+emergency collections off, a failed allocation is not retried: the error becomes
+`not enough memory` and the landing still runs.
+
 ### Trace pinning
 
 Once a traceback is captured for a raised error (or passed explicitly via
@@ -150,9 +182,10 @@ format:
    reads DWARF debug info embedded directly by LLVM 23.1 (`DISubprogram` /
    `DILocation` emitted from `source.Span` via `TLB\1` / `llvm_replay.c`) to
    resolve native PCs to exact `.titan` files and line numbers.
-2. **No-libbacktrace fallback (`TITAN_NO_LIBBACKTRACE`):** falls back to
-   Lua `CallInfo` frames and registered entry display names when `libbacktrace`
-   is disabled.
+2. **No-libbacktrace fallback (`TITAN_NO_LIBBACKTRACE`):** lists the lines of
+   `luaL_traceback`, then up to 255 native frames, innermost first. A native frame
+   is a `backtrace_symbols` line, or on Windows only an address. The two lists are
+   not interleaved, and nothing names `.titan` files or lines.
 3. **Browser trace backend (`.wasm.trace.gz`):** resolves WebAssembly PCs
    against the deterministic gzip-compressed binary `TTRC\1` table emitted by
    pure-Titan `src/titan-compiler/browsertrace/`.

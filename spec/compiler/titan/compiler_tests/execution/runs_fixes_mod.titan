@@ -1,3 +1,4 @@
+local strings = import "string"
 foreign import "runs_fixes_ffi.h"
 
 -- named_arguments@413: GC TValue out-parameter anchored after reordered named FFI call
@@ -50,6 +51,59 @@ function ffi_named_defer_gc(): integer
     return saw_ok
   end
   return -3
+end
+
+local function write_and_rethrow(out: foreign *TValue)
+  do
+    raise "rethrown"
+  catch
+    ffi.rf_write_owing(L, out)
+    raise
+  end
+end
+
+local function write_and_raise_saved(out: foreign *TValue)
+  ffi.rf_write_owing(L, out)
+  raise "saved", "saved trace"
+end
+
+-- The object is new and only the C out-parameter holds it when the error is
+-- raised, so any collection before the landing would finalize it. `expected` is
+-- a prefix: holding Lua's whole message for a nil error would keep it interned
+-- and hide its allocation.
+local function check_raise(raise_it: function (foreign *TValue): (), expected: string, trace: string?)
+  local raw: foreign TValue = nil
+  local caught = false
+  ffi.rf_reset_outparam_finalized()
+  do
+    raise_it(raw)
+  catch
+    caught = true
+    ffi.rf_accept_allocations(L)
+    const enabled = (ffi.rf_collector_enabled(L) as integer) ~= 0
+    ffi.rf_collect(L)
+    if (ffi.rf_was_outparam_finalized() as integer) ~= 0 then raise expected .. ": out-parameter was collected" end
+    if (ffi.rf_is_userdata(raw) as integer) == 0 then raise expected .. ": out-parameter was lost" end
+    if not enabled then raise expected .. ": collector stayed off" end
+    if strings.sub(error as string, 1, #expected) ~= expected then raise expected .. ": wrong error" end
+    if trace and traceback ~= trace then raise expected .. ": wrong traceback" end
+  end
+  if not caught then raise expected .. ": did not raise" end
+  raw = nil
+  ffi.rf_collect(L) -- finalize the object before the next case watches for it
+end
+
+function check_raises_keep_outparams()
+  ffi.rf_generational(L, 1)
+  defer ffi.rf_generational(L, 0)
+  check_raise(function (out: foreign *TValue) ffi.rf_raise_owing(L, out, 0) end, "rf-raise-owing")
+  check_raise(function (out: foreign *TValue) ffi.rf_raise_owing(L, out, 1) end, "<no error")
+  check_raise(write_and_rethrow, "rethrown")
+  check_raise(write_and_raise_saved, "saved", "saved trace")
+end
+
+function check_failed_capture_keeps_outparam()
+  check_raise(function (out: foreign *TValue) ffi.rf_raise_refusing(L, out) end, "not enough memory")
 end
 
 function finite_pair(f: function (): (...: integer)): (integer?, integer?)

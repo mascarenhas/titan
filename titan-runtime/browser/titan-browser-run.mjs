@@ -4,13 +4,14 @@ import { access, mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises"
 import { createServer } from "node:http";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 const assets = dirname(fileURLToPath(import.meta.url));
 const windows = process.platform === "win32";
+const linux = process.platform === "linux";
 const jobHelper = resolve(assets, "../../../bin/titan-browser-job.exe");
 const diagnostic = text => process.stderr.write(`titan-browser-run: ${text}\n`);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -489,6 +490,8 @@ class ChromiumEngine {
         await new Promise((resolve, reject) => { this.server.once("error", reject); this.server.listen(0, "127.0.0.1", resolve); });
         if (this.closing) return;
         this.origin = `http://127.0.0.1:${this.server.address().port}`;
+        // An executable that has vanished since the probe fails at launch.
+        const binary = await realpath(this.chrome.path).catch(() => this.chrome.path);
         const profile = await mkdtemp(join(tmpdir(), "titan-browser-"));
         if (this.closing) { await rm(profile, { recursive: true, force: true }); return; }
         this.profile = profile;
@@ -501,7 +504,19 @@ class ChromiumEngine {
         else args.push("--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0");
         // Root-only act containers must opt in explicitly; ordinary runs keep the sandbox.
         if (process.getuid?.() === 0 && process.env.TITAN_BROWSER_ROOT_NO_SANDBOX === "1") args.push("--no-sandbox");
-        const child = this.child = spawnEngine(this.chrome.path, args,
+        // V8 turns the fault of an out-of-bounds Wasm access into a trap. In the
+        // Linux headless shell the fault kills the page instead, so let V8 check
+        // bounds in code there. Full Chrome prints the same version banner.
+        if (linux && basename(binary) === "chrome-headless-shell") args.push("--disable-features=WebAssemblyTrapHandler");
+        // Chromium reports a crashed page only once its core dump is written, and
+        // the dump of a sandboxed page can outlast the deadline. The limit stops core
+        // files. Linux ignores it for a dump handler, and Ubuntu 24.04 doesn't pass it
+        // on to systemd-coredump, so the filter also leaves all memory out of the dump.
+        // exec keeps both, the PID and the process group.
+        const command = linux ? ["/bin/sh", "-c",
+            'ulimit -S -c 0; { echo 0 > /proc/self/coredump_filter; } 2>/dev/null; exec "$0" "$@"', this.chrome.path]
+            : [this.chrome.path];
+        const child = this.child = spawnEngine(command[0], [...command.slice(1), ...args],
             this.options.cdp === "pipe" ? ["ignore", "ignore", "pipe", "pipe", "pipe"] : ["ignore", "ignore", "pipe"]);
         diagnostic(`Chromium ${this.chrome.version}; executable ${JSON.stringify(this.chrome.path)}; CDP ${this.options.cdp}; pid ${child.pid}; profile ${JSON.stringify(this.profile)}`);
         this.drained = new Promise(resolve => child.once("close", resolve));

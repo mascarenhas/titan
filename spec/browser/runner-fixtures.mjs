@@ -1,9 +1,11 @@
-function wasmAction(hang = false) {
-    // A real engine trap / CPU-bound Wasm loop, not a synthetic RuntimeError.
-    const body = hang ? [0, 3, 64, 12, 0, 11, 11] : [0, 0, 11];
+// Real engine traps and a CPU-bound Wasm loop, not synthetic RuntimeErrors.
+const unreachable = [0, 0, 11];
+const busyLoop = [0, 3, 64, 12, 0, 11, 11];
+const storeOutOfBounds = [0, 65, 112, 65, 7, 54, 2, 8, 11]; // i32.store offset=8 at -16
+function wasmAction(body = unreachable) {
     const bytes = new Uint8Array([
         0, 97, 115, 109, 1, 0, 0, 0,
-        1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
+        1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1,
         7, 7, 1, 3, 114, 117, 110, 0, 0,
         10, body.length + 2, 1, body.length, ...body,
     ]);
@@ -29,10 +31,11 @@ export async function run(context) {
         return;
     }
     if (mode === "trap") { wasmAction()(); return; }
+    if (mode === "out-of-bounds") { wasmAction(storeOutOfBounds)(); return; }
     if (mode === "late-trap") { setTimeout(wasmAction(), 40); return; }
     if (mode === "timeout") {
         context.stdout(new TextEncoder().encode("hang-entered\n"));
-        wasmAction(true)();
+        wasmAction(busyLoop)();
         context.assert(false, "CPU-bound Wasm loop returned");
     }
     if (mode === "abort") { await abortImage(context); return; }
