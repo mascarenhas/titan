@@ -66,7 +66,10 @@ local function is_type(decl: cmodel.Declaration): boolean
   return not decl.category
 end
 
-local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?, previous: (const {cmodel.Query})?)
+-- Open this module's C unit with the answers of the previous round. False
+-- means that an earlier error kept them out. That error recurs in every round,
+-- so a question asked in this check could never be answered.
+local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?, previous: (const {cmodel.Query})?): boolean
   const decls = self.module.declarations
   for i = 1, #decls do
     case decls[i].kind
@@ -88,10 +91,11 @@ local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?, pr
   end
   local unit? = self.c
   if not unit and catalog then unit = self:foreign_unit() end
-  if not unit or #self.issues > 0 then return end
+  if not unit then return true end
+  if #self.issues > 0 then return false end
   if #unit.headers > 0 and not config then
     self:problem(decls[1].span, "MissingForeignConfig", "foreign imports require a C include environment")
-    return
+    return false
   end
   if previous then
     -- Later facts may eliminate a query from a provisional path. Keep the
@@ -125,6 +129,7 @@ local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?, pr
   for i = 1, #decls do
     case decls[i].kind when c_alias(name) then self:c_name(name) end
   end
+  return true
 end
 
 local function State:question(q: cmodel.Query): cmodel.Declaration?
