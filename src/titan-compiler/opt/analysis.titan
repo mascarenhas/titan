@@ -85,24 +85,25 @@ end
 -- Physical lowering defers an implicit strict guard to an erased parameter when
 -- that is the guard's only use (`physical.titan`, `Graph:find_peeled`). Whether
 -- it does so decides if and where a wrong value raises, so no pass may add or
--- remove a use of such a guard's result.
+-- remove a use of such a guard's result. The same goes for the space of an inline
+-- C array: the allocation it belongs to is its only use, and has to stay.
 local function Graph:pin(node: Node)
   node.term:each_edge(function(_: tir.Edge, exit: tir.ExitEdge?)
     if exit then for i = 1, #exit.produced do self.exits[exit.produced[i]] = true end end
   end)
   case node.term
   when invoke(op, normal) then
+    local single = false
     case op
     when convert(_, plan, implicit) then
-      case plan
-      when strict() then
-        if implicit then
-          self.has_pins = true
-          const params = self.nodes[normal.continuation.target].parameters
-          for i = 1, #normal.produced do self.pinned[normal.produced[i]] = true end
-          for i = 1, #params do self.pinned[params[i]] = true end
-        end
-      end
+      case plan when strict() then single = implicit == true end
+    when inline_storage() then single = true
+    end
+    if single then
+      self.has_pins = true
+      const params = self.nodes[normal.continuation.target].parameters
+      for i = 1, #normal.produced do self.pinned[normal.produced[i]] = true end
+      for i = 1, #params do self.pinned[params[i]] = true end
     end
   end
 end

@@ -369,6 +369,43 @@ function free(v: string, flag: boolean): integer return skip<|string|>(v, later(
   expect_count(result.module, "free", "call.direct", 1)
 end
 
+-- The array's space is part of the record and needs that allocation. A call that
+-- can raise first stays, even if it always does.
+function test_calls_stay_while_an_inline_c_array_waits(_: test.Context)
+  const result = optimize([[
+record Bundle
+  const left: foreign int[]
+  marker: integer
+end
+local function later(flag: boolean): integer
+  if flag then raise "later" end
+  return 3
+end
+function pair(flag: boolean): Bundle
+  return Bundle.new {left = foreign int.new_array(2), marker = later(flag)}
+end
+function never(): Bundle
+  return Bundle.new {left = foreign int.new_array(2), marker = later(true)}
+end
+]])
+  expect_count(result.module, "pair", "call.direct", 1)
+  expect_count(result.module, "never", "call.direct", 1)
+end
+
+-- The address of a C temporary can only be passed to a call, so `read` stays
+-- one. Other calls can be inlined while the address waits.
+function test_addresses_of_c_temporaries_stay_arguments(_: test.Context)
+  const result = optimize([[
+local function read(p: foreign const *int, n: integer): integer return (p[0] as integer) + n end
+local function later(flag: boolean): integer
+  if flag then raise "later" end
+  return 3
+end
+function outer(x: integer, flag: boolean): integer return read(x as foreign int, later(flag)) end
+]])
+  expect_count(result.module, "outer", "call.direct", 1)
+end
+
 function test_the_entry_block_stays_in_its_own_frame(_: test.Context)
   const result = optimize([[
 local function twice(n: integer): integer return n + n end

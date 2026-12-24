@@ -302,6 +302,10 @@ These rules keep a rewrite safe:
   lowering decides from those uses whether to defer the check to an erased
   parameter (`Graph:find_peeled`), and so where a wrong value raises. A call is not
   inlined if that would need to keep the result of such a guard alive.
+- **Some C operands have one permitted use.** The space of an inline C array
+  belongs to the allocation that follows, so a call that can raise in between is
+  not inlined. The address of a C temporary can only be passed to a call, so that
+  call is not inlined either.
 - **Only scalars are shared by value numbering,** so no object lives longer.
 - **Only a construction in the same function proves what a value is.** A `const`
   of function type can hold any Lua function, so calls through it stay indirect.

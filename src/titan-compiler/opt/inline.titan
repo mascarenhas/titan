@@ -328,7 +328,11 @@ local function Graph:plan_sites(limit: integer): {tir.Term: Site}
         local known, free = captures ~= nil, true
         for j = 1, #values do
           if self:telling(values[j]) then known = true end
-          if self.pinned[self:resolve(values[j])] then free = false end
+          const actual = self:resolve(values[j])
+          if self.pinned[actual] then free = false end
+          -- The address of a C temporary is only valid as an argument of a call.
+          const origin? = self.producers[actual]
+          if origin then case origin when c_reference() then free = false end end
         end
         if known then budget = budget + known_bonus end
         if free and shape.size <= budget and shape.depth + depth < depth_limit and size + shape.size <= limit and

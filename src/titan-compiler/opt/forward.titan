@@ -14,13 +14,8 @@ local function carries(ty: types.Type): boolean
 end
 
 -- Types that hold nothing the collector could free. A string is not one: C code
--- may have borrowed its bytes.
-local function inert(ty: types.Type): boolean
-  case ty
-  when nil_type() then return true
-  when option(inner) then return inert(inner)
-  else return scalar(ty) end
-end
+-- may have borrowed its bytes. A raw C value is one, unless it points into Lua.
+local function inert(ty: types.Type): boolean return not abi.traced(ty) end
 
 local function survives_erasure(ty: types.Type): boolean
   case ty

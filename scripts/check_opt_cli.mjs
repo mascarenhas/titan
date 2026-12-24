@@ -88,6 +88,10 @@ const cases = [
   ['object waits in an unread integer guard', 'waits_unchecked()', 'true'],
   ['record argument waits for a call that raises', 'raises_in_record()', 'true'],
   ['union waits on a path that skips its test', 'waits_on_path(looked)', 'true'],
+  ['inline C array waits for a call that can raise', 'bundled(false).marker + bundled(false).left[1]', '7'],
+  ['inline C array waits for a call that always raises', 'never_bundled()', 'later'],
+  ['address of a C temporary', 'reads_temporary(5)', '5'],
+  ['address of a C temporary waits for a call', 'temporary_waits(5, false)', '45'],
   ['unread payload waits before a shared case', 'waits_before_case(true)', 'true'],
   ['unused union checks its bound', 'unused_bound()', 'raised'],
   ['matched union checks its bound', 'matched_bound()', 'raised'],
@@ -656,6 +660,36 @@ local function waits_on_path(flag: boolean): boolean
   when go(n) then return alive and n == 3
   when stop() then return false
   end
+end
+local record Bundle
+  const left: foreign int[]
+  marker: integer
+end
+local function mark(fail: boolean): integer
+  if fail then raise "later" end
+  return 3
+end
+local function bundled(fail: boolean): Bundle
+  const made = Bundle.new {left = foreign int.new_array(2), marker = mark(fail)}
+  made.left[1] = 4
+  return made
+end
+local function never_bundled(): value
+  return Bundle.new {left = foreign int.new_array(2), marker = mark(true)}.marker
+catch
+  return error
+end
+local function read(p: foreign const *int): integer return p[0] as integer end
+local function weigh(p: foreign const *int, n: integer): integer
+  local total = 0
+  for i = 1, n do total = total + (p[0] as integer) * i end
+  for i = 1, n do total = total + (p[0] as integer) * i end
+  for i = 1, n do total = total - (p[0] as integer) end
+  return total
+end
+local function reads_temporary(x: integer): integer return read(x as foreign int) end
+local function temporary_waits(x: integer, fail: boolean): integer
+  return weigh(x as foreign int, mark(fail))
 end
 local function waits_before_case(flag: boolean): boolean
   const seen: {string: Token} = {}
