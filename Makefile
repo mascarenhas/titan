@@ -133,7 +133,7 @@ STDLIB_MODULES := coroutine uv async timer io fs net ssl url http websocket \
 	os path peg string math lua iteration gc test reflect sqlite3 json protobuf transfer thread
 STDLIB_ROOTS := $(addprefix titan.,$(STDLIB_MODULES))
 COMPILER_MODULES := source diagnostic sha256 target syntax parser cmodel bridge clang types \
-	checker analysis abi tir verifier lower physical metaread metadata backend llvm objects \
+	checker analysis abi tir verifier lower opt physical metaread metadata backend llvm objects \
 	resolver browsertrace build driver lint
 COMPILER_ROOTS := $(addprefix titan-compiler.,$(COMPILER_MODULES))
 

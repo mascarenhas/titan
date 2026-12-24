@@ -94,7 +94,7 @@ same ABI 3 pipeline in `scripts/abi3.mk`, `scripts/abi3_base.mjs`,
    probe `wasm32-wasip1` Lua 5.5.1 layouts (`src/bridge/target_layout.c`) and
    seal `target.tpk` (`TPK\1`).
 2. `scripts/bootstrap_sdk.mjs` compiles the 24-module browser standard library
-   (`titan.a`, passing `--provider-support provider.tps`) and the 27-module
+   (`titan.a`, passing `--provider-support provider.tps`) and the 28-module
    browser compiler library (`titan-compiler.a`) using the verified compiler
    seed or installed native `titanc`.
 3. `scripts/target_pack.mjs:sealProviders` seals the final `target.tpk`, and
@@ -230,7 +230,7 @@ Browser SDK files live under `<root>/lib/titan-browser/0.7/` (overridden by
 | `lib/liblua.a`, `lib/titan-runtime.a` | Browser Lua 5.5.1 and ABI 3 runtime archives |
 | `include/`, `sysroot/` | Browser Lua/Titan headers and WASI sysroot headers referenced by `target.tpk` |
 | `titan.a` | 24-module browser standard library provider (with LPegLabel support objects) |
-| `titan-compiler.a` | 27-module browser compiler library archive |
+| `titan-compiler.a` | 28-module browser compiler library archive |
 | `build-profile` | Active build profile (`production` or `validation`) plus newline |
 | `sdk-files` | Installer transaction receipt tracking installed browser SDK files |
 | `titan-wasm-factory.mjs`, `titan-browser.mjs`, `titan-protobuf.mjs` | Zero-dependency Wasm factory, embedded loader, and standalone portable Protobuf module |
@@ -270,7 +270,7 @@ inside `target.tpk` (`build-profile`), preventing mixed `production` and
 `scripts/abi3.mk` and `scripts/bootstrap_sdk.mjs` build and install the
 browser SDK (Lua browser archive, ABI 3 runtime archive, `target.tpk`,
 `titan-sqlite3-service.wasm`, JS/runner assets, 24-module `titan.a`, and
-27-module `titan-compiler.a`) into `<root>/lib/titan-browser/0.7/` via
+28-module `titan-compiler.a`) into `<root>/lib/titan-browser/0.7/` via
 `titan-browser-0.7.2-1.rockspec` or the repository ABI 3 build targets.
 
 ## The browser standard library

@@ -1,0 +1,180 @@
+--- Rewrite verified Semantic TIR into an equivalent, smaller module.
+--
+-- The input is never mutated: a function that changes is cloned, and every
+-- other function is reused by reference. Physical lowering verifies the result
+-- again, so nothing here can vouch for its own output.
+local math = import "math"
+local strings = import "string"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+--- Which passes run. `verify_each_pass` checks the module after every pass, so
+-- that a rejected graph names the pass that built it.
+record Policy
+  const fold: boolean
+  const guards: boolean
+  const gvn: boolean
+  const verify_each_pass: boolean
+end
+
+--- Leave Semantic TIR exactly as lowering built it.
+function disabled(): Policy
+  return Policy(false, false, false, false)
+end
+
+--- Run every pass.
+function full(): Policy
+  return Policy(true, true, true, false)
+end
+
+--- The policy of one build. An explicit request always wins; otherwise only a
+-- production build without test or coverage instrumentation is optimized.
+function select(spec: target.TargetSpec, instrumented: boolean, requested: boolean?): Policy
+  if requested ~= nil then return requested and full() or disabled() end
+  if instrumented then return disabled() end
+  case spec.profile
+  when production() then return full()
+  when validation() then return disabled()
+  end
+end
+
+function Policy:enabled(): boolean
+  return self.fold or self.guards or self.gvn
+end
+
+--- A stable spelling for object recipes: differing policies never share objects.
+function Policy:key(): string
+  return "titan.opt.1:" .. (self.fold and "f" or "-") .. (self.guards and "g" or "-") .. (self.gvn and "v" or "-")
+end
+
+--- How often each rewrite applied.
+record Stats
+  const_folded: integer
+  branches_folded: integer
+  guards_elided: integer
+  gvn_hits: integer
+  dead_removed: integer
+end
+
+function Stats:total(): integer
+  return self.const_folded + self.branches_folded + self.guards_elided + self.gvn_hits + self.dead_removed
+end
+
+--- Facts about one rewritten module that TIR has no place for. They belong to
+-- the invocation that produced them and are keyed by the module's own identities.
+record SemanticEvidence
+  const inline_names: {tir.InlineFrame: string}
+end
+
+record OptResult
+  const module: tir.TirModule
+  const evidence: SemanticEvidence
+  const stats: Stats
+end
+
+-- Raw bodies and adopted scopes have their own frame protocols, and a function
+-- with recovery regions shares homes between outlines. None is rewritten.
+local function eligible(fn: tir.Func): boolean
+  case fn.role
+  when raw() then return false
+  when adopt() then return false
+  end
+  return #fn.regions == 0
+end
+
+local function with_functions(ir: tir.TirModule, functions: const {tir.Func}): tir.TirModule
+  return tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, functions, ir.environment,
+                       ir.adapters, ir.local_entries, ir.imported_layouts, ir.local_layouts, ir.c_declarations,
+                       ir.source_shapes, ir.witnesses, ir.method_sites, ir.local_surface, ir.coverage_enabled,
+                       ir.coverage, ir.coverage_build)
+end
+
+local union Pass
+  fold()
+  guards()
+  gvn()
+  prune()
+end
+
+-- Folding runs again after the other passes because they turn tests into constants.
+local const pipeline: const {Pass} = {Pass.fold(), Pass.guards(), Pass.gvn(), Pass.fold(), Pass.prune()}
+
+local record Rewriter
+  const ir: tir.TirModule
+  const policy: Policy
+  const cancel: diagnostic.Cancel
+  const stats: Stats
+  const functions: {tir.Func}
+end
+
+-- Run one pass and return whether it changed the graph.
+local function Rewriter:apply(pass: Pass, graph: Graph): boolean
+  const before = self.stats:total()
+  case pass
+  when fold() then if self.policy.fold then graph:fold() end
+  when guards() then if self.policy.guards then graph:refine() end
+  when gvn() then if self.policy.gvn then graph:number_values() end
+  when prune() then graph:prune()
+  end
+  return self.stats:total() ~= before
+end
+
+-- Returns nil when the function is unchanged, and raises the issues of a graph
+-- the verifier rejects. Such a graph is a compiler error, never a fallback.
+local function Rewriter:optimize(index: integer): tir.Func?
+  const fn = self.functions[index]
+  const graph = view(fn, self.stats)
+  local changed = false
+  for i = 1, #pipeline do
+    if self:apply(pipeline[i], graph) then
+      changed = true
+      if self.policy.verify_each_pass then
+        self.functions[index] = graph:materialize()
+        const partial: {tir.Func} = {}
+        for j = 1, #self.functions do partial[j] = self.functions[j] end
+        case verifier.semantic(with_functions(self.ir, partial as const {tir.Func}), self.cancel)
+        when ok() then
+        when failed(issues) then raise Rejected(issues)
+        when cancelled() then return nil
+        end
+      end
+    end
+  end
+  if changed then return graph:materialize() end
+  return nil
+end
+
+local record Rejected
+  const issues: const {diagnostic.Issue}
+end
+
+--- Optimize a Semantic module. A disabled policy returns the module itself.
+function rewrite(ir: tir.TirModule, policy: Policy, cancel: diagnostic.Cancel): diagnostic.Result<|OptResult|>
+  const stats = Stats(0, 0, 0, 0, 0)
+  if not policy:enabled() then return diagnostic.Result.ok(OptResult(ir, SemanticEvidence({}), stats)) end
+  case verifier.semantic(ir, cancel)
+  when ok() then
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+  const rewriter = Rewriter(ir, policy, cancel, stats, {})
+  for i = 1, #ir.functions do rewriter.functions[i] = ir.functions[i] end
+  local changed = false
+  for i = 1, #ir.functions do
+    if cancel:cancelled() then return diagnostic.Result.cancelled() end
+    if eligible(ir.functions[i]) then
+      const next? = rewriter:optimize(i)
+      if next then rewriter.functions[i], changed = next, true end
+    end
+  end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const module = changed and with_functions(ir, rewriter.functions as const {tir.Func}) or ir
+  return diagnostic.Result.ok(OptResult(module, SemanticEvidence({}), stats))
+catch
+  if not (error is Rejected) then raise end
+  return diagnostic.Result.failed((error as Rejected).issues)
+end

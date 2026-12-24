@@ -17,6 +17,7 @@ local lint = import "titan-compiler.lint"
 local llvm = import "titan-compiler.llvm"
 local metadata = import "titan-compiler.metadata"
 local objects = import "titan-compiler.objects"
+local opt = import "titan-compiler.opt"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
 local target = import "titan-compiler.target"
@@ -66,6 +67,10 @@ Build and link:
   --static                   Link compiled dependencies from archives
   -c, --compile-only         Write objects without linking
   --incremental              Reuse unchanged objects and links
+  --opt                      Run Titan's own optimizer, even in a validation,
+                             test or coverage build
+  --no-opt                   Do not run Titan's own optimizer (default: run it
+                             in production builds only)
   --emit-llvm                Also write LLVM IR (.ll) for each module
   --no-source-records        Omit source records, so objects cannot be reused
   --no-uv-bootstrap          Call main directly, without starting an event loop
@@ -178,6 +183,7 @@ local record Options
   jobs_raw: string?
   jobs: integer
   emit_ir: boolean
+  optimize: boolean?
   check_provider: boolean
   support_only: boolean
   provider_root: string?
@@ -302,6 +308,7 @@ local function lint_conflict(config: Options): string?
   if config.omit_source_records then return "--no-source-records" end
   if config.no_uv_bootstrap then return "--no-uv-bootstrap" end
   if config.emit_ir then return "--emit-llvm" end
+  if config.optimize ~= nil then return config.optimize and "--opt" or "--no-opt" end
   if config.support then return "--provider-support" end
   if config.check_provider then return "--check-provider" end
   if config.provider_root then return "--provider-root" end
@@ -340,7 +347,7 @@ local function options(args: {string}): Options
     output = nil, manifest = nil, destination = env_target,
     destination_origin = env_origin, executable = nil,
     compile_only = false, static_link = false, incremental = false, omit_source_records = false,
-    no_uv_bootstrap = false, verbose = false, quiet = false, jobs_raw = nil, jobs = 4, emit_ir = false,
+    no_uv_bootstrap = false, verbose = false, quiet = false, jobs_raw = nil, jobs = 4, emit_ir = false, optimize = nil,
     check_provider = false, support_only = false, planned = {},
     exports = {}, native_links = {}, extra_objects = {}, c_sources = {}, print_c_objects = false,
     directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
@@ -467,6 +474,8 @@ local function options(args: {string}): Options
     elseif arg == "--no-source-records" then config.omit_source_records = true
     elseif arg == "--no-uv-bootstrap" then config.no_uv_bootstrap = true
     elseif arg == "--emit-llvm" then config.emit_ir = true
+    elseif arg == "--opt" then config.optimize = true
+    elseif arg == "--no-opt" then config.optimize = false
     elseif arg == "-v" or arg == "--verbose" then config.verbose = true
     elseif arg == "-q" or arg == "--quiet" then config.quiet = true
     elseif strings.sub(arg, 1, 1) == "-" then unknown = unknown or arg
@@ -513,7 +522,8 @@ local function options(args: {string}): Options
     if #config.roots == 0 then raise Usage("--check-provider requires at least one input file") end
     if config.provider_root and config.support_only then raise Usage("--provider-root conflicts with --support-only") end
     if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
-       config.emit_ir or config.source_first or config.testing or config.coverage or #config.coverage_modules > 0 or
+       config.emit_ir or config.optimize ~= nil or config.source_first or config.testing or config.coverage or
+       #config.coverage_modules > 0 or
        #config.coverage_formats > 0 or config.coverage_root or config.coverage_output or
        #config.sources > 0 or #config.binaries > 0 or
        #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or #config.native_links > 0 or
@@ -741,10 +751,12 @@ local function lint_roots(config: Options, pack: target.TargetPack, files: resol
   return report.denied_count > 0 and 1 or 0
 end
 
-local function service(config: Options, pack: target.TargetPack, files: resolver.Files, root: string, job: Inputs): driver.Session
+local function service(config: Options, pack: target.TargetPack, files: resolver.Files, root: string, job: Inputs,
+                       policy: opt.Policy): driver.Session
   const exe_ext = path.separator == "\\" and ".exe" or ""
   const worker = variable("TITAN_LLVM_WORKER") or path.join(root, "libexec", "titan", "0.7", "llvm-worker" .. exe_ext)
-  const emitter = llvm.open(pack, llvm.worker(pack, worker, job.chain), config.emit_ir)
+  const emitter = llvm.open_configured(pack, llvm.worker(pack, worker, job.chain), config.emit_ir,
+                                       llvm.Policy(policy:enabled()))
   const queries = clang.open(pack, job.chain)
   const binaryen? = variable("BINARYEN_ROOT")
   const optimizer = variable("WASM_OPT") or (binaryen and path.join(binaryen, "bin", "wasm-opt" .. exe_ext)) or "wasm-opt"
@@ -814,7 +826,8 @@ local function run_body(config: Options, pack: target.TargetPack, files: resolve
     roots = take(resolver.discover(config.sources as const {string}, config.areas as const {string},
                                    config.excluded as const {string}, roots, pack.spec.source_label, active))
   end
-  const compiler = service(config, pack, files, active_root, job)
+  const optimization = opt.select(pack.spec, config.testing or config.coverage, config.optimize)
+  const compiler = service(config, pack, files, active_root, job, optimization)
   defer compiler:close()
   -- The LLVM printer uses the live verified module, never a cached object.
   local exports: (const {types.LinkInput})?
@@ -885,7 +898,7 @@ local function run_body(config: Options, pack: target.TargetPack, files: resolve
                                 config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
                                 config.omit_source_records, extra, config.jobs, config.testing, extra_objs, c_inputs,
                                 config.no_uv_bootstrap, active_progress, cov_cfg)
-  const outcome = compiler:build(request, active)
+  const outcome = compiler:build_with(request, optimization, active)
   case outcome
   when ok(result) then
     reporter:finish()

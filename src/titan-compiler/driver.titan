@@ -5,6 +5,7 @@ local build = import "titan-compiler.build"
 local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local metadata = import "titan-compiler.metadata"
+local opt = import "titan-compiler.opt"
 local parser = import "titan-compiler.parser"
 local resolver = import "titan-compiler.resolver"
 local source = import "titan-compiler.source"
@@ -158,10 +159,16 @@ function Session:complete(request: analysis.CompletionRequest, cancel: diagnosti
 end
 
 function Session:build(request: build.Request, cancel: diagnostic.Cancel): diagnostic.Result<|build.Report|>
+  return self:build_with(request, opt.disabled(), cancel)
+end
+
+--- Build with an optimization policy that matches the session's emitter.
+function Session:build_with(request: build.Request, policy: opt.Policy,
+                            cancel: diagnostic.Cancel): diagnostic.Result<|build.Report|>
   return perform(self, cancel, function(token: diagnostic.Cancel): diagnostic.Result<|build.Report|>
     const config = self.config
     if not config.services then return refused("AnalysisOnly", "this compiler session has no build services") end
-    return build.run(self.files, config.source_roots, config.binary_roots, config.queries, config.services,
-                     request, token, config.options)
+    return build.run_with(self.files, config.source_roots, config.binary_roots, config.queries, config.services,
+                          request, policy, token, config.options)
   end)
 end

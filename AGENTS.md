@@ -79,6 +79,7 @@ Read the [style guide](doc/style-guide.md) before application or stdlib work.
 | Transparent type aliases, owner namespaces, serialized `type_members` | [Type aliases](doc/implementation/type-aliases.md) |
 | Interface field snapshots, method dispatch, structural satisfaction, wrapper conversions | [Interfaces](doc/implementation/interfaces.md) |
 | Union constructors/payloads, `case` coverage, variant metadata and schema validation | [Unions](doc/implementation/unions.md) |
+| Semantic TIR optimizer: `--opt`/`--no-opt`, `opt.Policy`, pass eligibility, `SemanticEvidence` | [Titan's optimizer](doc/implementation/driver.md#titans-optimizer) |
 | Generated function entries/calling convention, closures/capture boxes, `_fn`, module `_init` | [Codegen overview](doc/implementation/codegen-overview.md) |
 | Cross-state closure manifests, capture snapshots, fresh mutable cells, destination module loading | [Closure transfer metadata](doc/implementation/codegen-overview.md#cross-state-closure-transfer-metadata), [snapshot policy](doc/implementation/transfer-library.md#closure-snapshots); public [closure transfers](doc/language/closures.md#transferring-a-closure-between-lua-states) |
 | Genuine Lua vs strict Titan calls, dynamic coercion, Lua-visible values and metatables | [Lua interop internals](doc/implementation/lua-interop-internals.md) |

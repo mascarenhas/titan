@@ -285,7 +285,7 @@ Browser Lua, Titan's runtime, LLVM-compiled Titan modules, and authored C helper
 | --- | --- |
 | `target.tpk`, `sdk-files`, `build-profile` | Sealed browser target-pack manifest (`TPK\1`) with embedded ABI facts, runtime archives, headers, and SHA-256 digests; installed-file receipt; and profile (`production`/`validation`) |
 | `titan.a` | The 24-module [browser standard library](#the-browser-standard-library) archive |
-| `titan-compiler.a` | The 27-module self-hosted Titan compiler library archive for WebAssembly |
+| `titan-compiler.a` | The 28-module self-hosted Titan compiler library archive for WebAssembly |
 | `titan-browser.mjs`, `titan-wasm-factory.mjs` | Embedded loader and zero-dependency WebAssembly factory (inlined into each `<stem>.mjs`, not copied separately to pages) |
 | `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-browser-process.mjs`, `titan-browser-thread.mjs` | Embedded browser filesystem, SQLite transport, virtual-process, and thread runtime modules (inlined into `<stem>.mjs` only when linked) |
 | `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm` | Storage worker and standalone SQLite service Wasm reactor (copied beside `<stem>.mjs` as `<stem>.worker.mjs` and `<stem>.sqlite3.wasm` only when linked) |

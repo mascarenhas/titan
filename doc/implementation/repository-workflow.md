@@ -142,7 +142,7 @@ runtime code that writes the stack through Lua internals is not checked.
 | Command, from the repository root | Purpose |
 | --- | --- |
 | `make test` / `make rock-test` | Run the full local ABI 3 verification suite against the prepared SDK (zero Busted, zero Python): `compiler-lint`, `compiler-test`, `compiler-posix-test`, `compiler-host-test` (Linux), `titan-stdlib-lint`, `titan-stdlib-test`, plus browser lint/tests/FFI/gates when the browser SDK is installed. |
-| `make compiler-lint` / `make compiler-browser-lint` | Strict all-rules lint across all 27 compiler modules, `tools/`, and `spec/compiler/titan/` for native and `--target browser`. |
+| `make compiler-lint` / `make compiler-browser-lint` | Strict all-rules lint across all 28 compiler modules, `tools/`, and `spec/compiler/titan/` for native and `--target browser`. |
 | `make compiler-test-inventory` | Verify every module under `spec/compiler/titan/` is assigned to a partition in `spec/support/compiler_test_modules.mk` (0 dropped). |
 | `make compiler-test` / `make compiler-posix-test` / `make compiler-host-test` | Build and run the portable, POSIX, and Linux-host native ABI 3 compiler test executables (`TITAN_FILTER` filters cases). |
 | `make compiler-browser-test` / `make compiler-browser-gates-test` | Build and run the portable compiler tests under Node 26 JSPI (`titan-browser-run`) and the browser-SDK/WASI/DTS/Chrome compiler gates. |

@@ -1,0 +1,149 @@
+-- Share one result between equal pure operations, where the first dominates.
+-- Only results without a collectable part qualify, so no object lives longer.
+local record Entry
+  const def: tir.Def
+  const shadowed: Entry?
+end
+
+local record Numbering
+  const graph: Graph
+  const numbers: {tir.Def: integer}
+  next: integer
+  const table: {string: Entry}
+  const trail: {string}
+  const marks: {integer}
+end
+
+local function Numbering:number(def: tir.Def): string
+  const value = self.graph:resolve(def)
+  local found? = self.numbers[value]
+  if not found then
+    self.next = self.next + 1
+    found = self.next
+    self.numbers[value] = self.next
+  end
+  return "" .. found
+end
+
+local function Numbering:pair(tag: string, a: tir.Def, b: tir.Def, commutes: boolean): string
+  const x, y = self:number(a), self:number(b)
+  if commutes and y < x then return tag .. y .. "," .. x end
+  return tag .. x .. "," .. y
+end
+
+local function arithmetic_tag(op: tir.Arithmetic): string
+  case op
+  when add() then return "+"
+  when sub() then return "-"
+  when mul() then return "*"
+  when div() then return "/"
+  when idiv() then return "//"
+  when mod() then return "%"
+  when pow() then return "^"
+  when bit_or() then return "|"
+  when bit_xor() then return "~"
+  when bit_and() then return "&"
+  when shl() then return "<<"
+  when shr() then return ">>"
+  end
+end
+
+local function predicate_tag(op: tir.Predicate): string
+  case op
+  when eq() then return "=="
+  when ne() then return "~="
+  when lt() then return "<"
+  when le() then return "<="
+  when gt() then return ">"
+  when ge() then return ">="
+  end
+end
+
+-- A spelling of the operation and the values it reads, or nil when two
+-- evaluations could differ or could be told apart.
+local function Numbering:key(op: tir.Op, output: tir.Def): string?
+  if not scalar(output.ty) then return nil end
+  const tested? = nil_test(op)
+  if tested and not concrete(tested.ty) then return nil end
+  case op
+  when constant(item) then
+    case item
+    when boolean(b) then return b and "true" or "false"
+    when integer(n) then return "i" .. n
+    -- Equal floats can still differ: compare the bits, so that 0.0 is not -0.0.
+    when float(n) then return "f" .. strings.pack("<d", n)
+    end
+  when add_wrap(a, b) then return self:pair("i+", a, b, true)
+  when sub_wrap(a, b) then return self:pair("i-", a, b, false)
+  when mul_wrap(a, b) then return self:pair("i*", a, b, true)
+  when less_signed(a, b) then return self:pair("i<", a, b, false)
+  when arithmetic(kind, a, b) then
+    if exact_arithmetic(kind, a.ty) then return self:pair("a" .. arithmetic_tag(kind), a, b, false) end
+  when compare(kind, a, b, mode) then
+    if pure_comparison(kind, a, b, mode) then
+      -- Every nil operand is the same value, whichever constant spells it.
+      if tested then return "n" .. predicate_tag(kind) .. self:number(tested) end
+      return self:pair("c" .. predicate_tag(kind), a, b, false)
+    end
+  when unary(kind, input) then
+    case kind
+    when negate() then return "u-" .. self:number(input)
+    when logical_not() then return "u!" .. self:number(input)
+    when bit_not() then return "u~" .. self:number(input)
+    end
+  when is_nil(input) then return "nil" .. self:number(input)
+  when string_length(input) then return "#" .. self:number(input)
+  when length(owner) then
+    case owner.ty
+    when array(qualifier) then case qualifier when immutable() then return "#" .. self:number(owner) end
+    end
+  when field_read(owner, field) then
+    if field.is_const and is_record(owner.ty) and concrete(field.ty) then
+      return "." .. field.name .. "." .. self:number(owner)
+    end
+  when convert(input, plan) then case plan when int_to_float() then return "d" .. self:number(input) end
+  end
+  return nil
+end
+
+local function Numbering:enter(node: Node)
+  const graph = self.graph
+  self.marks[#self.marks + 1] = #self.trail
+  const code: {tir.Inst} = {}
+  for i = 1, #node.code do
+    const inst = node.code[i]
+    local shared = false
+    local key: string?
+    if #inst.outputs == 1 then key = self:key(inst.op, inst.outputs[1]) end
+    if key then
+      const known? = self.table[key]
+      if known and graph:same_frame(known.def, node) then
+        if not graph:reads_pinned(inst.op) then
+          graph:replace(inst.outputs[1], known.def)
+          graph.stats.gvn_hits = graph.stats.gvn_hits + 1
+          shared = true
+        end
+      else
+        self.table[key] = Entry(inst.outputs[1], known)
+        self.trail[#self.trail + 1] = key
+      end
+    end
+    if not shared then code[#code + 1] = inst end
+  end
+  node.code = code
+end
+
+local function Numbering:leave()
+  const mark = self.marks[#self.marks]
+  self.marks[#self.marks] = nil
+  while #self.trail > mark do
+    const key = self.trail[#self.trail]
+    self.table[key] = self.table[key].shadowed
+    self.trail[#self.trail] = nil
+  end
+end
+
+local function Graph:number_values()
+  const numbering: Numbering = {graph = self, numbers = {}, next = 0, table = {}, trail = {}, marks = {}}
+  self:walk(numbering:enter, numbering:leave)
+end

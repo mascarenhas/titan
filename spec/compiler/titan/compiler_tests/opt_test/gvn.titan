@@ -1,0 +1,66 @@
+function test_pure_results_are_shared_below_their_definition(_: test.Context)
+  const ir = optimize([[
+record Point
+  const x: float
+  y: float
+end
+function fields(p: Point): float
+  return p.x * p.x + p.y * p.y
+end
+function lengths(text: string, fixed: const {integer}, growing: {integer}): integer
+  return #text + #text + #fixed + #fixed + #growing + #growing
+end
+function commuted(a: integer, b: integer): integer
+  return (a + b) * (b + a) - (a - b) * (b - a)
+end
+function siblings(a: integer, flag: boolean): integer
+  if flag then return a * 7 end
+  return a * 7 + 1
+end
+]]).module
+  expect_count(ir, "fields", "field.read x", 1)
+  expect_count(ir, "fields", "field.read y", 2)
+  expect_count(ir, "lengths", "string.length", 1)
+  expect_count(ir, "lengths", " length ", 3)
+  expect_count(ir, "commuted", "add.wrap", 1)
+  expect_count(ir, "commuted", "sub.wrap", 3)
+  expect_count(ir, "siblings", "mul.wrap", 2)
+end
+
+function test_equal_floats_with_different_bits_stay_apart(_: test.Context)
+  const ir = optimize([[
+function zeros(x: float): (float, float, float)
+  return x + 0.0, x + (0.0 * -1.0), x + 0.0
+end
+]]).module
+  expect_count(ir, "zeros", "const 0x0p+0", 1)
+  expect_count(ir, "zeros", "const -0x0p+0", 1)
+  expect_count(ir, "zeros", "add.float", 2)
+end
+
+-- A Map read can run `__index`, and a mutable field or a generic one can change
+-- or gain a check between two reads.
+function test_observable_reads_are_repeated(_: test.Context)
+  const ir = optimize([[
+record Cell
+  item: integer
+end
+record Box<|T|>
+  const item: T
+end
+function map_reads(m: {string: integer}): integer return m["k"] + m["k"] end
+function array_reads(a: {integer}): integer return a[1] + a[1] end
+function cell_reads(c: Cell, f: function(): ()): integer
+  local first = c.item
+  f()
+  return first + c.item
+end
+function generic_reads(b: Box<|integer|>): integer return b.item + b.item end
+function powers(x: float): float return x ^ 2.0 + x ^ 2.0 end
+]]).module
+  expect_count(ir, "map_reads", "map.get", 2)
+  expect_count(ir, "array_reads", "array.get", 2)
+  expect_count(ir, "cell_reads", "field.read item", 2)
+  expect_count(ir, "generic_reads", "field.read item", 2)
+  expect_count(ir, "powers", " pow ", 2)
+end

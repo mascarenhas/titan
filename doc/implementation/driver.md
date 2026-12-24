@@ -228,11 +228,14 @@ For each dirty source module in `resolver.Graph`:
    against Clang 23.1 via `TCQ\6` only when `foreign import` is present).
 2. `lower.build` (`src/titan-compiler/lower/`) translates `CheckedModule` to
    semantic `tir.TirModule`, checked by `verifier.semantic`.
-3. `physical.lower` (`src/titan-compiler/physical.titan`) lowers semantic IR
+3. `opt.rewrite` (`src/titan-compiler/opt/`) rewrites the semantic module when
+   the build's [optimization policy](#titans-optimizer) enables it, and
+   otherwise returns it unchanged.
+4. `physical.lower_with` (`src/titan-compiler/physical.titan`) lowers semantic IR
    into ABI 3 physical `tir.TirModule` (hidden parameters, calling convention
    carriers, GC roots, write barriers, and outlined protection), checked by
    `verifier.physical` to mint a `verifier.VerifiedModule` proof.
-4. `llvm.open` + `Emitter:emit` (`src/titan-compiler/llvm/`) serializes the
+5. `llvm.open_configured` + `Emitter:emit` (`src/titan-compiler/llvm/`) serializes the
    verified physical IR—including the public `TTMD` section emitted by
    `llvm/provider.titan:Image:accessors` / `src/bridge/llvm_replay.c`
    (`.titan.meta` on ELF, `__TEXT,__titanmeta` on Mach-O, `.ttmeta` on COFF,
@@ -240,10 +243,57 @@ For each dirty source module in `resolver.Graph`:
    `TLE\2` to `libexec/titan/0.7/llvm-worker` (and companion C-ABI adapter
    units through `src/bridge/clang.cpp` when needed), receiving
    `backend.ObjectSet`.
-5. Unless `--no-source-records` is set, `objects.seal` appends the private
+6. Unless `--no-source-records` is set, `objects.seal` appends the private
    incremental source record (`.titan.source` on ELF/Wasm, `__TITAN,__src` on
    Mach-O, `.ttsrc` on COFF); `objects.for_link` strips this private record
    before linking or archiving.
+
+### Titan's optimizer
+
+`src/titan-compiler/opt/` rewrites verified Semantic TIR into equivalent, smaller
+Semantic TIR. LLVM cannot make these rewrites because lowering hides them behind
+runtime calls and root stores.
+
+`opt.select(spec, instrumented, requested)` picks the `opt.Policy`: `--opt` and
+`--no-opt` win; otherwise only a `production` target without `--test` or
+`--coverage` is optimized. `build.run_with` and `Session:build_with` take the
+policy. `build.run` and `Session:build` keep their behavior and never optimize.
+Every object recipe hashes `Policy:key()`, so builds with different policies
+never share an object. The emitter gets the matching `llvm.Policy` through
+`llvm.open_configured`. That policy does not change emission yet.
+
+| File | Contents |
+|---|---|
+| `opt.titan` | Policy, statistics, pass order, and which functions are eligible |
+| `analysis.titan` | The editable view of one function: reachable blocks, edges, dominators, and value replacement |
+| `effects.titan` | Which operations may be deleted, shared or evaluated |
+| `fold.titan` | Constant and branch folding, single-source block parameters, and dead-code removal |
+| `guards.titan` | Tests and checks that a dominating edge already answered |
+| `gvn.titan` | Sharing equal pure scalar results |
+| `clone.titan` | Building the new function with fresh identities |
+
+These rules keep a rewrite safe:
+
+- **The input is immutable.** A changed function is cloned. Every other function
+  is reused by reference, and Physical lowering verifies the whole result again.
+- **Some functions are skipped:** raw foreign bodies, scope-adoption helpers and
+  every function with a recovery region (`catch`, `defer` and scopes).
+- **An operation is rewritten only if `effects.titan` names it.** A type that
+  mentions a type parameter disqualifies it, because erasure can add a check.
+- **Folding is exact for every target.** Results that depend on the C library or
+  locale, NaN results, C overflow and other undefined C cases, and integer
+  division by zero stay at run time.
+- **A type test never replaces a conversion.** `2.0 is integer` is true, yet the
+  strict guard for `integer` rejects `2.0`.
+- **Uses of an implicit strict guard are neither added nor removed.** Physical
+  lowering decides from those uses whether to defer the check to an erased
+  parameter (`Graph:find_peeled`), and so where a wrong value raises.
+- **Only scalars are shared by value numbering,** so no object lives longer.
+
+`opt.SemanticEvidence` carries facts that TIR has no place for, keyed by the
+module's own inline frames. `physical.lower_with` returns them as
+`PhysicalEvidence`, keyed by the frames it created. Set `verify_each_pass` in a
+`Policy` to verify after every pass, as `opt_test` does.
 
 ### Batch planning
 
@@ -302,7 +352,7 @@ When `build.Product` is `Product.program(path, static_link)` (or
 
 - **Default build mode:** compiles roots to objects (`-c`), library providers,
   or a standalone executable (`--exe`, `--static`, `--incremental`, `-j`,
-  `--emit-llvm`, `--no-source-records`, `--no-uv-bootstrap`, `--c-source`,
+  `--opt`, `--no-opt`, `--emit-llvm`, `--no-source-records`, `--no-uv-bootstrap`, `--c-source`,
   `--print-c-objects`, `-X`, `-I`, `-D`, `-L`, `-l`, `--ldflag`,
   `--export-lib`, `--export-framework`, `--provider-support`,
   `--source-first`).

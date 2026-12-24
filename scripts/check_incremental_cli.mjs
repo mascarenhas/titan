@@ -112,6 +112,24 @@ const work = mkdtempSync(join(outRoot, 'inc-cli-'));
 const logPath = join(outRoot, 'incremental-cli.log');
 
 await runCases(logPath, [
+  ['cli.incremental.test_optimizer_policy_separates_objects', () => {
+    const cwd = mkdtempSync(join(outRoot, 'policy-'));
+    writeFileSync(join(cwd, 'folded.titan'), 'function answer(): integer return 2 + 3 * 4 end\n');
+    const profile = readFileSync(join(linuxPack, 'build-profile'), 'utf8').trim();
+    const reuses = (...flags) => {
+      const res = spawnSync(driver, ['--target-pack', linuxPack, '--incremental', '-c', '-v', '-o', 'out', '-t', '.', ...flags, 'folded'],
+        { cwd, env: baseEnv(), encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+      return (res.stdout + res.stderr).includes('reused folded');
+    };
+    assert.equal(reuses('--no-opt'), false);
+    assert.equal(reuses('--no-opt'), true);
+    assert.equal(reuses('--opt'), false, 'an unoptimized object satisfied --opt');
+    assert.equal(reuses('--opt'), true);
+    assert.equal(reuses('--no-opt', '--opt'), true, 'the last flag must win');
+    // Only a production build optimizes by default.
+    assert.equal(reuses(), profile === 'production');
+  }],
   ['cli.incremental.test_c_source_ineligible_shadows_and_errors', () => {
     const dir = join(work, 'shadows');
     const shadow = join(dir, 'shadow');

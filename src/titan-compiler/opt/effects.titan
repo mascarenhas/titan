@@ -1,0 +1,125 @@
+-- Permission to delete, share or evaluate an operation is granted here by name.
+-- `tir.effects` and `tir.settled` answer other questions: a `pure` conversion
+-- can still raise once erased, and a generic field read can gain a check.
+
+-- Erasure can put a checked crossing around any type that mentions a parameter.
+local function concrete(ty: types.Type): boolean
+  case ty
+  when parameter() then return false
+  when option(inner) then return concrete(inner)
+  when array(_, element) then return concrete(element)
+  when map(key, element) then return concrete(key) and concrete(element)
+  when nominal(_, arguments) then return all_concrete(arguments)
+  when callable(sig) then
+    if sig.vararg and not concrete(sig.vararg) then return false end
+    if sig.flex and not concrete(sig.flex) then return false end
+    return all_concrete(sig.inputs) and all_concrete(sig.results)
+  else return true end
+end
+
+local function all_concrete(items: const {types.Type}): boolean
+  for i = 1, #items do if not concrete(items[i]) then return false end end
+  return true
+end
+
+-- A value with no collectable part: keeping it longer costs no root and keeps
+-- no object alive.
+local function scalar(ty: types.Type): boolean
+  case ty
+  when boolean() then return true
+  when integer() then return true
+  when float() then return true
+  else return false end
+end
+
+local function is_record(ty: types.Type): boolean
+  case ty
+  when nominal(owner, arguments) then
+    if #arguments > 0 then return false end
+    case owner.kind when record_type() then return true end
+  end
+  return false
+end
+
+local function is_union(ty: types.Type): boolean
+  case ty
+  when nominal(owner, arguments) then
+    if #arguments > 0 then return false end
+    case owner.kind when union_type() then return true end
+  end
+  return false
+end
+
+-- Float `%` and `//` and `^` call libm, whose last bit differs between targets.
+local function exact_arithmetic(op: tir.Arithmetic, operand: types.Type): boolean
+  case op
+  when pow() then return false
+  when idiv() then return false
+  when mod() then return false
+  else return scalar(operand) end
+end
+
+-- Which operand a test compares with nil, and the answer that means "is nil".
+local function nil_test(op: tir.Op): (tir.Def?, boolean)
+  case op
+  when is_nil(input) then return input, true
+  when compare(predicate, left, right, mode) then
+    case mode
+    when raw() then
+      local when_equal = true
+      case predicate
+      when eq() then
+      when ne() then when_equal = false
+      else return nil, false end
+      case right.ty when nil_type() then return left, when_equal end
+      case left.ty when nil_type() then return right, when_equal end
+    end
+  end
+  return nil, false
+end
+
+local function pure_comparison(predicate: tir.Predicate, left: tir.Def, right: tir.Def, mode: types.Comparison): boolean
+  case mode
+  when numeric() then return true
+  when bytes() then
+    -- Ordering calls strcoll and depends on the process locale.
+    case predicate when eq() then return true when ne() then return true else return false end
+  when raw() then
+    case left.ty when nil_type() then return true end
+    case right.ty when nil_type() then return true end
+    return false
+  else return false end
+end
+
+-- An unused result of these operations leaves no trace of having been computed.
+local function removable(op: tir.Op, outputs: const {tir.Def}): boolean
+  for i = 1, #outputs do if not concrete(outputs[i].ty) then return false end end
+  case op
+  when constant() then return true
+  when c_constant() then return true
+  when add_wrap() then return true
+  when sub_wrap() then return true
+  when mul_wrap() then return true
+  when less_signed() then return true
+  when arithmetic(kind, left) then return exact_arithmetic(kind, left.ty)
+  when compare(predicate, left, right, mode) then
+    return concrete(left.ty) and concrete(right.ty) and pure_comparison(predicate, left, right, mode)
+  when unary() then return true
+  when is_nil(input) then return concrete(input.ty)
+  when string_length() then return true
+  when length(owner) then case owner.ty when array() then return concrete(owner.ty) else return false end
+  when convert(input, plan) then
+    if not concrete(input.ty) then return false end
+    case plan
+    when identity() then return true
+    when test() then return true
+    when wrap() then return true
+    when int_to_float() then return true
+    else return false end
+  when type_test(input) then return concrete(input.ty)
+  when field_read(owner) then return is_record(owner.ty)
+  when case_part(subject) then return is_union(subject.ty)
+  when c_compare() then return true
+  when c_truth() then return true
+  else return false end
+end

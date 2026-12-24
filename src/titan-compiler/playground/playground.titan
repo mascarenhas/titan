@@ -15,6 +15,7 @@ local llvm = import "titan-compiler.llvm"
 local lower = import "titan-compiler.lower"
 local metadata = import "titan-compiler.metadata"
 local objects = import "titan-compiler.objects"
+local opt = import "titan-compiler.opt"
 local physical = import "titan-compiler.physical"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
@@ -1210,6 +1211,25 @@ end
 
 function CaptureHost:close() end
 
+local function open_emitter(spec: target.TargetSpec, policy: opt.Policy): backend.Backend
+  const pack = target.TargetPack(spec, sdk_root, "", {}, {}, {}, {}, {}, {}, spec.abi_key)
+  return llvm.open_configured(pack, CaptureHost(), false, llvm.Policy(policy:enabled()))
+end
+
+local function lower_module(ir: tir.TirModule, policy: opt.Policy,
+                            cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>
+  case opt.rewrite(ir, policy, cancel)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(optimized) then
+    case physical.lower_with(optimized.module, optimized.evidence, cancel)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed(issues) then return diagnostic.Result.failed(issues)
+    when ok(lowered) then return diagnostic.Result.ok(lowered.module)
+    end
+  end
+end
+
 local function check_main_signature(view: types.InterfaceSnapshot): boolean
   for i = 1, #view.exports do
     case view.exports[i]
@@ -1304,9 +1324,8 @@ function Service:emit(files: {string: string}, identity_hex: string,
           {}, "", "", {}))
     end
 
-    const pack = target.TargetPack(self.bundle.target, sdk_root, "", {}, {}, {}, {}, {}, {}, self.bundle.target.abi_key)
-    const capture = CaptureHost()
-    const emitter = llvm.open(pack, capture, false)
+    const policy = opt.select(self.bundle.target, false, nil)
+    const emitter = open_emitter(self.bundle.target, policy)
     defer emitter:close()
 
     const units: {EmittedUnit} = {}
@@ -1319,7 +1338,7 @@ function Service:emit(files: {string: string}, identity_hex: string,
         for j = 1, #issues do out[j] = format_issue(issues[j]) end
         return diagnostic.Result.ok(EmitResult(out as const {PgDiagnostic}, {}, "", "", {}))
       when ok(sem) then
-        case physical.lower(sem, cancel)
+        case lower_module(sem, policy, cancel)
         when cancelled() then return diagnostic.Result.cancelled()
         when failed(issues) then
           const out: {PgDiagnostic} = {}

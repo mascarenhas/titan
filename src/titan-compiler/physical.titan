@@ -4,6 +4,7 @@ local iteration = import "iteration"
 local abi = import "titan-compiler.abi"
 local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
+local opt = import "titan-compiler.opt"
 local source = import "titan-compiler.source"
 local target = import "titan-compiler.target"
 local tir = import "titan-compiler.tir"
@@ -2753,7 +2754,8 @@ local function seal_pending(pending: const {Pending}, entry: tir.Block, homes: {
   end
 end
 
-local function lower_function(fn: tir.Func, destination: target.TargetSpec, owners: Owners, cancel: diagnostic.Cancel): tir.Func?
+local function lower_function(fn: tir.Func, destination: target.TargetSpec, owners: Owners, evidence: opt.SemanticEvidence,
+                              facts: PhysicalEvidence, cancel: diagnostic.Cancel): tir.Func?
   local sig: abi.Signature
   local state: tir.Def?, owner: tir.Def?
   case fn.role
@@ -2800,6 +2802,10 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
     seal_pending(sealed as const {Pending}, graph.blocks[fn.entry], graph.homes, graph.ssa_roots, has_inlines)
   end
   for i = 1, #graph.added do blocks[#blocks + 1] = graph.added[i] end
+  for semantic_frame, frame in iteration.pairs(graph.inlines) do
+    const name? = evidence.inline_names[semantic_frame]
+    if name then facts.inline_names[frame] = name end
+  end
   return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block},
                   graph.homes as const {tir.Home}, regions)
 end
@@ -2860,7 +2866,29 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
                        ir.method_sites, ir.local_surface, ir.coverage_enabled, ir.coverage, ir.coverage_build)
 end
 
+--- Facts about a lowered module, keyed by its own Physical identities.
+record PhysicalEvidence
+  const inline_names: {tir.InlineFrame: string}
+end
+
+--- A verified module with the evidence of the same lowering.
+record Lowered
+  const module: verifier.VerifiedModule
+  const evidence: PhysicalEvidence
+end
+
 function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>
+  case lower_with(ir, opt.SemanticEvidence({}), cancel)
+  when ok(lowered) then return diagnostic.Result.ok(lowered.module)
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end
+
+--- Lower an optimized module. Lowering gives every frame a new identity, so the
+-- optimizer's facts are translated here, once, for this module only.
+function lower_with(ir: tir.TirModule, evidence: opt.SemanticEvidence,
+                    cancel: diagnostic.Cancel): diagnostic.Result<|Lowered|>
   case verifier.semantic(ir, cancel)
   when failed(issues) then return diagnostic.Result.failed(issues)
   when cancelled() then return diagnostic.Result.cancelled()
@@ -2868,12 +2896,17 @@ function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<
   end
   const functions: {tir.Func} = {}
   const owners = collect(ir)
+  const facts = PhysicalEvidence({})
   for i = 1, #ir.functions do
-    const fn? = lower_function(ir.functions[i], ir.target, owners, cancel)
+    const fn? = lower_function(ir.functions[i], ir.target, owners, evidence, facts, cancel)
     if not fn then return diagnostic.Result.cancelled() end
     functions[i] = fn
   end
-  return verifier.physical(planned(ir, functions as const {tir.Func}), cancel)
+  case verifier.physical(planned(ir, functions as const {tir.Func}), cancel)
+  when ok(module) then return diagnostic.Result.ok(Lowered(module, facts))
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
 catch
   if error is abi.LayoutError then
     const reason = diagnostic.Reason.external(ir.name, "InvalidLayout", (error as abi.LayoutError).message)

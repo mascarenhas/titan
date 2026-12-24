@@ -40,10 +40,17 @@ interface Host
   function close()
 end
 
+--- What emission may do beyond the plain lowering of each operation.
+record Policy
+  -- Expand frequent runtime operations in line, ahead of their helper calls.
+  const inline_paths: boolean
+end
+
 local record Emitter
   const pack: targets.TargetPack
   const host: Host
   const emit_ir: boolean
+  const policy: Policy
   serial: integer
   closed: boolean
 end
@@ -79,7 +86,12 @@ local function matches(source_spec: targets.TargetSpec, pack: targets.TargetPack
 end
 
 function open(pack: targets.TargetPack, host: Host, emit_ir: boolean): backend.Backend
-  return Emitter(pack, host, emit_ir, 0, false)
+  return open_configured(pack, host, emit_ir, Policy(false))
+end
+
+--- Open an emitter with an explicit emission policy.
+function open_configured(pack: targets.TargetPack, host: Host, emit_ir: boolean, policy: Policy): backend.Backend
+  return Emitter(pack, host, emit_ir, policy, 0, false)
 end
 
 function Emitter:close()
@@ -108,7 +120,7 @@ function Emitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel
   if not matches(ir.target, self.pack) then
     return diagnostic.Result.failed({issue("LLVMTarget", "verified target differs from the selected pack")})
   end
-  const image = Image(ir.name, self.pack.spec)
+  const image = Image(ir.name, self.pack.spec, self.policy)
   defer image.out:close()
   case metadata.encode_public(ir.declared, self.pack.spec)
   when ok(envelope) then
@@ -137,7 +149,7 @@ function Emitter:launcher(entry: string, modules: const {backend.Module}, cancel
                           coverage_modules: (const {string})?): diagnostic.Result<|backend.ObjectFile|>
   if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
-  const image = Image("titan.launcher", self.pack.spec)
+  const image = Image("titan.launcher", self.pack.spec, self.policy)
   defer image.out:close()
   image:launcher(entry, modules, image_key, no_uv_bootstrap, coverage_modules)
   case self:submit(image, nil, {}, cancel)

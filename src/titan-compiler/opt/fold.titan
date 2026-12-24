@@ -1,0 +1,496 @@
+-- Evaluate operations on known scalars exactly as every target would. The
+-- compiler runs on one host and emits for others, so anything whose bits could
+-- differ (NaN payloads, libm, the locale) stays a run-time operation.
+local record Folder
+  const graph: Graph
+  const known: {tir.Def: types.Constant}
+end
+
+local function Folder:constant(def: tir.Def): types.Constant?
+  return self.known[self.graph:resolve(def)]
+end
+
+local function Folder:integers(a: tir.Def, b: tir.Def): (integer?, integer?)
+  const x?, y? = self:constant(a), self:constant(b)
+  if x == nil or y == nil then return nil, nil end
+  case x
+  when integer(left) then case y when integer(right) then return left, right end
+  end
+  return nil, nil
+end
+
+local function whole(n: integer): types.Constant return types.Constant.integer(n) end
+local function truth(b: boolean): types.Constant return types.Constant.boolean(b) end
+
+local function related(op: tir.Predicate, equal: boolean, less: boolean, unordered: boolean): types.Constant
+  if unordered then
+    case op when ne() then return truth(true) else return truth(false) end
+  end
+  case op
+  when eq() then return truth(equal)
+  when ne() then return truth(not equal)
+  when lt() then return truth(less)
+  when le() then return truth(less or equal)
+  when gt() then return truth(not less and not equal)
+  when ge() then return truth(not less)
+  end
+end
+
+local function integer_result(op: tir.Arithmetic, a: integer, b: integer): types.Constant?
+  case op
+  when add() then return whole(a + b)
+  when sub() then return whole(a - b)
+  when mul() then return whole(a * b)
+  when bit_and() then return whole(a & b)
+  when bit_or() then return whole(a | b)
+  when bit_xor() then return whole(a ~ b)
+  when shl() then return whole(a << b)
+  when shr() then return whole(a >> b)
+  -- Division by zero raises at run time, where a handler can see it.
+  when idiv() then if b ~= 0 then return whole(a // b) end
+  when mod() then if b ~= 0 then return whole(a % b) end
+  end
+  return nil
+end
+
+local function float_result(op: tir.Arithmetic, a: float, b: float): types.Constant?
+  local result = 0.0
+  case op
+  when add() then result = a + b
+  when sub() then result = a - b
+  when mul() then result = a * b
+  when div() then result = a / b
+  else return nil end
+  -- The sign of a generated NaN is visible in text and differs between targets.
+  if result ~= result then return nil end
+  return types.Constant.float(result)
+end
+
+-- C integers travel sign- or zero-extended in a Titan integer.
+local function c_extend(n: integer, bits: integer, signed: boolean): integer
+  if bits == 64 then return n end
+  const low = n & ((1 << bits) - 1)
+  if signed and low >> (bits - 1) ~= 0 then return low - (1 << bits) end
+  return low
+end
+
+local function c_integer(ty: types.Type): (integer?, boolean)
+  case ty
+  when foreign(ct) then
+    case (cmodel.normalized(ct))
+    when integer(_, bits, signed) then if bits <= 64 then return bits, signed end
+    end
+  end
+  return nil, false
+end
+
+-- Nil for every case C leaves undefined or implementation-defined.
+local function c_signed(op: tir.Arithmetic, a: integer, b: integer, bits: integer): integer?
+  local exact = 0
+  case op
+  when add() then
+    exact = a + b
+    if (a ~ exact) & (b ~ exact) < 0 then return nil end
+  when sub() then
+    exact = a - b
+    if (a ~ b) & (a ~ exact) < 0 then return nil end
+  when mul() then
+    exact = a * b
+    if a == -1 and b == math.mininteger or b == -1 and a == math.mininteger then return nil end
+    if a ~= 0 and exact // a ~= b or a ~= 0 and exact % a ~= 0 then return nil end
+  when div() then
+    if b == 0 or b == -1 and a == c_extend(1 << (bits - 1), bits, true) then return nil end
+    exact = a // b
+    if exact < 0 and exact * b ~= a then exact = exact + 1 end
+  when mod() then
+    const quotient? = c_signed(tir.Arithmetic.div(), a, b, bits)
+    if quotient == nil then return nil end
+    exact = a - quotient * b
+  when bit_and() then exact = a & b
+  when bit_or() then exact = a | b
+  when bit_xor() then exact = a ~ b
+  when shl() then
+    if a < 0 or b < 0 or b >= bits or a > math.maxinteger >> b then return nil end
+    exact = a << b
+  when shr() then
+    if a < 0 or b < 0 or b >= bits then return nil end
+    exact = a >> b
+  else return nil end
+  if c_extend(exact, bits, true) ~= exact then return nil end
+  return exact
+end
+
+local function c_unsigned(op: tir.Arithmetic, a: integer, b: integer, bits: integer): integer?
+  case op
+  when add() then return c_extend(a + b, bits, false)
+  when sub() then return c_extend(a - b, bits, false)
+  when mul() then return c_extend(a * b, bits, false)
+  when bit_and() then return a & b
+  when bit_or() then return a | b
+  when bit_xor() then return a ~ b
+  when shl() then if b >= 0 and b < bits then return c_extend(a << b, bits, false) end
+  when shr() then if b >= 0 and b < bits then return a >> b end
+  -- A 64-bit operand with its top bit set has no signed quotient to borrow.
+  when div() then if a >= 0 and b > 0 then return a // b end
+  when mod() then if a >= 0 and b > 0 then return a % b end
+  end
+  return nil
+end
+
+local function Folder:c_operands(a: tir.Def, b: tir.Def): (integer?, integer?, integer, boolean)
+  const x?, y? = self:integers(a, b)
+  const bits?, signed = c_integer(a.ty)
+  const other?, other_signed = c_integer(b.ty)
+  if x == nil or y == nil or bits == nil or other == nil then return nil, nil, 0, false end
+  return c_extend(x, bits, signed), c_extend(y, other, other_signed), bits, signed
+end
+
+local function Folder:c_binary(op: tir.Arithmetic, a: tir.Def, b: tir.Def): types.Constant?
+  const x?, y?, bits, signed = self:c_operands(a, b)
+  if x == nil or y == nil then return nil end
+  local result: integer?
+  if signed then result = c_signed(op, x, y, bits) else result = c_unsigned(op, x, y, bits) end
+  if result == nil then return nil end
+  return whole(result)
+end
+
+-- The value inside an Option or dynamic value built in this function.
+local function Graph:wrapped(def: tir.Def): tir.Def?
+  const op? = self.producers[self:resolve(def)]
+  if op == nil then return nil end
+  case op
+  when convert(input, plan) then
+    case plan when wrap() then return self:resolve(input) end
+  end
+  return nil
+end
+
+-- Whether a value is nil, from its type, its own constant or what it wraps.
+local function Folder:nil_state(def: tir.Def): boolean?
+  const value = self.graph:resolve(def)
+  case value.ty when nil_type() then return true end
+  if not concrete(value.ty) then return nil end
+  if not value.ty:accepts_nil() then return false end
+  const inner? = self.graph:wrapped(value)
+  if inner then return self:nil_state(inner) end
+  return nil
+end
+
+local function Folder:truthiness(def: tir.Def): boolean?
+  const value = self.graph:resolve(def)
+  const constant? = self.known[value]
+  if constant then
+    case constant
+    when nil_value() then return false
+    when boolean(b) then return b
+    else return true end
+  end
+  const absent? = self:nil_state(value)
+  if absent == true then return false end
+  if absent == false and always_true(value.ty) then return true end
+  const inner? = self.graph:wrapped(value)
+  if inner then return self:truthiness(inner) end
+  return nil
+end
+
+local function Folder:comparison(op: tir.Predicate, a: tir.Def, b: tir.Def, mode: types.Comparison): types.Constant?
+  const x?, y? = self:constant(a), self:constant(b)
+  if x == nil or y == nil then return nil end
+  case mode
+  when numeric() then
+    -- A mixed pair compares exactly at run time; only matching carriers fold.
+    case x
+    when integer(left) then
+      case y when integer(right) then return related(op, left == right, left < right, false) end
+    when float(left) then
+      case y
+      when float(right) then
+        return related(op, left == right, left < right, left ~= left or right ~= right)
+      end
+    end
+  when bytes() then
+    case x
+    when string(left) then
+      case y
+      when string(right) then
+        case op
+        when eq() then return truth(left == right)
+        when ne() then return truth(left ~= right)
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function Folder:evaluate(op: tir.Op, output: tir.Def): types.Constant?
+  const tested?, when_nil = nil_test(op)
+  if tested then
+    const state? = self:nil_state(tested)
+    if state == nil then return nil end
+    return truth(state == when_nil)
+  end
+  case op
+  when add_wrap(a, b) then return self:titan_integer(tir.Arithmetic.add(), a, b)
+  when sub_wrap(a, b) then return self:titan_integer(tir.Arithmetic.sub(), a, b)
+  when mul_wrap(a, b) then return self:titan_integer(tir.Arithmetic.mul(), a, b)
+  when less_signed(a, b) then
+    const x?, y? = self:integers(a, b)
+    if x ~= nil and y ~= nil then return truth(x < y) end
+  when arithmetic(kind, a, b) then
+    case a.ty when integer() then return self:titan_integer(kind, a, b) end
+    const x?, y? = self:constant(a), self:constant(b)
+    if x == nil or y == nil then return nil end
+    case x
+    when float(left) then case y when float(right) then return float_result(kind, left, right) end
+    end
+  when compare(kind, a, b, mode) then return self:comparison(kind, a, b, mode)
+  when unary(kind, input) then
+    const x? = self:constant(input)
+    if x == nil then return nil end
+    case x
+    when integer(n) then case kind when bit_not() then return whole(~n) end
+    when float(n) then case kind when negate() then if n == n then return types.Constant.float(-n) end end
+    when boolean(b) then case kind when logical_not() then return truth(not b) end
+    end
+  when string_length(input) then
+    const x? = self:constant(input)
+    if x then case x when string(text) then return whole(#text) end end
+  when convert(input, plan) then
+    case plan
+    when test() then
+      const state? = self:truthiness(input)
+      if state ~= nil then return truth(state) end
+    when int_to_float() then
+      const x? = self:constant(input)
+      if x then case x when integer(n) then return types.Constant.float(n) end end
+    end
+  when c_binary(kind, a, b) then return self:c_binary(kind, a, b)
+  when c_unary(kind, input) then
+    const x? = self:constant(input)
+    const bits?, signed = c_integer(input.ty)
+    if x == nil or bits == nil then return nil end
+    case x
+    when integer(n) then
+      const operand = c_extend(n, bits, signed)
+      case kind
+      when negate() then
+        if not signed then return whole(c_extend(-operand, bits, false)) end
+        const result? = c_signed(tir.Arithmetic.sub(), 0, operand, bits)
+        if result ~= nil then return whole(result) end
+      when bit_not() then return whole(c_extend(~operand, bits, signed))
+      end
+    end
+  when c_compare(kind, a, b) then
+    const x?, y?, _, signed = self:c_operands(a, b)
+    if x == nil or y == nil then return nil end
+    return related(kind, x == y, (signed and x < y) or (not signed and math.ult(x, y)), false)
+  when c_truth(input) then
+    const x? = self:constant(input)
+    const bits?, signed = c_integer(input.ty)
+    if x == nil or bits == nil then return nil end
+    case x when integer(n) then return truth(c_extend(n, bits, signed) ~= 0) end
+  when from_foreign(input) then
+    -- An unsigned 64-bit value can exceed the integer range and then raises.
+    const x? = self:constant(input)
+    const bits?, signed = c_integer(input.ty)
+    if x == nil or bits == nil or bits == 64 and not signed then return nil end
+    case output.ty
+    when integer() then case x when integer(n) then return whole(c_extend(n, bits, signed)) end
+    end
+  end
+  return nil
+end
+
+local function Folder:titan_integer(op: tir.Arithmetic, a: tir.Def, b: tir.Def): types.Constant?
+  const x?, y? = self:integers(a, b)
+  if x == nil or y == nil then return nil end
+  return integer_result(op, x, y)
+end
+
+-- An operation that only renames its input: an identity conversion, or taking
+-- back what a wrap put into an Option.
+local function Folder:renames(op: tir.Op, output: tir.Def): tir.Def?
+  case op
+  when convert(input, plan) then
+    local source: tir.Def? = nil
+    case plan
+    when identity() then source = self.graph:resolve(input)
+    when present() then
+      source = self.graph:wrapped(input)
+    end
+    if source and concrete(source.ty) and source.ty:same(output.ty) then return source end
+  end
+  return nil
+end
+
+-- A parameter that receives one value on every edge is that value. An edge-only
+-- result needs the parameter as its name.
+local function Graph:forward(node: Node)
+  if #node.incoming == 0 then return end
+  for i = 1, #node.body.parameters do
+    const param = node.body.parameters[i]
+    if not node.dropped[i] and not self.pinned[param] then
+      local only: tir.Def?
+      local single = true
+      for j = 1, #node.incoming do
+        const argument = self:resolve(node.incoming[j].edge.arguments[i])
+        if argument ~= param then
+          if only and only ~= argument then single = false end
+          only = argument
+        end
+      end
+      if single and only and not self.exits[only] and not self.pinned[only] and self:same_frame(only, node) then
+        self:replace(param, only)
+        node.dropped[i] = true
+        self.stats.dead_removed = self.stats.dead_removed + 1
+      end
+    end
+  end
+end
+
+local function constant_op(item: types.Constant, ty: types.Type): tir.Op
+  case ty when foreign() then return tir.Op.c_constant(item) end
+  return tir.Op.constant(item)
+end
+
+local function Folder:instructions(node: Node)
+  const graph = self.graph
+  const code: {tir.Inst} = {}
+  for i = 1, #node.code do
+    const inst = node.code[i]
+    local kept: tir.Inst? = inst
+    if #inst.outputs == 1 then
+      const output = inst.outputs[1]
+      local literal: types.Constant?
+      case inst.op
+      when constant(item) then literal = item
+      when c_constant(item) then literal = item
+      else
+        if not graph:reads_pinned(inst.op) then
+          const result? = self:evaluate(inst.op, output)
+          if result then
+            literal = result
+            const op = constant_op(result, output.ty)
+            kept, graph.producers[output] = tir.Inst(inst.outputs, op, inst.span), op
+            graph.stats.const_folded = graph.stats.const_folded + 1
+          else
+            const source? = self:renames(inst.op, output)
+            if source and graph:same_frame(source, node) then
+              graph:replace(output, source)
+              kept = nil
+              graph.stats.const_folded = graph.stats.const_folded + 1
+            end
+          end
+        end
+      end
+      if literal then self.known[output] = literal end
+    end
+    if kept then code[#code + 1] = kept end
+  end
+  node.code = code
+end
+
+local function Folder:invocation(node: Node)
+  const graph = self.graph
+  case node.term
+  when invoke(op, normal, failure, abandon, span) then
+    if #normal.produced ~= 1 or not graph:settles(failure, abandon) or graph:reads_pinned(op) then return end
+    const produced = normal.produced[1]
+    const result? = self:evaluate(op, produced)
+    if result then
+      const value = tir.Def(produced.ty, nil, span)
+      const made = constant_op(result, produced.ty)
+      node.code[#node.code + 1] = tir.Inst({value}, made, span)
+      graph.sites[value], graph.producers[value], self.known[value] = node, made, result
+      graph:replace(produced, value)
+    else
+      const source? = self:renames(op, produced)
+      if not source or not graph:same_frame(source, node) then return end
+      graph:replace(produced, source)
+    end
+    node.term = tir.Term.jump(normal.continuation)
+    graph.stats.const_folded = graph.stats.const_folded + 1
+  end
+end
+
+local function Graph:fold()
+  const folder = Folder(self, {})
+  const edits: {Redirect} = {}
+  for i = 1, #self.order do
+    const node = self.order[i]
+    self:forward(node)
+    folder:instructions(node)
+    folder:invocation(node)
+    case node.term
+    when branch(condition, yes, no) then
+      const state? = folder:truthiness(condition)
+      if state ~= nil then edits[#edits + 1] = Redirect(node, node.term, state and yes or no) end
+    end
+  end
+  self:connect()
+  self:redirect(edits)
+end
+
+-- Delete unused pure operations and the parameters only they consumed.
+local function Graph:prune()
+  const uses: {tir.Def: integer} = {}
+  const count = function(def: tir.Def)
+    const value = self:resolve(def)
+    uses[value] = (uses[value] or 0) + 1
+  end
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.code do node.code[j].op:each_input(count) end
+    node.term:each_input(count)
+    for j = 1, #node.outgoing do
+      const arc = node.outgoing[j]
+      for k = 1, #arc.edge.arguments do
+        if not arc.dest.dropped[k] then count(arc.edge.arguments[k]) end
+      end
+    end
+  end
+  const discard = function(def: tir.Def)
+    const value = self:resolve(def)
+    uses[value] = uses[value] - 1
+  end
+  -- Consumers follow producers in reverse postorder except around a loop, so
+  -- one backward sweep finds whole dead chains.
+  for i = #self.order, 1, -1 do
+    const node = self.order[i]
+    const code: {tir.Inst} = {}
+    for j = #node.code, 1, -1 do
+      const inst = node.code[j]
+      local dead = removable(inst.op, inst.outputs) and not self:reads_pinned(inst.op)
+      for k = 1, #inst.outputs do if (uses[inst.outputs[k]] or 0) > 0 then dead = false end end
+      if dead then
+        inst.op:each_input(discard)
+        self.stats.dead_removed = self.stats.dead_removed + 1
+      else code[#code + 1] = inst end
+    end
+    const forward: {tir.Inst} = {}
+    for j = #code, 1, -1 do forward[#forward + 1] = code[j] end
+    node.code = forward
+    self:drop_unused(node, uses, discard)
+  end
+end
+
+local function Graph:drop_unused(node: Node, uses: {tir.Def: integer}, discard: function(tir.Def): ())
+  if node.block == self.fn.entry then return end
+  for i = 1, #node.body.parameters do
+    const param = node.body.parameters[i]
+    if not node.dropped[i] and (uses[param] or 0) == 0 and not self.pinned[param] then
+      -- A continuation parameter can be the verifier's evidence of an allocation.
+      local plain = true
+      for j = 1, #node.incoming do
+        const argument = self:resolve(node.incoming[j].edge.arguments[i])
+        if node.incoming[j].exit or self.pinned[argument] then plain = false end
+      end
+      if plain then
+        for j = 1, #node.incoming do discard(node.incoming[j].edge.arguments[i]) end
+        node.dropped[i] = true
+        self.stats.dead_removed = self.stats.dead_removed + 1
+      end
+    end
+  end
+end

@@ -13,7 +13,7 @@ const provider = join(root, 'lib/titan/0.6');
 const consumer = join(root, 'consumer');
 const compiler = join(sdk, 'bin/titanc');
 const roots = ['source', 'diagnostic', 'sha256', 'target', 'syntax', 'parser', 'cmodel', 'bridge', 'clang',
-  'types', 'checker', 'analysis', 'abi', 'tir', 'verifier', 'lower', 'physical', 'metaread', 'metadata',
+  'types', 'checker', 'analysis', 'abi', 'tir', 'verifier', 'lower', 'opt', 'physical', 'metaread', 'metadata',
   'backend', 'llvm', 'objects', 'resolver', 'browsertrace', 'build', 'driver'].map(name => `titan-compiler.${name}`);
 const run = (command, args, options = {}) => execFileSync(command, args, { stdio: 'inherit', ...options });
 mkdirSync(consumer, { recursive: true });

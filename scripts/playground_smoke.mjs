@@ -386,8 +386,20 @@ end
       }
       const { units } = await sharedCompiler.emit(files, '0'.repeat(64));
       const payload = units.find((unit) => unit.name === 'main').payload;
-      assert.equal(seen.tlb.sha256, sha256Hex(payload));
-      assert.equal(seen.tlb.bytes, payload.length);
+      // `emit` optimizes exactly when the bundle is a production one.
+      const optimized = await sharedCompiler.inspect_tir_opt(files);
+      const plain = await sharedCompiler.inspect_tir_opt(files, '', false);
+      assert.deepEqual([optimized.optimized, plain.optimized], [true, false]);
+      assert.deepEqual([plain.semantic, plain.physical, plain.tlb], [seen.semantic, seen.physical, seen.tlb]);
+      assert.deepEqual(optimized.opt_stats.map((stat) => stat.name), plain.opt_stats.map((stat) => stat.name));
+      const emitted = [optimized, plain].find((view) => view.tlb.sha256 === sha256Hex(payload));
+      assert.ok(emitted, 'emit matches neither view');
+      assert.equal(emitted.tlb.bytes, payload.length);
+      const arithmetic = { 'main.titan': 'function main(_: {string}): integer\n  return 2 + 3 * 4 - 14\nend\n' };
+      const folded = await sharedCompiler.inspect_tir_opt(arithmetic);
+      assert.ok(folded.opt_stats.find((stat) => stat.name === 'const_folded').count > 0);
+      assert.ok(folded.semantic[0].inst_total < (await sharedCompiler.inspect_tir(arithmetic)).semantic[0].inst_total);
+      await assert.rejects(sharedCompiler.inspect_tir_opt(files, '', 1), TypeError);
       assert.ok(seen.timings.llvm_ms > 0 && seen.timings.total_ms >= seen.timings.llvm_ms);
 
       // A generated source is not in `files`, so its spans carry no editor offsets.

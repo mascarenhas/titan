@@ -1,0 +1,218 @@
+function test_dominated_presence_checks_run_once(_: test.Context)
+  const ir = optimize([[
+record Node
+  const id: integer
+  next: Node?
+end
+function guards(node: Node?): integer
+  local total = 0
+  if node ~= nil then
+    total = total + node.id
+    if node ~= nil then total = total + node.id end
+    total = total + node.id
+  end
+  return total
+end
+function joined(node: Node?, flag: boolean): integer
+  if flag then
+    if node == nil then return 0 end
+  end
+  return node.id
+end
+]]).module
+  expect_count(ir, "guards", "require.present", 1)
+  expect_count(ir, "guards", " ne ", 1)
+  -- Only one of the two paths into the join proved anything.
+  expect_count(ir, "joined", "require.present", 1)
+end
+
+function test_repeated_tests_of_one_value_fold(_: test.Context)
+  const ir = optimize([[
+record Node
+  const id: integer
+end
+function tests(v: value): integer
+  if v is integer then
+    if v is integer then return 1 end
+    if v == nil then return 2 end
+    return 3
+  end
+  if v is integer then return 4 end
+  if v is Node then
+    if not (v is Node) then return 5 end
+    return 6
+  end
+  return 7
+end
+]]).module
+  expect_count(ir, "tests", "is integer", 1)
+  expect_count(ir, "tests", "is demo.Node", 1)
+  expect_count(ir, "tests", " eq ", 0)
+  expect_count(ir, "tests", "const 2\n", 0)
+  expect_count(ir, "tests", "const 5\n", 0)
+end
+
+-- `2.0 is integer` holds and "text" is a boolean condition, yet both fail the
+-- strict guard. A record test cannot tell a record from its Interface wrapper.
+function test_type_tests_never_replace_conversions(_: test.Context)
+  const ir = optimize([[
+record Node
+  const id: integer
+end
+function strict_integer(v: value): integer
+  if v is integer then
+    local exact: integer = v
+    return exact
+  end
+  return 0
+end
+function strict_boolean(v: value): boolean
+  if v is boolean then
+    local exact: boolean = v
+    return exact
+  end
+  return false
+end
+function record_value(v: value): integer
+  if v is Node then
+    local node: Node = v
+    return node.id
+  end
+  return 0
+end
+function casts(v: value): integer
+  return (v as integer) + (v as integer)
+end
+]]).module
+  expect_count(ir, "strict_integer", "guard.strict integer", 1)
+  expect_count(ir, "strict_boolean", "guard.strict boolean", 1)
+  expect_count(ir, "record_value", "guard.strict demo.Node", 1)
+  expect_count(ir, "casts", "coerce.dynamic integer", 1)
+end
+
+-- Each conversion to an Interface makes a wrapper with its own identity, and a
+-- value can become an Interface between two tests.
+function test_interface_conversions_and_tests_are_not_shared(_: test.Context)
+  const ir = optimize([[
+interface Named
+  function name(): string
+end
+function wrappers(v: value): boolean
+  local a: Named = v
+  local b: Named = v
+  return a == b
+end
+function witnessed(v: value, change: function(): ()): integer
+  if v is Named then
+    change()
+    if v is Named then return 1 end
+    return 2
+  end
+  return 3
+end
+]]).module
+  expect_count(ir, "wrappers", "guard.strict demo.Named", 2)
+  expect_count(ir, "witnessed", "is demo.Named", 2)
+end
+
+function test_nested_case_uses_the_active_arm(_: test.Context)
+  const ir = optimize([[
+union Shape
+  dot(integer)
+  line(first: integer, second: integer)
+  none()
+end
+function area(shape: Shape): integer
+  case shape
+  when line(a, b) then
+    case shape
+    when line(c, d) then return a * d + b * c
+    else return -1 end
+  else
+    case shape
+    when dot(n) then return n
+    else return -2 end
+  end
+end
+]]).module
+  -- The outer default arm says only which variant it is not.
+  expect_count(ir, "area", "select.variant", 2)
+  expect_count(ir, "area", "const 1\n", 0)
+end
+
+local function block_with(parameters: const {tir.Def}, code: const {tir.Inst}, term: tir.Term, at: source.Span): tir.Block
+  const block = tir.Block(at)
+  block:seal(tir.Body(parameters, code, term, nil, nil, nil))
+  return block
+end
+
+-- One implicit strict guard whose result is used on both sides of a known
+-- branch, or on the surviving side only.
+local function guarded(both: boolean): tir.TirModule
+  const base = semantic("function f(v: value): integer local n: integer = v; return n end")
+  const fn = base.functions[1]
+  const at = fn.entry.span
+  const integer_type, value_type = types.Type.integer(), types.Type.value()
+  const input = tir.Def(value_type, nil, at)
+  const result, number = tir.Def(integer_type, nil, at), tir.Def(integer_type, nil, at)
+  const failure, trace = tir.Def(value_type, nil, at), tir.Def(types.Type.string(), nil, at)
+  const raised, raised_trace = tir.Def(value_type, nil, at), tir.Def(types.Type.string(), nil, at)
+  const flag, zero = tir.Def(types.Type.boolean(), nil, at), tir.Def(integer_type, nil, at)
+  const sink = block_with({raised, raised_trace}, {}, tir.Term.propagate(raised, raised_trace), at)
+  const kept = block_with({}, {}, tir.Term.ret({number}), at)
+  const lost = block_with({}, {tir.Inst({zero}, tir.Op.constant(types.Constant.integer(0)), at)},
+                          tir.Term.ret({both and number or zero}), at)
+  const middle = block_with({number}, {tir.Inst({flag}, tir.Op.constant(types.Constant.boolean(true)), at)},
+                            tir.Term.branch(flag, tir.Edge(kept, {}), tir.Edge(lost, {})), at)
+  const convert = tir.Op.convert(input, types.Conversion.strict(integer_type), true)
+  const entry = block_with({input}, {}, tir.Term.invoke(convert, tir.ExitEdge({result}, tir.Edge(middle, {result})),
+                                                        tir.ExitEdge({failure, trace}, tir.Edge(sink, {failure, trace})), nil, at), at)
+  const body = tir.Func(fn.symbol, fn.role, nil, entry, {entry, middle, kept, lost, sink}, {}, {})
+  return opt.with_functions(base, {body})
+end
+
+-- Physical lowering drops such a guard when it has a single use, so removing
+-- the other use would silently accept a value that used to raise.
+function test_guard_uses_survive_branch_folding(_: test.Context)
+  const shared = ok(opt.rewrite(guarded(true), checked, active))
+  same(shared.stats.branches_folded, 0)
+  expect_count(shared.module, "f", "branch", 1)
+  const single = ok(opt.rewrite(guarded(false), checked, active))
+  same(single.stats.branches_folded, 1)
+  expect_count(single.module, "f", "guard.strict integer", 1)
+end
+
+local const ingress_source = [[
+local function skip<|T|>(_: T): integer return 11 end
+local function both<|T|>(_: T, _: T): integer return 12 end
+local function pair(v: value): (value, value) return v, v end
+local function any(v: value): (...: value) return v, v end
+function fixed2(v: value): integer if 1 < 2 then return both<|integer|>(pair(v)) end; return 0 end
+function flex1(v: value): integer local n = 2 * 3; return n + skip<|integer|>(any(v)) end
+function plain(v: value): integer local x: integer = v; if 2 < 1 then return x end; return skip<|integer|>(x) end
+function cast1(v: value): integer return skip<|integer|>(v as integer) + (v as integer) end
+]]
+
+local function checks(ir: tir.TirModule): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    local count = 0
+    for j = 1, #fn.blocks do
+      case fn.blocks[j]:body().terminator
+      when invoke(op) then
+        case op when convert(_, plan) then case plan when strict() then count = count + 1 end end
+      end
+    end
+    out:write(fn.symbol.name .. "=" .. count .. " ")
+  end
+  return out:drain()
+end
+
+function test_erased_ingress_keeps_its_checks(_: test.Context)
+  const ir = semantic(ingress_source)
+  const result = optimize(ingress_source)
+  test.assert(result.stats:total() > 0)
+  same(checks(ok(physical.lower(result.module, active)).ir), checks(ok(physical.lower(ir, active)).ir))
+end

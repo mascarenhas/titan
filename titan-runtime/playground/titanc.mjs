@@ -362,6 +362,13 @@ export async function openCompiler(options) {
     span: inspectedSpan(known, fn.span),
   });
 
+  const inspection = (known, value) => ({
+    ...value,
+    diagnostics: value.diagnostics.map((item) => diagnostic(known, item)),
+    semantic: value.semantic.map((fn) => inspectedFunction(known, fn)),
+    physical: value.physical.map((fn) => inspectedFunction(known, fn)),
+  });
+
   const cursorArguments = (known, at) => {
     if (!at || typeof at !== 'object') throw new TypeError('cursor must be { path, offset }');
     const text = known.get(at.path);
@@ -434,12 +441,17 @@ export async function openCompiler(options) {
       if (typeof moduleName !== 'string') throw new TypeError('inspect_tir module name must be a string');
       const known = texts(files);
       const { value } = await rpc(['inspect_tir', moduleName, ...fileArguments(known)]);
-      return {
-        ...value,
-        diagnostics: value.diagnostics.map((item) => diagnostic(known, item)),
-        semantic: value.semantic.map((fn) => inspectedFunction(known, fn)),
-        physical: value.physical.map((fn) => inspectedFunction(known, fn)),
-      };
+      return inspection(known, value);
+    },
+
+    // The same, before or after Titan's own optimizer, with `optimized`,
+    // `opt_ms` and one `{ name, count }` in `opt_stats` per kind of rewrite.
+    async inspect_tir_opt(files, moduleName = '', optimize = true) {
+      if (typeof moduleName !== 'string') throw new TypeError('inspect_tir_opt module name must be a string');
+      if (typeof optimize !== 'boolean') throw new TypeError('inspect_tir_opt optimize must be a boolean');
+      const known = texts(files);
+      const { value } = await rpc(['inspect_tir_opt', moduleName, optimize ? '1' : '0', ...fileArguments(known)]);
+      return inspection(known, value);
     },
 
     async generate_dts(files) {

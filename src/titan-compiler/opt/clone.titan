@@ -1,0 +1,364 @@
+-- Publish an edited view as a new function. Every identity is fresh, so the
+-- clone and the original can be lowered side by side: first allocate blocks,
+-- definitions, homes, regions and frames, then seal bodies that refer to them.
+local record Cloner
+  const graph: Graph
+  const blocks: {tir.Block: tir.Block}
+  const defs: {tir.Def: tir.Def}
+  const homes: {tir.Home: tir.Home}
+  const regions: {tir.Region: tir.Region}
+  const frames: {tir.InlineFrame: tir.InlineFrame}
+end
+
+local function Cloner:declare(items: const {tir.Def}): const {tir.Def}
+  const copies: {tir.Def} = {}
+  for i = 1, #items do
+    const copy = tir.Def(items[i].ty, items[i].rep, items[i].span)
+    copies[i], self.defs[items[i]] = copy, copy
+  end
+  return copies as const {tir.Def}
+end
+
+local function Cloner:def(def: tir.Def): tir.Def
+  return self.defs[self.graph:resolve(def)]
+end
+
+local function Cloner:maybe_def(def: tir.Def?): tir.Def?
+  if def then return self:def(def) end
+  return nil
+end
+
+local function Cloner:all(items: const {tir.Def}): const {tir.Def}
+  const mapped: {tir.Def} = {}
+  for i = 1, #items do mapped[i] = self:def(items[i]) end
+  return mapped as const {tir.Def}
+end
+
+local function Cloner:home(home: tir.Home): tir.Home
+  const known? = self.homes[home]
+  if known then return known end
+  local kind = home.kind
+  case kind
+  when tail_backing(roots) then if roots then kind = tir.HomeKind.tail_backing(self:home(roots)) end
+  end
+  const copy = tir.Home(home.ty, kind, home.span)
+  self.homes[home] = copy
+  return copy
+end
+
+local function Cloner:maybe_home(home: tir.Home?): tir.Home?
+  if home then return self:home(home) end
+  return nil
+end
+
+local function Cloner:all_homes(items: const {tir.Home}): const {tir.Home}
+  const mapped: {tir.Home} = {}
+  for i = 1, #items do mapped[i] = self:home(items[i]) end
+  return mapped as const {tir.Home}
+end
+
+local function Cloner:region(region: tir.Region): tir.Region
+  const known? = self.regions[region]
+  if known then return known end
+  local parent: tir.Region?, handler: tir.Block?, cleanup: tir.Block? = nil, nil, nil
+  if region.parent then parent = self:region(region.parent) end
+  if region.handler then handler = self.blocks[region.handler] end
+  if region.cleanup then cleanup = self.blocks[region.cleanup] end
+  const copy = tir.Region(parent, handler, cleanup, nil)
+  self.regions[region] = copy
+  const live? = region:live_homes()
+  if live then copy:seal_homes(self:all_homes(live)) end
+  return copy
+end
+
+local function Cloner:flex(output: tir.Flex?): tir.Flex?
+  if not output then return nil end
+  return tir.Flex(self:home(output.home), output.want, self:maybe_home(output.inherit), output.prefix)
+end
+
+local function Cloner:frame(frame: tir.InlineFrame?): tir.InlineFrame?
+  if not frame then return nil end
+  const known? = self.frames[frame]
+  if known then return known end
+  const copy = tir.InlineFrame(self:frame(frame.parent), frame.declaration, frame.call_site, frame.signature,
+                               self:maybe_home(frame.input), self:flex(frame.output), self:frame(frame.root_parent))
+  self.frames[frame] = copy
+  return copy
+end
+
+local function Cloner:origin(origin: tir.RunSource): tir.RunSource
+  case origin
+  when dots(input) then return tir.RunSource.dots(self:maybe_home(input))
+  when array(base) then return tir.RunSource.array(self:def(base))
+  when map(base) then return tir.RunSource.map(self:def(base))
+  when buffer(home) then return tir.RunSource.buffer(self:home(home))
+  end
+end
+
+local function Cloner:run(run: tir.Run): tir.Run
+  return tir.Run(self:origin(run.source), run.element, self:def(run.first), self:def(run.count))
+end
+
+local function Cloner:append(rest: tir.Append?): tir.Append?
+  if not rest then return nil end
+  return tir.Append(self:run(rest.run), rest.plan)
+end
+
+local function Cloner:place(place: tir.ScopePlace): tir.ScopePlace
+  case place
+  when local_storage(home) then return tir.ScopePlace.local_storage(self:home(home))
+  when owned_storage(owner) then return tir.ScopePlace.owned_storage(self:def(owner))
+  when field(owner, field) then return tir.ScopePlace.field(self:def(owner), field)
+  end
+end
+
+local function Cloner:action(action: tir.Action): tir.Action
+  case action
+  when return_saved(values, flex) then return tir.Action.return_saved(self:all_homes(values), self:maybe_home(flex))
+  when propagate(failure, trace) then return tir.Action.propagate(self:home(failure), self:home(trace))
+  else return action end
+end
+
+local function Cloner:captures(values: const {tir.CaptureSource}): const {tir.CaptureSource}
+  const mapped: {tir.CaptureSource} = {}
+  for i = 1, #values do
+    case values[i]
+    when copy(input) then mapped[i] = tir.CaptureSource.copy(self:def(input))
+    when cell(home) then mapped[i] = tir.CaptureSource.cell(self:home(home))
+    end
+  end
+  return mapped as const {tir.CaptureSource}
+end
+
+local function Cloner:literal(fields: const {tir.CInit}): const {tir.CInit}
+  const mapped: {tir.CInit} = {}
+  for i = 1, #fields do mapped[i] = tir.CInit(fields[i].field, self:def(fields[i].input)) end
+  return mapped as const {tir.CInit}
+end
+
+local const not_semantic = "the verifier accepted a physical operation in Semantic TIR"
+
+-- Exhaustive on purpose: a new operation must decide what it refers to.
+local function Cloner:op(op: tir.Op): tir.Op
+  case op
+  when constant() then return op
+  when add_wrap(a, b) then return tir.Op.add_wrap(self:def(a), self:def(b))
+  when sub_wrap(a, b) then return tir.Op.sub_wrap(self:def(a), self:def(b))
+  when mul_wrap(a, b) then return tir.Op.mul_wrap(self:def(a), self:def(b))
+  when less_signed(a, b) then return tir.Op.less_signed(self:def(a), self:def(b))
+  when arithmetic(kind, a, b) then return tir.Op.arithmetic(kind, self:def(a), self:def(b))
+  when compare(kind, a, b, mode) then return tir.Op.compare(kind, self:def(a), self:def(b), mode)
+  when unary(kind, input) then return tir.Op.unary(kind, self:def(input))
+  when is_nil(input) then return tir.Op.is_nil(self:def(input))
+  when length(owner) then return tir.Op.length(self:def(owner))
+  when for_init(first, last, step, mode) then
+    return tir.Op.for_init(self:def(first), self:def(last), self:def(step), mode)
+  when for_step(index, last, step, remaining) then
+    return tir.Op.for_step(self:def(index), self:def(last), self:def(step), self:maybe_def(remaining))
+  when number_text(input) then return tir.Op.number_text(self:def(input))
+  when concat(parts) then return tir.Op.concat(self:all(parts))
+  when string_length(input) then return tir.Op.string_length(self:def(input))
+  when convert(input, plan, implicit) then return tir.Op.convert(self:def(input), plan, implicit)
+  when load(home) then return tir.Op.load(self:home(home))
+  when store(home, input) then return tir.Op.store(self:home(home), self:def(input))
+  when address(home) then return tir.Op.address(self:home(home))
+  when direct(callee, receiver, arguments, application, input, output) then
+    return tir.Op.direct(callee, self:maybe_def(receiver), self:all(arguments), application, self:maybe_home(input),
+                         self:flex(output))
+  when indirect(callee, signature, arguments, request, input, output, raw_tail) then
+    return tir.Op.indirect(self:def(callee), signature, self:all(arguments), request, self:maybe_home(input),
+                           self:flex(output), self:append(raw_tail))
+  when dots_count(input) then return tir.Op.dots_count(self:maybe_home(input))
+  when run_range(origin, element, lower, upper) then
+    return tir.Op.run_range(self:origin(origin), element, self:maybe_def(lower), self:maybe_def(upper))
+  when run_read(run, index, nil_fill) then return tir.Op.run_read(self:run(run), self:def(index), nil_fill)
+  when pack(home, scalars, rest) then return tir.Op.pack(self:home(home), self:all(scalars), self:append(rest))
+  when collect(ty, prefix, rest) then return tir.Op.collect(ty, self:all(prefix), self:append(rest))
+  when flex_begin(home) then return tir.Op.flex_begin(self:home(home))
+  when flex_push(home, input, plan) then return tir.Op.flex_push(self:home(home), self:def(input), plan)
+  when flex_append(home, rest) then
+    return tir.Op.flex_append(self:home(home), tir.Append(self:run(rest.run), rest.plan))
+  when flex_finish(home) then return tir.Op.flex_finish(self:home(home))
+  when tail_params(home) then return tir.Op.tail_params(self:home(home))
+  when tail_results(output) then
+    return tir.Op.tail_results(tir.Flex(self:home(output.home), output.want, self:maybe_home(output.inherit), output.prefix))
+  when foreign(adapter, pointer, arguments) then
+    return tir.Op.foreign(adapter, self:maybe_def(pointer), self:all(arguments))
+  when raw_call(callee, arguments) then return tir.Op.raw_call(callee, self:all(arguments))
+  when raw_address() then return op
+  when from_foreign(input, ty) then return tir.Op.from_foreign(self:def(input), ty)
+  when c_constant() then return op
+  when c_cast(input, ty) then return tir.Op.c_cast(self:def(input), ty)
+  when c_binary(kind, a, b) then return tir.Op.c_binary(kind, self:def(a), self:def(b))
+  when c_unary(kind, input) then return tir.Op.c_unary(kind, self:def(input))
+  when c_compare(kind, a, b) then return tir.Op.c_compare(kind, self:def(a), self:def(b))
+  when c_truth(input) then return tir.Op.c_truth(self:def(input))
+  when c_global() then return op
+  when c_global_address() then return op
+  when c_reference(input, ty) then return tir.Op.c_reference(self:def(input), ty)
+  when c_field_address(address, path, ty) then return tir.Op.c_field_address(self:def(address), path, ty)
+  when c_member(address, field) then return tir.Op.c_member(self:def(address), field)
+  when lua_state() then return op
+  when module_self() then return op
+  when record_field(object, owner, field) then return tir.Op.record_field(self:def(object), owner, field)
+  when embedded(owner, field) then return tir.Op.embedded(self:def(owner), field)
+  when scope_publish(place) then return tir.Op.scope_publish(self:place(place))
+  when scope_token(place) then return tir.Op.scope_token(self:place(place))
+  when scope_retract(place, token) then return tir.Op.scope_retract(self:place(place), self:def(token))
+  when c_literal(layout, fields) then return tir.Op.c_literal(layout, self:literal(fields))
+  when c_read(receiver, field) then return tir.Op.c_read(self:def(receiver), field)
+  when c_write(home, path, input) then return tir.Op.c_write(self:home(home), path, self:def(input))
+  when alloc_record(owner, fields) then return tir.Op.alloc_record(owner, self:all(fields))
+  when alloc_variant(owner, variant, parts) then return tir.Op.alloc_variant(owner, variant, self:all(parts))
+  when case_part(subject, variant, part) then return tir.Op.case_part(self:def(subject), variant, part)
+  when bound_method(receiver, method) then return tir.Op.bound_method(self:def(receiver), method)
+  when closure(callee, values) then return tir.Op.closure(callee, self:captures(values))
+  when capture() then return op
+  when cell_capture(home, ordinal) then return tir.Op.cell_capture(self:home(home), ordinal)
+  when cell_new(home, initial) then return tir.Op.cell_new(self:home(home), self:maybe_def(initial))
+  when cell_get(home) then return tir.Op.cell_get(self:home(home))
+  when cell_set(home, input) then return tir.Op.cell_set(self:home(home), self:def(input))
+  when instantiate(input, application) then return tir.Op.instantiate(self:def(input), application)
+  when adjust(input, ty, plan) then return tir.Op.adjust(self:def(input), ty, plan)
+  when type_test(input, ty, plan) then return tir.Op.type_test(self:def(input), ty, plan)
+  when c_bytes(input, count, test_only) then return tir.Op.c_bytes(self:def(input), self:maybe_def(count), test_only)
+  when borrow(owner, ty) then return tir.Op.borrow(self:def(owner), ty)
+  when allocate_c(payload, count, storage) then return tir.Op.allocate_c(payload, self:maybe_def(count), storage)
+  when own_c(input, count) then return tir.Op.own_c(self:def(input), count)
+  when inline_storage(payload, count, storage, previous, owner, variant) then
+    return tir.Op.inline_storage(payload, self:maybe_def(count), storage, self:maybe_def(previous), owner, variant)
+  when c_storage(home, path) then return tir.Op.c_storage(self:home(home), path)
+  when c_subarray(address, path) then return tir.Op.c_subarray(self:def(address), path)
+  when c_index(owner, key, element, bounds) then return tir.Op.c_index(self:def(owner), self:def(key), element, bounds)
+  when raw_index(owner, key, element) then return tir.Op.raw_index(self:def(owner), self:def(key), element)
+  when c_load(address) then return tir.Op.c_load(self:def(address))
+  when c_store(address, path, input) then return tir.Op.c_store(self:def(address), path, self:def(input))
+  when field_read(owner, field) then return tir.Op.field_read(self:def(owner), field)
+  when field_write(owner, field, input) then return tir.Op.field_write(self:def(owner), field, self:def(input))
+  when alloc_array() then return op
+  when array_init(owner, index, input) then return tir.Op.array_init(self:def(owner), index, self:def(input))
+  when array_get(owner, key) then return tir.Op.array_get(self:def(owner), self:def(key))
+  when array_set(owner, key, input) then return tir.Op.array_set(self:def(owner), self:def(key), self:def(input))
+  when alloc_map() then return op
+  when map_init(owner, key, input) then return tir.Op.map_init(self:def(owner), self:def(key), self:def(input))
+  when map_get(owner, key) then return tir.Op.map_get(self:def(owner), self:def(key))
+  when map_set(owner, key, input) then return tir.Op.map_set(self:def(owner), self:def(key), self:def(input))
+  when global_read() then return op
+  when global_write(module, name, input) then return tir.Op.global_write(module, name, self:def(input))
+  when keep_alive(input) then return tir.Op.keep_alive(self:def(input))
+  when pin_begin(home, input) then return tir.Op.pin_begin(self:home(home), self:def(input))
+  when pin_end(home) then return tir.Op.pin_end(self:home(home))
+  when protect(region, entry) then return tir.Op.protect(self:region(region), self.blocks[entry])
+  when save_exit(region, action) then return tir.Op.save_exit(self:region(region), self:action(action))
+  when resume_exit(region) then return tir.Op.resume_exit(self:region(region))
+  when close_protected(region) then return tir.Op.close_protected(self:region(region))
+  when coverage_hit() then return op
+  when gc_poll() then return op
+  when root_clear(slot) then return tir.Op.root_clear(self:home(slot))
+  when module_ref() then raise not_semantic
+  when null_closure() then raise not_semantic
+  when result_address() then raise not_semantic
+  when native_call() then raise not_semantic
+  when runtime() then raise not_semantic
+  when root_publish() then raise not_semantic
+  when stack_save() then raise not_semantic
+  when stack_rebase() then raise not_semantic
+  when barrier() then raise not_semantic
+  end
+end
+
+-- A dropped parameter disappears from its block and from every edge at once.
+local function Cloner:edge(edge: tir.Edge): tir.Edge
+  const dropped = self.graph.nodes[edge.target].dropped
+  const arguments: {tir.Def} = {}
+  for i = 1, #edge.arguments do
+    if not dropped[i] then arguments[#arguments + 1] = self:def(edge.arguments[i]) end
+  end
+  return tir.Edge(self.blocks[edge.target], arguments as const {tir.Def})
+end
+
+local function Cloner:exit(exit: tir.ExitEdge): tir.ExitEdge
+  const produced = self:declare(exit.produced)
+  return tir.ExitEdge(produced, self:edge(exit.continuation))
+end
+
+local function Cloner:maybe_exit(exit: tir.ExitEdge?): tir.ExitEdge?
+  if exit then return self:exit(exit) end
+  return nil
+end
+
+local function Cloner:maybe_edge(edge: tir.Edge?): tir.Edge?
+  if edge then return self:edge(edge) end
+  return nil
+end
+
+local function Cloner:mode(mode: tir.TraceMode): tir.TraceMode
+  case mode
+  when capture() then return mode
+  when rethrow(trace) then return tir.TraceMode.rethrow(self:def(trace))
+  when pin(trace) then return tir.TraceMode.pin(self:def(trace))
+  end
+end
+
+local function Cloner:term(term: tir.Term): tir.Term
+  case term
+  when jump(edge) then return tir.Term.jump(self:edge(edge))
+  when branch(condition, yes, no) then return tir.Term.branch(self:def(condition), self:edge(yes), self:edge(no))
+  when select_variant(subject, choices, otherwise) then
+    const mapped: {tir.Choice} = {}
+    for i = 1, #choices do mapped[i] = tir.Choice(choices[i].variant, self:edge(choices[i].target)) end
+    return tir.Term.select_variant(self:def(subject), mapped as const {tir.Choice}, self:edge(otherwise))
+  when invoke(op, normal, failure, abandon, span) then
+    return tir.Term.invoke(self:op(op), self:exit(normal), self:maybe_exit(failure), self:maybe_edge(abandon), span)
+  when ret(results) then return tir.Term.ret(self:all(results))
+  when raise_error(payload, mode, exit, span) then
+    return tir.Term.raise_error(self:def(payload), self:mode(mode), self:maybe_exit(exit), span)
+  when leave(region, edge) then return tir.Term.leave(self:region(region), self:edge(edge))
+  when dispatch(region, arms) then
+    const mapped: {tir.Resume} = {}
+    for i = 1, #arms do mapped[i] = tir.Resume(self:action(arms[i].action), self:edge(arms[i].target)) end
+    return tir.Term.dispatch(self:region(region), mapped as const {tir.Resume})
+  when adopt(token, helper, captures, done, returned, refused, span) then
+    return tir.Term.adopt(self:def(token), helper, self:all_homes(captures), self:maybe_edge(done),
+                          self:maybe_exit(returned), self:edge(refused), span)
+  when propagate(failure, trace) then return tir.Term.propagate(self:def(failure), self:def(trace))
+  else return term end
+end
+
+local function Graph:materialize(): tir.Func
+  const cloner = Cloner(self, {}, {}, {}, {}, {})
+  const fn = self.fn
+  const kept: {Node}, blocks: {tir.Block} = {}, {}
+  const parameters: {const {tir.Def}} = {}
+  const outputs: {tir.Inst: const {tir.Def}} = {}
+  for i = 1, #fn.blocks do
+    const node = self.nodes[fn.blocks[i]]
+    if node.order > 0 then
+      const block = tir.Block(node.block.span)
+      kept[#kept + 1], blocks[#blocks + 1], cloner.blocks[node.block] = node, block, block
+      const live: {tir.Def} = {}
+      for j = 1, #node.body.parameters do
+        if not node.dropped[j] then live[#live + 1] = node.body.parameters[j] end
+      end
+      parameters[#parameters + 1] = cloner:declare(live as const {tir.Def})
+      for j = 1, #node.code do outputs[node.code[j]] = cloner:declare(node.code[j].outputs) end
+    end
+  end
+  const homes = cloner:all_homes(fn.homes)
+  const regions: {tir.Region} = {}
+  for i = 1, #fn.regions do regions[i] = cloner:region(fn.regions[i]) end
+  for i = 1, #kept do
+    const node = kept[i]
+    const code: {tir.Inst} = {}
+    for j = 1, #node.code do
+      const inst = node.code[j]
+      code[j] = tir.Inst(outputs[inst], cloner:op(inst.op), inst.span)
+    end
+    local scope: tir.Region?
+    if node.body.scope then scope = cloner:region(node.body.scope) end
+    blocks[i]:seal(tir.Body(parameters[i], code as const {tir.Inst}, cloner:term(node.term), scope,
+                            cloner:frame(node.body.inline_frame), cloner:frame(node.body.root_frame)))
+  end
+  return tir.Func(fn.symbol, fn.role, fn.signature, cloner.blocks[fn.entry], blocks as const {tir.Block}, homes,
+                  regions as const {tir.Region})
+end

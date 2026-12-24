@@ -172,7 +172,7 @@ await runCases(logPath, [
       '--coverage-module', '--coverage-output', '--coverage-root', '--define', '--emit-llvm', '--exe',
       '--export-framework', '--export-lib', '--extra-object', '--help', '--include-dir', '--incremental', '--jobs',
       '--ldflag', '--library-dir', '--link', '--lint', '--lint-allow', '--lint-deny', '--lint-enable', '--lint-format',
-      '--no-source-records', '--no-uv-bootstrap', '--output', '--pack', '--planned-member', '--print-c-objects',
+      '--no-opt', '--no-source-records', '--no-uv-bootstrap', '--opt', '--output', '--pack', '--planned-member', '--print-c-objects',
       '--print-root', '--provider-root', '--provider-support', '--quiet', '--source-first', '--static',
       '--support-only', '--target', '--target-pack', '--test', '--test-dir', '--test-exclude', '--tree', '--verbose',
       '--version',

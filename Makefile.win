@@ -98,7 +98,7 @@ TITAN_INSTALL_TREE := $(if $(strip $(ROCKS_TREE)),$(ROCKS_TREE),$(PREFIX))
 TITAN_MAKEFILE_DIR := $(shell dirname $(call quote,$(MAKEFILE_LIST)))/
 
 COMPILER_MODULES := source diagnostic sha256 target syntax parser cmodel bridge clang types \
-	checker analysis abi tir verifier lower physical metaread metadata backend llvm objects \
+	checker analysis abi tir verifier lower opt physical metaread metadata backend llvm objects \
 	resolver browsertrace build driver lint
 COMPILER_ROOTS := $(addprefix titan-compiler.,$(COMPILER_MODULES))
 

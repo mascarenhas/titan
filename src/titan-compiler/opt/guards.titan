@@ -1,0 +1,264 @@
+-- Drop checks that a dominating edge already answered. A fact belongs to one
+-- SSA value and holds only below the single edge that established it.
+--
+-- Deliberately absent: a type test never replaces a conversion. `2.0 is integer`
+-- holds but a strict integer guard rejects it; any value passes `is boolean`; a
+-- record test does not say whether the value is still wrapped in an Interface.
+local union Fact
+  truth(def: tir.Def)
+  absence(def: tir.Def)
+  forced(def: tir.Def)
+  tested(def: tir.Def)
+  active(def: tir.Def)
+end
+
+local record Forced
+  const plan: types.Conversion
+  const result: tir.Def
+end
+
+local record Tested
+  const ty: types.Type
+  const result: boolean
+end
+
+local record Facts
+  const graph: Graph
+  const truths: {tir.Def: boolean}
+  const nils: {tir.Def: boolean}
+  const forced: {tir.Def: {Forced}}
+  const tests: {tir.Def: {Tested}}
+  const variants: {tir.Def: types.Variant}
+  const trail: {Fact}
+  const marks: {integer}
+  const edits: {Redirect}
+end
+
+local function Facts:note(fact: Fact)
+  self.trail[#self.trail + 1] = fact
+end
+
+local function Facts:leave()
+  const mark = self.marks[#self.marks]
+  self.marks[#self.marks] = nil
+  while #self.trail > mark do
+    case self.trail[#self.trail]
+    when truth(def) then self.truths[def] = nil
+    when absence(def) then self.nils[def] = nil
+    when forced(def) then const list = self.forced[def]; list[#list] = nil
+    when tested(def) then const list = self.tests[def]; list[#list] = nil
+    when active(def) then self.variants[def] = nil
+    end
+    self.trail[#self.trail] = nil
+  end
+end
+
+local function Facts:set_nil(def: tir.Def, state: boolean)
+  if self.nils[def] ~= nil then return end
+  self.nils[def] = state
+  self:note(Fact.absence(def))
+end
+
+-- A present value of this type is always true in a condition.
+local function always_true(ty: types.Type): boolean
+  case ty:required()
+  when boolean() then return false
+  when value() then return false
+  when nil_type() then return false
+  when foreign() then return false
+  else return concrete(ty) end
+end
+
+-- Membership in these types is a property of the value itself. Whether a value
+-- is an Interface also depends on the conversions run so far, and callability
+-- is decided by the call.
+local function stable_test(ty: types.Type): boolean
+  case ty
+  when boolean() then return true
+  when integer() then return true
+  when float() then return true
+  when string() then return true
+  when nominal(owner, arguments) then
+    if #arguments > 0 then return false end
+    case owner.kind when interface_type() then return false else return true end
+  else return false end
+end
+
+local function Facts:assume(condition: tir.Def, state: boolean)
+  const def = self.graph:resolve(condition)
+  if self.truths[def] == nil then
+    self.truths[def] = state
+    self:note(Fact.truth(def))
+  end
+  const op? = self.graph.producers[def]
+  if not op then return end
+  const tested?, when_nil = nil_test(op)
+  if tested then self:set_nil(self.graph:resolve(tested), state == when_nil); return end
+  case op
+  when unary(kind, input) then case kind when logical_not() then self:assume(input, not state) end
+  when convert(input, plan) then
+    case plan
+    when test() then
+      if state then self:set_nil(self.graph:resolve(input), false)
+      elseif always_true(input.ty) then self:set_nil(self.graph:resolve(input), true) end
+    end
+  when type_test(input, ty) then
+    const subject = self.graph:resolve(input)
+    if state and not ty:accepts_nil() then self:set_nil(subject, false) end
+    if stable_test(ty) and concrete(subject.ty) then
+      local list? = self.tests[subject]
+      if not list then list = {}; self.tests[subject] = list end
+      list[#list + 1] = Tested(ty, state)
+      self:note(Fact.tested(subject))
+    end
+  end
+end
+
+-- Conversions whose result is a function of the input value alone. A strict or
+-- dynamic conversion to an Interface builds a wrapper with its own identity.
+local function repeatable(plan: types.Conversion): boolean
+  case plan
+  when present() then return true
+  when strict(ty) then return scalar(ty)
+  when dynamic(ty) then return scalar(ty)
+  else return false end
+end
+
+local function same_plan(a: types.Conversion, b: types.Conversion): boolean
+  case a
+  when present() then case b when present() then return true end
+  when strict(x) then case b when strict(y) then return x:same(y) end
+  when dynamic(x) then case b when dynamic(y) then return x:same(y) end
+  end
+  return false
+end
+
+-- `x as T` lowers to an adjustment around the same scalar conversion.
+local function forcing(op: tir.Op): (tir.Def?, types.Conversion?)
+  case op
+  when convert(input, plan, implicit) then
+    if not implicit or not is_strict(plan) then return input, plan end
+  when adjust(input, _, adjustment) then case adjustment when scalar(plan) then return input, plan end
+  end
+  return nil, nil
+end
+
+local function is_strict(plan: types.Conversion): boolean
+  case plan when strict() then return true end
+  return false
+end
+
+local function Facts:arrive(node: Node)
+  if #node.incoming ~= 1 then return end
+  -- A reused guard hands its earlier result to this block: follow it at once.
+  self.graph:forward(node)
+  const arc = node.incoming[1]
+  case arc.origin.term
+  when branch(condition, yes, no) then
+    if yes.target ~= no.target then self:assume(condition, arc.edge == yes) end
+  when select_variant(subject, choices) then
+    for i = 1, #choices do
+      if choices[i].target == arc.edge then
+        const def = self.graph:resolve(subject)
+        if not self.variants[def] then
+          self.variants[def] = choices[i].variant
+          self:note(Fact.active(def))
+        end
+      end
+    end
+  when invoke(op, normal) then
+    const input?, plan? = forcing(op)
+    if arc.exit ~= normal or not input or not plan or not repeatable(plan) or not concrete(input.ty) then return end
+    const subject = self.graph:resolve(input)
+    if self.graph.pinned[subject] then return end
+    for i = 1, #arc.edge.arguments do
+      if arc.edge.arguments[i] == normal.produced[1] then
+        local list? = self.forced[subject]
+        if not list then list = {}; self.forced[subject] = list end
+        list[#list + 1] = Forced(plan, node.body.parameters[i])
+        self:note(Fact.forced(subject))
+      end
+    end
+    case plan when present() then self:set_nil(subject, false) end
+  end
+end
+
+-- The answer a dominating fact gives to a test, if any.
+local function Facts:answer(op: tir.Op): boolean?
+  const tested?, when_nil = nil_test(op)
+  if tested then
+    const state? = self.nils[self.graph:resolve(tested)]
+    if state ~= nil then return state == when_nil end
+    return nil
+  end
+  case op
+  when convert(input, plan) then
+    case plan
+    when test() then
+      const state? = self.nils[self.graph:resolve(input)]
+      if state == true then return false end
+      if state == false and always_true(input.ty) then return true end
+    end
+  when type_test(input, ty) then
+    const list? = self.tests[self.graph:resolve(input)]
+    if list then
+      for i = 1, #list do if list[i].ty:same(ty) then return list[i].result end end
+    end
+  end
+  return nil
+end
+
+local function Facts:enter(node: Node)
+  const graph = self.graph
+  self.marks[#self.marks + 1] = #self.trail
+  self:arrive(node)
+  for i = 1, #node.code do
+    const inst = node.code[i]
+    const state? = self:answer(inst.op)
+    if state ~= nil and not graph:reads_pinned(inst.op) then
+      const op = tir.Op.constant(types.Constant.boolean(state))
+      node.code[i] = tir.Inst(inst.outputs, op, inst.span)
+      graph.producers[inst.outputs[1]] = op
+      graph.stats.guards_elided = graph.stats.guards_elided + 1
+    end
+  end
+  case node.term
+  when invoke(op, normal, failure, abandon) then self:reuse(node, op, normal, failure, abandon)
+  when branch(condition, yes, no) then
+    const state? = self.truths[graph:resolve(condition)]
+    if state ~= nil then self.edits[#self.edits + 1] = Redirect(node, node.term, state and yes or no) end
+  when select_variant(subject, choices, otherwise) then
+    -- The outer arm still authorizes every payload read below the chosen edge.
+    const active? = self.variants[graph:resolve(subject)]
+    if active then
+      local chosen = otherwise
+      for i = 1, #choices do if choices[i].variant.tag == active.tag then chosen = choices[i].target end end
+      self.edits[#self.edits + 1] = Redirect(node, node.term, chosen)
+    end
+  end
+end
+
+local function Facts:reuse(node: Node, op: tir.Op, normal: tir.ExitEdge, failure: tir.ExitEdge?, abandon: tir.Edge?)
+  const graph = self.graph
+  const input?, plan? = forcing(op)
+  if not input or not plan or not graph:settles(failure, abandon) or graph:reads_pinned(op) then return end
+  const list? = self.forced[graph:resolve(input)]
+  if not list then return end
+  for i = 1, #list do
+    const earlier = graph:resolve(list[i].result)
+    if same_plan(list[i].plan, plan) and earlier.ty:same(normal.produced[1].ty) and graph:same_frame(earlier, node) then
+      graph:replace(normal.produced[1], earlier)
+      node.term = tir.Term.jump(normal.continuation)
+      graph.stats.guards_elided = graph.stats.guards_elided + 1
+      return
+    end
+  end
+end
+
+local function Graph:refine()
+  const facts: Facts = {graph = self, truths = {}, nils = {}, forced = {}, tests = {}, variants = {}, trail = {},
+                        marks = {}, edits = {}}
+  self:walk(facts:enter, facts:leave)
+  self:connect()
+  self:redirect(facts.edits)
+end

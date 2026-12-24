@@ -1,0 +1,101 @@
+--- The Semantic TIR optimizer: what each pass rewrites, and what it must leave.
+local strings = import "string"
+local test = import "test"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local opt = import "titan-compiler.opt.titan"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+
+local function same<|T|>(actual: T, expected: T, context: string?)
+  if actual ~= expected then
+    raise strings.format("expected %s, got %s: %s", strings.tostring(expected), strings.tostring(actual), context or "")
+  end
+end
+
+local record Cancel
+  const stop: boolean
+end
+
+function Cancel:cancelled(): boolean return self.stop end
+
+local const active = Cancel(false)
+local const checked = opt.Policy(true, true, true, true)
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem.label .. ": " .. problem:format()
+    when external(_, label, message) then raise label .. ": " .. message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function make_spec(profile: target.Profile): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true), target.Scalar("unsigned int", 32, 4, 3, false),
+       target.Scalar("size_t", 64, 8, 4, false), target.Scalar("lu_byte", 8, 1, 1, false)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, profile, runtime, strings.rep("a", 32))
+end
+
+local function semantic(text: string): tir.TirModule
+  const file = source.SourceFile("demo.titan", "/src/demo.titan", text, 1)
+  const module = ok(checker.assemble("demo", {ok(parser.parse_request(file, active))}))
+  const result = ok(checker.check(module, {}, make_spec(target.Profile.validation()), nil, active))
+  if #result.issues > 0 then
+    case result.issues[1].reason when located(problem) then raise problem:format() end
+  end
+  return ok(lower.build(result.checked, active))
+end
+
+-- Optimize with a verifier run after every pass, lower the result, and check
+-- that the input survived untouched.
+local function optimize(text: string): opt.OptResult
+  const ir = semantic(text)
+  const before = ir:dump()
+  const result = ok(opt.rewrite(ir, checked, active))
+  same(ir:dump(), before, "the optimizer changed its input")
+  ok(physical.lower_with(result.module, result.evidence, active))
+  return result
+end
+
+local function function_named(ir: tir.TirModule, name: string): tir.Func
+  for i = 1, #ir.functions do if ir.functions[i].symbol.name == name then return ir.functions[i] end end
+  raise "no function " .. name
+end
+
+-- The dump of one function, as text to search.
+local function shown(ir: tir.TirModule, name: string): string
+  const text = ir:dump()
+  const from? = strings.find(text, "func demo." .. name .. " ")
+  if not from then raise "no function " .. name end
+  const rest = strings.sub(text, from)
+  const stop? = strings.find(rest, "\nfunc ")
+  if stop then return strings.sub(rest, 1, stop) end
+  return rest
+end
+
+local function occurrences(text: string, needle: string): integer
+  local count, at = 0, 1
+  while true do
+    const from? = strings.find(text, needle, at)
+    if not from then return count end
+    count, at = count + 1, from + #needle
+  end
+end
+
+local function expect_count(ir: tir.TirModule, name: string, needle: string, expected: integer)
+  const text = shown(ir, name)
+  same(occurrences(text, needle), expected, needle .. " in\n" .. text)
+end

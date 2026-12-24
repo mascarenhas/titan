@@ -311,7 +311,7 @@ the active rocks tree (pass `--tree "$ROCKS_TREE"` for a
 
 - `titan-browser-0.7.2-1.src.rock` builds the browser Lua archive, browser
   runtime, `target.tpk` pack, loader, storage worker, SQLite service, runner,
-  24-module browser standard library (`titan.a`), and 27-module browser
+  24-module browser standard library (`titan.a`), and 28-module browser
   compiler library (`titan-compiler.a`) into `lib/titan-browser/0.7/`, and
   installs `bin/titan-dts-gen` (and its `titan-compiler/dts*.lua` modules).
 - Reinstall with `luarocks install --force titan-browser` after updating
@@ -332,7 +332,7 @@ All paths live under `ROCKS_TREE` (`PREFIX` in the default layout):
 | `lib/titan/0.7/sdk-files` | Plain-text ownership receipt recording every path published for the native SDK pack (used for atomic upgrades and clean removal). |
 | `lib/titan/0.7/build-profile` | Installed build profile (`production` or `validation`). |
 | `lib/titan/0.7/titan.so`, `lib/titan/0.7/titan.a` | Dynamic and static standard-library providers holding all 26 native standard modules and their private native payloads (`libuv`, `llhttp`, `SQLite`, `LPegLabel`). |
-| `lib/titan/0.7/titan-compiler.so`, `lib/titan/0.7/titan-compiler.a` | Dynamic and static providers for the 27-module self-hosted Titan compiler library (usable from Titan or Lua via `require "titan-compiler.*"`). |
+| `lib/titan/0.7/titan-compiler.so`, `lib/titan/0.7/titan-compiler.a` | Dynamic and static providers for the 28-module self-hosted Titan compiler library (usable from Titan or Lua via `require "titan-compiler.*"`). |
 | `lib/lua/5.5/titan.so` | Lua support module loaded by `require "titan"` (installs Titan's package searcher; exports only `luaopen_titan`). |
 | `src/lua-5.5.1/`, `lib/liblua.a`, `include/` | Matching Lua 5.5.1 sources, static archive, and public headers from the Lua prefix. |
 | `share/titan/LICENSE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/` | Titan and third-party license notices. |
