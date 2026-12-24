@@ -390,16 +390,26 @@ local function Cloner:instructions(node: Node): const {tir.Inst}
     end
     if kept then code[#code + 1] = tir.Inst(self:all(inst.outputs), self:op(inst.op), inst.span) end
   end
-  if self.call then
-    case node.term
-    when ret() then
-      const retained = self.call.site.retained
-      for i = 1, #retained do
-        code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(self.call.caller:def(retained[i])), node.block.span)
-      end
+  if self.call and node:ends_path() then
+    const retained = self.call.site.retained
+    for i = 1, #retained do
+      code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(self.call.caller:def(retained[i])), node.block.span)
     end
   end
   return code as const {tir.Inst}
+end
+
+-- Whether a path through the function can end here or go round a loop. Every
+-- other block leads to one of these, so a value used in all of them is alive
+-- in the whole body.
+local function Node:ends_path(): boolean
+  case self.term
+  when ret() then return true
+  when raise_error() then return true
+  when unreachable() then return true
+  end
+  for i = 1, #self.outgoing do if self.outgoing[i].dest.order <= self.order then return true end end
+  return false
 end
 
 local function Cloner:publish()

@@ -146,7 +146,21 @@ end
 end
 
 -- A cell that becomes local storage is still a variable: its stores are read.
-function test_objects_in_former_cells_stay(_: test.Context)
+function test_stores_to_former_cells_stay(_: test.Context)
+  const result = optimize([[
+function last(n: integer): string
+  local seen = "none"
+  local set: function(integer): () = function(k: integer) seen = "some" end
+  for i = 1, n do set(i) end
+  return seen
+end
+]])
+  expect_count(result.module, "last", "invoke closure", 0)
+  expect_count(result.module, "last", "store h", 2)
+end
+
+-- Only the closure keeps the variable's object alive after the scope ends.
+function test_closures_that_share_an_object_stay(_: test.Context)
   const result = optimize(shapes .. [[
 function last(n: integer): integer
   local seen = Total(0, 0)
@@ -155,8 +169,7 @@ function last(n: integer): integer
   return seen.sum
 end
 ]])
-  expect_count(result.module, "last", "invoke closure", 0)
-  expect_count(result.module, "last", "record.alloc", 2)
+  expect_count(result.module, "last", "invoke closure", 1)
 end
 
 -- An optional scalar is boxed even though it can hold no object.
@@ -182,6 +195,27 @@ end
   for i = 1, #homes do
     case homes[i].kind when stable_local() then raise "a boxed value needs a stack slot" end
   end
+end
+
+-- Building one of these converts a member to an Interface, which can raise.
+function test_objects_with_bounded_members_stay(_: test.Context)
+  const result = optimize([[
+interface Sized
+  size: integer
+end
+record Loose
+  const size: value
+end
+union Bounded<|T: Sized|>
+  wrap(T)
+  empty()
+end
+function unused(item: Loose): integer
+  local held = Bounded<|Loose|>.wrap(item)
+  return 1
+end
+]])
+  expect_count(result.module, "unused", "Bounded.wrap", 1)
 end
 
 function test_unknown_callables_are_not_called_directly(_: test.Context)
@@ -314,6 +348,17 @@ end
   expect_count(result.module, "held", "record.alloc demo.Holder", 0)
   -- The element itself is a temporary: only the removed holder still rooted it.
   expect_count(result.module, "held", "store h", 1)
+end
+
+-- The entry block opens the function's own frame before anything it inlined.
+function test_the_entry_block_stays_in_its_own_frame(_: test.Context)
+  const result = optimize([[
+local function twice(n: integer): integer return n + n end
+function outer(n: integer): integer return twice(n) end
+]])
+  const entry = function_named(result.module, "outer").entry:body()
+  expect_count(result.module, "outer", "call.direct", 0)
+  test.assert(entry.inline_frame == nil and entry.root_frame == nil)
 end
 
 function test_inlined_frames_carry_the_name_of_their_function(_: test.Context)

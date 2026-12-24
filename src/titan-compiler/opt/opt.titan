@@ -186,6 +186,7 @@ local function Rewriter:optimize(index: integer)
   case fn.role when initializer() then inlines = false end
   for round = 1, depth_limit do
     const graph = view(fn, unit)
+    if round == 1 then graph:hold_operands() end
     const changed = self:simplify(index, graph)
     local sites: {tir.Term: Site} = {}
     if inlines and round < depth_limit then sites = graph:plan_sites(limit) end

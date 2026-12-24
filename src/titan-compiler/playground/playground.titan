@@ -1213,7 +1213,7 @@ function CaptureHost:close() end
 
 local function open_emitter(spec: target.TargetSpec, policy: opt.Policy): backend.Backend
   const pack = target.TargetPack(spec, sdk_root, "", {}, {}, {}, {}, {}, {}, spec.abi_key)
-  return llvm.open_configured(pack, CaptureHost(), false, llvm.Policy(policy:enabled()))
+  return llvm.open_configured(pack, CaptureHost(), false, llvm.Policy(policy:enabled(), policy.inline))
 end
 
 local function lower_module(ir: tir.TirModule, policy: opt.Policy,

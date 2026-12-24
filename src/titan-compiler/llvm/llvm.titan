@@ -44,6 +44,8 @@ end
 record Policy
   -- Expand frequent runtime operations in line, ahead of their helper calls.
   const inline_paths: boolean
+  -- Let LLVM inline functions, at the price of less exact tracebacks.
+  const inline_functions: boolean
 end
 
 local record Emitter
@@ -86,7 +88,7 @@ local function matches(source_spec: targets.TargetSpec, pack: targets.TargetPack
 end
 
 function open(pack: targets.TargetPack, host: Host, emit_ir: boolean): backend.Backend
-  return open_configured(pack, host, emit_ir, Policy(false))
+  return open_configured(pack, host, emit_ir, Policy(false, false))
 end
 
 --- Open an emitter with an explicit emission policy.

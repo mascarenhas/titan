@@ -68,6 +68,20 @@ const cases = [
   ['closure keeps its capture', 'kept_by_closure()', 'true'],
   ['bound method keeps its receiver', 'kept_by_method()', 'true'],
   ['call keeps its argument', 'kept_by_call()', 'true'],
+  ['kept after its field is cleared', 'kept_from_field()', 'true'],
+  ['argument kept after its field is cleared', 'kept_from_argument()', 'true'],
+  ['argument kept until a raise', 'kept_until_raise()', 'true'],
+  ['closure keeps a shared variable', 'kept_by_shared_variable()', 'true'],
+  ['call keeps a shared variable', 'kept_by_shared_call()', 'true'],
+  ['unused argument waits for the next one', 'waits_in_call()', 'true'],
+  ['unused member waits for the next one', 'waits_in_record()', 'true'],
+  ['unused payload waits for the next one', 'waits_in_union()', 'true'],
+  ['operand waits for a nil result', 'waits_in_comparison()', 'true'],
+  ['unread payload waits before a shared case', 'waits_before_case(true)', 'true'],
+  ['unused union checks its bound', 'unused_bound()', 'raised'],
+  ['matched union checks its bound', 'matched_bound()', 'raised'],
+  ['joined union checks its bound', 'joined_bound(true)', 'raised'],
+  ['unused record checks its bound', 'unused_record_bound()', 'raised'],
 ];
 writeFileSync(join(root, 'main.titan'), `local io = import "io"
 local gc = import "gc"
@@ -371,6 +385,164 @@ local function kept_by_call(): boolean
   const seen: {string: Token} = {}
   return survives(tracked(seen), seen)
 end
+-- The holder drops its reference while a local or a call still has one.
+record Drawer
+  item: value
+end
+record Envelope
+  const item: value
+end
+local function reads_and_clears(drawer: Drawer, seen: {string: Token}): boolean
+  local envelope = Envelope(drawer.item)
+  drawer.item = nil
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function kept_from_field(): boolean
+  const seen: {string: Token} = {}
+  return reads_and_clears(Drawer(tracked(seen)), seen)
+end
+local function clears(item: value, drawer: Drawer, seen: {string: Token}): boolean
+  drawer.item = nil
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function passes_field(drawer: Drawer, seen: {string: Token}): boolean
+  return clears(drawer.item, drawer, seen)
+end
+local function kept_from_argument(): boolean
+  const seen: {string: Token} = {}
+  return passes_field(Drawer(tracked(seen)), seen)
+end
+local function consume(token: Token, seen: {string: Token}, fail: boolean): boolean
+  if fail then
+    gc.collect()
+    raise seen["token"] ~= nil
+  end
+  return token.id == 1
+end
+local function consumes(seen: {string: Token}, fail: boolean): boolean
+  return consume(tracked(seen), seen, fail)
+end
+local function kept_until_raise(): value
+  const seen: {string: Token} = {}
+  return consumes(seen, true) and "returned"
+catch
+  return error
+end
+local function counter(seen: {string: Token}): function(): (integer)
+  local item = tracked(seen)
+  return function(): integer
+    item = Token(item.id + 1)
+    return item.id
+  end
+end
+local function kept_by_shared_variable(): boolean
+  const seen: {string: Token} = {}
+  local read = counter(seen)
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function collector(seen: {string: Token}): function(boolean): (boolean)
+  local item = tracked(seen)
+  return function(change: boolean): boolean
+    if change then item = Token(2) end
+    gc.collect()
+    return seen["token"] ~= nil
+  end
+end
+local function kept_by_shared_call(): boolean
+  const seen: {string: Token} = {}
+  return collector(seen)(false)
+end
+-- An operand is evaluated and then waits while the next one collects.
+record Pair
+  const token: Token
+  const seen: boolean
+end
+union Report
+  found(token: Token, seen: boolean)
+  missing()
+end
+local function look(seen: {string: Token}): boolean
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function second(token: Token, found: boolean): boolean return found end
+local function waits_in_call(): boolean
+  const seen: {string: Token} = {}
+  return second(tracked(seen), look(seen))
+end
+local function waits_in_record(): boolean
+  const seen: {string: Token} = {}
+  return Pair(tracked(seen), look(seen)).seen
+end
+local looked = false
+local function look_and_note(seen: {string: Token}): boolean
+  looked = look(seen)
+  return looked
+end
+local function ignore(flag: boolean, n: integer): integer return n end
+local function tests_report(seen: {string: Token}): integer
+  return ignore(Report.found(tracked(seen), look_and_note(seen)) is Report, 1)
+end
+local function waits_in_union(): boolean
+  const seen: {string: Token} = {}
+  return tests_report(seen) == 1 and looked
+end
+local function look_quietly(seen: {string: Token}): nil
+  looked = look(seen)
+  return nil
+end
+local function waits_in_comparison(): boolean
+  const seen: {string: Token} = {}
+  const same = (tracked(seen) as value) == look_quietly(seen)
+  return looked and not same
+end
+local function waits_before_case(flag: boolean): boolean
+  const seen: {string: Token} = {}
+  local report: Report
+  if flag then report = Report.found(tracked(seen), look(seen)) else report = Report.missing() end
+  case report
+  when found(_, there) then return there
+  else return false end
+end
+
+-- Storing a member of a bounded type parameter converts it to the Interface,
+-- which can raise even if nothing reads the object.
+interface Sized
+  size: integer
+end
+record Loose
+  const size: value
+end
+union Bounded<|T: Sized|>
+  wrap(T)
+  empty()
+end
+record Slot<|T: Sized|>
+  const item: T
+end
+local function unused_bound(): integer
+  local held = Bounded<|Loose|>.wrap(Loose("bad"))
+  return 1
+end
+local function matched_bound(): integer
+  case Bounded<|Loose|>.wrap(Loose("bad"))
+  when empty() then return 2
+  else return 1 end
+end
+local function joined_bound(flag: boolean): integer
+  local held: Bounded<|Loose|>
+  if flag then held = Bounded<|Loose|>.wrap(Loose("bad")) else held = Bounded<|Loose|>.empty() end
+  case held
+  when empty() then return 2
+  else return 1 end
+end
+local function unused_record_bound(): integer
+  local held = Slot<|Loose|>(Loose("bad"))
+  return 1
+end
 
 local function show(name: string, run: function (): value)
   io.print(name .. ": " .. strings.tostring(run()))
@@ -395,7 +567,8 @@ function records(a: Node, b: Node, c: Node?): boolean return a == b or b == c en
 function arrays(a: {integer}, b: {integer}, c: {integer}?): boolean return a == b or c ~= a end
 `);
 
-// Every frame is named and placed as if nothing had been inlined.
+// Each frame is named and placed as if nothing had been inlined. LLVM may merge
+// equal calls of two inlined functions, so every call here is the only one.
 writeFileSync(join(root, 'trace.titan'), `record Gate
   const limit: integer
 end
@@ -403,28 +576,24 @@ function Gate:check(n: integer): integer
   if n > self.limit then raise "too large" end
   return n
 end
-local function twice(n: integer, f: function(integer): (integer)): integer
-  return f(n) + f(n + 1)
+local function once(n: integer, f: function(integer): (integer)): integer
+  return f(n) + 1
 end
 local function guarded(gate: Gate, n: integer): integer
-  return twice(n, function(k: integer): integer
+  return once(n, function(k: integer): integer
     return gate:check(k) + 1
   end)
 end
-function main(_: {string}): integer
-  local total = 0
-  for i = 1, 3 do
-    total = total + guarded(Gate(3), i)
-  end
-  return total
+function main(args: {string}): integer
+  return guarded(Gate(3), 4 + #args)
 end
 `);
 const frames = [
   '5: in trace.Gate:check',
   '13: in anonymous function at trace.titan:12',
-  '9: in trace.twice',
+  '9: in trace.once',
   '12: in trace.guarded',
-  '19: in trace.main',
+  '17: in trace.main',
 ];
 
 const attempt = (command, args) => spawnSync(command, args, { cwd: root, env, encoding: 'utf8' });
@@ -449,6 +618,8 @@ for (const [target, { flags, suffix, start }] of Object.entries(targets)) {
     };
     const id = `${target}${flag.replaceAll('-', '_')}`;
     tests.push([`cli.opt.test_program_behavior_${id}`, () => assert.equal(run(...build('main')), expected)]);
+    // A browser traceback has no inlined frames.
+    if (target === 'browser' && flag === '--opt') continue;
     tests.push([`cli.opt.test_traceback_${id}`, () => {
       const child = attempt(...build('trace'));
       assert.notEqual(child.status, 0);

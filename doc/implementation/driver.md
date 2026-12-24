@@ -309,16 +309,25 @@ These rules keep a rewrite safe:
   wrapper is kept, and so is one whose identity can be seen.
 - **C values stay boxed.** Capturing or storing one can round or raise, so an
   object that holds a C value is never removed.
-- **A removed object hands over what it kept alive.** Its fields or captures get
-  their own root for as long as the object had one, and an inlined call keeps its
-  arguments alive until it would have returned. Out-of-memory errors and the
-  moment of a collection may change; a loop keeps the poll on its back edge.
+- **Nothing is collected earlier than without the optimizer.** The parts of a
+  removed object get their own root for as long as the object had one. An inlined
+  call keeps its arguments alive from their evaluation until every way out of its
+  body, even if the body ignores them. Only this function's own parameters need no
+  such care: its caller holds them. Out-of-memory errors and the moment of a
+  collection may change; a loop keeps the poll on its back edge.
+- **A closure that shares a variable holding an object stays.** It can outlive the
+  variable's scope, and is then the only thing that keeps the object alive.
+- **Storing into a type parameter can raise.** A bounded parameter converts the
+  value to its Interface, so an object with such a member is never removed.
 - **`alloc_variant` never leaves its constructor.** The verifier rejects it
   anywhere else, so `case` is resolved from the constructor call itself.
-- **A traceback does not change.** An inlined body gets an `InlineFrame`, and the
-  evidence below names it. A browser traceback has one frame for each Wasm
-  function, so browser builds inline only functions that cannot raise anything
-  but an out-of-memory error.
+
+Optimization comes before exact tracebacks. An inlined body gets an
+`InlineFrame`, and the evidence below names it in the native debug information,
+but LLVM can still merge two such frames. A browser traceback has one frame for
+each Wasm function, so it omits them. `llvm.Policy.inline_functions` also lets
+LLVM inline Titan functions that have no recovery region; the entries for Lua
+callers stay separate. Use `--no-opt` for exact frames.
 
 Not inlined: recursive and generic functions, functions that never return,
 functions with variable arguments, flexible results or a recovery region, and
@@ -329,8 +338,8 @@ checked `value` is not inlined either.
 module's own inline frames: today, the name of the function that each inlined
 frame copies. `physical.lower_with` returns them as `PhysicalEvidence`, keyed by
 the frames it created, and `llvm.emit_lowered` writes them to the debug
-information. Set `verify_each_pass` in a
-`Policy` to verify after every pass, as `opt_test` does.
+information. Set `verify_each_pass` in a `Policy` to verify after every pass, as
+`opt_test` does.
 
 ### Batch planning
 

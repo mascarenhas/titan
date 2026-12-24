@@ -108,6 +108,29 @@ local function Graph:reads_pinned(op: tir.Op): boolean
   return found
 end
 
+-- In `object == call()` the object waits while the call runs. When the result is
+-- always nil the comparison can fold, so give the object a use that stays.
+local function Graph:hold_operands()
+  for i = 1, #self.order do
+    const node = self.order[i]
+    const code: {tir.Inst} = {}
+    for j = 1, #node.code do
+      const inst = node.code[j]
+      case inst.op
+      when compare(_, left, right) then
+        case right.ty
+        when nil_type() then
+          if not self.producers[self:resolve(right)] and not inert(left.ty) then
+            code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(left), inst.span)
+          end
+        end
+      end
+      code[#code + 1] = inst
+    end
+    node.code = code
+  end
+end
+
 local function Graph:resolve(def: tir.Def): tir.Def
   local current = def
   while true do
@@ -250,11 +273,13 @@ local function same_place(a: tir.Body, b: tir.Body): boolean
 end
 
 -- Whether one block can continue with the contents of its only successor. An
--- operation must stay in the frame that a traceback reports for it.
+-- operation must stay in the frame that a traceback reports for it, and the
+-- entry block also opens the function's own frame.
 local function Graph:absorbs(node: Node, next: Node): boolean
   if next == node or #next.incoming ~= 1 then return false end
   for i = 1, #next.parameters do if not next.dropped[i] then return false end end
-  if #node.code == 0 or same_place(node.body, next.body) then return true end
+  if same_place(node.body, next.body) then return true end
+  if #node.code == 0 and node.block ~= self.fn.entry then return true end
   if #next.code > 0 then return false end
   case next.term
   when jump() then return true

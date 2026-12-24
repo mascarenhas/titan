@@ -30,6 +30,11 @@ local function stored_exactly(owner: types.Type, member: types.Type): boolean
   else return false end
 end
 
+local function all_stored_exactly(owner: types.Type, members: const {tir.Def}): boolean
+  for i = 1, #members do if not stored_exactly(owner, members[i].ty) then return false end end
+  return true
+end
+
 local function symbol_key(symbol: types.Callable): string
   const owner? = symbol.owner
   if owner then return symbol.module .. "." .. owner.name .. "." .. symbol.name end
@@ -381,6 +386,9 @@ local function Graph:thread(node: Node, subject: tir.Def, choices: const {tir.Ch
     end
     const passed: {tir.Def} = {}
     for j = 1, #arm.fields do passed[j] = item.arguments[arm.fields[j].logical_index + 1] end
+    case item.arc.origin.term
+    when invoke(op) then self:hold_parts(item.arc.origin, op, item.arc.edge.arguments[position])
+    end
     item.arc.origin.term = tir.Term.jump(tir.Edge(arm.dest.block, passed as const {tir.Def}))
   end
   node.term = tir.Term.select_variant(param, targets as const {tir.Choice}, otherwise)

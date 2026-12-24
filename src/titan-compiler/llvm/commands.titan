@@ -192,7 +192,8 @@ local function Image:native(name: string, signature: abi.Signature, linkage: int
                             protected: boolean?, allow_tail: boolean?): Function
   const params: {integer} = {}
   for i = 1, #signature.parameters do params[i] = self:carrier(signature.parameters[i]) end
-  local flags = uwtable | noinline
+  local flags = uwtable
+  if protected or not self.policy.inline_functions then flags = flags | noinline end
   if linkage ~= imported and not allow_tail then flags = flags | no_tail end
   if protected then flags = flags | nomerge | no_tail end
   return self:declare(name, linkage or public, self:carrier(signature.result), params as const {integer}, flags)

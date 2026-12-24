@@ -756,7 +756,7 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
   const exe_ext = path.separator == "\\" and ".exe" or ""
   const worker = variable("TITAN_LLVM_WORKER") or path.join(root, "libexec", "titan", "0.7", "llvm-worker" .. exe_ext)
   const emitter = llvm.open_configured(pack, llvm.worker(pack, worker, job.chain), config.emit_ir,
-                                       llvm.Policy(policy:enabled()))
+                                       llvm.Policy(policy:enabled(), policy.inline))
   const queries = clang.open(pack, job.chain)
   const binaryen? = variable("BINARYEN_ROOT")
   const optimizer = variable("WASM_OPT") or (binaryen and path.join(binaryen, "bin", "wasm-opt" .. exe_ext)) or "wasm-opt"

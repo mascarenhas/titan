@@ -77,7 +77,8 @@ local function Graph:all_free(items: const {tir.Def}): boolean
 end
 
 -- The values an object keeps alive, or nil when building it can do more than
--- allocate: boxing a C capture can raise, and so can an Interface snapshot.
+-- allocate: boxing a C capture can raise, and so can an Interface snapshot or
+-- the conversion to a type parameter's Interface.
 local function Graph:ingredients(op: tir.Op, result: tir.Def): (const {tir.Def})?
   const values? = self:contents(op, result)
   if values and all_carry(values) and self:all_free(values) then return values end
@@ -86,13 +87,14 @@ end
 
 local function Graph:contents(op: tir.Op, result: tir.Def): (const {tir.Def})?
   case op
-  when alloc_record(_, values) then return values
+  when alloc_record(_, values) then if all_stored_exactly(result.ty, values) then return values end
   when closure(_, sources) then
     const copies: {tir.Def} = {}
     for i = 1, #sources do
       case sources[i]
       when copy(input) then copies[#copies + 1] = input
-      when cell(home) then if not carries(home.ty) then return nil end
+      -- The closure can outlive the scope of a variable that it shares.
+      when cell(home) then if not carries(home.ty) or not inert(home.ty) then return nil end
       end
     end
     return copies as const {tir.Def}
@@ -102,9 +104,19 @@ local function Graph:contents(op: tir.Op, result: tir.Def): (const {tir.Def})?
     if inner then return {input} end
   when direct() then
     const variant?, values = self:variant_of(op)
-    if variant then return values end
+    if variant and all_stored_exactly(result.ty, values) then return values end
   end
   return nil
+end
+
+-- An object's earlier parts were alive while its later ones were computed.
+local function Graph:hold_parts(node: Node, op: tir.Op, result: tir.Def)
+  const parts = self:ingredients(op, result) or {}
+  for i = 1, #parts do
+    if self:watched(self:resolve(parts[i])) then
+      self:append(node, tir.Inst({}, tir.Op.keep_alive(parts[i]), node.block.span))
+    end
+  end
 end
 
 local function mutable_member(owner: tir.Def, field: types.Field): boolean
@@ -171,7 +183,10 @@ end
 -- Whether a part needs its own root to live as long as the object did. The
 -- caller already keeps this function's parameters alive.
 local function Graph:watched(part: tir.Def): boolean
-  return not inert(part.ty) and self.sites[part] ~= self.order[1]
+  if inert(part.ty) then return false end
+  const given = self.order[1].parameters
+  for i = 1, #given do if given[i] == part then return false end end
+  return true
 end
 
 local function Dissolver:publish_companions()
@@ -269,6 +284,7 @@ local function Dissolver:finish(object: Virtual)
         if home then graph:append(node, tir.Inst({}, tir.Op.store(home, values[i]), span)) end
       end
     end
+    graph:hold_parts(node, object.op, object.result)
     graph.nodes[normal.continuation.target].dropped[1] = true
     node.term = tir.Term.jump(normal.continuation)
     graph.stats.allocations_removed = graph.stats.allocations_removed + 1
