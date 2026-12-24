@@ -1,8 +1,8 @@
 -- Map reads that hit in line, the reads that must go to the runtime, `#s`, and
 -- Map writes. The Lua chunks build the Tables, so that they can hold values of
 -- the wrong type, metatables and removed keys.
+foreign import "lauxlib.h"
 foreign import "lua.h"
-foreign import "stdlib.h"
 foreign import "titan/ffi.h"
 local lua = import "lua"
 local strings = import "string"
@@ -178,15 +178,16 @@ function test_string_length(_: test.Context)
   ]])
 end
 
--- Lua keeps the bytes of an external string outside of the TString.
+-- Lua keeps the bytes of an external string outside of the TString, and frees
+-- them with the allocator that it receives.
 function test_external_strings(_: test.Context)
   const size = 64
-  const bytes = ffi.malloc(size + 1) as foreign *char
+  const bytes = ffi.luaL_alloc(nil, nil, 0, size + 1) as foreign *char
   test.assert(bytes ~= nil)
   for i = 0, size - 1 do bytes[i] = 120 end
   bytes[size] = 0
   const top = ffi.lua_gettop(L)
-  const _ = ffi.lua_pushexternalstring(L, bytes, size, nil, nil)
+  const _ = ffi.lua_pushexternalstring(L, bytes, size, ffi.luaL_alloc, nil)
   const text = ffi.lua_totvalue(L, -1) as string
   ffi.lua_settop(L, top)
   const same = strings.rep("x", size)

@@ -428,10 +428,14 @@ local function Flow:managed(inst: tir.Inst): integer
   raise located(inst.span, "unsupported physical instruction")
 end
 
+-- A probe copies a hit to `out` and jumps to the block that it returns. A miss
+-- continues after the probe.
+--
 -- A hit in the array part, as in luaH_getint. Lua's slots start at 0, so the
 -- subtraction wraps for a key below 1.
-local function Flow:array_probe(table: integer, key: integer, out: integer, miss: integer)
+local function Flow:array_probe(table: integer, key: integer, out: integer): integer
   const image = self.image
+  const miss, done = image:block(self.fn), image:block(self.fn)
   const slot = image:binary(sub, key, image:integer(1))
   self:guard(image:binary(57, slot, image:array_capacity(table)), miss)
   const elements = image:array_part(table)
@@ -440,12 +444,16 @@ local function Flow:array_probe(table: integer, key: integer, out: integer, miss
   image:copy_bytes(image:offset(out, image:field("TValue", "value_")), image:element_value(elements, slot),
                    image.spec.runtime_layout:structure("Value").size)
   image:set_tag(out, tag)
+  image:jump(done)
+  image:position(miss)
+  return done
 end
 
 -- A short string in its main position. Short strings are unique, so equal keys
 -- have equal addresses. A removed key can stay in its node with a nil value.
-local function Flow:string_probe(table: integer, key: integer, out: integer, miss: integer)
+local function Flow:string_probe(table: integer, key: integer, out: integer): integer
   const image = self.image
+  const miss, done = image:block(self.fn), image:block(self.fn)
   const length = image:load(image:offset(key, image:field("TString", "shrlen")), i8, 1)
   self:guard(image:no(image:binary(slt, length, image:byte(0))), miss)
   const node, tag, data = image:string_node(table, key), image:node_key()
@@ -454,30 +462,31 @@ local function Flow:string_probe(table: integer, key: integer, out: integer, mis
   const found = image:offset(node, image:field("Node", "i_val"))
   self:guard(image:value_present(found), miss)
   image:copy_value(out, found)
+  image:jump(done)
+  image:position(miss)
+  return done
 end
 
 -- A snapshot of a Map's value for this key. Probe the likely place of the key
 -- first. The runtime searches the rest of the Table and calls `__index`.
 local function Flow:map_value(owner: tir.Def, key: tir.Def): integer
   const image, state, table = self.image, self.state, self.values[owner]
-  const out, miss, done = image:snapshot(), image:block(self.fn), image:block(self.fn)
+  const out = image:snapshot()
+  local done = 0
   if image:inline_paths() then
     case key.ty
-    when integer() then
-      self:array_probe(table, self.values[key], out, miss)
-      image:jump(done)
-    when string() then
-      self:string_probe(table, self.values[key], out, miss)
-      image:jump(done)
-    else image:jump(miss) end
-  else image:jump(miss) end
-  image:position(miss)
+    when integer() then done = self:array_probe(table, self.values[key], out)
+    when string() then done = self:string_probe(table, self.values[key], out)
+    end
+  end
   image:box_carrier(state, self:slot(0), key.ty, self.values[key])
   image:helper(abi.Helper.map_lookup(), {state, table, self.base})
   image:copy_value(out, self:slot(0))
   image:nil_value(self:slot(0))
-  image:jump(done)
-  image:position(done)
+  if done ~= 0 then
+    image:jump(done)
+    image:position(done)
+  end
   return out
 end
 
