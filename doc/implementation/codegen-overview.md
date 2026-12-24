@@ -165,15 +165,20 @@ so backtraces identify the exact entry boundary.
 
 ### Calling function values
 
-`src/titan-compiler/llvm/relays.titan` and `llvm/adjustments.titan` lower
-indirect calls through Titan function values:
+`src/titan-compiler/llvm/closures.titan` lowers indirect calls through Titan
+function values:
 
 - A Titan closure (`CClosure`) carries its module object, counted `TAK\1`
   callable key, native body pointer, and strict entry pointer in reserved
   closure upvalues (`titan-runtime/abi3_values.c`).
 - When a call site's expected `TAK\1` key matches the closure's key (fast
   path), the call dispatches directly to the native body pointer without
-  boxing arguments onto the Lua stack.
+  boxing arguments onto the Lua stack. A module emits one key per signature
+  (`Image:call_type`) and shares it among its functions, lambdas, bound methods,
+  relays and call sites. `Image:dispatch` therefore first compares the address of
+  the key in line. `titan_callable_mode` compares the bytes if it differs, which
+  is usual for a closure of another module. A method's own closure is separate,
+  because its key also names the receiver.
 - When calling a foreign Lua function, an adjusted wrapper, or a mismatched
   closure, execution falls back through the Lua stack (`lua_callk`) or
   target-tagged adjustment wrapper (see
@@ -191,6 +196,10 @@ lexical closures over Lua `CClosure` objects:
 - Mutable captured bindings (`StorageClass.captured_cell()`) are allocated in
   single-slot capture boxes anchored in Lua GC roots so outer scopes and inner
   closures share updates safely across garbage collections.
+- Reading a capture or a box does not check it (`Image:captured`). Compiled code
+  wrote the value with `Image:box_capture`, at the same type. A
+  [transfer](transfer-library.md#abi-3-closure-authority) checks the captures
+  that it restores.
 - Top-level functions with zero captures are materialized once during module
   initialization via `abi.Helper.restore_empty()` and stored in the module's
   user-value slots (`lua_setiuservalue`).

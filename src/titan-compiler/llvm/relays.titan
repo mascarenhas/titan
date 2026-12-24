@@ -57,14 +57,13 @@ local function Image:relay_call(fn: Function, relay: Relay, source_fn: Function,
   const n, results = #sig.inputs, #sig.results
   const callee = self:snapshot()
   self:set_value(callee, self:byte(tag_closure), closure)
-  const mode = self:helper(abi.Helper.callable_mode(), {state, callee, self:call_type(sig).key})
   const first = source_fn.result == void and 1 or 2
   const before = 3 + n + (sig.vararg and 2 or 0)
   const slots: {integer} = {}
   if first == 2 then slots[1] = self:result_slot(sig.results[1]) end
   for i = first, results do slots[i] = args[before + i - first + 1] end
   const native, strict, join = self:block(fn), self:block(fn), self:block(fn)
-  self:branch(self:binary(eq, mode, self:int(1)), native, strict)
+  const mode = self:dispatch(fn, state, callee, self:call_type(sig).key, native, strict)
   self:position(native)
   self:location(relay.scope, relay.span)
   const direct = self:call(source_fn, args, pointer)

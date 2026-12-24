@@ -31,6 +31,11 @@ Every first-class Titan function, method, static, or lambda emits two
 Both wrappers carry `uwtable | noinline | nomerge` and read arguments from
 `CallInfo.func` reloaded after any potentially stack-moving call:
 
+- **The closure:** `titan_lua_entry_unwrap` follows the last capture of an
+  adapter, which shares its source's Lua entry, to the closure with this native
+  body. `titan_strict_entry_carrier` and `titan_strict_adapter_carrier` check the
+  header of the closure that arrives as the hidden first argument. They only read
+  the closure's own fields, never the manifest or the registry.
 - **Arguments:** each parameter converts into its physical
   [`abi.Rep` carrier](values-and-gc.md#the-c-type-map), raising located
   declaration-site diagnostics (`titan_entry_wrong_type`,

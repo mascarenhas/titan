@@ -45,9 +45,48 @@ local function Flow:captured_slot(ordinal: integer): integer
   return self.image:offset(closure, self.image:upvalue(3 + ordinal))
 end
 
-local function Flow:cell_item(home: tir.Home): integer
-  const cell = self.image:pointer(self:slot(self.slots[home]), self.image:field("TValue", "value_"))
-  return self.image:offset(cell, self.image:uv(0))
+local function Flow:cell(home: tir.Home): integer
+  return self.image:pointer(self:slot(self.slots[home]), self.image:field("TValue", "value_"))
+end
+
+-- TITAN_RAW_CELL_OFFSET bytes into the payload of a userdata without user
+-- values (titan-runtime/abi3_values.c).
+local function Image:raw_cell_payload(cell: integer): integer
+  return self:offset(cell, self:field("Udata0", "bindata") + 16)
+end
+
+-- Read back what box_capture stored for this type. Only compiled code writes a
+-- capture or a cell, and a transfer checks its captures when it restores them,
+-- so the value has the right tag and is in the range of its C type.
+local function Image:captured(state: integer, ty: types.Type, address: integer): integer
+  if self:native_option(ty) then
+    const out, base = self:result_slot(ty), ty:required()
+    const present, done = self:block(self.active), self:block(self.active)
+    self:absent_slot(out, ty)
+    self:branch(self:value_present(address), present, done)
+    self:position(present)
+    self:present_slot(state, out, ty, self:captured(state, base, address))
+    self:jump(done)
+    self:position(done)
+    return out
+  end
+  -- A cell can change while its old value is still in use.
+  case abi.parameter(ty) when boxed() then return self:copy(state, address) end
+  case ty
+  when foreign(ct) then
+    if abi.traced(ty) then return self:unbox(ty, address) end
+    local carrier = types.Type.integer()
+    case cmodel.normalized(ct)
+    when pointer() then return self:pointer(address, self:field("TValue", "value_"))
+    when function_type() then return self:pointer(address, self:field("TValue", "value_"))
+    when array() then return self:pointer(address, self:field("TValue", "value_"))
+    when c_bool() then return self:value_truth(address)
+    when floating() then carrier = types.Type.float()
+    end
+    -- A raw conversion has no range check.
+    return Numeric(self, self.active, state, nil, true):to_c(carrier, self:unbox(carrier, address), ct, nil)
+  end
+  return self:unbox(ty, address)
 end
 
 local function Numeric:capture_value(module: integer, address: integer, ty: types.Type, span: source.Span?,
@@ -79,11 +118,6 @@ local function Numeric:capture_value(module: integer, address: integer, ty: type
   return image:checked(self.fn, self.state, module, ty, address, span, self.body_scope)
 end
 
-local function Flow:capture_value(address: integer, ty: types.Type, span: source.Span): integer
-  case abi.parameter(ty) when boxed() then address = self.image:copy(self.state, address) end
-  return self:numeric():capture_value(self.values[self.owner], address, ty, span)
-end
-
 local function is_managed_udata_pointer(ty: types.Type): boolean
   case ty
   when foreign() then return abi.parameter(ty):same(abi.Rep.collectable())
@@ -98,10 +132,6 @@ local function Image:raw_capture_extent(ty: types.Type): CObject?
     if not abi.traced(ty) then return self:c_object(ct) end
   end
   return nil
-end
-
-local function Flow:capture(ordinal: integer, ty: types.Type, span: source.Span): integer
-  return self:capture_value(self:captured_slot(ordinal), ty, span)
 end
 
 local function Flow:closure(symbol: types.Callable, captures: const {tir.CaptureSource}): integer

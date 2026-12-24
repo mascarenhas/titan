@@ -153,9 +153,13 @@ witness creation:
 
 ### Four dispatch paths
 
-1. **Direct Titan method call (`i:m(...)`):** loads the witness dispatch entry
-   from the interface wrapper and invokes the concrete method's native body (or
-   adapter) directly with the unwrapped receiver.
+1. **Direct Titan method call (`i:m(...)`):** `Image:invoke_interface` loads the
+   method from the vector in the wrapper's payload, the casting module from
+   `uv[0]` and the receiver from `uv[1]`, and calls the concrete method's native
+   body (or adapter). It is all in line. The only check is that the payload has
+   the size of the Interface's method vector. Witness tables are for conversions
+   from `value` (`titan_interface_coerce`), not for calls. Objects compiled by
+   0.7.0 to 0.7.2 call `titan_interface_method` instead, which does the same.
 2. **Lua call on an interface value:** dispatches through the interface
    metatable's `__index` into the interface method's `_titanentry_lua` wrapper.
 3. **Strict Titan call (through `value` or bound method):** dispatches through
