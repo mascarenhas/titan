@@ -1,0 +1,241 @@
+-- `as const {T}` freezes an Array in place when nothing else can reach it, and
+-- copies it otherwise. The cases that must copy change the source afterwards.
+local gc = import "gc"
+local lua = import "lua"
+local math = import "math"
+local strings = import "string"
+local test = import "test"
+
+local const COUNT = 20000
+
+local function build(count: integer): {integer}
+  const items: {integer} = {}
+  for i = 1, count do items[i] = i * 3 end
+  return items
+end
+
+local function sum(items: const? {integer}): integer
+  local total = 0
+  for i = 1, #items do total = total + items[i] end
+  return total
+end
+
+local const EXPECTED: integer = COUNT * (COUNT + 1) // 2 * 3
+
+-- Bytes that a freeze of COUNT elements takes. The elements alone need 160 KB.
+local function local_builder(): integer
+  const items: {integer} = {}
+  for i = 1, COUNT do items[i] = i * 3 end
+  const before = gc.count()
+  const frozen = items as const {integer}
+  const after = gc.count()
+  test.assert(#frozen == COUNT and sum(frozen) == EXPECTED)
+  return after - before
+end
+local function copied_builder(): integer
+  const items: {integer} = {}
+  for i = 1, COUNT do items[i] = i * 3 end
+  const before = gc.count()
+  const frozen = items as const {integer}
+  const after = gc.count()
+  items[1] = 0
+  test.assert(frozen[1] == 3 and sum(frozen) == EXPECTED)
+  return after - before
+end
+local function returned_builder(before: {integer}): const {integer}
+  const items: {integer} = {}
+  for i = 1, COUNT do items[i] = i * 3 end
+  before[1] = gc.count()
+  return items as const {integer}
+end
+
+function test_a_freeze_in_place_takes_no_memory(_: test.Context)
+  const paused = gc.paused()
+  gc.pause()
+  defer do if not paused then gc.resume() end end
+  test.assert(local_builder() == 0)
+  test.assert(copied_builder() >= COUNT * 8)
+
+  const mark: {integer} = {0}
+  const returned = returned_builder(mark)
+  test.assert(gc.count() == mark[1] and sum(returned) == EXPECTED)
+
+  -- The result of a helper that returns only new Arrays has no other owner.
+  const first = build(COUNT)
+  const size = gc.count()
+  const second: const {integer} = build(COUNT)
+  const grown = gc.count() - size
+  test.assert(sum(first) == EXPECTED and sum(second) == EXPECTED)
+  const start = gc.count()
+  const third = build(COUNT)
+  test.assert(gc.count() - start == grown and #third == COUNT)
+end
+
+local function run_lua(items: value, chunk: string)
+  const fn = lua.load(chunk, "=array_freeze_test", nil)
+  const _ = fn(items)
+end
+
+function test_the_result_is_a_const_array(_: test.Context)
+  const items: {string} = {}
+  for i = 1, 9 do items[i] = "item" .. i end
+  items[9] = nil
+  const frozen = items as const {string}
+  gc.collect()
+  run_lua(frozen, [[
+    local items = ...
+    assert(#items == 8 and items[1] == "item1" and items[8] == "item8" and items[9] == nil)
+    local count = 0
+    for i, item in ipairs(items) do count = count + 1; assert(item == "item" .. i) end
+    assert(count == 8)
+    for _, key in ipairs { 1, 8, 9 } do
+      local ok, message = pcall(function () items[key] = "other" end)
+      assert(not ok and tostring(message):find("const", 1, true), tostring(message))
+    end
+    assert(#items == 8 and items[1] == "item1")
+  ]])
+  -- A frozen Array is only a `const` one for every later check.
+  const held: value = frozen
+  test.assert(held is const {string} and not (held is {string}))
+
+  const empty: {integer} = {}
+  const nothing = empty as const {integer}
+  test.assert(#nothing == 0)
+end
+
+-- Collections before and after the freeze move the Array through every color
+-- while it takes its new metatable and its elements are all it refers to.
+function test_the_collector_keeps_a_frozen_array(_: test.Context)
+  const kept: {const {string}} = {}
+  for round = 1, 200 do
+    const items: {string} = {}
+    for i = 1, 5 do items[i] = strings.rep("x", 50) .. round .. ":" .. i end
+    const _ = gc.step(nil)
+    const frozen = items as const {string}
+    const _ = gc.step(nil)
+    kept[round] = frozen
+  end
+  gc.collect()
+  for round = 1, 200 do
+    for i = 1, 5 do test.assert(kept[round][i] == strings.rep("x", 50) .. round .. ":" .. i) end
+  end
+end
+
+local function written_by_defer(): const {integer}
+  const items = {1, 2}
+  defer items[1] = 9
+  const frozen = items as const {integer}
+  return frozen
+end
+local function appended_by_defer(): const {integer}
+  const items = {1, 2}
+  defer do items[#items + 1] = 9 end
+  return items as const {integer}
+end
+local function frozen_in_a_loop(): integer
+  const items = {0}
+  const all: {const {integer}} = {}
+  for i = 1, 3 do
+    items[1] = i
+    const frozen = items as const {integer}
+    all[i] = frozen
+  end
+  return all[1][1] * 100 + all[2][1] * 10 + all[3][1]
+end
+local function frozen_each_time(): integer
+  const all: {const {integer}} = {}
+  for i = 1, 3 do
+    const items: {integer} = {}
+    items[1] = i
+    const frozen = items as const {integer}
+    all[i] = frozen
+  end
+  return all[1][1] * 100 + all[2][1] * 10 + all[3][1]
+end
+local function stored_in_itself(): integer
+  const items: {value} = {1}
+  items[2] = items
+  const frozen = items as const {value}
+  const inner = frozen[2] as {value}
+  inner[1] = 7
+  return frozen[1] as integer * 10 + inner[1] as integer
+end
+local function written_by_a_closure(): integer
+  const items = {1, 2}
+  const write = function () items[1] = 9 end
+  const frozen = items as const {integer}
+  write()
+  return frozen[1]
+end
+local function held_by_an_element(): integer
+  const items: {function (): integer} = {}
+  items[1] = function (): integer return #items end
+  const frozen = items as const {function (): integer}
+  items[2] = items[1]
+  return #frozen * 10 + frozen[1]()
+end
+
+local const kept: {{integer}} = {}
+local function keeps_in_cleanup(): {integer}
+  const items = {1, 2}
+  defer kept[1] = items
+  return items
+end
+local function keeps_a_branch(keep: boolean): {integer}
+  const items = {1, 2}
+  if keep then
+    kept[1] = items
+    return items
+  end
+  return {3}
+end
+local function recursive(depth: integer): {integer}
+  if depth == 0 then return {0} end
+  return recursive(depth - 1)
+end
+
+-- Module variables stay reachable from every function.
+local const shared: {integer} = {1, 2}
+local const shared_frozen = shared as const {integer}
+
+function test_a_source_that_is_still_reachable_is_copied(_: test.Context)
+  const deferred = written_by_defer()
+  test.assert(deferred[1] == 1 and #deferred == 2)
+  test.assert(#appended_by_defer() == 2)
+  test.assert(frozen_in_a_loop() == 123)
+  test.assert(frozen_each_time() == 123)
+  test.assert(stored_in_itself() == 17)
+  test.assert(held_by_an_element() == 12)
+  test.assert(written_by_a_closure() == 1)
+
+  const cleaned = keeps_in_cleanup() as const {integer}
+  kept[1][1] = 5
+  test.assert(cleaned[1] == 1)
+  const branched = keeps_a_branch(true) as const {integer}
+  kept[1][1] = 6
+  test.assert(branched[1] == 1)
+  shared[1] = 8
+  test.assert(shared_frozen[1] == 1)
+  const deep = recursive(3) as const {integer}
+  test.assert(deep[1] == 0)
+end
+
+-- A finalizer on one mutable Array changes the metatable that all of them
+-- share, so that every later builder is finalizable when it is frozen.
+local finalized: integer = 0
+function test_a_finalizer_on_another_array(_: test.Context)
+  const other: {string} = {"other"}
+  gc.finalizable(other, function (_: {string}) finalized = finalized + 1 end)
+  defer run_lua(other, "debug.getmetatable(...).__gc = nil")
+  const all: {const {integer}} = {}
+  for i = 1, 50 do
+    const items: {integer} = {}
+    for k = 1, i do items[k] = k end
+    const frozen = items as const {integer}
+    all[i] = frozen
+    if i % 10 == 0 then gc.collect() end
+  end
+  gc.collect()
+  for i = 1, 50 do test.assert(#all[i] == i and sum(all[i]) == i * (i + 1) // 2) end
+  test.assert(finalized == 0 and other[1] == "other")
+end

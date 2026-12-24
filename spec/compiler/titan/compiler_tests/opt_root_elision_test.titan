@@ -127,18 +127,17 @@ end]], 2, 1)
 end]], 2, 1)
 end
 
--- A freeze copies the Array, so it collects even if nothing else uses the source.
-function test_freezing_an_array_is_a_safepoint(_: test.Context)
+-- A freeze that copies the Array collects. One that consumes it does not.
+function test_only_a_copying_freeze_is_a_safepoint(_: test.Context)
   check("frozen", [[function frozen(holder: Holder): (const {integer}, integer)
   const node = holder.node
   const items = {1, 2}
   return items as const {integer}, node.weight
 end]], 5, 2)
-  -- The checker lets this freeze consume its source.
   check("consumed", [[function consumed(): const {integer}
   const items = {1, 2}
   return items as const {integer}
-end]], 3, 1)
+end]], 3, 0)
 end
 
 -- The variable takes another value, so its slot does not cover the first one.

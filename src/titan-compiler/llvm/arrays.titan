@@ -111,6 +111,16 @@ local function Image:array_copy(state: integer, input: integer): integer
   return self:helper(abi.Helper.array_copy(), {state,input,self:snapshot()})
 end
 
+-- Turn an Array that nothing else refers to into a `const` one. The metatables
+-- exist since the first Array, so this neither allocates nor collects.
+local function Image:array_freeze(state: integer, input: integer): integer
+  const width = self.pointer_bytes
+  const mutable, immutable = self:storage(width, width), self:storage(width, width)
+  self:external("titan_array_cached_metatables", void, {ptr, ptr, ptr}, {state, mutable, immutable})
+  return self:external("titan_array_freeze", ptr, {ptr, ptr, ptr, ptr},
+                       {state, input, self:load(mutable, ptr, width), self:load(immutable, ptr, width)})
+end
+
 -- Lua splits the array part around one pointer: element values grow down
 -- from it, the length and then the element tags grow up. Slot 0 holds the
 -- proxy, so a Titan index is also the slot index. titan-runtime/titan.c
