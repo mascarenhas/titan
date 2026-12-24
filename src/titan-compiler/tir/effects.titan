@@ -167,7 +167,6 @@ function effects(op: Op): abi.Effects
     case plan
     when view() then return pure
     when array_check() then return guard
-    when array_freeze(in_place) then return in_place and write or construction
     when unwrap() then return guard
     else return construction end
   when type_test() then return read

@@ -102,6 +102,17 @@ trigger a collection.
   `L->stack`). `llvm/entries.titan` reloads `CallInfo.func` after any
   potentially moving call. A boxed temporary whose type is not `abi.traced`,
   such as `float?`, holds nothing the collector needs and gets no slot.
+- **Elided slots (`elide_roots` in `physical.titan`):** lowering gives every
+  traced value a slot of its own, and every variable a second slot that keeps its
+  value alive until the end of its scope. With `--opt`, lowering then removes
+  slots that no safepoint needs. A safepoint is an operation that can collect or
+  suspend according to `tir.effects`, or a `raise`. A slot goes away if it never
+  holds a value at a safepoint. The slot of a value also goes away if the slot of
+  a variable holds the same value at every safepoint where both are in use. The
+  slot of a variable never depends on another slot, so two removals cannot justify
+  each other. Functions with a protected region and scope adoptions keep all their
+  slots. The verifier looks for the root of each live value on its own, and does
+  not know which slots are gone.
 - **Snapshot pointers (`Image:snapshot`):** `TValue` snapshots occupy native
   stack storage for non-moving reads, writes, and tag guards; any GC value
   surviving a call is anchored in a rooted stack slot via `titan_value_push` /

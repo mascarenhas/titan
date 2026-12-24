@@ -14,8 +14,6 @@ function test_array_freeze_carries_only_a_consumed_proof(_: test.Context)
       const node = ir.functions[i].blocks[j]:body()
       for k = 1, #node.instructions do
         case node.instructions[k].op
-        when adjust(_, _, plan) then
-          case plan when array_freeze(inplace) then test.assert(inplace == true); consuming = consuming + 1 end
         when type_test(_, _, plan) then
           case plan when array_freeze(inplace) then test.assert(not inplace); predicate = predicate + 1 end
         end
@@ -23,8 +21,9 @@ function test_array_freeze_carries_only_a_consumed_proof(_: test.Context)
       case node.terminator when invoke(op) then
         case op when adjust(_, _, plan) then
           case plan when array_freeze(inplace) then
-            test.assert(i == 2 and inplace == false and tir.effects(op).fresh_identity)
-            copying = copying + 1
+            -- The emitter copies even a consumed Array, so each freeze can collect.
+            test.assert(tir.effects(op).collects and inplace == (i ~= 2))
+            if inplace then consuming = consuming + 1 else copying = copying + 1 end
           end
         end
       end

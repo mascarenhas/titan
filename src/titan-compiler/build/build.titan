@@ -237,7 +237,7 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel:
   const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name),
                               self.exported, measure, self.request.coverage ~= nil))
   const optimized = take(opt.rewrite(ir, self.policy, cancel))
-  const verified = take(physical.lower_with(optimized.module, optimized.evidence, cancel)).module
+  const verified = take(physical.lower_with(optimized.module, optimized.evidence, cancel, self.policy:enabled())).module
   if progress then progress:module_phase(name, "compiling", nil) end
   const emitted = take(self.services.emitter:emit(verified, cancel))
   checkpoint(cancel)

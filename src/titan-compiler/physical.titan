@@ -1981,8 +1981,10 @@ local function is_escape_sink(term: tir.Term): boolean
   else return false end
 end
 
-local function seal_pending(pending: const {Pending}, entry: tir.Block, homes: {tir.Home},
-                            ssa_roots: {tir.Def: tir.Home}, has_inlines: boolean)
+-- The instructions of each pending block, with clears. The second result is the
+-- number of instructions that publish the parameters of the block.
+local function place_clears(pending: const {Pending}, entry: tir.Block, homes: {tir.Home},
+                            ssa_roots: {tir.Def: tir.Home}): ({{tir.Inst}}, {integer})
   -- Phase 1: Backward SSA liveness over synthesized SSA root_slots so dead
   -- temporaries and overwritten values do not stay pinned until function exit.
   const n = #pending
@@ -2576,16 +2578,12 @@ local function seal_pending(pending: const {Pending}, entry: tir.Block, homes: {
       end
     end
   end
-  if not has_inlines then
-    for i = 1, n do
-      const p = pending[i]
-      const code = per_block_code[i]
-      p.block:seal(tir.Body(p.parameters, code as const {tir.Inst}, p.term, p.scope,
-                            p.inline_frame, p.root_frame))
-    end
-    return
-  end
-  -- Phase 2: Clear InlineFrame-local homes on root_scope exits.
+  return per_block_code, per_block_clear_after
+end
+
+-- Phase 2: Clear InlineFrame-local homes on root_scope exits.
+local function clear_inline_exits(pending: const {Pending}, homes: {tir.Home}, per_block_code: {{tir.Inst}},
+                                  per_block_clear_after: const {integer})
   const frame_of: {tir.Block: tir.InlineFrame} = {}
   const frames: {tir.InlineFrame} = {}
   const frame_seen: {tir.InlineFrame: boolean} = {}
@@ -2747,15 +2745,201 @@ local function seal_pending(pending: const {Pending}, entry: tir.Block, homes: {
         for k = 1, #list do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(list[k]), p.block.span) end
       end
       for k = cut + 1, #code do merged[#merged + 1] = code[k] end
-      p.block:seal(tir.Body(p.parameters, merged as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
-    else
-      p.block:seal(tir.Body(p.parameters, code as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
+      per_block_code[i] = merged
     end
   end
 end
 
+-- Bitsets of the two facts about root slots, on entry to a block and as its
+-- transfer function. `active` slots may hold a value, and `held` pairs must.
+local record RootFacts
+  const active: {integer}
+  const active_gen: {integer}
+  const active_kill: {integer}
+  const held: {integer}
+  const held_gen: {integer}
+  const held_kill: {integer}
+end
+
+local function zeros(count: integer): {integer}
+  const set: {integer} = {}
+  for i = 1, count do set[i] = 0 end
+  return set
+end
+
+local function has_bit(set: {integer}, id: integer): boolean
+  return set[(id - 1) // 64 + 1] & (1 << ((id - 1) % 64)) ~= 0
+end
+
+-- Move `id` into `gen` and out of `kill`, or the other way around.
+local function set_bit(gen: {integer}, kill: {integer}, id: integer)
+  const word, bit = (id - 1) // 64 + 1, 1 << ((id - 1) % 64)
+  gen[word], kill[word] = gen[word] | bit, kill[word] & ~bit
+end
+
+local function is_safepoint(op: tir.Op): boolean
+  const effect = tir.effects(op)
+  return effect.collects or effect.suspends
+end
+
+-- A root slot is only useful while the collector can run or the function can
+-- suspend. Remove the slots that never hold a value there. Each value has a slot
+-- of its own, but a variable also keeps its value alive until the end of its
+-- scope. Where the slot of the variable holds the same value at every such
+-- point, the slot of the value is not necessary. The slot of a variable never
+-- depends on another slot, so two removals cannot justify each other.
+local function elide_roots(pending: const {Pending}, code: {{tir.Inst}}, homes: {tir.Home},
+                           ssa_roots: {tir.Def: tir.Home})
+  const n = #pending
+  const slots: {tir.Home}, slot_id: {tir.Home: integer} = {}, {}
+  for i = 1, #homes do
+    case homes[i].kind
+    when root_slot() then
+      slots[#slots + 1] = homes[i]
+      slot_id[homes[i]] = #slots
+    end
+  end
+  const value_of: {integer: tir.Def} = {}
+  for def, slot in iteration.pairs(ssa_roots) do if slot_id[slot] then value_of[slot_id[slot]] = def end end
+  -- A pair is a variable's slot and a value that the function stores in it.
+  const of_value: {tir.Def: {integer}}, of_slot: {integer: {integer}} = {}, {}
+  const pair_of: {integer: {tir.Def: integer}} = {}
+  local pairs = 0
+  const needed: {integer: boolean} = {}
+  for i = 1, n do
+    for k = 1, #code[i] do
+      case code[i][k].op
+      when root_publish(home, input) then
+        const id? = slot_id[home]
+        if id and not value_of[id] and ssa_roots[input] then
+          if not pair_of[id] then pair_of[id], of_slot[id] = {}, {} end
+          if not pair_of[id][input] then
+            pairs = pairs + 1
+            pair_of[id][input] = pairs
+            of_slot[id][#of_slot[id] + 1] = pairs
+            if not of_value[input] then of_value[input] = {} end
+            of_value[input][#of_value[input] + 1] = pairs
+          end
+        end
+      when load(home) then if slot_id[home] then needed[slot_id[home]] = true end
+      when pin_begin(home) then if slot_id[home] then needed[slot_id[home]] = true end
+      end
+    end
+  end
+  const words, pair_words = (#slots + 63) // 64, (pairs + 63) // 64
+  const step = function(op: tir.Op, active: {integer}, inactive: {integer}, held: {integer}, lost: {integer})
+    const replace = function(id: integer)
+      if of_slot[id] then for j = 1, #of_slot[id] do set_bit(lost, held, of_slot[id][j]) end end
+    end
+    case op
+    when root_publish(home, input) then
+      const id? = slot_id[home]
+      if id then
+        set_bit(active, inactive, id)
+        replace(id)
+        if value_of[id] then
+          -- A new definition. The variables hold the value of an earlier one.
+          const old? = of_value[input]
+          if old then for j = 1, #old do set_bit(lost, held, old[j]) end end
+        elseif pair_of[id] and pair_of[id][input] then set_bit(held, lost, pair_of[id][input]) end
+      end
+    when root_clear(home) then
+      const id? = slot_id[home]
+      if id then set_bit(inactive, active, id); replace(id) end
+    end
+  end
+  const facts: {RootFacts}, preds: {{integer}}, index_of: {tir.Block: integer} = {}, {}, {}
+  for i = 1, n do
+    index_of[pending[i].block], preds[i] = i, {}
+    const row = RootFacts(zeros(words), zeros(words), zeros(words), zeros(pair_words), zeros(pair_words), zeros(pair_words))
+    for k = 1, #code[i] do step(code[i][k].op, row.active_gen, row.active_kill, row.held_gen, row.held_kill) end
+    facts[i] = row
+  end
+  for i = 1, n do
+    pending[i].term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+      const target? = index_of[edge.target]
+      if target then preds[target][#preds[target] + 1] = i end
+    end)
+  end
+  for i = 1, n do if #preds[i] > 0 then for w = 1, pair_words do facts[i].held[w] = -1 end end end
+  local changed = true
+  while changed do
+    changed = false
+    for i = 1, n do
+      const row, from = facts[i], preds[i]
+      for w = 1, words do
+        local set = row.active[w]
+        for j = 1, #from do
+          const pred = facts[from[j]]
+          set = set | (pred.active[w] & ~pred.active_kill[w]) | pred.active_gen[w]
+        end
+        if set ~= row.active[w] then row.active[w], changed = set, true end
+      end
+      for w = 1, pair_words do
+        local set = row.held[w]
+        for j = 1, #from do
+          const pred = facts[from[j]]
+          set = set & ((pred.held[w] & ~pred.held_kill[w]) | pred.held_gen[w])
+        end
+        if set ~= row.held[w] then row.held[w], changed = set, true end
+      end
+    end
+  end
+  for i = 1, n do
+    const active, held, lost, inactive = facts[i].active, facts[i].held, zeros(pair_words), zeros(words)
+    const stop = function()
+      for w = 1, words do
+        const base = (w - 1) * 64
+        local rest = active[w]
+        local id = base + 1
+        while rest ~= 0 do
+          if rest & 1 ~= 0 and not needed[id] then
+            local covered = false
+            const pairs_of? = value_of[id] and of_value[value_of[id]]
+            if pairs_of then for j = 1, #pairs_of do covered = covered or has_bit(held, pairs_of[j]) end end
+            if not covered then needed[id] = true end
+          end
+          rest, id = rest >> 1, id + 1
+        end
+      end
+    end
+    for k = 1, #code[i] do
+      const op = code[i][k].op
+      if is_safepoint(op) then stop() end
+      step(op, active, inactive, held, lost)
+    end
+    case pending[i].term
+    when jump() then
+    when branch() then
+    when select_variant() then
+    when ret() then
+    when invoke(op) then if is_safepoint(op) then stop() end
+    -- An error leaves an unprotected function without running its sink block.
+    else if not is_escape_sink(pending[i].term) then stop() end end
+  end
+  local kept = 0
+  for i = 1, #homes do
+    const id? = slot_id[homes[i]]
+    if not id or needed[id] then kept = kept + 1; homes[kept] = homes[i] end
+  end
+  for i = #homes, kept + 1, -1 do homes[i] = nil end
+  for i = 1, n do
+    const rest: {tir.Inst} = {}
+    for k = 1, #code[i] do
+      const inst = code[i][k]
+      local id: integer?
+      case inst.op
+      when root_publish(home) then id = slot_id[home]
+      when root_clear(home) then id = slot_id[home]
+      end
+      if not id or needed[id] then rest[#rest + 1] = inst end
+    end
+    code[i] = rest
+  end
+end
+
 local function lower_function(fn: tir.Func, destination: target.TargetSpec, owners: Owners, evidence: opt.SemanticEvidence,
-                              facts: PhysicalEvidence, cancel: diagnostic.Cancel): tir.Func?
+                              facts: PhysicalEvidence, cancel: diagnostic.Cancel, optimize: boolean): tir.Func?
   local sig: abi.Signature
   local state: tir.Def?, owner: tir.Def?
   case fn.role
@@ -2799,7 +2983,19 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
   end
   if pending then
     const sealed: {Pending} = pending
-    seal_pending(sealed as const {Pending}, graph.blocks[fn.entry], graph.homes, graph.ssa_roots, has_inlines)
+    const waiting = sealed as const {Pending}
+    const code, clear_after = place_clears(waiting, graph.blocks[fn.entry], graph.homes, graph.ssa_roots)
+    if has_inlines then clear_inline_exits(waiting, graph.homes, code, clear_after as const {integer}) end
+    -- Protected bodies and scope adoptions enter and leave the frame by other
+    -- routes than the edges of this graph.
+    local elide = optimize and #fn.regions == 0
+    case fn.role when adopt() then elide = false end
+    if elide then elide_roots(waiting, code, graph.homes, graph.ssa_roots) end
+    for i = 1, #waiting do
+      const p, instructions = waiting[i], code[i]
+      p.block:seal(tir.Body(p.parameters, instructions as const {tir.Inst}, p.term, p.scope,
+                            p.inline_frame, p.root_frame))
+    end
   end
   for i = 1, #graph.added do blocks[#blocks + 1] = graph.added[i] end
   for semantic_frame, frame in iteration.pairs(graph.inlines) do
@@ -2886,9 +3082,10 @@ function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<
 end
 
 --- Lower an optimized module. Lowering gives every frame a new identity, so the
--- optimizer's facts are translated here, once, for this module only.
-function lower_with(ir: tir.TirModule, evidence: opt.SemanticEvidence,
-                    cancel: diagnostic.Cancel): diagnostic.Result<|Lowered|>
+-- optimizer's facts are translated here, once, for this module only. With
+-- `optimize`, remove the root slots that no collection or suspension needs.
+function lower_with(ir: tir.TirModule, evidence: opt.SemanticEvidence, cancel: diagnostic.Cancel,
+                    optimize: boolean?): diagnostic.Result<|Lowered|>
   case verifier.semantic(ir, cancel)
   when failed(issues) then return diagnostic.Result.failed(issues)
   when cancelled() then return diagnostic.Result.cancelled()
@@ -2898,7 +3095,7 @@ function lower_with(ir: tir.TirModule, evidence: opt.SemanticEvidence,
   const owners = collect(ir)
   const facts = PhysicalEvidence({})
   for i = 1, #ir.functions do
-    const fn? = lower_function(ir.functions[i], ir.target, owners, evidence, facts, cancel)
+    const fn? = lower_function(ir.functions[i], ir.target, owners, evidence, facts, cancel, optimize == true)
     if not fn then return diagnostic.Result.cancelled() end
     functions[i] = fn
   end

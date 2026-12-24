@@ -1222,7 +1222,7 @@ local function lower_module(ir: tir.TirModule, policy: opt.Policy,
   when cancelled() then return diagnostic.Result.cancelled()
   when failed(issues) then return diagnostic.Result.failed(issues)
   when ok(optimized) then
-    case physical.lower_with(optimized.module, optimized.evidence, cancel)
+    case physical.lower_with(optimized.module, optimized.evidence, cancel, policy:enabled())
     when cancelled() then return diagnostic.Result.cancelled()
     when failed(issues) then return diagnostic.Result.failed(issues)
     when ok(lowered) then return diagnostic.Result.ok(lowered.module)

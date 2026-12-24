@@ -482,7 +482,7 @@ function Service:inspect_tir_opt(files: {string: string}, module_name: string?, 
     semantic, evidence, opt_stats = optimized.module, optimized.evidence, opt_counts(optimized.stats)
   end
 
-  const planned = physical.lower_with(semantic, evidence, cancel)
+  const planned = physical.lower_with(semantic, evidence, cancel, policy:enabled())
   physical_ms = clock:lap()
   local verified: verifier.VerifiedModule
   case planned
