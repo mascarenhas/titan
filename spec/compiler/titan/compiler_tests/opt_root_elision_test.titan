@@ -26,7 +26,9 @@ end
 record Holder
   const node: Node
 end
-function touch() end
+-- A cleanup region keeps these test callees out of the inliner so each caller
+-- actually crosses a safepoint.
+function touch() defer do end end
 ]]
 
 local function take<|T|>(result: diagnostic.Result<|T|>): T
@@ -113,7 +115,7 @@ function test_values_live_at_a_safepoint_keep_roots(_: test.Context)
   return node.weight
 end]], 2, 1)
   -- The callee relies on its caller for the root of an argument.
-  check("as_argument", [[function read(node: Node): integer touch() return node.weight end
+  check("as_argument", [[function read(node: Node): integer defer do end; touch() return node.weight end
 function as_argument(holder: Holder): integer return read(holder.node) end]], 1, 1)
   check("over_failure", [[function over_failure(holder: Holder, n: integer): integer
   const node = holder.node
@@ -148,11 +150,11 @@ function test_a_reassigned_variable_covers_only_its_current_value(_: test.Contex
   touch()
   return first.weight + node.weight
 end]], 4, 2)
-  check("argument", [[function pair(a: Node, b: Node): integer touch() return a.weight + b.weight end
+  check("argument", [[function pair(a: Node, b: Node): integer defer do end; touch() return a.weight + b.weight end
 function argument(a: Holder, b: Holder): integer
   local node = a.node
   return pair(node, (function(): Node node = b.node; return node end)())
-end]], 8, 4)
+end]], 7, 4)
 end
 
 function test_only_the_idle_value_loses_its_root(_: test.Context)
