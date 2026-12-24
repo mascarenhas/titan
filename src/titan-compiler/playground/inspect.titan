@@ -116,6 +116,10 @@ local function opt_counts(stats: opt.Stats): const {TirOptStat}
     TirOptStat("guards_elided", stats.guards_elided),
     TirOptStat("gvn_hits", stats.gvn_hits),
     TirOptStat("dead_removed", stats.dead_removed),
+    TirOptStat("calls_devirtualized", stats.calls_devirtualized),
+    TirOptStat("calls_inlined", stats.calls_inlined),
+    TirOptStat("reads_forwarded", stats.reads_forwarded),
+    TirOptStat("allocations_removed", stats.allocations_removed),
   }
 end
 
@@ -484,22 +488,22 @@ function Service:inspect_tir_opt(files: {string: string}, module_name: string?, 
 
   const planned = physical.lower_with(semantic, evidence, cancel, policy:enabled())
   physical_ms = clock:lap()
-  local verified: verifier.VerifiedModule
+  local lowered: physical.Lowered
   case planned
   when cancelled() then return diagnostic.Result.cancelled()
   when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
-  when ok(lowered) then verified = lowered.module
+  when ok(done) then lowered = done
   end
 
   const emitter = open_emitter(self.bundle.target, policy)
   defer emitter:close()
-  const emitted = emitter:emit(verified, cancel)
+  const emitted = llvm.emit_lowered(emitter, lowered, cancel)
   llvm_ms = clock:lap()
   case emitted
   when cancelled() then return diagnostic.Result.cancelled()
   when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
   when ok(object) then
-    return finish(snap.diagnostics, function_graphs(semantic, parents), function_graphs(verified.ir, parents),
+    return finish(snap.diagnostics, function_graphs(semantic, parents), function_graphs(lowered.module.ir, parents),
                   tlb_stats(object.primary.bytes))
   end
 end

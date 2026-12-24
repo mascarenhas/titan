@@ -259,7 +259,7 @@ local function Image:bound_entry(original: Entry, payload: integer): Entry
   const flags = uwtable | noinline | nomerge
   const entry = Entry(symbol, original.span, native, self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, flags),
                       self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, flags), key, true)
-  const display = trace_display(symbol.module, symbol, original.span, false)
+  const display = tir.trace_name(symbol)
   self:start(native)
   const state, module, fn = self:parameter(native, 0), self:parameter(native, 1), self:parameter(native, 2)
   const receiver = self:pointer(fn, self:upvalue(4) + self:field("TValue", "value_"))

@@ -329,8 +329,8 @@ end
 -- result needs the parameter as its name.
 local function Graph:forward(node: Node)
   if #node.incoming == 0 then return end
-  for i = 1, #node.body.parameters do
-    const param = node.body.parameters[i]
+  for i = 1, #node.parameters do
+    const param = node.parameters[i]
     if not node.dropped[i] and not self.pinned[param] then
       local only: tir.Def?
       local single = true
@@ -341,7 +341,7 @@ local function Graph:forward(node: Node)
           only = argument
         end
       end
-      if single and only and not self.exits[only] and not self.pinned[only] and self:same_frame(only, node) then
+      if single and only and not self.exits[only] and not self.pinned[only] then
         self:replace(param, only)
         node.dropped[i] = true
         self.stats.dead_removed = self.stats.dead_removed + 1
@@ -377,7 +377,7 @@ local function Folder:instructions(node: Node)
             graph.stats.const_folded = graph.stats.const_folded + 1
           else
             const source? = self:renames(inst.op, output)
-            if source and graph:same_frame(source, node) then
+            if source then
               graph:replace(output, source)
               kept = nil
               graph.stats.const_folded = graph.stats.const_folded + 1
@@ -407,7 +407,7 @@ local function Folder:invocation(node: Node)
       graph:replace(produced, value)
     else
       const source? = self:renames(op, produced)
-      if not source or not graph:same_frame(source, node) then return end
+      if not source then return end
       graph:replace(produced, source)
     end
     node.term = tir.Term.jump(normal.continuation)
@@ -433,8 +433,7 @@ local function Graph:fold()
   self:redirect(edits)
 end
 
--- Delete unused pure operations and the parameters only they consumed.
-local function Graph:prune()
+local function Graph:count_uses(): {tir.Def: integer}
   const uses: {tir.Def: integer} = {}
   const count = function(def: tir.Def)
     const value = self:resolve(def)
@@ -451,6 +450,12 @@ local function Graph:prune()
       end
     end
   end
+  return uses
+end
+
+-- Delete unused pure operations and the parameters only they consumed.
+local function Graph:prune()
+  const uses = self:count_uses()
   const discard = function(def: tir.Def)
     const value = self:resolve(def)
     uses[value] = uses[value] - 1
@@ -478,8 +483,8 @@ end
 
 local function Graph:drop_unused(node: Node, uses: {tir.Def: integer}, discard: function(tir.Def): ())
   if node.block == self.fn.entry then return end
-  for i = 1, #node.body.parameters do
-    const param = node.body.parameters[i]
+  for i = 1, #node.parameters do
+    const param = node.parameters[i]
     if not node.dropped[i] and (uses[param] or 0) == 0 and not self.pinned[param] then
       -- A continuation parameter can be the verifier's evidence of an allocation.
       local plain = true

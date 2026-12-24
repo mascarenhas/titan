@@ -177,7 +177,7 @@ local function Facts:arrive(node: Node)
       if arc.edge.arguments[i] == normal.produced[1] then
         local list? = self.forced[subject]
         if not list then list = {}; self.forced[subject] = list end
-        list[#list + 1] = Forced(plan, node.body.parameters[i])
+        list[#list + 1] = Forced(plan, node.parameters[i])
         self:note(Fact.forced(subject))
       end
     end
@@ -248,7 +248,7 @@ local function Facts:reuse(node: Node, op: tir.Op, normal: tir.ExitEdge, failure
   if not list then return end
   for i = 1, #list do
     const earlier = graph:resolve(list[i].result)
-    if same_plan(list[i].plan, plan) and earlier.ty:same(normal.produced[1].ty) and graph:same_frame(earlier, node) then
+    if same_plan(list[i].plan, plan) and earlier.ty:same(normal.produced[1].ty) then
       graph:replace(normal.produced[1], earlier)
       node.term = tir.Term.jump(normal.continuation)
       graph.stats.guards_elided = graph.stats.guards_elided + 1

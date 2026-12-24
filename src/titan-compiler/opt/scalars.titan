@@ -1,0 +1,392 @@
+-- Remove an object that nothing outside this function can see. Its constant
+-- fields were already forwarded; its mutable fields and captured cells become
+-- ordinary local storage.
+--
+-- Removing an allocation also removes a possible out-of-memory error and a
+-- chance to collect. Neither is part of a program's meaning, and every loop
+-- keeps the poll that lowering put on its back edge.
+local record Use
+  const node: Node
+  -- Nil when the value leaves through a terminator or an edge.
+  const inst: tir.Inst?
+end
+
+local record Virtual
+  const node: Node
+  const op: tir.Op
+  const result: tir.Def
+  const homes: {integer: tir.Home}
+end
+
+local record Dissolver
+  const graph: Graph
+  const uses: {tir.Def: {Use}}
+  -- Variables rather than roots: a store to one of these is read back.
+  const variables: {tir.Home: boolean}
+  const virtuals: {tir.Def: Virtual}
+  -- Homes that hold the parts of an object while a lexical root held the object.
+  const companions: {tir.Home: {tir.Home}}
+  const own: {tir.Home: tir.Def}
+end
+
+local function Graph:find_uses(): {tir.Def: {Use}}
+  const found: {tir.Def: {Use}} = {}
+  local at = Use(self.order[1], nil)
+  const visit = function(def: tir.Def)
+    const value = self:resolve(def)
+    local list? = found[value]
+    if not list then list = {}; found[value] = list end
+    list[#list + 1] = at
+  end
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.code do
+      at = Use(node, node.code[j])
+      node.code[j].op:each_input(visit)
+    end
+    at = Use(node, nil)
+    node.term:each_input(visit)
+    for j = 1, #node.outgoing do
+      const arc = node.outgoing[j]
+      for k = 1, #arc.edge.arguments do
+        if not arc.dest.dropped[k] then visit(arc.edge.arguments[k]) end
+      end
+    end
+  end
+  return found
+end
+
+local function Graph:loaded_homes(): {tir.Home: boolean}
+  const found: {tir.Home: boolean} = {}
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.code do case node.code[j].op when load(home) then found[home] = true end end
+  end
+  return found
+end
+
+local function all_carry(items: const {tir.Def}): boolean
+  for i = 1, #items do if not carries(items[i].ty) then return false end end
+  return true
+end
+
+-- An implicit guard must keep its use, so its value stays in the object.
+local function Graph:all_free(items: const {tir.Def}): boolean
+  for i = 1, #items do if self.pinned[self:resolve(items[i])] then return false end end
+  return true
+end
+
+-- The values an object keeps alive, or nil when building it can do more than
+-- allocate: boxing a C capture can raise, and so can an Interface snapshot.
+local function Graph:ingredients(op: tir.Op, result: tir.Def): (const {tir.Def})?
+  const values? = self:contents(op, result)
+  if values and all_carry(values) and self:all_free(values) then return values end
+  return nil
+end
+
+local function Graph:contents(op: tir.Op, result: tir.Def): (const {tir.Def})?
+  case op
+  when alloc_record(_, values) then return values
+  when closure(_, sources) then
+    const copies: {tir.Def} = {}
+    for i = 1, #sources do
+      case sources[i]
+      when copy(input) then copies[#copies + 1] = input
+      when cell(home) then if not carries(home.ty) then return nil end
+      end
+    end
+    return copies as const {tir.Def}
+  when bound_method(receiver) then return {receiver}
+  when adjust(input) then
+    const inner? = self:unwrapped(result)
+    if inner then return {input} end
+  when direct() then
+    const variant?, values = self:variant_of(op)
+    if variant then return values end
+  end
+  return nil
+end
+
+local function mutable_member(owner: tir.Def, field: types.Field): boolean
+  return not field.is_const and is_record(owner.ty) and inert(field.ty) and carries(field.ty)
+end
+
+local function Dissolver:removable_use(result: tir.Def, use: Use): boolean
+  if not use.inst then return false end
+  case use.inst.op
+  when keep_alive() then return true
+  when store(home) then case home.kind when root_slot() then return not self.variables[home] end
+  when field_read(owner, field) then return mutable_member(owner, field)
+  when field_write(owner, field, input) then
+    return mutable_member(owner, field) and self.graph:resolve(input) ~= result
+  end
+  return false
+end
+
+local function Dissolver:consider(node: Node)
+  const graph = self.graph
+  case node.term
+  when invoke(op, normal, failure) then
+    if #normal.produced ~= 1 or not graph:reports(failure) then return end
+    const dest = graph.nodes[normal.continuation.target]
+    const passed = normal.continuation.arguments
+    if #dest.incoming ~= 1 or #passed ~= 1 or passed[1] ~= normal.produced[1] then return end
+    const result = dest.parameters[1]
+    if not graph:ingredients(op, result) then return end
+    const uses = self.uses[result] or {}
+    for i = 1, #uses do if not self:removable_use(result, uses[i]) then return end end
+    self.virtuals[result] = Virtual(node, op, result, {})
+  end
+end
+
+-- Local storage for one mutable field, filled where the object was built.
+local function Dissolver:field_home(object: Virtual, field: types.Field, span: source.Span): tir.Home
+  const known? = object.homes[field.logical_index]
+  if known then return known end
+  const home = self.graph:storage(field.ty, span)
+  object.homes[field.logical_index] = home
+  return home
+end
+
+-- A local variable outside any closure. Boxed values live on the Lua stack.
+local function Graph:storage(ty: types.Type, span: source.Span): tir.Home
+  local kind = tir.HomeKind.stable_local()
+  case abi.parameter(ty)
+  when boxed() then kind = tir.HomeKind.root_slot()
+  when collectable() then kind = tir.HomeKind.root_slot()
+  end
+  const home = tir.Home(ty, kind, span)
+  self.homes[#self.homes + 1] = home
+  return home
+end
+
+local function Dissolver:release(home: tir.Home, keeper: tir.Def?, code: {tir.Inst}, span: source.Span)
+  const list? = self.companions[home]
+  if not list then return end
+  for i = 1, #list do
+    if self.own[list[i]] ~= keeper then code[#code + 1] = tir.Inst({}, tir.Op.root_clear(list[i]), span) end
+  end
+end
+
+-- Whether a part needs its own root to live as long as the object did. The
+-- caller already keeps this function's parameters alive.
+local function Graph:watched(part: tir.Def): boolean
+  return not inert(part.ty) and self.sites[part] ~= self.order[1]
+end
+
+local function Dissolver:publish_companions()
+  const graph = self.graph
+  for i = 1, #graph.order do
+    const node = graph.order[i]
+    for j = 1, #node.code do
+      case node.code[j].op
+      when store(home, input) then
+        const object? = self.virtuals[graph:resolve(input)]
+        if object then
+          const parts = graph:ingredients(object.op, object.result) or {}
+          for k = 1, #parts do
+            const part = graph:resolve(parts[k])
+            if graph:watched(part) then
+              local list? = self.companions[home]
+              if not list then list = {}; self.companions[home] = list end
+              const copy = graph:storage(part.ty, home.span)
+              self.own[copy] = object.result
+              list[#list + 1] = copy
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+local function Dissolver:rewrite(node: Node)
+  const graph = self.graph
+  const code: {tir.Inst} = {}
+  for i = 1, #node.code do
+    const inst = node.code[i]
+    const span = inst.span
+    local kept = true
+    case inst.op
+    when keep_alive(input) then
+      const object? = self.virtuals[graph:resolve(input)]
+      if object then
+        kept = false
+        const parts = graph:ingredients(object.op, object.result) or {}
+        for j = 1, #parts do
+          if graph:watched(graph:resolve(parts[j])) then
+            code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(parts[j]), span)
+          end
+        end
+      end
+    when root_clear(home) then self:release(home, nil, code, span)
+    when store(home, input) then
+      const object? = self.virtuals[graph:resolve(input)]
+      self:release(home, object and object.result, code, span)
+      if object then
+        kept = false
+        const parts = graph:ingredients(object.op, object.result) or {}
+        const list? = self.companions[home]
+        local at = 1
+        if list then
+          for j = 1, #parts do
+            if graph:watched(graph:resolve(parts[j])) then
+              while self.own[list[at]] ~= object.result do at = at + 1 end
+              code[#code + 1] = tir.Inst({}, tir.Op.store(list[at], parts[j]), span)
+              at = at + 1
+            end
+          end
+        end
+        code[#code + 1] = tir.Inst({}, tir.Op.root_clear(home), span)
+      end
+    when field_read(owner, field) then
+      const object? = self.virtuals[graph:resolve(owner)]
+      if object then
+        kept = false
+        const op = tir.Op.load(self:field_home(object, field, span))
+        code[#code + 1], graph.producers[inst.outputs[1]] = tir.Inst(inst.outputs, op, span), op
+      end
+    when field_write(owner, field, input) then
+      const object? = self.virtuals[graph:resolve(owner)]
+      if object then
+        kept = false
+        code[#code + 1] = tir.Inst({}, tir.Op.store(self:field_home(object, field, span), input), span)
+      end
+    end
+    if kept then code[#code + 1] = inst end
+  end
+  node.code = code
+end
+
+local function Dissolver:finish(object: Virtual)
+  const graph, node = self.graph, object.node
+  case node.term
+  when invoke(_, normal, _, _, span) then
+    case object.op
+    when alloc_record(_, values) then
+      for i = 1, #values do
+        const home? = object.homes[i - 1]
+        if home then graph:append(node, tir.Inst({}, tir.Op.store(home, values[i]), span)) end
+      end
+    end
+    graph.nodes[normal.continuation.target].dropped[1] = true
+    node.term = tir.Term.jump(normal.continuation)
+    graph.stats.allocations_removed = graph.stats.allocations_removed + 1
+  end
+end
+
+local function Graph:dissolve_objects()
+  const pass: Dissolver = {graph = self, uses = self:find_uses(), variables = self:loaded_homes(), virtuals = {}, companions = {}, own = {}}
+  for i = 1, #self.order do pass:consider(self.order[i]) end
+  const found: {Virtual} = {}
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.parameters do
+      const object? = pass.virtuals[node.parameters[j]]
+      if object then found[#found + 1] = object end
+    end
+  end
+  if #found == 0 then return end
+  pass:publish_companions()
+  for i = 1, #self.order do pass:rewrite(self.order[i]) end
+  for i = 1, #found do pass:finish(found[i]) end
+  self:connect()
+end
+
+-- A cell gives a variable an identity that closures share. With no closure left
+-- that captures it, each new cell simply replaces the one before.
+local function Graph:dissolve_cells()
+  const shared: {tir.Home: boolean}, created: {tir.Home: boolean} = {}, {}
+  const visit = function(op: tir.Op)
+    case op
+    when closure(_, sources) then
+      for i = 1, #sources do case sources[i] when cell(home) then shared[home] = true end end
+    when cell_capture(home) then shared[home] = true
+    when cell_new(home, initial) then
+      created[home] = true
+      if not initial then shared[home] = true end
+    end
+  end
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.code do visit(node.code[j].op) end
+    case node.term
+    when invoke(op, _, failure) then
+      visit(op)
+      case op when cell_new(home) then if not self:reports(failure) then shared[home] = true end end
+    end
+  end
+  const plain: {tir.Home: tir.Home} = {}
+  local found = false
+  for i = 1, #self.homes do
+    const home = self.homes[i]
+    if created[home] and not shared[home] and carries(home.ty) then
+      plain[home], found = self:storage(home.ty, home.span), true
+    end
+  end
+  if not found then return end
+  for i = 1, #self.order do
+    const node = self.order[i]
+    const code: {tir.Inst} = {}
+    for j = 1, #node.code do
+      const inst = node.code[j]
+      local op: tir.Op? = inst.op
+      case inst.op
+      when cell_get(home) then
+        const next? = plain[home]
+        if next then
+          const read = tir.Op.load(next)
+          op, self.producers[inst.outputs[1]] = read, read
+        end
+      when cell_set(home, input) then const next? = plain[home]; if next then op = tir.Op.store(next, input) end
+      when root_clear(home) then
+        const next? = plain[home]
+        if next then
+          op = nil
+          case next.kind when root_slot() then op = tir.Op.root_clear(next) end
+        end
+      end
+      if op then code[#code + 1] = tir.Inst(inst.outputs, op, inst.span) end
+    end
+    node.code = code
+    case node.term
+    when invoke(op, normal, _, _, span) then
+      case op
+      when cell_new(home, initial) then
+        const next? = plain[home]
+        if next and initial then
+          code[#code + 1] = tir.Inst({}, tir.Op.store(next, initial), span)
+          node.term = tir.Term.jump(normal.continuation)
+          self.stats.allocations_removed = self.stats.allocations_removed + 1
+        end
+      end
+    end
+  end
+  self:connect()
+end
+
+-- A root that no longer receives a value needs no clearing.
+local function Graph:drop_empty_roots()
+  const filled: {tir.Home: boolean} = {}
+  const visit = function(op: tir.Op)
+    case op
+    when store(home) then filled[home] = true
+    when pin_begin(home) then filled[home] = true
+    when cell_new(home) then filled[home] = true
+    when cell_capture(home) then filled[home] = true
+    end
+  end
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.code do visit(node.code[j].op) end
+    case node.term when invoke(op) then visit(op) end
+  end
+  const removed: {tir.Inst: boolean} = {}
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.code do
+      case node.code[j].op when root_clear(home) then if not filled[home] then removed[node.code[j]] = true end end
+    end
+  end
+  self:sweep(removed)
+end

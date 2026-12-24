@@ -1,5 +1,6 @@
 // Titan's optimizer must not change what a program does. Build one program
-// with --opt and with --no-opt, and compare both outputs with the expected one.
+// with --opt and with --no-opt for each target, and compare every output with the
+// expected one. A second program checks that inlined calls keep their traceback.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -49,8 +50,27 @@ const cases = [
   ['array equality', 'array_equality({1})', 'true:true:false'],
   ['string equality', 'string_equality(40)', 'true:false:false'],
   ['long string equality', 'string_equality(41)', 'true:false:false'],
+  // Inlined bodies, removed objects and calls that skip their dispatch.
+  ['temporary records', 'records_in_loop(10)', '165.0'],
+  ['mutable record', 'mutable_record(5)', '75'],
+  ['union chain', 'union_chain(41) .. ":" .. union_chain(-1) .. ":" .. union_chain(900)', '23:-8:-5'],
+  ['generic union', 'generic_union(8) + generic_union(-8)', '-4'],
+  ['callback', 'callback_total()', '60'],
+  ['early return', 'first_above(15) .. ":" .. first_above(99)', '20:-1'],
+  ['separate cells', 'separate_cells()', '1:1:2'],
+  ['bound method', 'bound_twice(Node(4))', '8'],
+  ['wrapper field', 'wrapper_field(Node(4))', '4.5'],
+  ['wrapper escape', 'wrapper_escape(Node(4))', 'false'],
+  ['nil callback', 'call_through(nil)', 'raised'],
+  ['late failure', 'raises_after_write()', '1'],
+  // A removed object must not let go of what it kept alive.
+  ['record keeps its field', 'kept_by_record()', 'true'],
+  ['closure keeps its capture', 'kept_by_closure()', 'true'],
+  ['bound method keeps its receiver', 'kept_by_method()', 'true'],
+  ['call keeps its argument', 'kept_by_call()', 'true'],
 ];
 writeFileSync(join(root, 'main.titan'), `local io = import "io"
+local gc = import "gc"
 local strings = import "string"
 foreign import "carriers.h"
 
@@ -175,6 +195,183 @@ local function string_equality(size: integer): string
   return strings.tostring(held == same) .. ":" .. strings.tostring(other == same) .. ":" .. strings.tostring(held == other)
 end
 
+record Vec
+  const x: float
+  const y: float
+end
+function Vec:add(other: Vec): Vec return Vec(self.x + other.x, self.y + other.y) end
+function Vec:scaled(k: float): Vec return Vec(self.x * k, self.y * k) end
+local function records_in_loop(n: integer): float
+  local total = 0.0
+  local step = Vec(1.0, 2.0)
+  for i = 1, n do total = total + step:scaled(i + 0.0):add(step).y end
+  return total + n * 3.5
+end
+record Tally
+  sum: integer
+  count: integer
+end
+local function mutable_record(n: integer): integer
+  local t = Tally(0, 0)
+  for i = 1, n do
+    t.sum = t.sum + i
+    t.count = t.count + 1
+  end
+  return t.sum * t.count
+end
+union Checked
+  ok(integer)
+  err(string)
+end
+local function halve(n: integer): Checked
+  if n < 0 then return Checked.err("negative") end
+  return Checked.ok(n >> 1)
+end
+local function bump(n: integer): Checked
+  if n > 400 then return Checked.err("large") end
+  return Checked.ok(n + 3)
+end
+local function union_chain(n: integer): integer
+  case halve(n)
+  when ok(half) then
+    case bump(half)
+    when ok(next) then return next
+    when err(message) then return -#message
+    end
+  when err(message) then return -#message
+  end
+end
+union Result<|T, E|>
+  good(T)
+  bad(E)
+end
+local function parsed(n: integer): Result<|integer, string|>
+  if n < 0 then return Result<|integer, string|>.bad("negative") end
+  return Result<|integer, string|>.good(n >> 1)
+end
+local function generic_union(n: integer): integer
+  case parsed(n)
+  when good(half) then return half
+  when bad(message) then return -#message
+  end
+end
+local function each(items: {integer}, visit: function(integer): ())
+  for i = 1, #items do visit(items[i]) end
+end
+local function callback_total(): integer
+  local total = 0
+  for _round = 1, 2 do
+    local sum = 0
+    each({5, 10, 15}, function(n: integer) sum = sum + n end)
+    total = total + sum
+  end
+  return total
+end
+local function find(items: {integer}, accept: function(integer): (boolean)): integer
+  for i = 1, #items do if accept(items[i]) then return items[i] end end
+  return -1
+end
+local function first_above(limit: integer): integer
+  return find({10, 20, 30}, function(n: integer): boolean return n > limit end)
+end
+local function separate_cells(): string
+  local counters: {function(): (integer)} = {}
+  for i = 1, 2 do
+    local n = 0
+    counters[i] = function(): integer n = n + 1; return n end
+  end
+  const first, second, again = counters[1](), counters[2](), counters[1]()
+  return first .. ":" .. second .. ":" .. again
+end
+local function bound_twice(node: Node): integer
+  local get: function(): (integer) = node:get
+  return get() + get()
+end
+interface Weighed
+  weight: float
+  function get(): integer
+end
+record Stone
+  const weight: integer
+  const spread: float
+end
+function Stone:get(): integer return self.weight end
+local function wrapper_field(node: Node): float
+  local held: Weighed = Stone(node.id, 0.5)
+  return held.weight + 0.5
+end
+local kept: {Identified} = {}
+local function wrapper_escape(node: Node): boolean
+  local held: Identified = node
+  kept[1] = held
+  local other: Identified = node
+  return held:get() == 4 and kept[1] == other
+end
+local function apply(f: function(integer): (integer), n: integer): integer return f(n) end
+local function call_through(v: value): integer
+  local f: function(integer): (integer) = v
+  return apply(f, 1)
+end
+local progress: integer = 0
+local function advance(tally: Tally): integer
+  tally.sum = tally.sum + 1
+  progress = tally.sum
+  return 1 // (tally.sum - 1)
+end
+local function raises_after_write(): integer
+  advance(Tally(0, 0))
+  return 0
+catch
+  return progress
+end
+
+record Token
+  id: integer
+end
+record Keeper
+  const token: Token
+end
+function Token:number(): integer return self.id end
+local function tracked(seen: {string: Token}): Token
+  const token = Token(1)
+  gc.weak(seen)
+  seen["token"] = token
+  return token
+end
+local function kept_by_record(): boolean
+  const seen: {string: Token} = {}
+  local keeper = Keeper(tracked(seen))
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function kept_by_closure(): boolean
+  const seen: {string: Token} = {}
+  local read: (function(): (integer))
+  do
+    const token = tracked(seen)
+    read = function(): integer return token.id end
+  end
+  const before = read()
+  gc.collect()
+  return before == 1 and seen["token"] ~= nil
+end
+local function kept_by_method(): boolean
+  const seen: {string: Token} = {}
+  local read: function(): (integer) = tracked(seen):number
+  const before = read()
+  gc.collect()
+  return before == 1 and seen["token"] ~= nil
+end
+local function survives(token: Token, seen: {string: Token}): boolean
+  const id = token.id
+  gc.collect()
+  return id == 1 and seen["token"] ~= nil
+end
+local function kept_by_call(): boolean
+  const seen: {string: Token} = {}
+  return survives(tracked(seen), seen)
+end
+
 local function show(name: string, run: function (): value)
   io.print(name .. ": " .. strings.tostring(run()))
 catch
@@ -198,17 +395,76 @@ function records(a: Node, b: Node, c: Node?): boolean return a == b or b == c en
 function arrays(a: {integer}, b: {integer}, c: {integer}?): boolean return a == b or c ~= a end
 `);
 
+// Every frame is named and placed as if nothing had been inlined.
+writeFileSync(join(root, 'trace.titan'), `record Gate
+  const limit: integer
+end
+function Gate:check(n: integer): integer
+  if n > self.limit then raise "too large" end
+  return n
+end
+local function twice(n: integer, f: function(integer): (integer)): integer
+  return f(n) + f(n + 1)
+end
+local function guarded(gate: Gate, n: integer): integer
+  return twice(n, function(k: integer): integer
+    return gate:check(k) + 1
+  end)
+end
+function main(_: {string}): integer
+  local total = 0
+  for i = 1, 3 do
+    total = total + guarded(Gate(3), i)
+  end
+  return total
+end
+`);
+const frames = [
+  '5: in trace.Gate:check',
+  '13: in anonymous function at trace.titan:12',
+  '9: in trace.twice',
+  '12: in trace.guarded',
+  '19: in trace.main',
+];
+
+const attempt = (command, args) => spawnSync(command, args, { cwd: root, env, encoding: 'utf8' });
 const run = (command, args) => {
-  const child = spawnSync(command, args, { cwd: root, env, encoding: 'utf8' });
+  const child = attempt(command, args);
   assert.equal(child.status, 0, `${command} ${args.join(' ')}: ${child.stdout}${child.stderr}`);
   return child.stdout;
 };
+const runner = join(resolve(sdk), 'lib/titan-browser/0.7/titan-browser-run.mjs');
+const targets = {
+  native: { flags: [], suffix: '', start: (image) => [image, []] },
+  browser: { flags: ['-T', 'browser'], suffix: '.mjs', start: (image) => [process.execPath, [runner, '--engine', 'node', image]] },
+};
 const expected = cases.map(([name, , result]) => `${name}: ${result}\n`).join('');
-await runCases(join(out, 'opt.log'), ['--no-opt', '--opt'].map((flag) => [`cli.opt.test_program_behavior_with${flag.replaceAll('-', '_')}`, () => {
-  const exe = join(root, `program${flag}`);
-  run(resolve(driver), ['-q', flag, '-I', '.', '-t', '.', '-o', `out${flag}`, '--exe', exe, 'main']);
-  assert.equal(run(exe, []), expected);
-  run(resolve(driver), ['-q', flag, '-c', '--emit-llvm', '-t', '.', '-o', `ir${flag}`, 'typed_equality']);
-  const calls = /call .*@titan_value_equal\(/.test(readFileSync(join(root, `ir${flag}`, 'typed_equality.ll'), 'utf8'));
-  assert.equal(calls, flag === '--no-opt');
-}]));
+const tests = [];
+for (const [target, { flags, suffix, start }] of Object.entries(targets)) {
+  for (const flag of ['--no-opt', '--opt']) {
+    const build = (module) => {
+      const image = join(root, `${module}-${target}${flag}${suffix}`);
+      run(resolve(driver), ['-q', flag, ...flags, '-I', '.', '-t', '.', '-o', `out-${target}${flag}`, '--exe', image, module]);
+      return start(image);
+    };
+    const id = `${target}${flag.replaceAll('-', '_')}`;
+    tests.push([`cli.opt.test_program_behavior_${id}`, () => assert.equal(run(...build('main')), expected)]);
+    tests.push([`cli.opt.test_traceback_${id}`, () => {
+      const child = attempt(...build('trace'));
+      assert.notEqual(child.status, 0);
+      const seen = [...(child.stdout + child.stderr).matchAll(/^\s*trace\.titan:(.*)$/gm)].map((match) => match[1]);
+      assert.deepEqual(seen, frames, child.stderr);
+    }]);
+  }
+}
+for (const [target, { flags }] of Object.entries(targets)) {
+  for (const flag of ['--no-opt', '--opt']) {
+    const id = `${target}${flag.replaceAll('-', '_')}`;
+    tests.push([`cli.opt.test_typed_equality_ir_${id}`, () => {
+      run(resolve(driver), ['-q', flag, ...flags, '-c', '--emit-llvm', '-t', '.', '-o', `ir-${target}${flag}`, 'typed_equality']);
+      const calls = /call .*@titan_value_equal\(/.test(readFileSync(join(root, `ir-${target}${flag}`, 'typed_equality.ll'), 'utf8'));
+      assert.equal(calls, flag === '--no-opt');
+    }]);
+  }
+}
+await runCases(join(out, 'opt.log'), tests);

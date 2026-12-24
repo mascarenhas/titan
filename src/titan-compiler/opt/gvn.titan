@@ -117,7 +117,7 @@ local function Numbering:enter(node: Node)
     if #inst.outputs == 1 then key = self:key(inst.op, inst.outputs[1]) end
     if key then
       const known? = self.table[key]
-      if known and graph:same_frame(known.def, node) then
+      if known then
         if not graph:reads_pinned(inst.op) then
           graph:replace(inst.outputs[1], known.def)
           graph.stats.gvn_hits = graph.stats.gvn_hits + 1

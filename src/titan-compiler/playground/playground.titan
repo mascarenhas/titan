@@ -1217,16 +1217,12 @@ local function open_emitter(spec: target.TargetSpec, policy: opt.Policy): backen
 end
 
 local function lower_module(ir: tir.TirModule, policy: opt.Policy,
-                            cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>
+                            cancel: diagnostic.Cancel): diagnostic.Result<|physical.Lowered|>
   case opt.rewrite(ir, policy, cancel)
   when cancelled() then return diagnostic.Result.cancelled()
   when failed(issues) then return diagnostic.Result.failed(issues)
   when ok(optimized) then
-    case physical.lower_with(optimized.module, optimized.evidence, cancel, policy:enabled())
-    when cancelled() then return diagnostic.Result.cancelled()
-    when failed(issues) then return diagnostic.Result.failed(issues)
-    when ok(lowered) then return diagnostic.Result.ok(lowered.module)
-    end
+    return physical.lower_with(optimized.module, optimized.evidence, cancel, policy:enabled())
   end
 end
 
@@ -1345,7 +1341,7 @@ function Service:emit(files: {string: string}, identity_hex: string,
           for j = 1, #issues do out[j] = format_issue(issues[j]) end
           return diagnostic.Result.ok(EmitResult(out as const {PgDiagnostic}, {}, "", "", {}))
         when ok(ver) then
-          case emitter:emit(ver, cancel)
+          case llvm.emit_lowered(emitter, ver, cancel)
           when cancelled() then return diagnostic.Result.cancelled()
           when failed(issues) then
             const out: {PgDiagnostic} = {}

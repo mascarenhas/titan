@@ -1,0 +1,352 @@
+-- Put the body of a small function of this module in place of a call to it.
+-- Callees are finished before their callers, so a body is copied in its final
+-- form. The original function always stays: exports, stored closures and closure
+-- transfer still refer to it.
+--
+-- Sizes estimate emitted code. A call or allocation also brings its error exits
+-- and root bookkeeping, so it weighs as much as several plain operations.
+local const invoke_weight = 6
+local const small = 12
+local const private_bonus = 12
+local const known_bonus = 24
+local const depth_limit = 4
+local const caller_limit = 3000
+
+local record Shape
+  const size: integer
+  const depth: integer
+  const collects: boolean
+  -- Whether running out of memory is the only way this function can fail.
+  const quiet: boolean
+end
+
+local record Site
+  const callee: Graph
+  -- The caller's values for the callee's entry parameters.
+  const arguments: {tir.Def}
+  const captures: (const {tir.CaptureSource})?
+  const normal: tir.ExitEdge
+  const failure: tir.ExitEdge
+  const abandon: tir.Edge?
+  const span: source.Span
+  -- Objects the call kept alive until it returned.
+  const retained: {tir.Def}
+end
+
+--- Facts about the module being rewritten.
+local record Unit
+  const ir: tir.TirModule
+  const policy: Policy
+  const stats: Stats
+  const functions: {tir.Func}
+  const bodies: {string: integer}
+  const literals: {types.Callable: integer}
+  const constructors: {string: types.Variant}
+  const names: {tir.InlineFrame: string}
+  const shapes: {integer: Shape}
+  const views: {integer: Graph}
+  const calls: {integer: integer}
+  const public: {string: boolean}
+  growth: integer
+end
+
+local function open_unit(ir: tir.TirModule, policy: Policy, stats: Stats): Unit
+  const unit: Unit = {ir = ir, policy = policy, stats = stats, functions = {}, bodies = {}, literals = {},
+                      constructors = {}, names = {}, shapes = {}, views = {}, calls = {}, public = {}, growth = 0}
+  local total = 0
+  for i = 1, #ir.declared.exports do
+    case ir.declared.exports[i] when func(symbol) then unit.public[symbol_key(symbol)] = true end
+  end
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    unit.functions[i] = fn
+    case fn.role
+    when body() then
+      unit.bodies[symbol_key(fn.symbol)] = i
+      unit:constructor(fn)
+    when lambda() then unit.literals[fn.symbol] = i
+    end
+    total = total + weight_of(fn)
+  end
+  unit.growth = total // 8 + 400
+  for i = 1, #ir.functions do
+    ir.functions[i]:each_op(function(op: tir.Op)
+      const callee? = unit:callee(op)
+      if callee then unit.calls[callee] = (unit.calls[callee] or 0) + 1 end
+    end)
+  end
+  return unit
+end
+
+local function term_weight(term: tir.Term): integer
+  case term
+  when invoke() then return invoke_weight
+  when raise_error() then return invoke_weight
+  when select_variant() then return 2
+  else return 0 end
+end
+
+local function weight_of(fn: tir.Func): integer
+  local total = 0
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    total = total + #body.instructions + term_weight(body.terminator)
+  end
+  return total
+end
+
+-- A union constructor is one allocation of its own arguments, in order.
+local function Unit:constructor(fn: tir.Func)
+  const body = fn.entry:body()
+  case body.terminator
+  when invoke(op) then
+    case op
+    when alloc_variant(_, variant, parts) then
+      if #body.instructions > 0 or #parts ~= #body.parameters then return end
+      for i = 1, #parts do if parts[i] ~= body.parameters[i] then return end end
+      self.constructors[symbol_key(fn.symbol)] = variant
+    end
+  end
+end
+
+-- The index of the module function an operation calls or closes over.
+local function Unit:callee(op: tir.Op): integer?
+  case op
+  when direct(symbol) then
+    if symbol.module == self.ir.name then return self.bodies[symbol_key(symbol)] end
+  when closure(symbol) then return self.literals[symbol]
+  end
+  return nil
+end
+
+local function Unit:is_browser(): boolean
+  case self.ir.target.source_label when browser() then return true else return false end
+end
+
+-- Whether inlining this call makes a private function's own code unused. The
+-- WebAssembly engine already inlines such a call when that helps, and a larger
+-- function can cost it more than the call did.
+local function Unit:only_call(index: integer): boolean
+  return self.calls[index] == 1 and not self.public[symbol_key(self.functions[index].symbol)] and not self:is_browser()
+end
+
+local function plain_signature(symbol: types.Callable): boolean
+  const sig = symbol.declared
+  if symbol.scheme ~= nil or sig.vararg ~= nil or sig.flex ~= nil or (symbol.receiver and not concrete(symbol.receiver)) then return false end
+  return all_concrete(sig.inputs) and all_concrete(sig.results)
+end
+
+local function frame_depth(frame: tir.InlineFrame?): integer
+  local depth, at? = 0, frame
+  while at do depth, at = depth + 1, at.parent end
+  return depth
+end
+
+-- Operations tied to the activation they run in: a scope or pin that outlives
+-- the call, storage whose address can escape, or a variable argument list.
+local function relocatable(op: tir.Op): boolean
+  case op
+  when alloc_variant() then return false
+  when address() then return false
+  when c_storage() then return false
+  when c_write() then return false
+  when inline_storage() then return false
+  when scope_publish() then return false
+  when scope_token() then return false
+  when scope_retract() then return false
+  when pin_begin() then return false
+  when pin_end() then return false
+  when coverage_hit() then return false
+  when dots_count() then return false
+  when pack() then return false
+  when flex_begin() then return false
+  when flex_push() then return false
+  when flex_append() then return false
+  when flex_finish() then return false
+  when tail_params() then return false
+  when tail_results() then return false
+  when run_range() then return false
+  when run_read() then return false
+  when collect() then return false
+  else return true end
+end
+
+local function nonzero_step(graph: Graph, step: tir.Def): boolean
+  const op? = graph.producers[graph:resolve(step)]
+  if not op then return false end
+  case op
+  when constant(item) then case item when integer(n) then return n ~= 0 end
+  end
+  return false
+end
+
+local function Unit:quiet(graph: Graph, op: tir.Op): boolean
+  case op
+  when alloc_record(_, values) then return all_carry(values)
+  when alloc_array() then return true
+  when alloc_map() then return true
+  when gc_poll() then return true
+  when bound_method() then return true
+  when cell_new(home) then return carries(home.ty)
+  when closure(_, sources) then
+    for i = 1, #sources do
+      case sources[i]
+      when copy(input) then if not carries(input.ty) then return false end
+      when cell(home) then if not carries(home.ty) then return false end
+      end
+    end
+    return true
+  when for_init(_, _, step) then return nonzero_step(graph, step)
+  when direct(symbol, _, values) then
+    if self.constructors[symbol_key(symbol)] then return all_carry(values) end
+    const index? = self:callee(op)
+    const shape? = index and self.shapes[index]
+    return shape ~= nil and shape.quiet
+  else return false end
+end
+
+-- Record a finished function, if its body can be copied at all.
+local function Unit:finish(index: integer)
+  const fn = self.functions[index]
+  case fn.role
+  when body() then
+  when lambda(_, captures, owner, member) then
+    if owner ~= nil or member ~= nil then return end
+    for i = 1, #captures do if not carries(captures[i].ty) then return end end
+  else return end
+  if #fn.regions > 0 or not plain_signature(fn.symbol) then return end
+  for i = 1, #fn.homes do
+    case fn.homes[i].kind
+    when cell() then
+    when root_slot() then
+    when stable_local(flexible) then if flexible then return end
+    else return end
+  end
+  const graph = view(fn, self)
+  local size, depth = 0, 0
+  local quiet, collects, returns = true, false, false
+  for i = 1, #graph.order do
+    const node = graph.order[i]
+    depth = math.max(depth, frame_depth(node.body.inline_frame), frame_depth(node.body.root_frame))
+    for j = 1, #node.code do
+      if not relocatable(node.code[j].op) then return end
+      case node.code[j].op
+      when constant() then
+      when root_clear() then
+      when keep_alive() then
+      else size = size + 1 end
+    end
+    size = size + term_weight(node.term)
+    case node.term
+    when invoke(op, _, failure) then
+      if not relocatable(op) or self:callee(op) == index or not graph:reports(failure) then return end
+      collects = true
+      if not self:quiet(graph, op) then quiet = false end
+    when raise_error() then quiet, collects = false, true
+    when jump() then
+    when branch() then
+    when select_variant() then
+    when ret() then returns = true
+    when propagate() then
+    when unwind() then
+    when unreachable() then
+    else return end
+  end
+  -- A function that only raises is cold. Copying it would slow its callers.
+  if not returns then return end
+  self.views[index] = graph
+  self.shapes[index] = Shape(size, depth, collects, quiet)
+end
+
+-- Whether knowing this argument is likely to simplify the copied body.
+local function Graph:telling(def: tir.Def): boolean
+  const value = self:resolve(def)
+  const op? = self.producers[value]
+  if op then
+    -- A constant helps when it decides a branch. A number or text rarely does.
+    case op
+    when constant(item) then
+      case item when boolean() then return true when nil_value() then return true else return false end
+    end
+  end
+  const origin? = self:construction(value)
+  if not origin then return false end
+  case origin
+  when closure() then return true
+  when bound_method() then return true
+  when alloc_record() then return true
+  when adjust(_, _, plan) then case plan when wrapper() then return true end
+  when direct() then const variant? = self:variant_of(origin); return variant ~= nil
+  end
+  return false
+end
+
+local function Graph:candidate(op: tir.Op): (integer?, {tir.Def}, (const {tir.CaptureSource})?)
+  const values: {tir.Def} = {}
+  case op
+  when direct(_, receiver, arguments, application, input, output) then
+    if application ~= nil or input ~= nil or output ~= nil then return nil, values, nil end
+    if receiver then values[1] = receiver end
+    for i = 1, #arguments do values[#values + 1] = arguments[i] end
+    return self.unit:callee(op), values, nil
+  when indirect(callee, sig, arguments, _, input, output, raw_tail) then
+    if input ~= nil or output ~= nil or raw_tail ~= nil then return nil, values, nil end
+    const origin? = self:construction(callee)
+    if not origin then return nil, values, nil end
+    case origin
+    when closure(symbol, sources) then
+      if not symbol.declared:same(sig) then return nil, values, nil end
+      for i = 1, #arguments do values[i] = arguments[i] end
+      return self.unit:callee(origin), values, sources
+    end
+  end
+  return nil, values, nil
+end
+
+-- Choose the calls to replace, in block order, while the size limits allow it. A
+-- browser traceback has one frame for each Wasm function, so a function that can
+-- raise keeps its own there. Native tracebacks name inlined frames.
+local function Graph:plan_sites(limit: integer): {tir.Term: Site}
+  const unit = self.unit
+  const sites: {tir.Term: Site} = {}
+  local size = 0
+  for i = 1, #self.order do
+    size = size + #self.order[i].code + term_weight(self.order[i].term)
+  end
+  for i = 1, #self.order do
+    const node = self.order[i]
+    case node.term
+    when invoke(op, normal, failure, abandon, span) then
+      const index?, values, captures? = self:candidate(op)
+      const shape? = index and unit.shapes[index]
+      if index and shape and failure and abandon and self:reports(failure) then
+        const depth = math.max(frame_depth(node.body.inline_frame), frame_depth(node.body.root_frame))
+        local budget = small
+        if unit:only_call(index) then budget = budget + private_bonus end
+        local known, free = captures ~= nil, true
+        for j = 1, #values do
+          if self:telling(values[j]) then known = true end
+          if self.pinned[self:resolve(values[j])] then free = false end
+        end
+        if known then budget = budget + known_bonus end
+        if free and shape.size <= budget and shape.depth + depth < depth_limit and size + shape.size <= limit and
+           shape.size <= unit.growth and (shape.quiet or not unit:is_browser()) then
+          const retained: {tir.Def} = {}
+          if shape.collects then
+            const held = function(def: tir.Def)
+              if self:watched(self:resolve(def)) then retained[#retained + 1] = def end
+            end
+            for j = 1, #values do held(values[j]) end
+            if captures then
+              for j = 1, #captures do case captures[j] when copy(input) then held(input) end end
+            end
+          end
+          sites[node.term] = Site(unit.views[index], values, captures, normal, failure, abandon, span, retained)
+          size, unit.growth = size + shape.size, unit.growth - shape.size
+          unit.stats.calls_inlined = unit.stats.calls_inlined + 1
+        end
+      end
+    end
+  end
+  return sites
+end
