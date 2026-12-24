@@ -453,6 +453,29 @@ function captured_option(present: boolean): float?
   end
   return read()
 end
+-- A global and an Interface snapshot keep every C float too.
+local kept_float: foreign ts_float = 0.0
+local kept_option: (foreign ts_float)? = nil
+local kept_bool: foreign ts_bool = false
+interface FloatReader
+  number: foreign ts_float
+  item: (foreign ts_float)?
+  flag: foreign ts_bool
+end
+local record FloatBox
+  const number: foreign ts_float
+  const item: (foreign ts_float)?
+  const flag: foreign ts_bool
+end
+local function kept(x: foreign ts_float, flag: foreign ts_bool): (float, float, float, float, boolean, boolean)
+  kept_float, kept_option, kept_bool = x, x, flag
+  const reader: FloatReader = FloatBox(x, x, flag)
+  const a?, b? = kept_option, reader.item
+  if not a or not b then raise "lost a float" end
+  return kept_float as float, a as float, reader.number as float, b as float, kept_bool as boolean, reader.flag as boolean
+end
+function kept_infinity(): (float, float, float, float, boolean, boolean) return kept(ffi.ts_float_inf(), true) end
+function kept_nan(): (float, float, float, float, boolean, boolean) return kept(ffi.ts_float_nan(), false) end
 function long_double_infinity(): float return ffi.ts_long_double_inf() as float end
 
 -- === L1001: recursive Option dynamic sinks including mutable module variable ===

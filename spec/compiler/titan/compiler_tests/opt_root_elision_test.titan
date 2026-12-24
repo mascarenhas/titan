@@ -132,6 +132,11 @@ function test_freezing_an_array_is_a_safepoint(_: test.Context)
   const items = {1, 2}
   return items as const {integer}, node.weight
 end]], 5, 2)
+  -- The checker lets this freeze consume its source.
+  check("consumed", [[function consumed(): const {integer}
+  const items = {1, 2}
+  return items as const {integer}
+end]], 3, 1)
 end
 
 -- The variable takes another value, so its slot does not cover the first one.

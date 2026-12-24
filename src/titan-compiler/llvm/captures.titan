@@ -89,6 +89,12 @@ local function Image:captured(state: integer, ty: types.Type, address: integer):
   return self:unbox(ty, address)
 end
 
+-- The same for a global or an Interface snapshot, which keep a C bool as an integer.
+local function Image:owned(state: integer, ty: types.Type, address: integer): integer
+  if is_c_bool_carrier(ty) then return self:checked(self.active, state, self:none(), ty, address) end
+  return self:captured(state, ty, address)
+end
+
 local function Numeric:capture_value(module: integer, address: integer, ty: types.Type, span: source.Span?,
                                      dynamic: boolean?): integer
   const image = self.image

@@ -27,7 +27,8 @@ const cases = mode
     'canonical_and_copied_entries', 'captured_const_address', 'checked_index_order', 'closed_catalog', 'fam_lowering_and_verifier', 'headerless_entry',
     'inline_storage_in_lexical_order', 'lua_storage_bridges',
     'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes', 'numeric_option_equality',
-    'original_interior_owners_survive_reassignment', 'owned_copies', 'plain_character', 'projected_call_owners', 'promoted_storage',
+    'original_interior_owners_survive_reassignment', 'owned_copies', 'plain_character', 'projected_call_owners', 'projections_of_wide_c_numbers_raise',
+    'promoted_storage',
     'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
     'stable_subobject_address', 'uncounted_array_views', 'variadic_witness']
   : ['aggregate_plans', 'bool_logic_types', 'c_completion', 'c_ffi_cases', 'c_numeral_operands', 'c_operator_cases', 'callable_c_boundaries',

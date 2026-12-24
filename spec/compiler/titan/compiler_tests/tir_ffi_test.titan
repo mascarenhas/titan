@@ -1192,6 +1192,40 @@ function integral(n: foreign long): foreign int return n as foreign int end]]).o
   test.assert(seen)
 end
 
+-- Formatting the error can run the collector, so the effects must include it.
+function test_projections_of_wide_c_numbers_raise(_: test.Context)
+  const ir = verified(graph([[foreign import "ffi_values.h"
+local slot: foreign unsigned long long = 0
+function wrap(n: foreign unsigned long long): value return n end
+function optional(n: (foreign unsigned long long)?): value return n end
+function extended(n: foreign long double): value return n end
+function signed(n: foreign FfiI128): integer return n end
+function narrow(n: foreign FfiU128): foreign float return n as foreign float end
+function equal(a: value, b: (foreign unsigned long long)?): boolean return a == b end
+function item(n: foreign unsigned long long): {foreign unsigned long long} return {n} end
+function write(n: foreign unsigned long long) slot = n end
+function fits(n: foreign long long): value return n end
+function floating(n: foreign FfiU128): foreign double return n as foreign double end
+]], nil, true).ordered[1])
+  const free: {string: boolean} = {["fits"] = true, ["floating"] = true}
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    local checked = false
+    for j = 1, #fn.blocks do
+      case fn.blocks[j]:body().terminator when invoke(op, _, failure) then
+        case op
+        when alloc_array() then
+        when gc_poll() then
+        else
+          test.assert(failure ~= nil and tir.effects(op).collects, fn.symbol.name)
+          checked = true
+        end
+      end
+    end
+    test.assert(checked == (free[fn.symbol.name] == nil), fn.symbol.name)
+  end
+end
+
 function test_numeric_option_equality(_: test.Context)
   const ir = verified(graph([[
 function equal(a: (foreign unsigned long long)?, b: (foreign unsigned long long)?): boolean return a == b end

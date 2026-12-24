@@ -310,14 +310,7 @@ local function Flow:operation(inst: tir.Inst): integer
     when boxed() then return image:copy(self.state, address)
     when collectable() then return image:unbox(ty, address)
     end
-    if image:native_option(ty) then
-      return image:checked(self.fn, self.state, values[self.owner], ty, address, inst.span, self.body_scope)
-    end
-    case ty
-    when foreign() then
-      return image:checked(self.fn, self.state, values[self.owner], ty, address, inst.span, self.body_scope)
-    end
-    return image:unbox(ty, address)
+    return image:owned(self.state, ty, address)
   when global_write(module, name, input) then
     const owner, address = image:global_slot(values[self.owner], module, name)
     image:write_global(self.state, owner, address, input.ty, values[input])

@@ -330,8 +330,10 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
     when length() then
     when for_init() then
     when alloc_array() then
+    when array_init() then
     when array_set() then
     when array_get() then
+    when global_write() then
     when gc_poll() then
     when allocate_c() then
     when own_c() then
@@ -1627,7 +1629,11 @@ local function Graph:invoke(op: tir.Op, normal: tir.ExitEdge, segment: Segment, 
   when concat(parts) then return tir.Op.concat(self:transfer(parts, instructions))
   when map_init(owner, key, input) then
     return tir.Op.map_init(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))
+  when array_init(owner, index, input) then
+    return tir.Op.array_init(self.defs[owner], index, self:pass(input, instructions))
   when array_set(owner, key, input) then return tir.Op.array_set(self.defs[owner], self.defs[key], self:pass(input, instructions))
+  when global_write(module, name, input) then
+    return tir.Op.global_write(module, name, self:pass(input, instructions))
   when map_get(owner, key) then return tir.Op.map_get(self.defs[owner], self:pass(key, instructions))
   when map_set(owner, key, input) then
     return tir.Op.map_set(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))

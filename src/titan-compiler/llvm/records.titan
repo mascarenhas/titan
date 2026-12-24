@@ -179,7 +179,7 @@ local function Image:read_field(state: integer, object: integer, storage: types.
     end
     -- Interface snapshots are traced even for native numeric fields.
     -- The factory has already checked and boxed the exact declared type.
-    return self:checked(self.active,state,self:none(),ty,value)
+    return self:owned(state,ty,value)
   when native(offset, _, alignment) then
     case ty
     when option(base) then
