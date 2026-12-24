@@ -69,6 +69,12 @@ local function Graph:add_parameter(node: Node, param: tir.Def)
   self.sites[param] = node
 end
 
+local function Node:prepend(inst: tir.Inst)
+  const code: {tir.Inst} = {inst}
+  for i = 1, #self.code do code[i + 1] = self.code[i] end
+  self.code = code
+end
+
 local function Graph:append(node: Node, inst: tir.Inst)
   node.code[#node.code + 1] = inst
   for i = 1, #inst.outputs do
@@ -108,8 +114,8 @@ local function Graph:reads_pinned(op: tir.Op): boolean
   return found
 end
 
--- In `object == call()` the object waits while the call runs. When the result is
--- always nil the comparison can fold, so give the object a use that stays.
+-- In `object == call()` the object waits while the call runs. The comparison can
+-- fold or go unused, so give the object a use that stays.
 local function Graph:hold_operands()
   for i = 1, #self.order do
     const node = self.order[i]
@@ -118,12 +124,10 @@ local function Graph:hold_operands()
       const inst = node.code[j]
       case inst.op
       when compare(_, left, right) then
-        case right.ty
-        when nil_type() then
-          if not self.producers[self:resolve(right)] and not inert(left.ty) then
-            code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(left), inst.span)
-          end
-        end
+        local waits = self:watched(self:resolve(left))
+        const origin? = self.producers[self:resolve(right)]
+        if origin then case origin when constant() then waits = false end end
+        if waits then code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(left), inst.span) end
       end
       code[#code + 1] = inst
     end
@@ -279,7 +283,7 @@ local function Graph:absorbs(node: Node, next: Node): boolean
   if next == node or #next.incoming ~= 1 then return false end
   for i = 1, #next.parameters do if not next.dropped[i] then return false end end
   if same_place(node.body, next.body) then return true end
-  if #node.code == 0 and node.block ~= self.fn.entry then return true end
+  if #node.code == 0 then return node.block ~= self.fn.entry end
   if #next.code > 0 then return false end
   case next.term
   when jump() then return true

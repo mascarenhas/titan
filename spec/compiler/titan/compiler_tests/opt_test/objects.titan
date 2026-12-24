@@ -148,9 +148,9 @@ end
 -- A cell that becomes local storage is still a variable: its stores are read.
 function test_stores_to_former_cells_stay(_: test.Context)
   const result = optimize([[
-function last(n: integer): string
-  local seen = "none"
-  local set: function(integer): () = function(k: integer) seen = "some" end
+function last(n: integer): integer?
+  local seen: integer? = nil
+  local set: function(integer): () = function(k: integer) seen = k end
   for i = 1, n do set(i) end
   return seen
 end
@@ -351,14 +351,41 @@ end
 end
 
 -- The entry block opens the function's own frame before anything it inlined.
+-- The guard on `v` is deferred to a parameter that never reads it. Holding its
+-- result while `later` runs would check it, so that call stays.
+function test_calls_stay_while_an_unread_guard_waits(_: test.Context)
+  const result = optimize([[
+local function skip<|T|>(_: T, n: integer): integer return n end
+local function later(flag: boolean): integer
+  if flag then raise "later" end
+  return 7
+end
+function guarded(v: value, flag: boolean): integer return skip<|string|>(v, later(flag)) end
+function number(v: value, flag: boolean): integer return skip<|integer|>(v, later(flag)) end
+function free(v: string, flag: boolean): integer return skip<|string|>(v, later(flag)) end
+]])
+  expect_count(result.module, "guarded", "call.direct", 2)
+  expect_count(result.module, "number", "call.direct", 2)
+  expect_count(result.module, "free", "call.direct", 1)
+end
+
 function test_the_entry_block_stays_in_its_own_frame(_: test.Context)
   const result = optimize([[
 local function twice(n: integer): integer return n + n end
 function outer(n: integer): integer return twice(n) end
+local function choose(flag: boolean): integer
+  if flag then raise "bad" end
+  return 1
+end
+function branches(flag: boolean): integer return choose(flag) end
 ]])
-  const entry = function_named(result.module, "outer").entry:body()
-  expect_count(result.module, "outer", "call.direct", 0)
-  test.assert(entry.inline_frame == nil and entry.root_frame == nil)
+  const names = {"outer", "branches"}
+  for i = 1, #names do
+    const name = names[i]
+    const entry = function_named(result.module, name).entry:body()
+    expect_count(result.module, name, "call.direct", 0)
+    test.assert(entry.inline_frame == nil and entry.root_frame == nil, name)
+  end
 end
 
 function test_inlined_frames_carry_the_name_of_their_function(_: test.Context)

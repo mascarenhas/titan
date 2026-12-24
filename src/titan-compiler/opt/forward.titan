@@ -13,20 +13,27 @@ local function carries(ty: types.Type): boolean
   else return true end
 end
 
--- Types that refer to no object a program could watch being collected.
+-- Types that hold nothing the collector could free. A string is not one: C code
+-- may have borrowed its bytes.
 local function inert(ty: types.Type): boolean
   case ty
-  when string() then return true
   when nil_type() then return true
   when option(inner) then return inert(inner)
   else return scalar(ty) end
+end
+
+local function survives_erasure(ty: types.Type): boolean
+  case ty
+  when string() then return true
+  when option(inner) then return survives_erasure(inner)
+  else return inert(ty) end
 end
 
 -- A generic owner stores its members in erased form, which only the types with
 -- one representation survive unchanged.
 local function stored_exactly(owner: types.Type, member: types.Type): boolean
   case owner
-  when nominal(_, arguments) then return carries(member) and (#arguments == 0 or inert(member))
+  when nominal(_, arguments) then return carries(member) and (#arguments == 0 or survives_erasure(member))
   else return false end
 end
 
@@ -172,6 +179,12 @@ local function arm_of(variant: types.Variant, choices: const {tir.Choice}, other
   return otherwise
 end
 
+-- An object stays alive until the operation that would have used it, even if
+-- that operation goes away.
+local function Graph:hold(node: Node, object: tir.Def, span: source.Span)
+  if self:watched(self:resolve(object)) then self:append(node, tir.Inst({}, tir.Op.keep_alive(object), span)) end
+end
+
 local function Forwarding:selection(node: Node, subject: tir.Def, choices: const {tir.Choice}, otherwise: tir.Edge)
   const value = self.graph:resolve(subject)
   const op? = self.graph:construction(value)
@@ -181,13 +194,16 @@ local function Forwarding:selection(node: Node, subject: tir.Def, choices: const
   const found? = self:payload(value, variant, arguments)
   if not found then return end
   for i = 1, #found do self:replace(found[i], arguments[found[i].field.logical_index + 1]) end
+  self.graph:hold(node, subject, node.block.span)
   self.edits[#self.edits + 1] = Redirect(node, node.term, arm_of(variant, choices, otherwise))
 end
 
 local function Forwarding:instructions(node: Node)
   const graph = self.graph
+  const code: {tir.Inst} = {}
   for i = 1, #node.code do
     const inst = node.code[i]
+    local kept: tir.Inst? = inst
     case inst.op
     when field_read(owner, field) then
       const output = inst.outputs[1]
@@ -198,7 +214,8 @@ local function Forwarding:instructions(node: Node)
           const value = graph:resolve(values[field.logical_index + 1])
           if field.is_const and value.ty:same(output.ty) and stored_exactly(owner.ty, output.ty) and not graph.pinned[value] then
             graph:replace(output, value)
-            self.removed[inst] = true
+            kept = nil
+            if graph:watched(graph:resolve(owner)) then code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(owner), inst.span) end
             graph.stats.reads_forwarded = graph.stats.reads_forwarded + 1
           end
         when adjust() then
@@ -207,7 +224,8 @@ local function Forwarding:instructions(node: Node)
             for j = 1, #pair.fields do
               if pair.fields[j].target.name == field.name then
                 const op = tir.Op.field_read(inner, pair.fields[j].source)
-                node.code[i], graph.producers[output] = tir.Inst(inst.outputs, op, inst.span), op
+                kept, graph.producers[output] = tir.Inst(inst.outputs, op, inst.span), op
+                if graph:watched(graph:resolve(owner)) then code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(owner), inst.span) end
                 graph.stats.reads_forwarded = graph.stats.reads_forwarded + 1
               end
             end
@@ -215,7 +233,9 @@ local function Forwarding:instructions(node: Node)
         end
       end
     end
+    if kept then code[#code + 1] = kept end
   end
+  node.code = code
 end
 
 local function Forwarding:invocation(node: Node)
@@ -223,7 +243,15 @@ local function Forwarding:invocation(node: Node)
   case node.term
   when invoke(op, normal, failure, abandon, span) then
     const next? = graph:direct_call(op)
-    if next then
+    const after = graph.nodes[normal.continuation.target]
+    if next and #after.incoming == 1 then
+      -- The object that is no longer called through was alive during the call.
+      local passed: tir.Def?
+      case op
+      when direct(_, receiver) then passed = receiver
+      when indirect(callee) then passed = callee
+      end
+      if passed and graph:watched(graph:resolve(passed)) then after:prepend(tir.Inst({}, tir.Op.keep_alive(passed), span)) end
       node.term = tir.Term.invoke(next, normal, failure, abandon, span)
       graph.stats.calls_devirtualized = graph.stats.calls_devirtualized + 1
       return
@@ -234,6 +262,7 @@ local function Forwarding:invocation(node: Node)
       when unwrap() then
         const inner? = graph:unwrapped(input)
         if inner and inner.ty:same(target) and graph:settles(failure, abandon) then
+          graph:hold(node, input, span)
           graph:replace(normal.produced[1], inner)
           node.term = tir.Term.jump(normal.continuation)
           graph.stats.reads_forwarded = graph.stats.reads_forwarded + 1
@@ -388,6 +417,7 @@ local function Graph:thread(node: Node, subject: tir.Def, choices: const {tir.Ch
     for j = 1, #arm.fields do passed[j] = item.arguments[arm.fields[j].logical_index + 1] end
     case item.arc.origin.term
     when invoke(op) then self:hold_parts(item.arc.origin, op, item.arc.edge.arguments[position])
+    when jump() then self:hold(item.arc.origin, item.arc.edge.arguments[position], node.block.span)
     end
     item.arc.origin.term = tir.Term.jump(tir.Edge(arm.dest.block, passed as const {tir.Def}))
   end

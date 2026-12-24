@@ -300,7 +300,8 @@ These rules keep a rewrite safe:
   types that do prove presence, and those that box without a check.
 - **Uses of an implicit strict guard are neither added nor removed.** Physical
   lowering decides from those uses whether to defer the check to an erased
-  parameter (`Graph:find_peeled`), and so where a wrong value raises.
+  parameter (`Graph:find_peeled`), and so where a wrong value raises. A call is not
+  inlined if that would need to keep the result of such a guard alive.
 - **Only scalars are shared by value numbering,** so no object lives longer.
 - **Only a construction in the same function proves what a value is.** A `const`
   of function type can hold any Lua function, so calls through it stay indirect.
@@ -311,10 +312,15 @@ These rules keep a rewrite safe:
   object that holds a C value is never removed.
 - **Nothing is collected earlier than without the optimizer.** The parts of a
   removed object get their own root for as long as the object had one. An inlined
-  call keeps its arguments alive from their evaluation until every way out of its
-  body, even if the body ignores them. Only this function's own parameters need no
-  such care: its caller holds them. Out-of-memory errors and the moment of a
-  collection may change; a loop keeps the poll on its back edge.
+  call keeps its arguments and the closure it went through alive from their
+  evaluation until every way out of its body, even if the body ignores them. If
+  the body can raise or loop, it also keeps the objects that the caller uses after
+  the call. An object whose read, test, unwrap or comparison goes away stays alive
+  up to that point. Only this function's own parameters need no such care: its
+  caller holds them. Out-of-memory errors and the moment of a collection may
+  change; a loop keeps the poll on its back edge.
+- **Strings count as collectable.** C code can borrow the bytes of a string, and
+  the allocator of an external string sees when it is freed.
 - **A closure that shares a variable holding an object stays.** It can outlive the
   variable's scope, and is then the only thing that keeps the object alive.
 - **Storing into a type parameter can raise.** A bounded parameter converts the
