@@ -1,0 +1,281 @@
+-- Map reads that hit in line, the reads that must go to the runtime, `#s`, and
+-- Map writes. The Lua chunks build the Tables, so that they can hold values of
+-- the wrong type, metatables and removed keys.
+foreign import "lua.h"
+foreign import "stdlib.h"
+foreign import "titan/ffi.h"
+local lua = import "lua"
+local strings = import "string"
+local test = import "test"
+
+interface Tagged
+  function tag(): integer
+end
+record Impl
+  n: integer
+end
+function Impl:tag(): integer return self.n end
+
+function at(map: {integer: integer}, key: integer): integer return map[key] end
+function maybe_at(map: {integer: integer}, key: integer): integer? return map[key] end
+function value_at(map: {integer: value}, key: integer): value return map[key] end
+function truth_at(map: {integer: boolean}, key: integer): boolean return map[key] end
+function text_at(map: {integer: string}, key: integer): string return map[key] end
+function named(map: {string: integer}, key: string): integer return map[key] end
+function maybe_named(map: {string: integer}, key: string): integer? return map[key] end
+function value_named(map: {string: value}, key: string): value return map[key] end
+function float_named(map: {string: float}, key: string): float return map[key] end
+function length(text: string): integer return #text end
+
+function put(map: {string: value}, key: string, item: value) map[key] = item end
+function put_at(map: {integer: value}, key: integer, item: value) map[key] = item end
+function put_any(map: {value: value}, key: value, item: value) map[key] = item end
+
+local function run_lua(chunk: string)
+  const fn = lua.load("local m = require 'compiler_tests.opt_map_test'\n" .. chunk, "=opt_map_test", nil)
+  const _ = fn()
+end
+
+function test_integer_keys(_: test.Context)
+  run_lua([[
+    local lowest, highest = math.mininteger, math.maxinteger
+    local dense = {}
+    for i = 1, 100 do dense[i] = i * 3 end
+    for i = 1, 100 do assert(m.at(dense, i) == i * 3) end
+
+    -- These keys never belong to the array part.
+    local odd = { 0, -1, 101, 1 << 32, (1 << 32) + 1, -(1 << 32) + 1, lowest, lowest + 1, highest }
+    for _, key in ipairs(odd) do
+      assert(m.maybe_at(dense, key) == nil and m.maybe_at({}, key) == nil)
+    end
+    for i, key in ipairs(odd) do dense[key] = -i end
+    for i, key in ipairs(odd) do assert(m.at(dense, key) == -i) end
+
+    -- An empty slot in the array part, a removed key, and no array part.
+    local holes = table.pack(1, nil, 3)
+    assert(m.at(holes, 3) == 3 and m.maybe_at(holes, 2) == nil)
+    holes[1] = nil
+    assert(m.maybe_at(holes, 1) == nil)
+    assert(m.maybe_at({}, 1) == nil and m.maybe_at({ x = 1 }, 1) == nil)
+
+    local values = { false, 2.5, "text", dense }
+    for i = 1, 4 do assert(m.value_at(values, i) == values[i]) end
+    assert(m.truth_at({ false, true }, 1) == false and m.truth_at({ false, true }, 2) == true)
+    assert(m.text_at({ "short", ("x"):rep(50) }, 2) == ("x"):rep(50))
+  ]])
+end
+
+function test_string_keys(_: test.Context)
+  run_lua([[
+    assert(m.maybe_named({}, "absent") == nil and m.maybe_named({ 1, 2 }, "absent") == nil)
+
+    -- Every fill level of the hash part, so that keys collide and chain.
+    local map, keys = {}, {}
+    for i = 1, 300 do
+      keys[i] = "key" .. i
+      map[keys[i] ] = i
+      for j = 1, i, i // 8 + 1 do assert(m.named(map, "key" .. j) == j) end
+      assert(m.maybe_named(map, "other" .. i) == nil)
+    end
+
+    -- A removed key keeps its node.
+    for i = 1, 300, 2 do map[keys[i] ] = nil end
+    for i = 1, 300 do assert(m.maybe_named(map, keys[i]) == (i % 2 == 0 and i or nil)) end
+    collectgarbage()
+    for i = 1, 300 do assert(m.maybe_named(map, keys[i]) == (i % 2 == 0 and i or nil)) end
+    map[keys[1] ] = 7
+    assert(m.named(map, keys[1]) == 7)
+
+    -- 40 bytes is the longest short string.
+    for size = 0, 80 do
+      local key = ("k"):rep(size)
+      local one = { [key] = size }
+      assert(m.named(one, key) == size and m.named(one, table.concat({ key:sub(1, 9), key:sub(10) })) == size)
+      assert(m.maybe_named(one, key .. "k") == nil and m.maybe_named(one, "\0" .. key) == nil)
+    end
+    local zero = { ["a\0b"] = 1, ["a\0c"] = 2, a = 3 }
+    assert(m.named(zero, "a\0b") == 1 and m.named(zero, "a\0c") == 2 and m.named(zero, "a") == 3)
+    assert(m.value_named({ off = false }, "off") == false)
+
+    -- Other keys that look alike.
+    assert(m.maybe_named({ [1] = 1 }, "1") == nil and m.maybe_at({ ["1"] = 1 }, 1) == nil)
+  ]])
+end
+
+function test_a_hit_checks_the_value(_: test.Context)
+  run_lua([[
+    local function refused(fn, map, key, found)
+      local ok, message = pcall(fn, map, key)
+      assert(not ok and tostring(message):find(found, 1, true), tostring(message))
+      assert(tostring(message):find("opt_map_test.titan:", 1, true), tostring(message))
+    end
+    refused(m.at, { 2.0 }, 1, "expected integer")
+    refused(m.at, { "2" }, 1, "expected integer")
+    refused(m.at, {}, 1, "expected integer")
+    refused(m.maybe_at, { 2.0 }, 1, "expected integer")
+    refused(m.named, { x = 2.0 }, "x", "expected integer")
+    refused(m.maybe_named, { x = false }, "x", "expected integer")
+    refused(m.float_named, { x = 2 }, "x", "expected float")
+  ]])
+end
+
+function test_index_metamethods(_: test.Context)
+  run_lua([[
+    local seen
+    local function index(_, key) seen = key; collectgarbage(); return 9 end
+    local map = setmetatable({ 1, nil, 3, x = 4 }, { __index = index })
+    assert(m.at(map, 1) == 1 and m.named(map, "x") == 4 and seen == nil)
+    assert(m.at(map, 2) == 9 and seen == 2)
+    assert(m.at(map, 0) == 9 and seen == 0)
+    assert(m.at(map, math.mininteger) == 9 and seen == math.mininteger)
+    assert(m.named(map, "y") == 9 and seen == "y")
+    map.x = nil
+    assert(m.named(map, "x") == 9 and seen == "x")
+    assert(m.named(map, ("z"):rep(41)) == 9 and seen == ("z"):rep(41))
+    assert(m.named(setmetatable({}, { __index = { x = 5 } }), "x") == 5)
+
+    -- The metamethod moves the stack and replaces the Table's parts.
+    local grown
+    grown = setmetatable({}, { __index = function (self, key)
+      local function deep(n) return n == 0 and 0 or 1 + deep(n - 1) end
+      deep(5000)
+      for i = 1, 100 do rawset(self, i, i); rawset(self, "k" .. i, i) end
+      return m.named(self, "k7") + m.at(self, 8)
+    end })
+    assert(m.named(grown, "start") == 15 and m.named(grown, "k100") == 100 and m.at(grown, 100) == 100)
+  ]])
+end
+
+local function stored<|T: Tagged|>(item: T): ({string: T}, {integer: T})
+  const by_name: {string: T}, by_index: {integer: T} = {}, {}
+  by_name["x"], by_index[1] = item, item
+  return by_name, by_index
+end
+
+-- Generic code can store an Interface wrapper, but a read gives its object.
+function test_a_hit_unwraps_an_interface(_: test.Context)
+  const item = Impl(4)
+  const by_name, by_index = stored(item)
+  test.assert(by_name["x"] == item and by_index[1] == item)
+  const name?, index? = by_name["x"], by_index[1]
+  test.assert(name == item and index == item)
+  const no_name?, no_index? = by_name["y"], by_index[2]
+  test.assert(no_name == nil and no_index == nil)
+  const again: value = by_name["x"]
+  test.assert(again is Impl)
+  const tagged: {string: Tagged} = {}
+  tagged["x"] = item
+  test.assert(tagged["x"]:tag() == 4)
+end
+
+function test_string_length(_: test.Context)
+  test.assert(#"" == 0 and #"a\0b" == 3)
+  run_lua([[
+    for size = 0, 300 do
+      assert(m.length(("s"):rep(size)) == size and m.length(("\0"):rep(size)) == size)
+    end
+    assert(m.length(("s"):rep(100000)) == 100000)
+  ]])
+end
+
+-- Lua keeps the bytes of an external string outside of the TString.
+function test_external_strings(_: test.Context)
+  const size = 64
+  const bytes = ffi.malloc(size + 1) as foreign *char
+  test.assert(bytes ~= nil)
+  for i = 0, size - 1 do bytes[i] = 120 end
+  bytes[size] = 0
+  const top = ffi.lua_gettop(L)
+  const _ = ffi.lua_pushexternalstring(L, bytes, size, nil, nil)
+  const text = ffi.lua_totvalue(L, -1) as string
+  ffi.lua_settop(L, top)
+  const same = strings.rep("x", size)
+  const map: {string: integer} = {}
+  map[same] = 5
+  test.assert(#text == size and map[text] == 5)
+  map[text] = 6
+  test.assert(map[same] == 6)
+  const fresh: {string: integer} = {}
+  fresh[text] = 7
+  test.assert(fresh[same] == 7 and fresh[text] == 7)
+end
+
+function test_writes(_: test.Context)
+  run_lua([[
+    -- Growth, replacement and removal.
+    local map, list = {}, {}
+    for round = 1, 3 do
+      for i = 1, 200 do m.put(map, "key" .. i, i * round); m.put_at(list, i, i * round) end
+      for i = 1, 200 do assert(map["key" .. i] == i * round and list[i] == i * round) end
+      for i = 1, 200, round do m.put(map, "key" .. i, nil); m.put_at(list, i, nil) end
+      for i = 1, 200, round do assert(map["key" .. i] == nil and list[i] == nil) end
+    end
+    m.put(map, "absent", nil)
+    assert(rawget(map, "absent") == nil)
+
+    -- Integral floats are integer keys. A nil or a NaN is not a key.
+    local any = {}
+    m.put_any(any, 2.0, "two"); m.put_any(any, 2.5, "half"); m.put_any(any, any, "self"); m.put_any(any, false, 0)
+    assert(any[2] == "two" and any[2.5] == "half" and any[any] == "self" and any[false] == 0)
+    for key in pairs(any) do assert(key ~= 2 or math.type(key) == "integer") end
+    local function refused(key, reason)
+      local ok, message = pcall(m.put_any, {}, key, 1)
+      assert(not ok and tostring(message):find(reason, 1, true), tostring(message))
+    end
+    refused(nil, "index is nil")
+    refused(0 / 0, "index is NaN")
+
+    -- `__newindex` runs once, and only for an absent key.
+    local calls = {}
+    local watched = setmetatable({ x = 1 }, { __newindex = function (self, key, item)
+      collectgarbage()
+      calls[#calls + 1] = key
+      rawset(self, key, item)
+    end })
+    m.put(watched, "x", 2); m.put(watched, "y", 3); m.put(watched, "y", 4); m.put(watched, "x", nil); m.put(watched, "x", 5)
+    assert(table.concat(calls, ",") == "y,x" and watched.x == 5 and watched.y == 4)
+    local target = {}
+    m.put(setmetatable({}, { __newindex = target }), "x", 6)
+    assert(target.x == 6)
+
+    -- A metatable forgets the metamethods that it lacks until it is written.
+    local meta = {}
+    local cached = setmetatable({}, meta)
+    m.put(cached, "a", 1); assert(m.value_named(cached, "b") == nil)
+    m.put(meta, "__index", { b = 2 }); m.put(meta, "__newindex", function () error("no writes") end)
+    assert(m.value_named(cached, "b") == 2 and not pcall(m.put, cached, "c", 1))
+  ]])
+end
+
+-- The steps leave a Map marked while it receives new items. A weak Table loses
+-- an item that the collector missed, although the Map still refers to it.
+function test_writes_keep_their_values(_: test.Context)
+  run_lua([[
+    local before = collectgarbage("incremental")
+    local size, speed = collectgarbage("param", "stepsize", 100), collectgarbage("param", "stepmul", 100)
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage(mode)
+      local map, list, any = {}, {}, {}
+      local weak = setmetatable({}, { __mode = "v" })
+      for round = 1, 4000 do
+        local i = round * 7 % 20 + 1
+        do
+          local a, b, c = { round }, { round }, { round }
+          weak[i], weak[i + 20] = a, b
+          m.put(map, "key" .. i, a); m.put_at(list, i, b); m.put_any(any, c, i)
+        end
+        collectgarbage("step", 0)
+        for slot = 1, math.min(round, 20) do
+          local k = slot * 7 % 20 + 1
+          assert(weak[k] == map["key" .. k] and weak[k + 20] == list[k], mode)
+        end
+      end
+      collectgarbage()
+      local count = 0
+      for key, item in pairs(any) do count = count + 1; assert(item == key[1] * 7 % 20 + 1) end
+      assert(count == 4000)
+    end
+    collectgarbage("param", "stepsize", size); collectgarbage("param", "stepmul", speed)
+    collectgarbage(before)
+  ]])
+end

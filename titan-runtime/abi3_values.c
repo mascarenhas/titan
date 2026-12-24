@@ -30,6 +30,24 @@ _Static_assert(ctb(LUA_VTABLE) == 0x45 && ctb(LUA_VUSERDATA) == 0x47 && ctb(LUA_
 _Static_assert(LUA_VLIGHTUSERDATA == 0x02, "light userdata tag");
 _Static_assert(udatamemoffset(0) == offsetof(Udata0, bindata) &&
                udatamemoffset(2) == offsetof(Udata, uv) + 2 * sizeof(UValue), "userdata payload offsets");
+/* A Map read finds a short string in its node, and #s reads a TString. */
+#define ALIGN_UP(n, type) (((n) + _Alignof(type) - 1) / _Alignof(type) * _Alignof(type))
+#define NODE_NEXT ALIGN_UP(offsetof(TValue, tt_) + 2, int)
+_Static_assert(offsetof(Node, u.key_tt) == offsetof(Node, u) + offsetof(TValue, tt_) + 1 &&
+               offsetof(Node, u.next) == offsetof(Node, u) + NODE_NEXT &&
+               offsetof(Node, u.key_val) == offsetof(Node, u) + ALIGN_UP(NODE_NEXT + sizeof(int), Value),
+               "the fields of NodeKey follow those of a TValue");
+_Static_assert(FIELD_SIZE(Node, u.key_tt) == 1 && FIELD_SIZE(Node, i_val) == sizeof(TValue) &&
+               offsetof(Value, gc) == 0, "a node holds a key and a TValue");
+_Static_assert(ctb(LUA_VSHRSTR) == 0x44, "short string tag");
+_Static_assert(FIELD_SIZE(Table, lsizenode) == 1 && FIELD_SIZE(Table, asize) == 4 &&
+               FIELD_SIZE(TString, hash) == 4, "table sizes and string hashes");
+_Static_assert(FIELD_SIZE(TString, shrlen) == 1 && (ls_byte)-1 < 0 && LUAI_MAXSHORTLEN <= 127 &&
+               LSTRREG < 0 && LSTRFIX < 0 && LSTRMEM < 0, "only a long string has a negative short length");
+_Static_assert(offsetof(TString, u) == offsetof(TString, u.lnglen) &&
+               FIELD_SIZE(TString, u.lnglen) == sizeof(void *), "a long string's length");
+#undef NODE_NEXT
+#undef ALIGN_UP
 #undef FIELD_SIZE
 _Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128, "llvm/casts.titan spells FLT_MAX");
 
@@ -908,14 +926,27 @@ Table *titan_map_new(lua_State *L, ptrdiff_t slot) {
 }
 
 void titan_map_store(lua_State *L, Table *table, const TValue *key, const TValue *value, int raw) {
-    /* The caller reserved three API slots and keeps both snapshots rooted.
-     * lua_settable, unlike rawset, performs the VM's one __newindex fallback. */
+    /* The caller reserved three API slots and keeps both snapshots rooted. An
+     * ordinary write is lua_settable, but it uses the stack only if it cannot
+     * finish in the Table. luaV_finishset may allocate or call `__newindex`. */
+    TValue item;
+    setobj(L, &item, value);
+    int found = raw ? HNOTFOUND : luaH_pset(table, key, &item);
+    if (found == HOK) {
+        luaC_barrierback(L, obj2gco(table), &item);
+        return;
+    }
     sethvalue(L, s2v(L->top.p), table);
     L->top.p++;
     titan_value_push(L, key);
     titan_value_push(L, value);
-    if (raw) lua_rawset(L, -3); else lua_settable(L, -3);
-    lua_pop(L, 1);
+    if (raw) {
+        lua_rawset(L, -3);
+        lua_pop(L, 1);
+    } else {
+        luaV_finishset(L, s2v(L->top.p - 3), s2v(L->top.p - 2), s2v(L->top.p - 1), found);
+        lua_pop(L, 3);
+    }
 }
 
 /* Each descriptor has a generated, typed accessor. This lookup only finds

@@ -149,8 +149,8 @@ reports that these operations may collect, so rooting does not depend on it.
 Whenever Titan mutates a traced field inside an already-allocated GC object:
 
 - **Tables (`Table*`, Maps and Arrays):** Map writes go through
-  `titan_map_store` (relying on the Lua `lua_rawset` / `lua_settable` API for
-  GC write barriers). Compiled code stores most Array elements in line. A
+  `titan_map_store` (which runs the barrier itself, or leaves it to `lua_rawset` or
+  `luaV_finishset`). Compiled code stores most Array elements in line. A
   scalar needs no barrier. For a string, record, union or nested Array, the
   inline store first tests whether the Array is black and the value white, and
   if so calls `titan_vector_write` → `titan_array_set_stack` instead, which runs
