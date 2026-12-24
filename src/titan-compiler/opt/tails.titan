@@ -1,0 +1,260 @@
+-- Copy a variadic function for calls that pass a fixed number of trailing
+-- arguments. Those become ordinary parameters. The number of arguments is then a
+-- constant, so walking the body with the constants it computes decides every
+-- `#...` and `...[i]`, and copies a loop over the arguments once per iteration.
+--
+-- The copy has no loops. If a loop or an index depends on anything else, there
+-- is no copy, and the call keeps its argument list.
+local const tail_limit = 8
+local const copy_limit = 160
+
+-- One iteration: the copies of the blocks that it reaches, and what is known of
+-- the values it computes. It starts from the values of the previous iteration.
+local record Lap
+  const cloner: Cloner
+  const folder: Folder
+  const copies: {Node: tir.Block}
+  -- Parameters that an edge of this iteration already gave a value.
+  const met: {tir.Def: boolean}
+  -- The iterations after this one, by the block that starts the loop.
+  const later: {Node: Lap}
+end
+
+local record Tail
+  const graph: Graph
+  const actuals: const {tir.Def}
+  const product: Product
+  const laps: {Lap}
+  fits: boolean
+end
+
+local function small_constant(item: types.Constant?): boolean
+  if not item then return false end
+  case item when integer() then return true when boolean() then return true else return false end
+end
+
+local function same_constant(a: types.Constant, b: types.Constant): boolean
+  case a
+  when integer(x) then case b when integer(y) then return x == y end
+  when boolean(x) then case b when boolean(y) then return x == y end
+  end
+  return false
+end
+
+local function Tail:lap(from: Lap?): Lap
+  local defs: {tir.Def: tir.Def}, homes: {tir.Home: tir.Home}, frames: {tir.InlineFrame: tir.InlineFrame} = {}, {}, {}
+  const known: {tir.Def: types.Constant} = {}
+  if from then
+    homes, frames = from.cloner.homes, from.cloner.frames
+    for old, new in iteration.pairs(from.cloner.defs) do defs[old] = new end
+    for def, item in iteration.pairs(from.folder.known) do known[def] = item end
+  end
+  const copy: Cloner = {graph = self.graph, blocks = {}, defs = defs, homes = homes, regions = {}, frames = frames,
+                        product = self.product, sites = {}, call = nil}
+  const lap = Lap(copy, Folder(self.graph, known), {}, {}, {})
+  self.laps[#self.laps + 1] = lap
+  return lap
+end
+
+local function Tail:copy(lap: Lap, node: Node): tir.Block
+  const made? = lap.copies[node]
+  if made then return made end
+  const block = tir.Block(node.block.span)
+  lap.copies[node], self.product.blocks[#self.product.blocks + 1] = block, block
+  if #self.product.blocks > copy_limit then self.fits = false end
+  return block
+end
+
+-- Lead an edge to its block in this iteration or, around a loop, in the next.
+local function Tail:arrive(lap: Lap, node: Node, edge: tir.Edge)
+  const dest = self.graph.nodes[edge.target]
+  local into = lap
+  if dest.order <= node.order then
+    const next? = lap.later[dest]
+    if next then into = next
+    else
+      into = self:lap(lap)
+      lap.later[dest] = into
+    end
+  end
+  const known = into.folder.known
+  if not into.copies[dest] then into.cloner:declare(dest.parameters as const {tir.Def}) end
+  lap.cloner.blocks[edge.target] = self:copy(into, dest)
+  for i = 1, #edge.arguments do
+    const param = dest.parameters[i]
+    const item? = lap.folder:constant(edge.arguments[i])
+    const before? = known[param]
+    if not into.met[param] then
+      into.met[param] = true
+      known[param] = nil
+      if small_constant(item) then known[param] = item end
+    elseif before and not (item and same_constant(before, item)) then known[param] = nil end
+  end
+end
+
+local function Tail:literal(lap: Lap, code: {tir.Inst}, output: tir.Def, item: types.Constant, span: source.Span)
+  lap.folder.known[output] = item
+  code[#code + 1] = tir.Inst(lap.cloner:declare({output}), constant_op(item, output.ty), span)
+end
+
+local function own_tail(origin: tir.RunSource): boolean
+  case origin when dots(home) then return home == nil else return false end
+end
+
+-- `for_init` and `for_step` with a known counter, exactly as they are emitted.
+local function Folder:loop_entry(first: tir.Def, last: tir.Def, step: tir.Def): (types.Constant?, types.Constant?)
+  const from?, to? = self:integers(first, last)
+  const by? = self:constant(step)
+  if from == nil or to == nil or by == nil then return nil, nil end
+  case by
+  when integer(n) then
+    if from > to and n > 0 then return truth(false), whole(0) end
+    -- Longer loops have no copy anyway.
+    if n > 0 and to - from >= 0 and to - from <= copy_limit then return truth(true), whole((to - from) // n) end
+  end
+  return nil, nil
+end
+
+local function Tail:instructions(lap: Lap, node: Node): {tir.Inst}
+  const code: {tir.Inst} = {}
+  const folder, total = lap.folder, #self.actuals
+  for i = 1, #node.code do
+    const inst = node.code[i]
+    const outputs = inst.outputs
+    for j = 1, #outputs do folder.known[outputs[j]] = nil end
+    local done = false
+    case inst.op
+    when constant(item) then
+      self:literal(lap, code, outputs[1], item, inst.span)
+      done = true
+    when dots_count(home) then
+      if home then self.fits = false end
+      self:literal(lap, code, outputs[1], whole(total), inst.span)
+      done = true
+    when run_range(origin, _, lower, upper) then
+      if own_tail(origin) and not lower and not upper then
+        self:literal(lap, code, outputs[1], whole(1), inst.span)
+        self:literal(lap, code, outputs[2], whole(total), inst.span)
+        done = true
+      end
+    when for_step(index, _, step, remaining) then
+      const at?, by? = folder:integers(index, step)
+      const left? = remaining and folder:constant(remaining)
+      if at ~= nil and by ~= nil and left then
+        case left
+        when integer(n) then
+          self:literal(lap, code, outputs[1], truth(n ~= 0), inst.span)
+          self:literal(lap, code, outputs[2], whole(at + by), inst.span)
+          self:literal(lap, code, outputs[3], whole(n - 1), inst.span)
+          done = true
+        end
+      end
+    else
+      if #outputs == 1 and not self.graph:reads_pinned(inst.op) then
+        const item? = folder:evaluate(inst.op, outputs[1])
+        if item then
+          self:literal(lap, code, outputs[1], item, inst.span)
+          done = true
+        end
+      end
+    end
+    if not done then
+      if not relocatable(inst.op) then self.fits = false; return code end
+      code[#code + 1] = tir.Inst(lap.cloner:declare(outputs), lap.cloner:op(inst.op), inst.span)
+    end
+  end
+  return code
+end
+
+-- What the terminator becomes once its condition or operation is known.
+local function Tail:decided(lap: Lap, node: Node, code: {tir.Inst}): tir.Term
+  const folder = lap.folder
+  case node.term
+  when branch(condition, yes, no) then
+    const state? = folder:truthiness(condition)
+    if state ~= nil then return tir.Term.jump(state and yes or no) end
+  when invoke(op, normal, _, _, span) then
+    const produced = normal.produced
+    for i = 1, #produced do folder.known[produced[i]] = nil end
+    case op
+    -- Without a loop there is no need to give the collector its turn.
+    when gc_poll() then return tir.Term.jump(normal.continuation)
+    when run_read(run, index, nil_fill) then
+      const at? = folder:constant(index)
+      if own_tail(run.source) and not nil_fill and at then
+        case at
+        when integer(n) then
+          if n >= 1 and n <= #self.actuals then
+            lap.cloner.defs[produced[1]] = self.actuals[n]
+            return tir.Term.jump(normal.continuation)
+          end
+        end
+      end
+      self.fits = false
+    when for_init(first, last, step) then
+      const active?, remaining? = folder:loop_entry(first, last, step)
+      if active and remaining then
+        self:literal(lap, code, produced[1], active, span)
+        self:literal(lap, code, produced[2], remaining, span)
+        return tir.Term.jump(normal.continuation)
+      end
+    else if not relocatable(op) then self.fits = false end end
+  end
+  return node.term
+end
+
+local function Tail:walk()
+  local i = 1
+  while i <= #self.laps do
+    const lap = self.laps[i]
+    for j = 1, #self.graph.order do
+      const node = self.graph.order[j]
+      const block? = lap.copies[node]
+      if block then
+        const live: {tir.Def} = {}
+        for k = 1, #node.parameters do live[k] = lap.cloner.defs[node.parameters[k]] end
+        if node.block == self.graph.fn.entry then
+          for k = 1, #self.actuals do live[#live + 1] = self.actuals[k] end
+        end
+        const code = self:instructions(lap, node)
+        if not self.fits then return end
+        const term = self:decided(lap, node, code)
+        if not self.fits then return end
+        term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?) self:arrive(lap, node, edge) end)
+        if not self.fits then return end
+        block:seal(tir.Body(live as const {tir.Def}, code as const {tir.Inst}, lap.cloner:term(term), nil,
+                            lap.cloner:frame(node.body.inline_frame), lap.cloner:frame(node.body.root_frame)))
+      end
+    end
+    i = i + 1
+  end
+end
+
+-- The copy of a finished variadic function for `total` trailing arguments.
+local function Unit:with_tail(fn: tir.Func, total: integer): tir.Func?
+  const symbol = fn.symbol
+  const sig = symbol.declared
+  const element? = sig.vararg
+  if not element or not carries(element) or sig.flex or #fn.regions > 0 then return nil end
+  -- A cell or an argument list belongs to one iteration, not to all copies.
+  for i = 1, #fn.homes do
+    case fn.homes[i].kind when root_slot() then else return nil end
+  end
+  const graph = view(fn, self)
+  const actuals: {tir.Def} = {}
+  for i = 1, total do actuals[i] = tir.Def(element, nil, fn.entry.span) end
+  const tail = Tail(graph, actuals as const {tir.Def}, Product({}, {}), {}, true)
+  const first = tail:lap(nil)
+  const entry = graph.nodes[fn.entry]
+  first.cloner:declare(entry.parameters as const {tir.Def})
+  const start = tail:copy(first, entry)
+  tail:walk()
+  if not tail.fits then return nil end
+  const inputs: {types.Type} = {}
+  for i = 1, #sig.inputs do inputs[i] = sig.inputs[i] end
+  for _ = 1, total do inputs[#inputs + 1] = element end
+  const fixed = types.Signature(inputs as const {types.Type}, nil, sig.results, nil)
+  const copy = types.Callable(symbol.module, symbol.owner, symbol.name, symbol.names, symbol.receiver, fixed, fixed, nil)
+  return tir.Func(copy, fn.role, fn.signature, start, reachable(start, tail.product.blocks),
+                  tail.product.homes as const {tir.Home}, {})
+end

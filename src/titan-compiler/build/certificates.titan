@@ -190,6 +190,8 @@ local record Recipe
 end
 
 local function Job:recipe(item: resolver.SourceModule): Recipe
+  const known? = self.recipes[item.checked.name]
+  if known then return known end
   const hash = sha256.Context()
   token(hash, "titan.object.3.4")
   token(hash, self.policy:key())
@@ -238,7 +240,16 @@ local function Job:recipe(item: resolver.SourceModule): Recipe
   if self.request.coverage then
     token(hash, self.coverage_selected[item.checked.name] and "titan.coverage.2.1" or "titan.coverage.2.0")
   end
-  return Recipe(hash:finish(), sources as const {metadata.Input}, dependencies as const {metadata.Dependency})
+  -- The key of a module covers its own sources and, in turn, what it could copy.
+  const bodies = self:body_sources(item)
+  if #bodies > 0 then
+    token(hash, "titan.bodies.1")
+    count(hash, #bodies)
+    for i = 1, #bodies do token(hash, bodies[i].checked.name); token(hash, self:recipe(bodies[i]).key) end
+  end
+  const recipe = Recipe(hash:finish(), sources as const {metadata.Input}, dependencies as const {metadata.Dependency})
+  self.recipes[item.checked.name] = recipe
+  return recipe
 end
 
 local function Recipe:certificate(checked: checker.CheckedModule, public: types.InterfaceSnapshot,

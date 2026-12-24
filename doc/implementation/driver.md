@@ -274,12 +274,15 @@ typed equality.
 | `forward.titan` | Reads of values built in the same function, direct calls instead of known closures, bound methods and Interface wrappers, and `case` on known variants |
 | `scalars.titan` | Removing objects and captured cells that never leave the function |
 | `inline.titan` | Which functions can be copied into their callers, and which calls are worth it |
+| `tails.titan` | Copies of a variadic function for a fixed number of trailing arguments |
+| `recipe.titan` | Bodies that other modules may copy, and the key of each |
+| `cross.titan` | Second versions of functions that copy bodies from other modules |
 | `clone.titan` | Building the new function with fresh identities, and copying inlined bodies into it |
 
 Callees are optimized before their callers, so a call copies a finished body.
 Each round simplifies the function, then inlines the calls that qualify; at most
-three rounds inline. Everything stays inside one module: a function from another
-module is always called.
+three rounds inline. This part stays inside one module; copies from other modules
+are a [separate step](#bodies-from-other-modules).
 
 These rules keep a rewrite safe:
 
@@ -339,17 +342,59 @@ each Wasm function, so it omits them. `llvm.Policy.inline_functions` also lets
 LLVM inline Titan functions that have no recovery region; the entries for Lua
 callers stay separate. Use `--no-opt` for exact frames.
 
-Not inlined: recursive and generic functions, functions that never return,
-functions with variable arguments, flexible results or a recovery region, and
-functions that use C storage, scopes or pins. A call that passes an implicitly
+A call that passes a fixed list of scalars to `...` gets a copy of the function
+for that many arguments, in which `#...` and each `...[i]` are plain values. This
+needs every index to become a constant inside the list; otherwise the call stays,
+with its range check and message.
+
+Not inlined: recursive and generic functions, functions that never return, other
+calls with variable arguments, functions with flexible results or a recovery
+region, and functions that use C storage, scopes or pins. A call that passes an implicitly
 checked `value` is not inlined either.
 
-`opt.SemanticEvidence` carries facts that TIR has no place for, keyed by the
-module's own inline frames: today, the name of the function that each inlined
-frame copies. `physical.lower_with` returns them as `PhysicalEvidence`, keyed by
-the frames it created, and `llvm.emit_lowered` writes them to the debug
-information. Set `verify_each_pass` in a `Policy` to verify after every pass, as
+`opt.SemanticEvidence` carries facts that TIR has no place for: the name of the
+function that each inlined frame copies, the bodies that other modules may copy,
+and the second versions described below. `physical.lower_with` translates them to
+the identities it created, and `llvm.emit_lowered` uses them. Set `verify_each_pass` in a `Policy` to verify after every pass, as
 `opt_test` does.
+
+### Bodies from other modules
+
+A module can also copy small public functions of the modules it is built with.
+Those modules can be replaced later, so the copy is used only while the module
+that runs still has the same body.
+
+**Recipes.** After its own optimization, a module offers the public functions that
+compute with `boolean`, `integer`, `float`, and public records of them. The body
+must have no recovery region, private function, module variable, C value or
+operation that raises, apart from running out of memory. It has at most 128
+operations and 16 blocks. Its calls to other modules stay calls. `Encoder` in
+`recipe.titan` writes a body in a form that depends only on what it computes, and
+refuses everything else; the SHA-256 of that form, the target and the `TAK\1` keys
+is the body's key.
+
+**Copying.** `opt.specialize` first expands every call inside a recipe, to a depth
+of 8 modules and 32 bodies, and gives up on the recipe if one call remains. It then
+inlines the result like a function of the same module. The caller keeps its
+original body and gains a second, fast one. A fast body is dropped if it still
+creates a record of another module that the original did not create, so a module
+never needs an import, a link or a metatable that its source did not ask for.
+
+**Checking at run time.** `llvm/versions.titan` publishes two kinds of private name
+through the `<prefix>symbols` lookup: `__titan_inline_1.KEY` gives the member that
+has the body, and `__titan_inline_edge_1.KEY.N` gives a function that returns what
+the module bound for its N-th call. When a module starts, it follows these names
+through the modules it was bound to, and stores one byte for each distinct set of
+bodies. Each call of the function branches on that byte. A module built without the
+optimizer or by an older compiler has no such names, so its callers use their
+original bodies.
+
+**Builds.** `build/bodies.titan` optimizes a module when it is first needed and
+shares the result, so objects do not depend on the number of jobs. The recipe of a
+module whose object is reused is derived again from its source. An object's key
+includes the keys of the modules it could copy from; see [incremental
+compilation](incremental-compilation.md#bodies-copied-from-other-modules). Only
+modules compiled in the same build offer recipes, not installed libraries.
 
 ### Batch planning
 

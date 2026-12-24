@@ -1,0 +1,49 @@
+-- Calls that pass a fixed number of trailing arguments.
+local const tail_shapes = [[
+local function smallest(first: integer, ...: integer): integer
+  local result = first
+  local index = 1
+  while index <= #... do
+    const candidate = ...[index]
+    if candidate < result then result = candidate end
+    index = index + 1
+  end
+  return result
+end
+local function sum(...: float): float
+  local total = 0.0
+  for i = 1, #... do total = total + ...[i] end
+  return total
+end
+local function at(n: integer, ...: string): string return ...[n] end
+local function rest(...: integer): integer return smallest(9, ...) end
+]]
+
+function test_fixed_tails_become_parameters(_: test.Context)
+  const result = optimize(tail_shapes .. [[
+function none(a: integer): integer return smallest(a) end
+function pair(a: integer, b: integer): integer return smallest(a, b) end
+function eight(a: integer, b: integer): integer return smallest(a, b, a, b, a, b, a, b, a) end
+function total(a: float, b: float): float return sum(a, b, 1.5) end
+]])
+  const names = {"none", "pair", "eight", "total"}
+  for i = 1, #names do
+    expect_count(result.module, names[i], "call.direct", 0)
+    expect_count(result.module, names[i], "run.pack", 0)
+    expect_count(result.module, names[i], "gc.poll", 0)
+  end
+  expect_count(result.module, "none", "lt.signed", 0)
+  expect_count(result.module, "pair", "lt.signed", 1)
+  expect_count(result.module, "eight", "lt.signed", 8)
+end
+
+function test_undecided_tails_keep_their_call(_: test.Context)
+  const result = optimize(tail_shapes .. [[
+function dynamic(n: integer, s: string): string return at(n, s, "b") end
+function spread(...: integer): integer return smallest(1, ...) end
+function long(a: integer): integer return smallest(a, a, a, a, a, a, a, a, a, a) end
+function forwarded(a: integer): integer return rest(a) end
+]])
+  const names = {"dynamic", "spread", "long", "forwarded"}
+  for i = 1, #names do expect_count(result.module, names[i], "call.direct", 1) end
+end

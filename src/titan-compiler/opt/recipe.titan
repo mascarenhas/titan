@@ -1,0 +1,422 @@
+-- Bodies that another module may copy. A recipe is a public function of scalars,
+-- and of records of scalars that have to disappear once it is copied. Its calls
+-- into other modules stay symbolic: the module that copies it expands them, and
+-- checks at run time that each one still has the body it copied.
+local const key_domain = "TTIN-KEY\1"
+local const key_revision = 1
+local const recipe_ops = 128
+local const recipe_blocks = 16
+
+--- One public body, as its module's own optimizer left it.
+record Recipe
+  const symbol: types.Callable
+  const fn: tir.Func
+  -- Digest of everything the body computes, in lowercase hex.
+  const key: string
+  -- Functions of other modules that it calls, in order of first use.
+  const calls: const {types.Callable}
+  -- Names of the functions that were inlined into it.
+  const names: {tir.InlineFrame: string}
+end
+
+--- The recipes of one module, in the order of its functions.
+record Catalog
+  const recipes: const {Recipe}
+  const by_name: {string: Recipe}
+end
+
+-- Writes a body in a form that depends only on what it computes. There is no
+-- other list of what a recipe may contain: an operation without a spelling here
+-- is not allowed in one.
+local record Encoder
+  const out: strings.StringWriter
+  const graph: Graph
+  const surface: Surface
+  const defs: {tir.Def: integer}
+  const blocks: {tir.Block: integer}
+  const homes: {tir.Home: integer}
+  const calls: {types.Callable}
+  const ordinals: {string: integer}
+  numbered: integer
+  housed: integer
+  ops: integer
+  fits: boolean
+end
+
+local function Encoder:refuse() self.fits = false end
+local function Encoder:tag(n: integer) self.out:write(strings.pack("<B", n)) end
+local function Encoder:number(n: integer) self.out:write(strings.pack("<I4", n)) end
+local function Encoder:text(s: string) self.out:write(strings.pack("<s4", s)) end
+
+local function Encoder:owner(owner: types.Owner)
+  if not self.surface.records[owner.module .. "." .. owner.name] then self:refuse() end
+  self:text(owner.module)
+  self:text(owner.name)
+end
+
+local function Encoder:type(ty: types.Type)
+  case ty
+  when nil_type() then self:tag(1)
+  when boolean() then self:tag(2)
+  when integer() then self:tag(3)
+  when float() then self:tag(4)
+  -- Only the error exits of an operation carry these two.
+  when string() then self:tag(5)
+  when value() then self:tag(6)
+  when option(inner) then
+    if not scalar(inner) then self:refuse() end
+    self:tag(7)
+    self:type(inner)
+  when nominal(owner) then
+    if not is_record(ty) then self:refuse() end
+    self:tag(8)
+    self:owner(owner)
+  else self:refuse() end
+end
+
+local function Encoder:define(def: tir.Def)
+  self.numbered = self.numbered + 1
+  self.defs[def] = self.numbered
+  self:type(def.ty)
+end
+
+local function Encoder:use(def: tir.Def)
+  const id? = self.defs[self.graph:resolve(def)]
+  if id then self:number(id) else self:refuse() end
+end
+
+local function Encoder:uses(items: const {tir.Def})
+  self:number(#items)
+  for i = 1, #items do self:use(items[i]) end
+end
+
+local function Encoder:home(home: tir.Home)
+  const id? = self.homes[home]
+  if id then self:number(id); return end
+  self.housed = self.housed + 1
+  self.homes[home] = self.housed
+  self:number(0)
+  case home.kind
+  when root_slot() then self:tag(1)
+  when tail_backing(roots) then
+    if roots then self:refuse() end
+    self:tag(2)
+  else self:refuse() end
+  self:type(home.ty)
+end
+
+local function Encoder:constant(item: types.Constant)
+  case item
+  when nil_value() then self:tag(1)
+  when boolean(b) then self:tag(b and 3 or 2)
+  when integer(n) then self:tag(4); self.out:write(strings.pack("<i8", n))
+  when float(n) then self:tag(5); self.out:write(strings.pack("<d", n))
+  when string() then self:refuse()
+  end
+end
+
+-- Zero for what can raise or calls a library function that differs by target.
+local function total_arithmetic(op: tir.Arithmetic): integer
+  case op
+  when add() then return 1
+  when sub() then return 2
+  when mul() then return 3
+  when div() then return 4
+  when bit_or() then return 5
+  when bit_xor() then return 6
+  when bit_and() then return 7
+  when shl() then return 8
+  when shr() then return 9
+  else return 0 end
+end
+
+local function Encoder:binary(tag: integer, a: tir.Def, b: tir.Def)
+  if not scalar(a.ty) or not scalar(b.ty) then self:refuse() end
+  self:tag(tag)
+  self:use(a)
+  self:use(b)
+end
+
+-- Another module sees only the public fields, and only they have a fixed place.
+local function Encoder:field(receiver: types.Type, field: types.Field)
+  local shared = false
+  case receiver
+  when nominal(owner) then
+    const fields = self.surface.records[owner.module .. "." .. owner.name] or {}
+    for i = 1, #fields do if fields[i].name == field.name then shared = true end end
+  end
+  if not shared or not scalar(field.ty) then self:refuse() end
+  self:text(field.name)
+  self:number(field.logical_index)
+  self:tag(field.is_const and 1 or 0)
+  self:type(field.ty)
+end
+
+local function Encoder:conversion(input: tir.Def, plan: types.Conversion)
+  self:tag(20)
+  self:use(input)
+  case plan
+  when identity() then self:tag(1)
+  when int_to_float() then self:tag(2)
+  when test(ty) then self:tag(3); self:type(ty)
+  when wrap(ty) then
+    if not boxes_freely(input.ty) or not scalar(input.ty) then self:refuse() end
+    self:tag(4)
+    self:type(ty)
+  else self:refuse() end
+end
+
+local function Encoder:call(symbol: types.Callable, receiver: tir.Def?, arguments: const {tir.Def}, input: tir.Home?)
+  if not self.surface.imports[symbol_key(symbol)] or symbol.scheme or symbol.declared.flex then self:refuse(); return end
+  const key = symbol.module .. "\0" .. symbol:qualified_name()
+  local ordinal? = self.ordinals[key]
+  if not ordinal then
+    ordinal = #self.calls + 1
+    self.calls[ordinal], self.ordinals[key] = symbol, ordinal
+  end
+  self:number(ordinal)
+  self:tag(receiver and 1 or 0)
+  if receiver then self:use(receiver) end
+  self:uses(arguments)
+  self:tag(input and 1 or 0)
+  if input then self:home(input) end
+end
+
+local function Encoder:op(op: tir.Op)
+  self.ops = self.ops + 1
+  case op
+  when constant(item) then self:tag(1); self:constant(item)
+  when add_wrap(a, b) then self:binary(2, a, b)
+  when sub_wrap(a, b) then self:binary(3, a, b)
+  when mul_wrap(a, b) then self:binary(4, a, b)
+  when less_signed(a, b) then self:binary(5, a, b)
+  when arithmetic(kind, a, b) then
+    const tag = total_arithmetic(kind)
+    if tag == 0 then self:refuse() end
+    self:binary(6, a, b)
+    self:tag(tag)
+  when compare(kind, a, b, mode) then
+    case mode when numeric() then else self:refuse() end
+    self:binary(7, a, b)
+    self:text(predicate_tag(kind))
+  when unary(kind, input) then
+    if not scalar(input.ty) then self:refuse() end
+    self:tag(8)
+    self:use(input)
+    case kind when negate() then self:tag(1) when logical_not() then self:tag(2) when bit_not() then self:tag(3) end
+  when is_nil(input) then self:tag(9); self:use(input)
+  when for_init(first, last, step) then
+    -- A zero step raises.
+    const by? = self.graph.producers[self.graph:resolve(step)]
+    local moves = false
+    if by then case by when constant(item) then case item when integer(n) then moves = n ~= 0 end end end
+    if not moves then self:refuse() end
+    self:binary(10, first, last)
+    self:use(step)
+  when for_step(index, last, step, remaining) then
+    self:binary(11, index, last)
+    self:use(step)
+    if remaining then self:use(remaining) else self:refuse() end
+  when convert(input, plan, implicit) then
+    if implicit then self:refuse() end
+    self:conversion(input, plan)
+  when gc_poll() then self:tag(21)
+  when dots_count(home) then
+    if home then self:refuse() end
+    self:tag(22)
+  when run_range(origin, element, lower, upper) then
+    if not own_tail(origin) or lower or upper then self:refuse() end
+    self:tag(23)
+    self:type(element)
+  when run_read(run, index, nil_fill) then
+    if not own_tail(run.source) or nil_fill then self:refuse() end
+    self:tag(24)
+    self:use(run.first)
+    self:use(run.count)
+    self:use(index)
+  when pack(home, scalars, rest) then
+    if rest then self:refuse() end
+    self:tag(25)
+    self:home(home)
+    self:uses(scalars)
+  when direct(symbol, receiver, arguments, application, input, output) then
+    if application or output then self:refuse() end
+    self:tag(26)
+    self:call(symbol, receiver, arguments, input)
+  when field_read(owner, field) then
+    if not is_record(owner.ty) then self:refuse() end
+    self:tag(27)
+    self:use(owner)
+    self:field(owner.ty, field)
+  when alloc_record(owner, fields) then
+    self:tag(28)
+    self:owner(owner)
+    const shared? = self.surface.records[owner.module .. "." .. owner.name]
+    if not shared or #shared ~= #fields then self:refuse() end
+    for i = 1, #fields do if not scalar(fields[i].ty) then self:refuse() end end
+    self:uses(fields)
+  when store(home, input) then self:tag(29); self:home(home); self:use(input)
+  when root_clear(home) then self:tag(30); self:home(home)
+  when keep_alive(input) then self:tag(31); self:use(input)
+  else self:refuse() end
+end
+
+local function Encoder:edge(edge: tir.Edge)
+  self:number(self.blocks[edge.target])
+  self:uses(edge.arguments)
+end
+
+local function Encoder:exit(exit: tir.ExitEdge?)
+  if not exit then self:tag(0); return end
+  self:tag(1)
+  self:number(#exit.produced)
+  for i = 1, #exit.produced do self:define(exit.produced[i]) end
+  self:edge(exit.continuation)
+end
+
+local function Encoder:term(term: tir.Term)
+  case term
+  when jump(edge) then self:tag(1); self:edge(edge)
+  when branch(condition, yes, no) then
+    self:tag(2)
+    self:use(condition)
+    self:edge(yes)
+    self:edge(no)
+  when invoke(op, normal, failure, abandon) then
+    self:tag(3)
+    self:op(op)
+    self:exit(normal)
+    self:exit(failure)
+    self:tag(abandon and 1 or 0)
+    if abandon then self:edge(abandon) end
+  when ret(results) then self:tag(4); self:uses(results)
+  when propagate(failure, trace) then self:tag(5); self:use(failure); self:use(trace)
+  when unwind() then self:tag(6)
+  when unreachable() then self:tag(7)
+  else self:refuse() end
+end
+
+local function Encoder:signature(symbol: types.Callable)
+  const sig = symbol.declared
+  self:tag(symbol.receiver and 1 or 0)
+  if symbol.receiver then self:type(symbol.receiver) end
+  self:number(#sig.inputs)
+  for i = 1, #sig.inputs do self:type(sig.inputs[i]) end
+  self:tag(sig.vararg and 1 or 0)
+  if sig.vararg then
+    if not scalar(sig.vararg) then self:refuse() end
+    self:type(sig.vararg)
+  end
+  self:number(#sig.results)
+  for i = 1, #sig.results do self:type(sig.results[i]) end
+  if sig.flex then self:refuse() end
+end
+
+local function Encoder:body()
+  const order = self.graph.order
+  if #order > recipe_blocks then self:refuse() end
+  for i = 1, #order do self.blocks[order[i].block] = i end
+  self:number(#order)
+  for i = 1, #order do
+    const node = order[i]
+    self:number(#node.parameters)
+    for j = 1, #node.parameters do self:define(node.parameters[j]) end
+    self:number(#node.code)
+    for j = 1, #node.code do
+      const inst = node.code[j]
+      self:op(inst.op)
+      self:number(#inst.outputs)
+      for k = 1, #inst.outputs do self:define(inst.outputs[k]) end
+    end
+    self:term(node.term)
+    if not self.fits or self.ops > recipe_ops then self:refuse(); return end
+  end
+end
+
+local function hex(bytes: string): string
+  return (strings.gsub(bytes, ".", function(byte: string): string return strings.format("%02x", strings.byte(byte)) end))
+end
+
+local function describe(out: strings.StringWriter, symbol: types.Callable)
+  out:write(strings.pack("<s4s4s4s4", symbol.module, symbol:qualified_name(), abi.export_key(types.Export.func(symbol)),
+                         abi.callable_key(symbol)))
+end
+
+local function plain_value(ty: types.Type): boolean
+  case ty when option(inner) then return scalar(inner) end
+  return scalar(ty) or is_record(ty)
+end
+
+--- Whether a function's signature alone allows other modules to copy its body.
+function may_copy(symbol: types.Callable): boolean
+  const sig = symbol.declared
+  if symbol.scheme ~= nil or sig.flex ~= nil then return false end
+  if symbol.receiver and not plain_value(symbol.receiver) then return false end
+  if sig.vararg and not scalar(sig.vararg) then return false end
+  for i = 1, #sig.inputs do if not plain_value(sig.inputs[i]) then return false end end
+  for i = 1, #sig.results do if not plain_value(sig.results[i]) then return false end end
+  return true
+end
+
+-- What a module shares with every importer: the public fields of its records and
+-- of those it requires, and the public functions of other modules that it calls.
+local record Surface
+  const records: {string: const {types.Field}}
+  const imports: {string: boolean}
+  -- Its own public functions, constructors included.
+  const offers: {string: boolean}
+end
+
+local function surface_of(ir: tir.TirModule): Surface
+  const found: {string: const {types.Field}}, imports: {string: boolean}, offers: {string: boolean} = {}, {}, {}
+  for i = 1, #ir.declared.exports do
+    case ir.declared.exports[i]
+    when func(symbol) then offers[symbol_key(symbol)] = true
+    when record_type(owner, fields, _, constructor, scheme) then
+      if not scheme then found[owner.module .. "." .. owner.name] = fields end
+      if constructor then offers[symbol_key(constructor)] = true end
+    end
+  end
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when record_shape(owner, fields, _, scheme) then
+      if not scheme then found[owner.module .. "." .. owner.name] = fields end
+    when callable(symbol, private) then if not private then imports[symbol_key(symbol)] = true end
+    end
+  end
+  return Surface(found, imports, offers)
+end
+
+local function Unit:recipe(fn: tir.Func, surface: Surface): Recipe?
+  const symbol = fn.symbol
+  if not surface.offers[symbol_key(symbol)] or symbol.scheme or #fn.regions > 0 then return nil end
+  case fn.role when body() then else return nil end
+  const graph = view(fn, self)
+  const out = strings.writer()
+  defer out:close()
+  const encoder: Encoder = {out = out, graph = graph, surface = surface, defs = {}, blocks = {}, homes = {}, calls = {},
+                            ordinals = {}, numbered = 0, housed = 0, ops = 0, fits = true}
+  out:write(key_domain)
+  out:write(strings.pack("<I4s4s4", key_revision, self.ir.target.triple, self.ir.target.abi_key))
+  describe(out, symbol)
+  encoder:signature(symbol)
+  if encoder.fits then encoder:body() end
+  if not encoder.fits then return nil end
+  out:write(strings.pack("<I4", #encoder.calls))
+  for i = 1, #encoder.calls do describe(out, encoder.calls[i]) end
+  return Recipe(symbol, fn, hex(sha256.digest(out:drain())), encoder.calls as const {types.Callable}, self.names)
+end
+
+local function Unit:catalog(): Catalog
+  const found: {Recipe} = {}
+  const by_name: {string: Recipe} = {}
+  const surface = surface_of(self.ir)
+  for i = 1, #self.functions do
+    const recipe? = self:recipe(self.functions[i], surface)
+    if recipe then
+      found[#found + 1] = recipe
+      by_name[recipe.symbol:qualified_name()] = recipe
+    end
+  end
+  return Catalog(found as const {Recipe}, by_name)
+end

@@ -323,7 +323,7 @@ function typed(n: integer): integer return plain(n) end
   expect_count(result.module, "recursive", "call.direct", 1)
   expect_count(result.module, "cleanup", "call.direct", 1)
   expect_count(result.module, "generic", "call.direct", 1)
-  expect_count(result.module, "variadic", "call.direct", 1)
+  expect_count(result.module, "variadic", "call.direct", 0)
   expect_count(result.module, "failing", "call.direct", 1)
   expect_count(result.module, "strict", "call.direct", 1)
   expect_count(result.module, "typed", "call.direct", 0)

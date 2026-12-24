@@ -8,6 +8,7 @@ local bridge = import "titan-compiler.bridge"
 local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local metadata = import "titan-compiler.metadata"
+local opt = import "titan-compiler.opt"
 local physical = import "titan-compiler.physical"
 local sha256 = import "titan-compiler.sha256"
 local source = import "titan-compiler.source"
@@ -116,29 +117,30 @@ local function Emitter:submit(image: Image, environment: cmodel.Environment?, ad
 end
 
 function Emitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
-  return self:emit_module(module, {}, cancel)
+  return self:emit_module(physical.Lowered(module, physical.PhysicalEvidence({}), nil, {}), cancel)
 end
 
---- Emit a lowered module with the names of its inlined frames. A backend that
--- takes no names still emits the same code.
+--- Emit a lowered module with the names of its inlined frames and its second
+-- bodies. Another backend emits only the original bodies.
 function emit_lowered(emitter: backend.Backend, lowered: physical.Lowered,
                       cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
   if emitter is Emitter then
-    return (emitter as Emitter):emit_module(lowered.module, lowered.evidence.inline_names, cancel)
+    return (emitter as Emitter):emit_module(lowered, cancel)
   end
   return emitter:emit(lowered.module, cancel)
 end
 
-local function Emitter:emit_module(module: verifier.VerifiedModule, frame_names: {tir.InlineFrame: string},
+local function Emitter:emit_module(lowered: physical.Lowered,
                                  cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
   if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
-  const ir = module.ir
+  const ir = lowered.module.ir
   if not matches(ir.target, self.pack) then
     return diagnostic.Result.failed({issue("LLVMTarget", "verified target differs from the selected pack")})
   end
-  const image = Image(ir.name, self.pack.spec, self.policy, frame_names)
+  const image = Image(ir.name, self.pack.spec, self.policy, lowered.evidence.inline_names)
   defer image.out:close()
+  image:accept(lowered)
   case metadata.encode_public(ir.declared, self.pack.spec)
   when ok(envelope) then
     if cancel:cancelled() then return diagnostic.Result.cancelled() end

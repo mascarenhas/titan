@@ -103,3 +103,8 @@ When a consumer initializes (`<prefix>init` → `titan_runtime_import` or
    and `member->native` at load time rather than baking provider slot ordinals
    into consumer machine code, so reordering unrelated private slots in a
    replacement DSO never breaks existing consumers.
+
+A consumer can hold copies of small provider functions. It uses a copy only if the
+provider it was bound to still has the same body, and [calls the
+provider](driver.md#bodies-from-other-modules) otherwise, so a replacement can
+change a body, or drop a dependency, without recompiling its consumers.

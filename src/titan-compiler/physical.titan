@@ -3073,10 +3073,19 @@ record PhysicalEvidence
   const inline_names: {tir.InlineFrame: string}
 end
 
+--- Second bodies for some functions of a module, each with what must hold in
+-- the running program before it can be used.
+record FastBodies
+  const module: verifier.VerifiedModule
+  const versions: const {opt.Version}
+end
+
 --- A verified module with the evidence of the same lowering.
 record Lowered
   const module: verifier.VerifiedModule
   const evidence: PhysicalEvidence
+  const fast: FastBodies?
+  const published: const {opt.Recipe}
 end
 
 function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>
@@ -3105,8 +3114,35 @@ function lower_with(ir: tir.TirModule, evidence: opt.SemanticEvidence, cancel: d
     if not fn then return diagnostic.Result.cancelled() end
     functions[i] = fn
   end
+  const semantic: {tir.Func}, native: {tir.Func}, changed: {integer} = {}, {}, {}
+  for i = 1, #ir.functions do semantic[i], native[i] = ir.functions[i], functions[i] end
+  for i = 1, #evidence.versions do
+    const version = evidence.versions[i]
+    changed[i], semantic[version.index] = version.index, version.fast
+  end
+  if #changed > 0 then
+    case verifier.semantic_changes(opt.with_functions(ir, semantic as const {tir.Func}), changed as const {integer}, cancel)
+    when failed(issues) then return diagnostic.Result.failed(issues)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when ok() then
+    end
+  end
+  local verified: verifier.VerifiedModule
   case verifier.physical(planned(ir, functions as const {tir.Func}), cancel)
-  when ok(module) then return diagnostic.Result.ok(Lowered(module, facts))
+  when ok(module) then verified = module
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+  if #changed == 0 then return diagnostic.Result.ok(Lowered(verified, facts, nil, evidence.published)) end
+  for i = 1, #changed do
+    const fn? = lower_function(semantic[changed[i]], ir.target, owners, evidence, facts, cancel, optimize == true)
+    if not fn then return diagnostic.Result.cancelled() end
+    native[changed[i]] = fn
+  end
+  case verifier.physical_changes(verified, opt.with_functions(verified.ir, native as const {tir.Func}),
+                                 changed as const {integer}, cancel)
+  when ok(module) then
+    return diagnostic.Result.ok(Lowered(verified, facts, FastBodies(module, evidence.versions), evidence.published))
   when failed(issues) then return diagnostic.Result.failed(issues)
   when cancelled() then return diagnostic.Result.cancelled()
   end

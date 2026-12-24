@@ -175,6 +175,7 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
   self:ret(module)
   self:position(create)
   self:bind(state, module, imports)
+  self:certify(init, resolver, module)
   self:install_storage(state, module)
   self:initialize_interfaces(state, module)
   for i = 1, #self.raw_imports do
@@ -457,7 +458,8 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   slots = self:array_writers(ir, slots)
   const pool = self:string_pool(ir, slots)
   if #pool > 0 then slots = slots + 1 end
-  const imports, payload = self:import_plan(ir, slots)
+  const imports, bound = self:import_plan(ir, slots)
+  const payload = self:reserve_versions(bound)
   slots = slots + #imports
   self.owned_start = slots
   if slots > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
@@ -513,7 +515,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
       const member = qualified(fn.symbol)
       const entry = entries[member]
       const display = tir.trace_name(entry.symbol, entry.captures and entry.span)
-      if not self:body(fn, entry.native, display, cancel) then return false end
+      if not self:versioned_body(i, fn, entry.native, display, cancel) then return false end
       self:wrapper(entry, display, payload, false)
       self:wrapper(entry, display, payload, true)
     end
@@ -523,6 +525,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   if #ir.functions > 0 then fallback = ir.functions[1].entry.span end
   self:emit_witnesses(fallback)
   const table = self:array(members as const {integer}, prefix .. "members")
+  self:publish_recipes(rows, table, prefix, symbols)
   const init = self:declare(prefix .. "init", public, ptr, {ptr}, uwtable)
   const resolver = self:declare(prefix .. "symbols", public, ptr, {ptr})
   self:array_writer_bodies(resolver)

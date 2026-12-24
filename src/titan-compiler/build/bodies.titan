@@ -1,0 +1,55 @@
+-- Optimized bodies that modules of one build copy from each other. Whoever needs
+-- a module first optimizes it: its own compilation, or that of a module that
+-- calls it. The work is done once, and it does not depend on the order or on
+-- whether the module's own object is up to date.
+local record Bodies
+  -- Results that their own compilation has yet to use.
+  const waiting: {string: opt.OptResult}
+  const catalogs: {string: opt.Catalog}
+end
+
+local function Job:optimize(item: resolver.SourceModule): opt.OptResult
+  const name = item.checked.name
+  const known? = self.bodies.waiting[name]
+  if known then return known end
+  -- Other modules can need this one too, so a cancelled sibling must not stop it.
+  const ir = take(lower.build(item.checked, self.cancel, self.obligations:for_module(name), self.exported,
+                              self.coverage_selected[name] == true, self.request.coverage ~= nil))
+  const result = take(opt.rewrite(ir, self.policy, self.cancel))
+  if result.catalog then self.bodies.catalogs[name] = result.catalog end
+  return result
+end
+
+-- The recipes of another module of this build.
+function Job:catalog(name: string): opt.Catalog?
+  const known? = self.bodies.catalogs[name]
+  if known then return known end
+  const item? = self.by_name[name]
+  if not item or self.obligations:check_only(name) then return nil end
+  self.bodies.waiting[name] = self:optimize(item)
+  return self.bodies.catalogs[name]
+end
+
+local function Job:optimized(item: resolver.SourceModule): opt.OptResult
+  const result = self:optimize(item)
+  self.bodies.waiting[item.checked.name] = nil
+  return take(opt.specialize(result, self.policy, self, self.cancel))
+end
+
+-- Modules of this build whose functions a module could copy.
+local function Job:body_sources(item: resolver.SourceModule): {resolver.SourceModule}
+  const found: {resolver.SourceModule} = {}
+  if not self.policy.cross then return found end
+  const seen: {string: boolean} = {}
+  for i = 1, #item.checked.requirements do
+    case item.checked.requirements[i]
+    when callable(symbol) then
+      const source? = self.by_name[symbol.module]
+      if source and not seen[symbol.module] and opt.may_copy(symbol) then
+        seen[symbol.module] = true
+        found[#found + 1] = source
+      end
+    end
+  end
+  return found
+end

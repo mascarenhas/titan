@@ -1,0 +1,148 @@
+-- A function that copied bodies from other modules has two native bodies. When
+-- the module starts, it asks the modules it was actually bound to whether they
+-- still have the copied bodies, and keeps the answer in its own payload. Each
+-- call of the function then branches on that answer before anything else.
+--
+-- A module answers through its symbol lookup, under two private names. One maps
+-- the key of a body to the member that has it. The other maps a call in that
+-- body to a function that returns what this module bound for it: the native
+-- result is the member, and the module that owns it is stored through the second
+-- argument. Modules without these names answer null, so their callers use the
+-- original body.
+local const body_symbol = "__titan_inline_1."
+local const call_symbol = "__titan_inline_edge_1."
+
+local record Alternative
+  const fast: tir.Func
+  const proofs: const {opt.Proof}
+  -- Where the module keeps the answer, in bytes from the start of its payload.
+  answer: integer
+end
+
+local function Image:accept(lowered: physical.Lowered)
+  self.published = lowered.published
+  const fast? = lowered.fast
+  if not fast then return end
+  for i = 1, #fast.versions do
+    const version = fast.versions[i]
+    const item = Alternative(fast.module.ir.functions[version.index], version.proofs, 0)
+    self.versions[version.index], self.alternatives[i] = item, item
+  end
+end
+
+local function proof_key(proofs: const {opt.Proof}): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #proofs do
+    out:write(body_name(proofs[i].symbol) .. "=" .. proofs[i].key .. "(" .. proof_key(proofs[i].children) .. ")")
+  end
+  return out:drain()
+end
+
+-- One byte for each distinct set of proofs, after the import bindings.
+local function Image:reserve_versions(payload: integer): integer
+  const known: {string: integer} = {}
+  const items = self.alternatives
+  local size = payload
+  for i = 1, #items do
+    const key = proof_key(items[i].proofs)
+    if not known[key] then
+      known[key] = size
+      size = size + 1
+    end
+    items[i].answer = known[key]
+  end
+  return (size + self.pointer_bytes - 1) & -self.pointer_bytes
+end
+
+local function Image:answer(module: integer, offset: integer): integer
+  return self:binary(gep, module, self:binary(add, self.module_offset, self:size(offset)))
+end
+
+-- Branch to `failed` unless `row`, a member of `owner`, still has this body.
+local function Image:prove(init: Function, lookup: Function, owner: integer, row: integer, proof: opt.Proof,
+                           failed: integer)
+  -- A module's payload starts with its lookup function.
+  const resolver = self:load(self:udata_payload(owner), ptr, self.pointer_bytes)
+  const same = self:block(init)
+  const found = self:call(lookup, {self:c_string(body_symbol .. proof.key)}, resolver)
+  self:branch(self:binary(eq, found, row), same, failed)
+  self:position(same)
+  for i = 1, #proof.children do
+    const callable, bound = self:block(init), self:block(init)
+    const getter = self:call(lookup, {self:c_string(call_symbol .. proof.key .. "." .. i)}, resolver)
+    self:branch(self:binary(ne, getter, self:none()), callable, failed)
+    self:position(callable)
+    const slot = self:storage(self.pointer_bytes, self.pointer_bytes)
+    const child = self:call(self:declare("titan.inline.call", imported, ptr, {ptr, ptr}), {owner, slot}, getter)
+    self:branch(self:binary(ne, child, self:none()), bound, failed)
+    self:position(bound)
+    self:prove(init, lookup, self:load(slot, ptr, self.pointer_bytes), child, proof.children[i], failed)
+  end
+end
+
+local function Image:certify(init: Function, lookup: Function, module: integer)
+  const seen: {integer: boolean} = {}
+  const items = self.alternatives
+  for i = 1, #items do
+    const item = items[i]
+    if not seen[item.answer] then
+      seen[item.answer] = true
+      const done = self:block(init)
+      for j = 1, #item.proofs do
+        const symbol = item.proofs[j].symbol
+        self:prove(init, lookup, self:pointer(module, self.modules[symbol.module]),
+                   self:binding(module, body_name(symbol)), item.proofs[j], done)
+      end
+      self:store(self:answer(module, item.answer), self:cast(trunc, self:int(1), i8), 1)
+      self:jump(done)
+      self:position(done)
+    end
+  end
+end
+
+local function Image:versioned_body(index: integer, ir: tir.Func, fn: Function, display: string,
+                                    cancel: diagnostic.Cancel): boolean
+  const item? = self.versions[index]
+  if not item then return self:body(ir, fn, display, cancel) end
+  self:start(fn)
+  const fast_entry, entry = self:block(fn), self:block(fn)
+  const answer = self:load(self:answer(self:parameter(fn, 1), item.answer), i8, 1)
+  self:branch(self:binary(ne, self:cast(zext, answer, i32), self:int(0)), fast_entry, entry)
+  const original = activation(self, ir, fn):flow(self, fn, ir.entry, display, nil, false)
+  -- Emission moves the scope from block to block; both bodies belong to this one.
+  const scope = original.body_scope
+  if not original:emit(ir.entry, cancel) then return false end
+  self:position(entry)
+  self:jump(original.blocks[ir.entry])
+  const fast = activation(self, item.fast, fn):flow(self, fn, item.fast.entry, display, nil, false, scope)
+  if not fast:emit(item.fast.entry, cancel) then return false end
+  self:position(fast_entry)
+  self:jump(fast.blocks[item.fast.entry])
+  return true
+end
+
+local function Image:publish_recipes(rows: const {metadata.RuntimeMember}, members: integer, prefix: string, symbols: {Symbol})
+  const positions: {string: integer} = {}
+  for i = 1, #rows do if rows[i].kind == 1 then positions[rows[i].name] = i - 1 end end
+  const getters: {string: Function} = {}
+  for i = 1, #self.published do
+    const recipe = self.published[i]
+    const position = positions[qualified(recipe.symbol)]
+    symbols[#symbols + 1] = Symbol(body_symbol .. recipe.key, self:element(members, position))
+    for j = 1, #recipe.calls do
+      const callee = recipe.calls[j]
+      const name = body_name(callee)
+      local getter? = getters[name]
+      if not getter then
+        getter = self:declare(prefix .. "inline_call_" .. i .. "_" .. j, internal, ptr, {ptr, ptr})
+        self:start(getter)
+        const owner = self:parameter(getter, 0)
+        self:store(self:parameter(getter, 1), self:pointer(owner, self.modules[callee.module]), self.pointer_bytes)
+        self:ret(self:binding(owner, name))
+        getters[name] = getter
+      end
+      symbols[#symbols + 1] = Symbol(call_symbol .. recipe.key .. "." .. j, self:address(getter))
+    end
+  end
+end
