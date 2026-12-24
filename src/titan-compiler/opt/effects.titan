@@ -22,6 +22,31 @@ local function all_concrete(items: const {types.Type}): boolean
   return true
 end
 
+-- Types whose every value is checked on entry and is never nil. A declared type
+-- alone is no proof: a callable can hold any Lua value until it is called, and
+-- a C pointer can be null.
+local function never_nil(ty: types.Type): boolean
+  case ty
+  when boolean() then return true
+  when integer() then return true
+  when float() then return true
+  when string() then return true
+  when array() then return concrete(ty)
+  when map() then return concrete(ty)
+  when nominal() then return concrete(ty)
+  else return false end
+end
+
+-- Types that box without a check. A wide C integer can be too large for a
+-- Titan integer, and boxing it then raises even if nothing reads the box.
+local function boxes_freely(ty: types.Type): boolean
+  case ty
+  when nil_type() then return true
+  when value() then return true
+  when option(inner) then return never_nil(inner)
+  else return never_nil(ty) end
+end
+
 -- A value with no collectable part: keeping it longer costs no root and keeps
 -- no object alive.
 local function scalar(ty: types.Type): boolean
@@ -103,22 +128,22 @@ local function removable(op: tir.Op, outputs: const {tir.Def}): boolean
   when less_signed() then return true
   when arithmetic(kind, left) then return exact_arithmetic(kind, left.ty)
   when compare(predicate, left, right, mode) then
-    return concrete(left.ty) and concrete(right.ty) and pure_comparison(predicate, left, right, mode)
+    return boxes_freely(left.ty) and boxes_freely(right.ty) and pure_comparison(predicate, left, right, mode)
   when unary() then return true
-  when is_nil(input) then return concrete(input.ty)
+  when is_nil(input) then return boxes_freely(input.ty)
   when string_length() then return true
   when length(owner) then case owner.ty when array() then return concrete(owner.ty) else return false end
   when convert(input, plan) then
-    if not concrete(input.ty) then return false end
+    if not boxes_freely(input.ty) then return false end
     case plan
     when identity() then return true
     when test() then return true
     when wrap() then return true
     when int_to_float() then return true
     else return false end
-  when type_test(input) then return concrete(input.ty)
-  when field_read(owner) then return is_record(owner.ty)
-  when case_part(subject) then return is_union(subject.ty)
+  when type_test(input) then return boxes_freely(input.ty)
+  when field_read(owner) then return is_record(owner.ty) and boxes_freely(outputs[1].ty)
+  when case_part(subject) then return is_union(subject.ty) and boxes_freely(outputs[1].ty)
   when c_compare() then return true
   when c_truth() then return true
   else return false end

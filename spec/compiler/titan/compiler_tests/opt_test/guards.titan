@@ -90,6 +90,51 @@ end
   expect_count(ir, "casts", "coerce.dynamic integer", 1)
 end
 
+-- A typed callable can hold nil or false until it is called, and nil passes the
+-- tests for boolean and for a callable.
+function test_declared_types_do_not_prove_presence(_: test.Context)
+  const ir = optimize([[
+function negated(v: value): boolean
+  local f: function (): () = v
+  return not f
+end
+function optional(v: value): boolean
+  local f: function (): () = v
+  local held: (function (): ())? = f
+  return held == nil
+end
+function again(v: value): function (): ()
+  local f: function (): () = v
+  local held: (function (): ())? = f
+  return held as function (): ()
+end
+function tested_boolean(v: value): boolean
+  if v is boolean then return v == nil end
+  return false
+end
+function tested_callable(v: value): boolean
+  if v is function (integer): integer then return v == nil end
+  return false
+end
+function tested_integer(v: value): boolean
+  if v is integer then return v == nil end
+  return false
+end
+]]).module
+  expect_count(ir, "negated", "test boolean", 1)
+  expect_count(ir, "optional", " eq ", 1)
+  expect_count(ir, "tested_boolean", " eq ", 1)
+  expect_count(ir, "tested_callable", " eq ", 1)
+  expect_count(ir, "tested_integer", " eq ", 0)
+  test.assert(occurrences(shown(ir, "again"), "invoke") == occurrences(shown(semantic([[
+function again(v: value): function (): ()
+  local f: function (): () = v
+  local held: (function (): ())? = f
+  return held as function (): ()
+end
+]]), "again"), "invoke"), "a check on a wrapped callable disappeared")
+end
+
 -- Each conversion to an Interface makes a wrapper with its own identity, and a
 -- value can become an Interface between two tests.
 function test_interface_conversions_and_tests_are_not_shared(_: test.Context)

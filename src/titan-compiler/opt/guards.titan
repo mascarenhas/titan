@@ -61,12 +61,14 @@ end
 
 -- A present value of this type is always true in a condition.
 local function always_true(ty: types.Type): boolean
-  case ty:required()
-  when boolean() then return false
-  when value() then return false
-  when nil_type() then return false
-  when foreign() then return false
-  else return concrete(ty) end
+  const held = ty:required()
+  case held when boolean() then return false else return never_nil(held) end
+end
+
+-- Whether passing this test proves that a value is not nil. Any value counts as
+-- a boolean condition, and nil passes the test for a callable.
+local function rejects_nil(ty: types.Type): boolean
+  case ty when boolean() then return false else return never_nil(ty) end
 end
 
 -- Membership in these types is a property of the value itself. Whether a value
@@ -104,7 +106,7 @@ local function Facts:assume(condition: tir.Def, state: boolean)
     end
   when type_test(input, ty) then
     const subject = self.graph:resolve(input)
-    if state and not ty:accepts_nil() then self:set_nil(subject, false) end
+    if state and rejects_nil(ty) then self:set_nil(subject, false) end
     if stable_test(ty) and concrete(subject.ty) then
       local list? = self.tests[subject]
       if not list then list = {}; self.tests[subject] = list end

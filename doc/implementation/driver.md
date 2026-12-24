@@ -285,6 +285,10 @@ These rules keep a rewrite safe:
   division by zero stay at run time.
 - **A type test never replaces a conversion.** `2.0 is integer` is true, yet the
   strict guard for `integer` rejects `2.0`.
+- **A declared type is not proof of a value.** A typed callable can hold `nil` or
+  `false` until it is called, `nil is boolean` is true, and boxing a wide C
+  integer can raise. `never_nil` and `boxes_freely` in `effects.titan` list the
+  types that do prove presence, and those that box without a check.
 - **Uses of an implicit strict guard are neither added nor removed.** Physical
   lowering decides from those uses whether to defer the check to an erased
   parameter (`Graph:find_peeled`), and so where a wrong value raises.

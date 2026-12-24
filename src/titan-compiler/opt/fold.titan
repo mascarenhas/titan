@@ -165,12 +165,11 @@ local function Graph:wrapped(def: tir.Def): tir.Def?
   return nil
 end
 
--- Whether a value is nil, from its type, its own constant or what it wraps.
+-- Whether a value is nil, from its type or what it wraps.
 local function Folder:nil_state(def: tir.Def): boolean?
   const value = self.graph:resolve(def)
   case value.ty when nil_type() then return true end
-  if not concrete(value.ty) then return nil end
-  if not value.ty:accepts_nil() then return false end
+  if never_nil(value.ty) then return false end
   const inner? = self.graph:wrapped(value)
   if inner then return self:nil_state(inner) end
   return nil
@@ -317,7 +316,9 @@ local function Folder:renames(op: tir.Op, output: tir.Def): tir.Def?
     case plan
     when identity() then source = self.graph:resolve(input)
     when present() then
-      source = self.graph:wrapped(input)
+      -- The wrapped value can still be nil, and then this conversion raises.
+      const inner? = self.graph:wrapped(input)
+      if inner and self:nil_state(inner) == false then source = inner end
     end
     if source and concrete(source.ty) and source.ty:same(output.ty) then return source end
   end

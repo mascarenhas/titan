@@ -1,0 +1,163 @@
+// Titan's optimizer must not change what a program does. Build one program
+// with --opt and with --no-opt, and compare both outputs with the expected one.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { runCases } from './compiler_cases.mjs';
+
+const [out, driver, sdk] = process.argv.slice(2);
+assert(sdk, 'usage: check_opt_cli.mjs OUT DRIVER SDK');
+mkdirSync(out, { recursive: true });
+const root = mkdtempSync(join(resolve(out), 'opt-'));
+const env = { ...process.env, TITAN_ROOT: resolve(sdk) };
+
+writeFileSync(join(root, 'carriers.h'), 'static inline unsigned long long widest(void) { return ~0ULL; }\n');
+// Each line is a name, then what the call returned or how it raised.
+const cases = [
+  // Every value is a boolean condition, and nil can stand in for a callable.
+  ['nil is boolean', 'nil_is_boolean(nil)', 'true'],
+  ['nil is function', 'nil_is_function(nil)', 'true'],
+  ['nil is pointer', 'nil_is_pointer(nil)', 'true'],
+  ['nil is C array', 'nil_is_c_array(nil)', 'true'],
+  ['nil is C bool', 'nil_is_c_bool(nil)', 'false'],
+  ['integer is not nil', 'integer_is_nil(3)', 'false'],
+  ['callable nil', 'negated(nil)', 'true'],
+  ['callable false', 'negated(false)', 'true'],
+  ['callable function', 'negated(io.print)', 'false'],
+  ['callable == nil', 'callable_is_nil(nil)', 'true'],
+  ['optional callable', 'optional_callable(nil)', 'true'],
+  ['optional false callable', 'optional_truth(false)', 'false'],
+  ['present callable', 'present_callable(nil)', 'raised'],
+  // Boxing a wide C integer can raise even when the box is never used.
+  ['boxed wide == nil', 'boxed_wide_is_nil()', 'raised'],
+  ['discarded wide', 'discarded_wide()', 'raised'],
+  ['optional wide', 'optional_wide()', 'false'],
+  // A type test accepts values that the strict guard for that type rejects.
+  ['strict integer', 'strict_integer(2.0)', 'raised'],
+  ['strict boolean', 'strict_boolean("text")', 'raised'],
+  ['two wrappers', 'wrappers_are_equal(Node(1))', 'false'],
+  ['division', 'divide_by_zero(1 > 2)', 'raised'],
+  ['signed zero', '1.0 / signed_zero()', '-inf'],
+];
+writeFileSync(join(root, 'main.titan'), `local io = import "io"
+local strings = import "string"
+foreign import "carriers.h"
+
+record Node
+  const id: integer
+end
+interface Identified
+  function get(): integer
+end
+function Node:get(): integer return self.id end
+
+local function nil_is_boolean(v: value): boolean
+  if v is boolean then return v == nil end
+  return false
+end
+local function nil_is_function(v: value): boolean
+  if v is function (integer): integer then return v == nil end
+  return false
+end
+local function nil_is_pointer(v: value): boolean
+  if v is foreign *void then return v == nil end
+  return false
+end
+local function nil_is_c_array(v: value): boolean
+  if v is foreign int[] then return v == nil end
+  return false
+end
+local function nil_is_c_bool(v: value): boolean
+  if v is foreign bool then return v == nil end
+  return false
+end
+local function integer_is_nil(v: value): boolean
+  if v is integer then return v == nil end
+  return true
+end
+local function negated(v: value): boolean
+  local f: function (): () = v
+  return not f
+end
+local function callable_is_nil(v: value): boolean
+  local f: function (): () = v
+  return (f as value) == nil
+end
+local function optional_callable(v: value): boolean
+  local f: function (): () = v
+  local held: (function (): ())? = f
+  return held == nil
+end
+local function optional_truth(v: value): boolean
+  local f: function (): () = v
+  local held: (function (): ())? = f
+  if held then return true end
+  return false
+end
+local function present_callable(v: value): boolean
+  local f: function (): () = v
+  local held: (function (): ())? = f
+  local again: function (): () = held
+  return again == f
+end
+local function boxed_wide_is_nil(): boolean
+  return (ffi.widest() as value) == nil
+end
+local function discarded_wide(): boolean
+  local unused: value = ffi.widest()
+  return true
+end
+local function optional_wide(): boolean
+  local held: (foreign unsigned long long)? = ffi.widest()
+  return held == nil
+end
+local function strict_integer(v: value): integer
+  if v is integer then
+    local exact: integer = v
+    return exact
+  end
+  return 0
+end
+local function strict_boolean(v: value): boolean
+  if v is boolean then
+    local exact: boolean = v
+    return exact
+  end
+  return false
+end
+local function wrappers_are_equal(node: Node): boolean
+  local a: Identified = node
+  local b: Identified = node
+  return a == b
+end
+local function divide_by_zero(flag: boolean): integer
+  local unused = 7 // (2 - 2)
+  if flag then return unused end
+  return 1
+end
+local function signed_zero(): float return 0.0 * -1.0 end
+
+local function show(name: string, run: function (): value)
+  io.print(name .. ": " .. strings.tostring(run()))
+catch
+  io.print(name .. ": raised")
+end
+
+function main(_: {string}): integer
+${cases.map(([name, call]) => `  show(${JSON.stringify(name)}, function (): value return ${call} end)`).join('\n')}
+  return 0
+end
+`);
+
+const run = (command, args) => {
+  const child = spawnSync(command, args, { cwd: root, env, encoding: 'utf8' });
+  assert.equal(child.status, 0, `${command} ${args.join(' ')}: ${child.stdout}${child.stderr}`);
+  return child.stdout;
+};
+const expected = cases.map(([name, , result]) => `${name}: ${result}\n`).join('');
+await runCases(join(out, 'opt.log'), ['--no-opt', '--opt'].map((flag) => [`cli.opt.test_program_behavior_with${flag.replaceAll('-', '_')}`, () => {
+  const exe = join(root, `program${flag}`);
+  run(resolve(driver), ['-q', flag, '-I', '.', '-t', '.', '-o', `out${flag}`, '--exe', exe, 'main']);
+  assert.equal(run(exe, []), expected);
+}]));
