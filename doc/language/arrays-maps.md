@@ -157,7 +157,7 @@ end
 
 Semantically, `items as const { T }` creates a shallow copy preserving length, holes, and element identities (constness is shallow: reference-typed elements inside a `const` Array remain mutable through their own APIs). It does not run per-element numeric or nominal conversions. On a statically compatible mutable Array, `items is const { T }` evaluates `items` once and returns `true` without allocating.
 
-In two common builder patterns, the compiler proves that the mutable Array is unaliased and freezes it in place in O(1) time with no copy:
+In two common builder patterns, the compiler proves that the mutable Array is unaliased and freezes it in place, without copying or visiting its elements:
 
 1. **Local builder:** Create a fresh `{}` local, populate it using loops, `#`, and indexed reads/writes without passing, storing, aliasing, or capturing it, and cast it as the entire initializer of a single local (`local frozen = items as const { T }`) or as the entire `return` expression in that same block.
 2. **Fresh-returning helper:** If an earlier function in the same module returns a fresh, unaliased mutable Array on every return path, assigning or casting its call result directly to `const { T }` freezes it in place without needing `as`:
@@ -185,7 +185,10 @@ function caller_frozen(count: integer): const { integer }
 end
 ```
 
-If the mutable Array escapes, is aliased, is used after the cast, or comes from a forward-declared or imported function, `as const { T }` performs the shallow copy. Programs cannot observe which path ran, because both produce the exact same read-only Array behavior.
+If the mutable Array escapes, is aliased, is used after the cast, or comes from a forward-declared or imported function, `as const { T }` performs the shallow copy. Both paths give a `const` Array with the same length, holes and elements. They differ only for the collector:
+
+- A freeze in place allocates nothing, which `gc.count` shows.
+- [`gc.finalizable`](standard-library-gc.md) on one mutable Array also applies to every mutable Array created later. A builder frozen in place becomes a `const` Array, so that finalizer does not run for it. When the freeze copies, the finalizer still runs for the mutable source.
 
 ### `const? { T }` (maybe-const views)
 
@@ -374,5 +377,5 @@ Key Lua-boundary behaviors:
 
 ### Performance characteristics
 
-- **Arrays:** Positive reads and in-capacity writes compile to direct slot loads and stores without hashing or metatable dispatch. `#a` is O(1). Growth is amortized; deleting the tail scans backward over any trailing holes. `as const { T }` is O(length) when copying and O(1) when frozen in place.
+- **Arrays:** Positive reads and in-capacity writes compile to direct slot loads and stores without hashing or metatable dispatch. `#a` is O(1). Growth is amortized; deleting the tail scans backward over any trailing holes. `as const { T }` takes O(length) time when it copies, and visits no elements when it freezes in place.
 - **Maps:** Reads, writes, `#`, and equality take direct raw table fast paths when no metatable or relevant metamethod is present, falling back to Lua's metamethod dispatch only when needed.
