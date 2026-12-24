@@ -233,6 +233,8 @@ static void reject_claims(lua_State *L, Udata *mod) {
   }
   CHECK(!titan_callable_matches(L, fn, &wrong));
   CHECK(titan_callable_matches(L, fn, &caller_key));
+  CHECK(!titan_callable_matches(L, fn, NULL) && !titan_callable_matches(L, NULL, &caller_key));
+  CHECK(!titan_adapter_origin(L, NULL));
   lua_newuserdatauv(L, sizeof(TitanModuleData), 2);
   expect(L, manifest_owner, 1, "noncanonical");
   titan_pushmodule(L, mod);

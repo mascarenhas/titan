@@ -17,6 +17,9 @@
 _Static_assert(FIELD_SIZE(TValue, tt_) == 1 && FIELD_SIZE(TString, tt) == 1, "tags are bytes");
 _Static_assert(FIELD_SIZE(Udata, nuvalue) == 2 && offsetof(Udata, nuvalue) == offsetof(Udata0, nuvalue),
                "both userdata headers count user values alike");
+_Static_assert(FIELD_SIZE(CClosure, nupvalues) == 1, "a closure counts its upvalues in a byte");
+_Static_assert(FIELD_SIZE(Udata, len) == sizeof(void *) && sizeof(TitanInterfaceMethod) == sizeof(void *),
+               "an Interface payload is a vector of pointers");
 _Static_assert(offsetof(StackValue, val) == 0 && sizeof(ptrdiff_t) == sizeof(void *), "stack slots are values");
 _Static_assert(LUA_VNIL == 0 && novariant(0xFF) == 0x0F, "nil is any tag whose basic type is zero");
 _Static_assert(LUA_VFALSE == 0x01 && LUA_VTRUE == (LUA_VFALSE | 1 << 4), "boolean tags");
@@ -37,6 +40,7 @@ _Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128, "llvm
 static const char cell_cookie;
 static const char raw_cell_cookie;
 #define TITAN_RAW_CELL_OFFSET 16u
+_Static_assert(TITAN_RAW_CELL_OFFSET == 16, "llvm/captures.titan spells this offset");
 
 static Udata *cell_at(lua_State *L, ptrdiff_t root, const TValue *initial) {
     Udata *cell = luaS_newudata(L, sizeof(void *), 1);

@@ -3583,8 +3583,8 @@ const TitanTransferEntry *titan_transfer_resolve(lua_State *L, Udata *module,
 ** different copies of equal keys. */
 int titan_callable_matches(lua_State *L, CClosure *fn, const TitanStringConst *expected) {
     (void)L;
-    return fn->nupvalues >= 5 &&
-        ttislightuserdata(&fn->upvalue[1]) &&
+    return fn && expected && fn->nupvalues >= 5 &&
+        ttislightuserdata(&fn->upvalue[1]) && pvalue(&fn->upvalue[1]) &&
         ttislightuserdata(&fn->upvalue[3]) && pvalue(&fn->upvalue[3]) == TITAN_BRAND &&
         titan_runtime_key_equal((const TitanStringConst *)pvalue(&fn->upvalue[1]), expected);
 }
@@ -3603,7 +3603,7 @@ CClosure *titan_checked_callable(lua_State *L, const TValue *boxed,
 ** entry of its own, whose closures all have the same number of upvalues. */
 CClosure *titan_adapter_origin(lua_State *L, CClosure *fn) {
     (void)L;
-    if (fn->nupvalues < 6 || !ttisCclosure(&fn->upvalue[fn->nupvalues - 2])) return NULL;
+    if (!fn || fn->nupvalues < 6 || !ttisCclosure(&fn->upvalue[fn->nupvalues - 2])) return NULL;
     CClosure *source = clCvalue(&fn->upvalue[fn->nupvalues - 2]);
     return source->f == fn->f && source->nupvalues + 1 == fn->nupvalues ? source : NULL;
 }

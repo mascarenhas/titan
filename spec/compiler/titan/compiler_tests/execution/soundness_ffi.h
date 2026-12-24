@@ -35,6 +35,7 @@ static inline ts_double ts_double_max(void) { return DBL_MAX; }
 static inline ts_double ts_double_inf(void) { return INFINITY; }
 static inline ts_double ts_double_nan(void) { return NAN; }
 static inline ts_float ts_float_inf(void) { return INFINITY; }
+static inline ts_float ts_float_nan(void) { return NAN; }
 static inline ts_long_double ts_long_double_inf(void) { return INFINITY; }
 
 #if defined(__SIZEOF_INT128__)
