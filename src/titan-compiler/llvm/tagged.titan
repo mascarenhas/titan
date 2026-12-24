@@ -17,7 +17,7 @@ local const type_nil = 0
 local const type_boolean = 1
 local const type_string = 4
 
--- Whether to open Map reads and string lengths in line.
+-- Whether to open Map reads, string lengths and typed equality in line.
 local function Image:inline_paths(): boolean return self.policy.inline_paths end
 
 local function Image:byte(n: integer): integer

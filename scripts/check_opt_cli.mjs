@@ -2,7 +2,7 @@
 // with --opt and with --no-opt, and compare both outputs with the expected one.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { runCases } from './compiler_cases.mjs';
 
@@ -43,6 +43,12 @@ const cases = [
   ['map int hit and miss', 'map_int_probe()', '15'],
   ['map str hit and long', 'map_str_probe()', '28'],
   ['string length', 'string_lengths()', '0:3:64'],
+  // Equality in line must match the runtime.
+  ['optional equality', 'optional_equality(nil, nil)', 'true:false:false:true'],
+  ['present equality', 'optional_equality(true, 0.0 / 0.0)', 'false:true:false:false'],
+  ['array equality', 'array_equality({1})', 'true:true:false'],
+  ['string equality', 'string_equality(40)', 'true:false:false'],
+  ['long string equality', 'string_equality(41)', 'true:false:false'],
 ];
 writeFileSync(join(root, 'main.titan'), `local io = import "io"
 local strings = import "string"
@@ -155,6 +161,19 @@ local function string_lengths(): string
   const long_text = strings.rep("x", 64)
   return strings.tostring(#"") .. ":" .. strings.tostring(#"a\\0b") .. ":" .. strings.tostring(#long_text)
 end
+local function optional_equality(flag: boolean?, number: float?): string
+  const text = strings.tostring
+  return text(flag == nil) .. ":" .. text(flag == true) .. ":" .. text(flag == false) .. ":" .. text(number == number)
+end
+local function array_equality(list: {integer}): string
+  const held: {integer}? = list
+  return strings.tostring(held == list) .. ":" .. strings.tostring(held == held) .. ":" .. strings.tostring(held == {1})
+end
+local function string_equality(size: integer): string
+  const held: string? = strings.rep("x", size)
+  const same, other = strings.rep("x", size), strings.rep("x", size - 1) .. "y"
+  return strings.tostring(held == same) .. ":" .. strings.tostring(other == same) .. ":" .. strings.tostring(held == other)
+end
 
 local function show(name: string, run: function (): value)
   io.print(name .. ": " .. strings.tostring(run()))
@@ -168,6 +187,17 @@ ${cases.map(([name, call]) => `  show(${JSON.stringify(name)}, function (): valu
 end
 `);
 
+// The types decide each of these, so that `--opt` needs no runtime call.
+writeFileSync(join(root, 'typed_equality.titan'), `record Node
+  const id: integer
+end
+function booleans(a: boolean, b: boolean): boolean return a == b end
+function optional_booleans(a: boolean?, b: boolean?): boolean return a ~= b end
+function numbers(a: integer?, b: integer, c: float?, d: float?): boolean return a == b and c ~= d end
+function records(a: Node, b: Node, c: Node?): boolean return a == b or b == c end
+function arrays(a: {integer}, b: {integer}, c: {integer}?): boolean return a == b or c ~= a end
+`);
+
 const run = (command, args) => {
   const child = spawnSync(command, args, { cwd: root, env, encoding: 'utf8' });
   assert.equal(child.status, 0, `${command} ${args.join(' ')}: ${child.stdout}${child.stderr}`);
@@ -178,4 +208,7 @@ await runCases(join(out, 'opt.log'), ['--no-opt', '--opt'].map((flag) => [`cli.o
   const exe = join(root, `program${flag}`);
   run(resolve(driver), ['-q', flag, '-I', '.', '-t', '.', '-o', `out${flag}`, '--exe', exe, 'main']);
   assert.equal(run(exe, []), expected);
+  run(resolve(driver), ['-q', flag, '-c', '--emit-llvm', '-t', '.', '-o', `ir${flag}`, 'typed_equality']);
+  const calls = /call .*@titan_value_equal\(/.test(readFileSync(join(root, `ir${flag}`, 'typed_equality.ll'), 'utf8'));
+  assert.equal(calls, flag === '--no-opt');
 }]));

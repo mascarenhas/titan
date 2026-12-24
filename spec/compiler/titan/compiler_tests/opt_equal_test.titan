@@ -1,0 +1,253 @@
+-- `==` and `~=` on operands whose types decide the comparison in line, and the
+-- neighboring cases that must still ask the runtime.
+foreign import "lauxlib.h"
+foreign import "lua.h"
+foreign import "stdlib.h"
+foreign import "titan/ffi.h"
+local lua = import "lua"
+local math = import "math"
+local strings = import "string"
+local test = import "test"
+
+interface Tagged
+  function tag(): integer
+end
+record Impl
+  const n: integer
+end
+function Impl:tag(): integer return self.n end
+union Shape
+  dot()
+  circle(radius: float)
+end
+
+-- Every comparison runs with both operators: `~=` must be its exact negation.
+local function check(name: string, equal: boolean, differ: boolean, expected: boolean)
+  test.assert(equal == expected and differ == not expected, name)
+end
+
+local function booleans(a: boolean, b: boolean) check("boolean", a == b, a ~= b, (a and b) or not (a or b)) end
+local function truth(a: boolean?, b: boolean, expected: boolean)
+  check("boolean? == boolean", a == b, a ~= b, expected)
+  check("boolean == boolean?", b == a, b ~= a, expected)
+end
+local function truths(a: boolean?, b: boolean?, expected: boolean) check("boolean?", a == b, a ~= b, expected) end
+
+function test_booleans(_: test.Context)
+  booleans(true, true)
+  booleans(true, false)
+  booleans(false, true)
+  booleans(false, false)
+  truth(true, true, true)
+  truth(true, false, false)
+  truth(false, false, true)
+  truth(false, true, false)
+  truth(nil, false, false)
+  truth(nil, true, false)
+  truths(nil, nil, true)
+  truths(false, nil, false)
+  truths(nil, false, false)
+  truths(false, false, true)
+  truths(true, false, false)
+end
+
+local function integers(a: integer?, b: integer?, expected: boolean) check("integer?", a == b, a ~= b, expected) end
+local function an_integer(a: integer?, b: integer, expected: boolean)
+  check("integer? == integer", a == b, a ~= b, expected)
+  check("integer == integer?", b == a, b ~= a, expected)
+end
+local function floats(a: float?, b: float?, expected: boolean) check("float?", a == b, a ~= b, expected) end
+local function a_float(a: float?, b: float, expected: boolean)
+  check("float? == float", a == b, a ~= b, expected)
+  check("float == float?", b == a, b ~= a, expected)
+end
+local function mixed(a: integer?, b: float?, expected: boolean)
+  check("integer? == float?", a == b, a ~= b, expected)
+  check("float? == integer?", b == a, b ~= a, expected)
+end
+
+function test_numbers(_: test.Context)
+  const nan, inf, negative = 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0
+  an_integer(0, 0, true)
+  an_integer(nil, 0, false)
+  an_integer(math.mininteger, math.mininteger, true)
+  an_integer(math.mininteger, math.maxinteger, false)
+  integers(nil, nil, true)
+  integers(nil, 0, false)
+  integers(1 << 32, 0, false)
+  integers(-1, -1, true)
+
+  a_float(0.0, -0.0, true)
+  a_float(nil, 0.0, false)
+  a_float(nan, nan, false)
+  a_float(inf, inf, true)
+  a_float(inf, negative, false)
+  floats(nil, nil, true)
+  floats(nan, nil, false)
+  floats(nan, nan, false)
+  floats(-0.0, 0.0, true)
+
+  -- These compare across the two representations.
+  mixed(2, 2.0, true)
+  mixed(2, 2.5, false)
+  mixed((1 << 53) + 1, 9007199254740992.0, false)
+  mixed(nil, nil, true)
+  mixed(0, nil, false)
+end
+
+local function strings_equal(a: string, b: string, expected: boolean)
+  check("string", a == b, a ~= b, expected)
+  check("string, swapped", b == a, b ~= a, expected)
+  local x: string? = a
+  local y: string? = b
+  check("string? == string", x == b, x ~= b, expected)
+  check("string == string?", a == y, a ~= y, expected)
+  check("string?", x == y, x ~= y, expected)
+  x = nil
+  check("nil == string", x == b, x ~= b, false)
+  check("nil == string?", x == y, x ~= y, false)
+  y = nil
+  check("nil strings", x == y, x ~= y, true)
+end
+
+-- A string whose bytes Lua keeps outside of the TString, whatever its length.
+-- Lua frees them with the allocator that it receives.
+local function external(text: string): string
+  const size = #text
+  const bytes = ffi.luaL_alloc(nil, nil, 0, size + 1) as foreign *char
+  test.assert(bytes ~= nil)
+  for i = 1, size do bytes[i - 1] = strings.byte(text, i) as foreign char end
+  bytes[size] = 0
+  const top = ffi.lua_gettop(L)
+  const _ = ffi.lua_pushexternalstring(L, bytes, size, ffi.luaL_alloc, nil)
+  const result = ffi.lua_totvalue(L, -1) as string
+  ffi.lua_settop(L, top)
+  return result
+end
+
+function test_strings(_: test.Context)
+  strings_equal("", "", true)
+  strings_equal("", "\0", false)
+  strings_equal("a\0b", strings.char(97, 0, 98), true)
+  strings_equal("a\0b", "a\0c", false)
+  strings_equal("a", "a\0", false)
+  -- Lua interns strings of up to 40 bytes.
+  for size = 38, 43 do
+    const text = strings.rep("x", size)
+    strings_equal(text, text, true)
+    strings_equal(text, strings.rep("x", size), true)
+    strings_equal(text, strings.rep("x", size - 1) .. "y", false)
+    strings_equal(text, strings.rep("x", size + 1), false)
+  end
+end
+
+function test_external_strings(_: test.Context)
+  for size = 0, 80, 8 do
+    const text = strings.rep("e", size)
+    const outside = external(text)
+    strings_equal(outside, outside, true)
+    strings_equal(outside, text, true)
+    strings_equal(outside, external(text), true)
+    strings_equal(outside, text .. "e", false)
+    if size > 0 then
+      strings_equal(outside, strings.rep("e", size - 1) .. "f", false)
+      strings_equal(outside, external(strings.rep("e", size - 1) .. "f"), false)
+    end
+  end
+end
+
+local function records(a: Impl, b: Impl, expected: boolean)
+  check("record", a == b, a ~= b, expected)
+  const x: Impl? = a
+  local y: Impl? = b
+  check("record? == record", x == b, x ~= b, expected)
+  check("record == record?", a == y, a ~= y, expected)
+  check("record?", x == y, x ~= y, expected)
+  y = nil
+  check("record == nil", a == y, a ~= y, false)
+  check("record? == nil", x == y, x ~= y, false)
+end
+local function shapes(a: Shape, b: Shape?, expected: boolean) check("union", a == b, a ~= b, expected) end
+local function interfaces(a: Tagged, b: Tagged, expected: boolean) check("interface", a == b, a ~= b, expected) end
+
+function test_objects(_: test.Context)
+  const one, other = Impl(1), Impl(1)
+  records(one, one, true)
+  records(one, other, false)
+
+  const dot, circle = Shape.dot(), Shape.circle(1.0)
+  shapes(dot, dot, true)
+  shapes(circle, circle, true)
+  shapes(circle, Shape.circle(1.0), false)
+  shapes(circle, dot, false)
+  shapes(circle, nil, false)
+
+  -- Each conversion makes a wrapper, and the wrappers are what `==` compares.
+  const a: Tagged = one
+  const b: Tagged = one
+  interfaces(a, a, true)
+  interfaces(a, b, false)
+end
+
+local function arrays(a: {integer}, b: {integer}, expected: boolean)
+  check("array", a == b, a ~= b, expected)
+  const x: {integer}? = a
+  local y: {integer}? = b
+  check("array? == array", x == b, x ~= b, expected)
+  check("array == array?", a == y, a ~= y, expected)
+  check("array?", x == y, x ~= y, expected)
+  const boxed: value = a
+  check("value == array", boxed == b, boxed ~= b, expected)
+  y = nil
+  check("array == nil", a == y, a ~= y, false)
+  check("array? == nil", x == y, x ~= y, false)
+end
+
+function test_arrays(_: test.Context)
+  const list: {integer} = {1, 2}
+  arrays(list, list, true)
+  arrays(list, {1, 2}, false)
+  -- An Array keeps its identity when it grows and when Lua holds it.
+  const holder: {string: {integer}} = {["list"] = list}
+  for i = 3, 100 do list[i] = i end
+  arrays(holder["list"], list, true)
+end
+
+function test_owned_storage(_: test.Context)
+  const a: owned *div_t = foreign div_t.new()
+  const b: owned *div_t = foreign div_t.new()
+  const x: (owned *div_t)? = a
+  local y: (owned *div_t)? = nil
+  check("owned", a == a, a ~= a, true)
+  check("owned", a == b, a ~= b, false)
+  check("owned? == owned", x == a, x ~= a, true)
+  check("owned? == owned", x == b, x ~= b, false)
+  check("owned? == nil", x == y, x ~= y, false)
+  y = a
+  check("owned?", x == y, x ~= y, true)
+end
+
+function maps_equal(a: {string: integer}, b: {string: integer}): boolean return a == b end
+function held_maps_equal(a: {string: integer}?, b: {string: integer}): boolean return a == b end
+function map_equals_value(a: {string: integer}, b: value): boolean return a == b end
+function values_equal(a: value, b: value): boolean return a == b end
+function string_is(a: value, b: string): boolean return a == b end
+function boolean_is(a: value, b: boolean): boolean return a == b end
+local function generic_equal<|T|>(a: T?, b: T?): boolean return (a as value) == (b as value) end
+
+-- Only a Map operand itself uses `__eq`. Behind an Option it is compared raw.
+function test_comparisons_that_need_the_runtime(_: test.Context)
+  const fn = lua.load([[
+    local m = require 'compiler_tests.opt_equal_test'
+    local meta = { __eq = function () return true end }
+    local a, b = setmetatable({}, meta), setmetatable({}, meta)
+    assert(m.maps_equal(a, b) and m.maps_equal(a, {}) and m.map_equals_value(a, b))
+    assert(not m.maps_equal({}, {}) and m.maps_equal(a, a))
+    assert(not m.held_maps_equal(a, b) and m.held_maps_equal(a, a) and not m.held_maps_equal(nil, a))
+    assert(not m.values_equal(a, b) and m.values_equal(a, a) and m.values_equal(1, 1.0))
+    assert(m.string_is("1", "1") and not m.string_is(1, "1") and not m.string_is(nil, ""))
+    assert(m.boolean_is(false, false) and not m.boolean_is(nil, false) and not m.boolean_is(1, true))
+  ]], "=opt_equal_test", nil)
+  const _ = fn()
+  test.assert(generic_equal(Impl(1), nil) == false and generic_equal(1, 1) and generic_equal("a", "a"))
+end

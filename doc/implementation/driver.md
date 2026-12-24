@@ -260,7 +260,8 @@ runtime calls and root stores.
 policy. `build.run` and `Session:build` keep their behavior and never optimize.
 Every object recipe hashes `Policy:key()`, so builds with different policies
 never share an object. The emitter gets the matching `llvm.Policy` through
-`llvm.open_configured`, which gates inline Map read probes and inline `#s`.
+`llvm.open_configured`, which gates inline Map read probes, inline `#s` and inline
+typed equality.
 
 | File | Contents |
 |---|---|
