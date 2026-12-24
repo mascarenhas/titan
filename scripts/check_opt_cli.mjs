@@ -39,6 +39,10 @@ const cases = [
   ['two wrappers', 'wrappers_are_equal(Node(1))', 'false'],
   ['division', 'divide_by_zero(1 > 2)', 'raised'],
   ['signed zero', '1.0 / signed_zero()', '-inf'],
+  // Inline Map read probes and #s must match the helper paths.
+  ['map int hit and miss', 'map_int_probe()', '15'],
+  ['map str hit and long', 'map_str_probe()', '28'],
+  ['string length', 'string_lengths()', '0:3:64'],
 ];
 writeFileSync(join(root, 'main.titan'), `local io = import "io"
 local strings = import "string"
@@ -137,6 +141,20 @@ local function divide_by_zero(flag: boolean): integer
   return 1
 end
 local function signed_zero(): float return 0.0 * -1.0 end
+local function map_int_probe(): integer
+  const m: {integer: integer} = {[1] = 10, [2] = 5, [0] = 3, [-1] = 2}
+  const miss = m[99] or 0
+  return (m[1] or 0) + (m[2] or 0) + miss + (m[0] or 0) - (m[-1] or 0) - 1
+end
+local function map_str_probe(): integer
+  const long_key = strings.rep("k", 64)
+  const m: {string: integer} = {["alpha"] = 11, [long_key] = 17}
+  return (m["alpha"] or 0) + (m[long_key] or 0) + (m["absent"] or 0)
+end
+local function string_lengths(): string
+  const long_text = strings.rep("x", 64)
+  return strings.tostring(#"") .. ":" .. strings.tostring(#"a\\0b") .. ":" .. strings.tostring(#long_text)
+end
 
 local function show(name: string, run: function (): value)
   io.print(name .. ": " .. strings.tostring(run()))
