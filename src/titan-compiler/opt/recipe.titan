@@ -25,6 +25,16 @@ record Catalog
   const by_name: {string: Recipe}
 end
 
+-- Names a function among those of all modules. A dot could also be part of the
+-- module's name.
+local function global_name(symbol: types.Callable): string
+  return symbol.module .. "\0" .. symbol:qualified_name()
+end
+
+local function owner_name(owner: types.Owner): string
+  return owner.module .. "\0" .. owner.name
+end
+
 -- Writes a body in a form that depends only on what it computes. There is no
 -- other list of what a recipe may contain: an operation without a spelling here
 -- is not allowed in one.
@@ -49,7 +59,7 @@ local function Encoder:number(n: integer) self.out:write(strings.pack("<I4", n))
 local function Encoder:text(s: string) self.out:write(strings.pack("<s4", s)) end
 
 local function Encoder:owner(owner: types.Owner)
-  if not self.surface.records[owner.module .. "." .. owner.name] then self:refuse() end
+  if not self.surface.records[owner_name(owner)] then self:refuse() end
   self:text(owner.module)
   self:text(owner.name)
 end
@@ -142,7 +152,7 @@ local function Encoder:field(receiver: types.Type, field: types.Field)
   local shared = false
   case receiver
   when nominal(owner) then
-    const fields = self.surface.records[owner.module .. "." .. owner.name] or {}
+    const fields = self.surface.records[owner_name(owner)] or {}
     for i = 1, #fields do if fields[i].name == field.name then shared = true end end
   end
   if not shared or not scalar(field.ty) then self:refuse() end
@@ -167,8 +177,8 @@ local function Encoder:conversion(input: tir.Def, plan: types.Conversion)
 end
 
 local function Encoder:call(symbol: types.Callable, receiver: tir.Def?, arguments: const {tir.Def}, input: tir.Home?)
-  if not self.surface.imports[symbol_key(symbol)] or symbol.scheme or symbol.declared.flex then self:refuse(); return end
-  const key = symbol.module .. "\0" .. symbol:qualified_name()
+  if not self.surface.imports[global_name(symbol)] or symbol.scheme or symbol.declared.flex then self:refuse(); return end
+  const key = global_name(symbol)
   local ordinal? = self.ordinals[key]
   if not ordinal then
     ordinal = #self.calls + 1
@@ -251,7 +261,7 @@ local function Encoder:op(op: tir.Op)
   when alloc_record(owner, fields) then
     self:tag(28)
     self:owner(owner)
-    const shared? = self.surface.records[owner.module .. "." .. owner.name]
+    const shared? = self.surface.records[owner_name(owner)]
     if not shared or #shared ~= #fields then self:refuse() end
     for i = 1, #fields do if not scalar(fields[i].ty) then self:refuse() end end
     self:uses(fields)
@@ -317,8 +327,16 @@ local function Encoder:body()
   if #order > recipe_blocks then self:refuse() end
   for i = 1, #order do self.blocks[order[i].block] = i end
   self:number(#order)
+  -- A loop over the arguments goes away when their number is known. Any other
+  -- can run for long, so copying it would save little.
+  const loops = self.graph.fn.symbol.declared.vararg ~= nil
   for i = 1, #order do
     const node = order[i]
+    if not loops then
+      node.term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+        if self.blocks[edge.target] <= i then self:refuse() end
+      end)
+    end
     self:number(#node.parameters)
     for j = 1, #node.parameters do self:define(node.parameters[j]) end
     self:number(#node.code)
@@ -371,17 +389,17 @@ local function surface_of(ir: tir.TirModule): Surface
   const found: {string: const {types.Field}}, imports: {string: boolean}, offers: {string: boolean} = {}, {}, {}
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
-    when func(symbol) then offers[symbol_key(symbol)] = true
+    when func(symbol) then offers[global_name(symbol)] = true
     when record_type(owner, fields, _, constructor, scheme) then
-      if not scheme then found[owner.module .. "." .. owner.name] = fields end
-      if constructor then offers[symbol_key(constructor)] = true end
+      if not scheme then found[owner_name(owner)] = fields end
+      if constructor then offers[global_name(constructor)] = true end
     end
   end
   for i = 1, #ir.requirements do
     case ir.requirements[i]
     when record_shape(owner, fields, _, scheme) then
-      if not scheme then found[owner.module .. "." .. owner.name] = fields end
-    when callable(symbol, private) then if not private then imports[symbol_key(symbol)] = true end
+      if not scheme then found[owner_name(owner)] = fields end
+    when callable(symbol, private) then if not private then imports[global_name(symbol)] = true end
     end
   end
   return Surface(found, imports, offers)
@@ -389,7 +407,7 @@ end
 
 local function Unit:recipe(fn: tir.Func, surface: Surface): Recipe?
   const symbol = fn.symbol
-  if not surface.offers[symbol_key(symbol)] or symbol.scheme or #fn.regions > 0 then return nil end
+  if not surface.offers[global_name(symbol)] or symbol.scheme or #fn.regions > 0 then return nil end
   case fn.role when body() then else return nil end
   const graph = view(fn, self)
   const out = strings.writer()

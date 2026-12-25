@@ -92,6 +92,13 @@ local function Tail:arrive(lap: Lap, node: Node, edge: tir.Edge)
   end
 end
 
+-- An object that an operation read lives until there, even without the operation.
+local function Tail:hold(lap: Lap, code: {tir.Inst}, input: tir.Def, span: source.Span)
+  if self.graph:watched(input) then
+    code[#code + 1] = tir.Inst({}, lap.cloner:op(tir.Op.keep_alive(input)), span)
+  end
+end
+
 local function Tail:literal(lap: Lap, code: {tir.Inst}, output: tir.Def, item: types.Constant, span: source.Span)
   lap.folder.known[output] = item
   code[#code + 1] = tir.Inst(lap.cloner:declare({output}), constant_op(item, output.ty), span)
@@ -153,6 +160,7 @@ local function Tail:instructions(lap: Lap, node: Node): {tir.Inst}
       if #outputs == 1 and not self.graph:reads_pinned(inst.op) then
         const item? = folder:evaluate(inst.op, outputs[1])
         if item then
+          inst.op:each_input(function(input: tir.Def) self:hold(lap, code, input, inst.span) end)
           self:literal(lap, code, outputs[1], item, inst.span)
           done = true
         end
@@ -172,7 +180,10 @@ local function Tail:decided(lap: Lap, node: Node, code: {tir.Inst}): tir.Term
   case node.term
   when branch(condition, yes, no) then
     const state? = folder:truthiness(condition)
-    if state ~= nil then return tir.Term.jump(state and yes or no) end
+    if state ~= nil then
+      self:hold(lap, code, condition, node.block.span)
+      return tir.Term.jump(state and yes or no)
+    end
   when invoke(op, normal, _, _, span) then
     const produced = normal.produced
     for i = 1, #produced do folder.known[produced[i]] = nil end
@@ -241,6 +252,8 @@ local function Unit:with_tail(fn: tir.Func, total: integer): tir.Func?
     case fn.homes[i].kind when root_slot() then else return nil end
   end
   const graph = view(fn, self)
+  -- A copy can drop or repeat a use of a deferred guard, and so move its error.
+  if graph.has_pins then return nil end
   const actuals: {tir.Def} = {}
   for i = 1, total do actuals[i] = tir.Def(element, nil, fn.entry.span) end
   const tail = Tail(graph, actuals as const {tir.Def}, Product({}, {}), {}, true)

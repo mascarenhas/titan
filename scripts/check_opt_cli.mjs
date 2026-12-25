@@ -97,6 +97,7 @@ const cases = [
   ['library float minimum keeps the sign of zero', '1.0 / math.min(-0.0, 0.0) < 0.0', 'true'],
   ['index past a fixed list', 'past_the_end(1)', 'true'],
   ['trailing object is kept until the call ends', 'waits_in_tail()', 'true'],
+  ['guard in a variadic body raises after the call', 'guards_late(123, false, 42)', 'early'],
   ['unread payload waits before a shared case', 'waits_before_case(true)', 'true'],
   ['unused union checks its bound', 'unused_bound()', 'raised'],
   ['matched union checks its bound', 'matched_bound()', 'raised'],
@@ -715,6 +716,22 @@ end
 local function waits_in_tail(): boolean
   const seen: {string: Token} = {}
   return counts_tail(seen, tracked(seen))
+end
+local function skip_value<|T|>(_: T, n: integer): integer return n end
+local function late_guard(v: value, flag: boolean, ...: integer): integer
+  if flag then return 5 end
+  return skip_value<|string|>(v, (function(c: integer): integer
+    if c == 1 then raise "early" end
+    return 7
+  end)(#...))
+end
+-- A function with a handler is not optimized, so the call has its own.
+local function calls_guard(v: value, flag: boolean, n: integer): integer return late_guard(v, flag, n) end
+local function guards_late(v: value, flag: boolean, n: integer): value
+  return calls_guard(v, flag, n)
+catch
+  if error == "early" then return error end
+  return "another error"
 end
 local function waits_before_case(flag: boolean): boolean
   const seen: {string: Token} = {}

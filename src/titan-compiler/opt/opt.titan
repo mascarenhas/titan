@@ -51,13 +51,13 @@ function select(spec: target.TargetSpec, instrumented: boolean, requested: boole
 end
 
 function Policy:enabled(): boolean
-  return self.fold or self.guards or self.gvn or self.inline or self.objects
+  return self.fold or self.guards or self.gvn or self.inline or self.objects or self.cross
 end
 
 --- A stable spelling for object recipes: differing policies never share objects.
 function Policy:key(): string
-  return "titan.opt.3:" .. (self.fold and "f" or "-") .. (self.guards and "g" or "-") .. (self.gvn and "v" or "-") ..
-         (self.inline and "i" or "-") .. (self.objects and "o" or "-") .. (self.cross and "x" or "-")
+  return "titan.opt.2:" .. (self.fold and "f" or "-") .. (self.guards and "g" or "-") .. (self.gvn and "v" or "-") ..
+         (self.inline and "i" or "-") .. (self.objects and "o" or "-") .. (self.cross and "x1" or "")
 end
 
 --- How often each rewrite applied.

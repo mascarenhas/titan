@@ -39,11 +39,18 @@ function counted(x: integer): integer return x + total end
 local function deep(n: integer): integer if n < 1 then return 0 end; return deep(n - 1) + 1 end
 function recursive(n: integer): integer return deep(n) end
 function any<|T|>(x: T): T return x end
+function drains(x: integer): integer while x > 0 do x = x - 1 end; return x end
+function least(x: integer, ...: integer): integer
+  local low = x
+  for i = 1, #... do if ...[i] < low then low = ...[i] end end
+  return low
+end
 function cleans(x: integer): integer defer total = x; return x end
 ]]
-  const offered = {"add", "make", "Pair.new", "Pair.sum", "Sealed.open", "inlined"}
+  const offered = {"add", "make", "Pair.new", "Pair.sum", "Sealed.open", "inlined", "least"}
   for i = 1, #offered do test.assert(recipe(shapes, offered[i]) ~= nil, offered[i]) end
-  const kept = {"maybe", "helper", "Sealed.closed", "seal", "divide", "fails", "text", "counted", "deep", "recursive", "any", "cleans"}
+  const kept = {"maybe", "helper", "Sealed.closed", "seal", "divide", "fails", "text", "counted", "deep", "recursive", "any",
+                "cleans", "drains"}
   for i = 1, #kept do test.assert(recipe(shapes, kept[i]) == nil, kept[i]) end
 end
 

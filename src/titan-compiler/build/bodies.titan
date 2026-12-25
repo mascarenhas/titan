@@ -45,7 +45,9 @@ local function Job:body_sources(item: resolver.SourceModule): {resolver.SourceMo
     case item.checked.requirements[i]
     when callable(symbol) then
       const source? = self.by_name[symbol.module]
-      if source and not seen[symbol.module] and opt.may_copy(symbol) then
+      -- A module that is only checked offers nothing.
+      if source and not seen[symbol.module] and not self.obligations:check_only(symbol.module) and
+         opt.may_copy(symbol) then
         seen[symbol.module] = true
         found[#found + 1] = source
       end

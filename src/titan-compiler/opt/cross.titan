@@ -39,19 +39,25 @@ local record Borrowed
   -- includes a function whose expansion is still under way.
   const known: {string: integer}
   const bodies: {integer: Closed}
-  -- What the caller under construction copied.
+  -- What the caller under construction copied, the checks that this needs in
+  -- all, and the records of other modules that the copies create.
   used: {Proof}
+  edges: integer
+  built: {string: boolean}
 end
 
-local function Unit:borrow(symbol: types.Callable): integer?
+-- The number of a body of another module, whose calls may nest `room` deep.
+local function Unit:borrow(symbol: types.Callable, room: integer?): integer?
+  const deep = room or chain_depth
   const borrowed? = self.borrowed
   if not borrowed then return nil end
-  const key = symbol_key(symbol)
+  const key = global_name(symbol)
   const known? = borrowed.known[key]
   if known then
     if borrowed.bodies[known] then return known end
     return nil
   end
+  if deep == 0 then return nil end
   self.copied = self.copied - 1
   const number = self.copied
   borrowed.known[key] = number
@@ -59,21 +65,26 @@ local function Unit:borrow(symbol: types.Callable): integer?
   const catalog? = borrowed.library:catalog(symbol.module)
   const recipe? = catalog and catalog.by_name[symbol:qualified_name()]
   if not recipe or not recipe.symbol.declared:same(symbol.declared) then return nil end
-  const closed? = self:close(recipe)
-  if not closed then return nil end
+  const closed? = self:close(recipe, deep)
+  if not closed then
+    -- With more room, it could still work.
+    if deep < chain_depth then borrowed.known[key] = nil end
+    return nil
+  end
   borrowed.bodies[number] = closed
   if symbol.declared.vararg then self.variadic[number] = true else self:measure(number, closed.fn) end
   return number
 end
 
 -- Expand every call in a recipe, or give up on all of it.
-local function Unit:close(recipe: Recipe): Closed?
+local function Unit:close(recipe: Recipe, room: integer): Closed?
   const borrowed: Borrowed = self.borrowed
   for frame, name in iteration.pairs(recipe.names) do self.names[frame] = name end
   const children: {Proof} = {}
   local depth, edges = 1, 1
   for i = 1, #recipe.calls do
-    const number? = self:borrow(recipe.calls[i])
+    if edges >= chain_edges then return nil end
+    const number? = self:borrow(recipe.calls[i], room - 1)
     if not number then return nil end
     const child = borrowed.bodies[number]
     children[i], depth, edges = child.proof, math.max(depth, child.depth + 1), edges + child.edges
@@ -102,30 +113,45 @@ end
 
 local function foreign_name(owner: types.Owner, module: string): string?
   if owner.module == module then return nil end
-  return owner.module .. "." .. owner.name
+  return owner_name(owner)
 end
 
--- What a version may still refer to. A record of another module that a copied
--- body creates has to be gone: this module may have no way to create one. It can
--- read a field only if it checks the layout of that record when it is imported.
-local function Unit:admits(original: tir.Func, fast: tir.Func, surface: Surface): boolean
-  const allowance: {string: integer} = {}
-  original:each_op(function(op: tir.Op)
+-- Whether the checks for one more borrowed body still fit.
+local function Unit:has_room(index: integer): boolean
+  const borrowed: Borrowed = self.borrowed
+  const body = borrowed.bodies[index]
+  for i = 1, #borrowed.used do if borrowed.used[i] == body.proof then return true end end
+  return borrowed.edges + body.edges <= chain_edges
+end
+
+-- Record that the caller under construction copies a borrowed body.
+local function Unit:uses(index: integer)
+  const borrowed: Borrowed = self.borrowed
+  const body = borrowed.bodies[index]
+  for i = 1, #borrowed.used do if borrowed.used[i] == body.proof then return end end
+  borrowed.used[#borrowed.used + 1] = body.proof
+  borrowed.edges = borrowed.edges + body.edges
+  body.fn:each_op(function(op: tir.Op)
     case op
     when alloc_record(owner) then
       const name? = foreign_name(owner, self.ir.name)
-      if name then allowance[name] = (allowance[name] or 0) + 1 end
+      if name then borrowed.built[name] = true end
     end
   end)
+end
+
+-- What a version may still refer to. If a copied body creates a record of another
+-- module, no record of that type may be left: this module may have no way to
+-- create one. It can read a field only if it checks the layout of that record when
+-- it is imported.
+local function Unit:admits(fast: tir.Func, surface: Surface): boolean
+  const built = self.borrowed.built
   local fits = true
   fast:each_op(function(op: tir.Op)
     case op
     when alloc_record(owner) then
       const name? = foreign_name(owner, self.ir.name)
-      if name then
-        allowance[name] = (allowance[name] or 0) - 1
-        if allowance[name] < 0 then fits = false end
-      end
+      if name and built[name] then fits = false end
     when field_read(object) then
       case object.ty
       when nominal(owner) then
@@ -153,7 +179,7 @@ function specialize(result: OptResult, policy: Policy, library: Library,
   const ir = result.module
   const unit = open_unit(ir, policy, result.stats)
   for frame, name in iteration.pairs(result.evidence.inline_names) do unit.names[frame] = name end
-  const borrowed = Borrowed(library, {}, {}, {})
+  const borrowed = Borrowed(library, {}, {}, {}, 0, {})
   unit.borrowed = borrowed
   const surface = surface_of(ir)
   const rewriter = Rewriter(unit, cancel)
@@ -164,9 +190,9 @@ function specialize(result: OptResult, policy: Policy, library: Library,
     local once = false
     case fn.role when initializer() then once = true end
     if not once and eligible(fn) and calls_out(fn, ir.name) then
-      borrowed.used = {}
+      borrowed.used, borrowed.edges, borrowed.built = {}, 0, {}
       const fast = rewriter:improve(i, fn)
-      if #borrowed.used > 0 and unit:admits(fn, fast, surface) then
+      if #borrowed.used > 0 and unit:admits(fast, surface) then
         versions[#versions + 1] = Version(i, fast, borrowed.used as const {Proof})
       end
     end

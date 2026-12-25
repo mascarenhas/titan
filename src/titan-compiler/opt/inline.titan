@@ -251,14 +251,6 @@ local function Unit:fixed_tail(index: integer, total: integer): integer?
   return number
 end
 
--- Record that the function being rewritten copies a borrowed body.
-local function Unit:uses(index: integer)
-  const borrowed: Borrowed = self.borrowed
-  const proof = borrowed.bodies[index].proof
-  for i = 1, #borrowed.used do if borrowed.used[i] == proof then return end end
-  borrowed.used[#borrowed.used + 1] = proof
-end
-
 -- The operation that packs the trailing arguments of the call in `node`.
 local function Graph:packing(node: Node, home: tir.Home): (Node?, const {tir.Def})
   local at = node
@@ -405,7 +397,11 @@ local function Graph:plan_sites(limit: integer, every: boolean?): {tir.Term: Sit
         end
         if known then budget = budget + known_bonus end
         if every then budget = limit end
-        if free and shape.size <= budget and shape.depth + depth < depth_limit and size + shape.size <= limit and
+        const borrows = called ~= nil and called < 0 and not every
+        if borrows and not unit:has_room(called) then free = false end
+        -- Chains through other modules have their own limit.
+        const nests = every or borrows or shape.depth + depth < depth_limit
+        if free and shape.size <= budget and nests and size + shape.size <= limit and
            (every or shape.size <= unit.growth) then
           const retained: {tir.Def} = {}
           const listed: {tir.Def: boolean} = {}
@@ -432,7 +428,7 @@ local function Graph:plan_sites(limit: integer, every: boolean?): {tir.Term: Sit
             size, unit.growth = size + shape.size, unit.growth - shape.size
             unit.stats.calls_inlined = unit.stats.calls_inlined + 1
             if pack then packed[#packed + 1] = pack end
-            if called and called < 0 and not every then unit:uses(called) end
+            if borrows then unit:uses(called) end
           end
         end
       end

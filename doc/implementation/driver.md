@@ -367,17 +367,19 @@ that runs still has the same body.
 **Recipes.** After its own optimization, a module offers the public functions that
 compute with `boolean`, `integer`, `float`, and public records of them. The body
 must have no recovery region, private function, module variable, C value or
-operation that raises, apart from running out of memory. It has at most 128
+operation that raises, apart from running out of memory. Only a function with
+variable arguments may loop, since a copy for a fixed number has no loop left. It has at most 128
 operations and 16 blocks. Its calls to other modules stay calls. `Encoder` in
 `recipe.titan` writes a body in a form that depends only on what it computes, and
 refuses everything else; the SHA-256 of that form, the target and the `TAK\1` keys
 is the body's key.
 
 **Copying.** `opt.specialize` first expands every call inside a recipe, to a depth
-of 8 modules and 32 bodies, and gives up on the recipe if one call remains. It then
+of 8 modules and 32 bodies, and gives up on the recipe if one call remains. The
+bodies that one caller copies, and those they contain, may not exceed 32 either. It then
 inlines the result like a function of the same module. The caller keeps its
 original body and gains a second, fast one. A fast body is dropped if it still
-creates a record of another module that the original did not create, so a module
+creates a record of another module of a type that a copied body creates, so a module
 never needs an import, a link or a metatable that its source did not ask for.
 
 **Checking at run time.** `llvm/versions.titan` publishes two kinds of private name

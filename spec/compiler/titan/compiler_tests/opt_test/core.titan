@@ -99,6 +99,8 @@ function test_policy_selection_and_keys(_: test.Context)
   test.assert(opt.select(validation, true, true):enabled())
   test.assert(not opt.select(production, false, false):enabled())
   test.assert(opt.full():key() ~= opt.disabled():key())
+  -- Changing this makes every unoptimized object of an earlier build stale.
+  same(opt.disabled():key(), "titan.opt.2:-----")
   test.assert(opt.Policy(true, false, false, false, false, false, false):key() ~= opt.Policy(false, true, false, false, false, false, false):key())
 end
 
@@ -107,6 +109,19 @@ function test_cancellation_and_invalid_input(_: test.Context)
   case opt.rewrite(ir, opt.full(), Cancel(true)) when cancelled() then else raise "ignored cancellation" end
   const lowered = ok(physical.lower(ir, active)).ir
   case opt.rewrite(lowered, opt.full(), active) when failed() then else raise "accepted physical TIR" end
+end
+
+-- A second body is checked like any other.
+function test_lowering_rejects_an_invalid_second_body(_: test.Context)
+  const ir = semantic("function f(): integer return 1 end\nfunction g(): float return 1.5 end")
+  const f, g = function_named(ir, "f"), function_named(ir, "g")
+  const lower_as = function(fast: tir.Func): diagnostic.Result<|physical.Lowered|>
+    return physical.lower_with(ir, opt.SemanticEvidence({}, {}, {opt.Version(1, fast, {})}), active)
+  end
+  same(ir.functions[1].symbol.name, "f")
+  ok(lower_as(f))
+  const wrong = tir.Func(f.symbol, f.role, f.signature, g.entry, g.blocks, g.homes, g.regions)
+  case lower_as(wrong) when failed() then else raise "accepted a body with the wrong result" end
 end
 
 -- Lowering renames every frame, so a name must follow its own frame across.

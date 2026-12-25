@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { runCases } from './compiler_cases.mjs';
 
 const [out, driver, sdk] = process.argv.slice(2);
@@ -23,7 +23,11 @@ const run = (command, args, extra) => {
 const titanc = (...args) => run(resolve(driver), args);
 const write = (directory, modules) => {
   mkdirSync(join(root, directory), { recursive: true });
-  for (const [name, text] of Object.entries(modules)) writeFileSync(join(root, directory, `${name}.titan`), text);
+  for (const [name, text] of Object.entries(modules)) {
+    const path = join(root, directory, `${name}.titan`);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  }
 };
 
 const lowest = (n) => `function h(x: integer): integer return x + ${n} end\n`;
@@ -48,6 +52,13 @@ function Vec3:dot(o: Vec3): float return self.x * o.x + self.y * o.y + self.z * 
 function count(x: integer): integer return x + 7 end
 function vec3(x: float, y: float, z: float): Vec3 return Vec3(x, y, z) end
 `,
+  move: `local vec = import "vec"
+function moved(v: vec.Vec3, by: float): vec.Vec3 return v:add(vec.Vec3(by, by, by)) end
+`,
+  pose: `local vec = import "vec"
+local move = import "move"
+function posed(x: float): vec.Vec3 return move.moved(vec.vec3(x, 0.0, 0.0), 1.0):scale(2.0) end
+`,
   least: `function least(a: integer, ...: integer): integer
   local low = a
   for i = 1, #... do if ...[i] < low then low = ...[i] end end
@@ -65,6 +76,7 @@ function Sealed:open(): integer return self.shown + 1 end
 `,
   user: `local b = import "b"
 local sealed = import "sealed"
+local pose = import "pose"
 local vec = import "vec"
 local least = import "least"
 function run(x: integer): integer return b.f(x) end
@@ -72,6 +84,14 @@ function apart(x: integer): integer return b.other(x) end
 function energy(x: float): float
   const v = vec.vec3(x, 2.0, 3.0):add(vec.Vec3(1.0, 1.0, 1.0)):scale(0.5)
   return v:dot(v)
+end
+function posed(x: float): float
+  const v = pose.posed(x)
+  return v:dot(v)
+end
+function replaced(x: float): vec.Vec3
+  local v: vec.Vec3 = {x = x, y = 2.0, z = 3.0}
+  return v:scale(2.0)
 end
 function kept(x: float): vec.Vec3 return vec.vec3(x, 0.0, 0.0):scale(2.0) end
 function least_of(a: integer, b: integer): integer return least.least(a, b) end
@@ -99,12 +119,13 @@ function main(args: {string}): integer
   const n = #args
   io.print(user.run(21 + n), user.apart(5 + n), user.energy(1.0), user.kept(4.0).x)
   io.print(user.least_of(5 + n, 3), user.least_alone(4), user.least_open(9, 7, 8), past(), user.sealed_sum(2), user.ends_inlined(1))
+  io.print(user.posed(2.0), user.replaced(1.5).x)
   return 0
 end
 `,
 };
 write('src', sources);
-const printed = '41\t16\t7.25\t8.0\n3\t4\t7\traised\t25\t8\n';
+const printed = '41\t16\t7.25\t8.0\n3\t4\t7\traised\t25\t8\n44.0\t3.0\n';
 
 const runner = join(resolve(sdk), 'lib/titan-browser/0.7/titan-browser-run.mjs');
 const targets = {
@@ -113,9 +134,33 @@ const targets = {
 };
 // The body of one function of module `user` in LLVM IR.
 const body = (text, name) => {
-  const start = text.search(new RegExp(`^define [^\\n]*user_[^\\n]*_${name}_titan"?\\(`, 'm'));
+  const start = text.search(new RegExp(`^define [^\\n]*\\w+_[^\\n]*_${name}_titan"?\\(`, 'm'));
   assert(start >= 0, `no function ${name}`);
   return text.slice(start, text.indexOf('\n}\n', start));
+};
+// The labels of the blocks that can run once the function takes this way.
+const reached = (blocks, from) => {
+  const seen = new Set();
+  const visit = (label) => {
+    if (seen.has(label)) return;
+    seen.add(label);
+    assert(blocks.has(label), `no block ${label}`);
+    for (const [, next] of blocks.get(label).matchAll(/label %("[^"]*"|[\w.]+)/g)) visit(next);
+  };
+  visit(from);
+  // These two are single instructions.
+  return [...seen].map((label) => blocks.get(label)).join('\n').replace(/call i64 @llvm\.s(min|max)\.i64/g, 'min or max');
+};
+// What each body of a function with two of them contains.
+const bodies = (text, name) => {
+  const [entry, ...rest] = body(text, name).slice(body(text, name).indexOf('{\n') + 2).split(/\n(?=[\w.]+:)/);
+  const blocks = new Map(rest.map((block) => [block.slice(0, block.indexOf(':')), block]));
+  assert.match(entry, /load i8/, `${name} has one body`);
+  // LLVM may test for the opposite.
+  const [, test] = entry.match(/icmp (eq|ne) i\d+ [^,]+, 0/);
+  const [, yes, no] = entry.match(/br i1 [^,]+, label %([\w.]+), label %([\w.]+)/);
+  const [fast, original] = test === 'ne' ? [yes, no] : [no, yes];
+  return { fast: reached(blocks, fast), original: reached(blocks, original) };
 };
 const objects = (directory) => Object.fromEntries(readdirSync(join(root, directory)).filter((name) => name.endsWith('.o'))
   .sort().map((name) => [name, readFileSync(join(root, directory, name)).toString('base64')]));
@@ -133,18 +178,77 @@ for (const [target, { flags, suffix, start }] of Object.entries(targets)) {
   tests.push([`cli.opt_modules.test_copied_bodies_replace_calls_${target}`, () => {
     titanc('-q', '--opt', ...flags, '-c', '--emit-llvm', '-t', 'src', '-o', `ir-${target}`, 'user');
     const text = readFileSync(join(root, `ir-${target}`, 'user.ll'), 'utf8');
-    // The only calls left are those of the original body.
-    for (const name of ['run', 'apart', 'least_of', 'least_alone', 'energy']) {
-      const [fast, original] = body(text, name).split(/^\d+:|^[\w.]+:/m).slice(1).reduce(([f, o], block) =>
-        (/ call /.test(block) ? [f, o + 1] : [f + 1, o]), [0, 0]);
-      assert(fast > 0 && original > 0, `${name}: ${fast} blocks without calls, ${original} with`);
+    // An allocation is a call too. `run` and `posed` reach through four modules.
+    for (const name of ['run', 'apart', 'least_of', 'least_alone', 'energy', 'posed']) {
+      const { fast, original } = bodies(text, name);
+      assert.doesNotMatch(fast, /\bcall\b/, name);
+      assert.match(original, /\bcall\b/, name);
     }
+    // A copied body created the record that is returned, so there is no fast one.
+    for (const name of ['kept', 'replaced']) assert.throws(() => bodies(text, name), /has one body/);
   }]);
   tests.push([`cli.opt_modules.test_jobs_do_not_change_objects_${target}`, () => {
     for (const jobs of ['1', '8']) titanc('-q', '--opt', ...flags, '-j', jobs, '-c', '-t', 'src', '-o', `jobs-${target}-${jobs}`, 'main');
     assert.deepEqual(objects(`jobs-${target}-1`), objects(`jobs-${target}-8`));
   }]);
 }
+
+// Two functions of different modules can have the same dotted name.
+write('names', {
+  a: 'record B\n  const n: integer\nend\nfunction B.f(x: integer, y: integer): integer return x + y end\n',
+  'a/B': 'function f(x: integer): integer return x + 3 end\n',
+  mid: 'local a = import "a"\nfunction g(x: integer): integer return a.B.f(x, 1) end\n',
+  main: `local io = import "io"
+local mid = import "mid"
+local child = import "a.B"
+function first(x: integer): integer return mid.g(x) end
+function second(x: integer): integer return child.f(x) end
+function main(args: {string}): integer
+  io.print(first(10 + #args), second(10 + #args))
+  return 0
+end
+`,
+});
+tests.push(['cli.opt_modules.test_equal_dotted_names', () => {
+  const image = join(root, 'names.program');
+  titanc('-q', '--opt', '-t', 'names', '-o', 'names.out', '--exe', image, 'main');
+  assert.equal(run(image, []), '11\t13\n');
+}]);
+
+// One function never needs more than 32 checks, however many bodies it could copy.
+const leaves = [...Array(33).keys()];
+write('many', {
+  leaves: leaves.map((i) => `function f${i}(x: integer): integer return x * ${i + 2} end\n`).join(''),
+  sums: `local leaves = import "leaves"
+function sum(x: integer): integer return ${leaves.map((i) => `leaves.f${i}(x)`).join(' + ')} end
+`,
+});
+tests.push(['cli.opt_modules.test_checks_per_function_are_bounded', () => {
+  titanc('-q', '--opt', '-c', '--emit-llvm', '-t', 'many', '-o', 'many.out', 'sums');
+  const text = readFileSync(join(root, 'many.out', 'sums.ll'), 'utf8');
+  const { fast } = bodies(text, 'sum');
+  assert.equal(fast.match(/\bcall\b/g).length, 1);
+}]);
+
+// Calls nest at most eight modules deep, whichever function is compiled first.
+write('deep', {
+  ...Object.fromEntries([...Array(12).keys()].map((i) => [`d${i}`, i === 0
+    ? 'function f(x: integer): integer return x + 1 end\n'
+    : `local below = import "d${i - 1}"\nfunction f(x: integer): integer return below.f(x) + ${i} end\n`])),
+  ends: `local far = import "d11"
+local near = import "d7"
+local past = import "d8"
+function beyond(x: integer): integer return far.f(x) end
+function within(x: integer): integer return near.f(x) end
+function outside(x: integer): integer return past.f(x) end
+`,
+});
+tests.push(['cli.opt_modules.test_depth_is_bounded_in_any_order', () => {
+  titanc('-q', '--opt', '-c', '--emit-llvm', '-t', 'deep', '-o', 'deep.out', 'ends');
+  const text = readFileSync(join(root, 'deep.out', 'ends.ll'), 'utf8');
+  assert.doesNotMatch(bodies(text, 'within').fast, /\bcall\b/);
+  for (const name of ['beyond', 'outside']) assert.throws(() => bodies(text, name), /has one body/);
+}]);
 
 // Load replacements first: `user` then finds them instead of the copies that it
 // was linked with.

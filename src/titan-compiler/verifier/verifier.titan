@@ -296,8 +296,7 @@ local function Module:collect()
   end
 end
 
-local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.Cancel,
-                      only: (const {integer})?): diagnostic.Result<|tir.TirModule|>
+local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.Cancel): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   case ir.phase
   when semantic() then if physical then raise problem(nil, "Phase", "expected physical TIR") end
@@ -309,9 +308,9 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
     layouts = {}, raw = {}, public_raw = {}, bridges = {}, lambdas = {}, adopters = {},
   }
   module:collect()
-  for i = 1, only and #only or #ir.functions do
+  for i = 1, #ir.functions do
     if cancel:cancelled() then return diagnostic.Result.cancelled() end
-    const graph = graph_for(module, ir.functions[only and only[i] or i])
+    const graph = graph_for(module, ir.functions[i])
     if not graph:verify(cancel) then return diagnostic.Result.cancelled() end
   end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
@@ -319,23 +318,6 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
 catch
   if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
   raise
-end
-
---- Check a module that differs from an accepted one only in the functions at
--- `changed`, without checking the others again.
-function semantic_changes(ir: tir.TirModule, changed: const {integer},
-                          cancel: diagnostic.Cancel): diagnostic.Result<|tir.TirModule|>
-  return verify(ir, false, cancel, changed)
-end
-
-function physical_changes(base: VerifiedModule, ir: tir.TirModule, changed: const {integer},
-                          cancel: diagnostic.Cancel): diagnostic.Result<|VerifiedModule|>
-  if base.ir.declared ~= ir.declared then raise "a changed module must share its declarations" end
-  case verify(ir, true, cancel, changed)
-  when ok(module) then return diagnostic.Result.ok(VerifiedModule(module))
-  when failed(issues) then return diagnostic.Result.failed(issues)
-  when cancelled() then return diagnostic.Result.cancelled()
-  end
 end
 
 function semantic(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|tir.TirModule|>
