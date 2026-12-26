@@ -100,10 +100,12 @@ struct layouts (`src/bridge/target_layout.c`), sysroot/header digests, and
 startup/runtime archives—into the 32-byte `TargetPack.build_key` at pack build
 time (`scripts/target_pack.mjs`).
 
-Every object recipe (`titan.object.3.4`) hashes `pack.build_key` and any
-exported `types.LinkGroup` (`--export-lib` / `--export-framework`) first, so
-switching target packs, switching between `production` and `validation`, or
-updating Lua/runtime headers invalidates all cached objects automatically.
+Every object recipe (`titan.object.3.4`) hashes the build's `opt.Policy:key()`,
+`pack.build_key` and any exported `types.LinkGroup` (`--export-lib` /
+`--export-framework`) first, so changing the [optimizer
+policy](driver.md#titans-optimizer), switching target packs, switching between
+`production` and `validation`, or updating Lua/runtime headers invalidates all
+cached objects automatically.
 
 ### Compiler-owned root relocation
 

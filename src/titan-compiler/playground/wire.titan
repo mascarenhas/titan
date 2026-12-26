@@ -356,7 +356,7 @@ local function write_tir_functions(out: strings.StringWriter, functions: const {
   out:write("]")
 end
 
-local function encode_inspect_json(res: TirInspectResult): string
+local function encode_inspect_json(res: TirInspectResult, optimization: TirInspectOptResult?): string
   const out = strings.writer()
   defer out:close()
   out:write('{"diagnostics":' .. encode_diagnostics_json(res.diagnostics))
@@ -367,7 +367,16 @@ local function encode_inspect_json(res: TirInspectResult): string
     for j = 1, #entry.paths do out:write((j > 1 and "," or "") .. json_quote(entry.paths[j])) end
     out:write("]}")
   end
-  out:write('],"physical":')
+  out:write("]")
+  if optimization then
+    out:write(',"opt_ms":' .. encode_ms(optimization.opt_ms) .. ',"opt_stats":[')
+    for i = 1, #optimization.opt_stats do
+      const stat = optimization.opt_stats[i]
+      out:write((i > 1 and "," or "") .. '{"count":' .. stat.count .. ',"name":' .. json_quote(stat.name) .. "}")
+    end
+    out:write('],"optimized":' .. (optimization.optimized and "true" or "false"))
+  end
+  out:write(',"physical":')
   write_tir_functions(out, res.physical)
   out:write(',"semantic":')
   write_tir_functions(out, res.semantic)
@@ -637,7 +646,16 @@ function WireHost:handle(request: string): string
     const files?, perr? = parse_project_pairs(parts, 3)
     if not files or perr then return wire_error(perr or "malformed project files") end
     case svc:inspect_tir(files, parts[2], self.cancel)
-    when ok(res) then return encode_frame({"ok", encode_inspect_json(res)})
+    when ok(res) then return encode_frame({"ok", encode_inspect_json(res, nil)})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  elseif op == "inspect_tir_opt" then
+    if #parts < 3 or parts[3] ~= "0" and parts[3] ~= "1" then return wire_error("malformed inspect_tir_opt request") end
+    const files?, perr? = parse_project_pairs(parts, 4)
+    if not files or perr then return wire_error(perr or "malformed project files") end
+    case svc:inspect_tir_opt(files, parts[2], parts[3] == "1", self.cancel)
+    when ok(res) then return encode_frame({"ok", encode_inspect_json(res.result, res)})
     when failed(issues) then return wire_error(first_issue_text(issues))
     when cancelled() then return wire_error("request cancelled")
     end

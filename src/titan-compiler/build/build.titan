@@ -19,6 +19,7 @@ local diagnostic = import "titan-compiler.diagnostic"
 local lower = import "titan-compiler.lower"
 local metadata = import "titan-compiler.metadata"
 local objects = import "titan-compiler.objects"
+local opt = import "titan-compiler.opt"
 local physical = import "titan-compiler.physical"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
@@ -153,6 +154,7 @@ end
 local record Job
   const request: Request
   const services: Services
+  const policy: opt.Policy
   const cancel: diagnostic.Cancel
   const files: resolver.Files
   const source_roots: const {string}
@@ -234,7 +236,8 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel:
   const measure = self.coverage_selected[item.checked.name] == true
   const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name),
                               self.exported, measure, self.request.coverage ~= nil))
-  const verified = take(physical.lower(ir, cancel))
+  const optimized = take(opt.rewrite(ir, self.policy, cancel))
+  const verified = take(physical.lower_with(optimized.module, optimized.evidence, cancel)).module
   if progress then progress:module_phase(name, "compiling", nil) end
   const emitted = take(self.services.emitter:emit(verified, cancel))
   checkpoint(cancel)
@@ -570,6 +573,15 @@ end
 function run(files: resolver.Files, source_roots: const {string}, binary_roots: const {string}, queries: cmodel.Queries?,
              services: Services, request: Request, cancel: diagnostic.Cancel,
              options: resolver.Options?): diagnostic.Result<|Report|>
+  return run_with(files, source_roots, binary_roots, queries, services, request, opt.disabled(), cancel, options)
+end
+
+--- Build with an optimization policy. The emitter in `services` carries its own
+-- emission policy; open it with the matching one, because `policy` alone keys
+-- the reusable objects.
+function run_with(files: resolver.Files, source_roots: const {string}, binary_roots: const {string},
+                  queries: cmodel.Queries?, services: Services, request: Request, policy: opt.Policy,
+                  cancel: diagnostic.Cancel, options: resolver.Options?): diagnostic.Result<|Report|>
   checkpoint(cancel)
   const roots = unique_roots(request.roots)
   const c_inputs? = request.c_sources
@@ -711,7 +723,8 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
     if #runner_problems > 0 then return diagnostic.Result.failed(runner_problems) end
   end
   const job: Job = {
-    request = request, services = services, cancel = cancel, files = files, source_roots = source_roots, queries = queries,
+    request = request, services = services, policy = policy, cancel = cancel, files = files,
+    source_roots = source_roots, queries = queries,
     options = effective, stage = stage, reader = reader, obligations = nil, rechecked = {},
     graph = graph, roots = roots, by_name = {}, providers = {}, projections = {}, modules = {}, compiled = {},
     reused = {}, inputs = {}, link_key = sha256.Context(), runner_source = runner_source,

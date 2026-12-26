@@ -87,7 +87,8 @@ await runCases(logFile, [
       '-o', join(root, 'bad-j1'), 'pkg.one', 'pkg.two', 'pkg.three'], 1, cleanEnv());
     const r4 = runRaw(['--target-pack', resolve(linuxPack), '-t', 'bad-src', '-c',
       '-o', join(root, 'bad-j4'), 'pkg.one', 'pkg.two', 'pkg.three'], 1, cleanEnv({ TITAN_JOBS: '4' }));
-    assert.equal(r4.stderr, r1.stderr, 'TITAN_JOBS=4 diagnostics must match -j 1 exactly');
+    const stripElapsed = (s) => s.replace(/^Failed after \d+\.\ds$/gm, 'Failed after <elapsed>');
+    assert.equal(stripElapsed(r4.stderr), stripElapsed(r1.stderr), 'TITAN_JOBS=4 diagnostics must match -j 1 exactly');
     assert.match(r4.stderr, /one\.titan/);
   }],
 

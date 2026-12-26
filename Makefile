@@ -133,7 +133,7 @@ STDLIB_MODULES := coroutine uv async timer io fs net ssl url http websocket \
 	os path peg string math lua iteration gc test reflect sqlite3 json protobuf transfer thread
 STDLIB_ROOTS := $(addprefix titan.,$(STDLIB_MODULES))
 COMPILER_MODULES := source diagnostic sha256 target syntax parser cmodel bridge clang types \
-	checker analysis abi tir verifier lower physical metaread metadata backend llvm objects \
+	checker analysis abi tir verifier lower opt physical metaread metadata backend llvm objects \
 	resolver browsertrace build driver lint
 COMPILER_ROOTS := $(addprefix titan-compiler.,$(COMPILER_MODULES))
 
@@ -589,6 +589,7 @@ compiler-cli-test: | check-titan-test-sdk ## Run migrated M4 ABI 3 CLI harnesses
 	  run_cli scripts/check_coverage_cli.mjs "$$work/coverage" "$$driver" "$$llvm_worker" "$$query_worker" "$$val_sdk"; \
 	  run_cli scripts/check_driver_cli.mjs "$$work/driver" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$repo_root" "$$browser_sdk"; \
 	  run_cli scripts/check_incremental_cli.mjs "$$work/incremental" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_opt_cli.mjs "$$work/opt" "$$driver" "$$val_sdk"; \
 	  run_cli scripts/check_lint_cli.mjs "$$work/lint" "$$driver" "$$linux_pack" "$$browser_sdk" "$$query_worker" "$$llvm_worker"; \
 	  run_cli scripts/check_progress_cli.mjs "$$work/progress" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
 	  run_cli scripts/check_final_link_cert.mjs "$$work/final-link-cert" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$browser_sdk"; \

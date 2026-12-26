@@ -22,7 +22,7 @@ is already staged inside the browser SDK
 bundle into `PLAYGROUND_OUT` (default `out/playground`):
 
 1. **Compiler runner (`titanc.wasm.gz`, `titanc.runner.mjs`, `titanc.runner.worker.mjs`, `titanc.mjs`):**
-   - Compiles the self-hosted playground runner against the 27-module browser
+   - Compiles the self-hosted playground runner against the 28-module browser
      `titan-compiler.a` and browser `titan.a` into a Wasm image, normalized and
      gzip-compressed to `titanc.wasm.gz` (`< 25 MiB` static-host cap).
    - `titan-runtime/playground/titanc.mjs` (`openCompiler`) instantiates
@@ -182,6 +182,23 @@ graphs, so it exceeds the sum of the stages.
 
 The wire request is `["inspect_tir", module, path, bytes, ...]`, and the reply is
 `["ok", json]` with sorted object keys and the field names shown above.
+
+**Before and after optimization.** `inspect_tir` always shows the module as
+lowering built it. `inspect_tir_opt(files, moduleName = '', optimize = true)`
+returns the same fields for either view. With `optimize` set, it first runs
+[Titan's optimizer](driver.md#titans-optimizer) with every pass on; `semantic`,
+`physical`, `tlb` and the later timings then describe the rewritten module.
+Three more fields describe the rewrite:
+
+| Field | Meaning |
+|---|---|
+| `optimized` | The `optimize` argument |
+| `opt_ms` | Milliseconds spent optimizing, including its own verification |
+| `opt_stats` | One `{ name, count }` per kind of rewrite; the list can grow |
+
+The wire request is `["inspect_tir_opt", module, "0" or "1", path, bytes, ...]`.
+`emit` optimizes only when the bundle's target has the `production` profile, so
+the `tlb.sha256` of the matching view is the hash of the emitted unit.
 
 ---
 

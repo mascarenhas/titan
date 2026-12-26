@@ -1,0 +1,271 @@
+-- An editable view of one function. Passes replace whole instructions and
+-- terminators here; the immutable input graph keeps every identity it had.
+local record Node
+  const block: tir.Block
+  const body: tir.Body
+  code: {tir.Inst}
+  term: tir.Term
+  -- Parameter positions that no longer exist, here and on every incoming edge.
+  const dropped: {integer: boolean}
+  incoming: {Arc}
+  outgoing: {Arc}
+  children: {Node}
+  -- Reverse postorder, or 0 for a block that no path reaches.
+  order: integer
+  parent: Node?
+end
+
+local record Arc
+  const origin: Node
+  const dest: Node
+  const edge: tir.Edge
+  const exit: tir.ExitEdge?
+end
+
+local record Graph
+  const fn: tir.Func
+  const stats: Stats
+  const nodes: {tir.Block: Node}
+  order: {Node}
+  const replaced: {tir.Def: tir.Def}
+  const sites: {tir.Def: Node}
+  const producers: {tir.Def: tir.Op}
+  -- Values that exist only on one edge, until its continuation names them.
+  const exits: {tir.Def: boolean}
+  -- Results of implicit strict guards; see `Graph:pin`.
+  const pinned: {tir.Def: boolean}
+  has_pins: boolean
+end
+
+local function view(fn: tir.Func, stats: Stats): Graph
+  const graph: Graph = {fn = fn, stats = stats, nodes = {}, order = {}, replaced = {}, sites = {}, producers = {},
+                        exits = {}, pinned = {}, has_pins = false}
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]
+    const body = block:body()
+    const node: Node = {block = block, body = body, code = {}, term = body.terminator, dropped = {}, incoming = {},
+                        outgoing = {}, children = {}, order = 0, parent = nil}
+    graph.nodes[block] = node
+    for j = 1, #body.parameters do graph.sites[body.parameters[j]] = node end
+    for j = 1, #body.instructions do
+      const inst = body.instructions[j]
+      node.code[j] = inst
+      for k = 1, #inst.outputs do
+        graph.sites[inst.outputs[k]], graph.producers[inst.outputs[k]] = node, inst.op
+      end
+    end
+  end
+  for i = 1, #fn.blocks do graph:pin(graph.nodes[fn.blocks[i]]) end
+  graph:connect()
+  return graph
+end
+
+-- Physical lowering defers an implicit strict guard to an erased parameter when
+-- that is the guard's only use (`physical.titan`, `Graph:find_peeled`). Whether
+-- it does so decides if and where a wrong value raises, so no pass may add or
+-- remove a use of such a guard's result.
+local function Graph:pin(node: Node)
+  node.term:each_edge(function(_: tir.Edge, exit: tir.ExitEdge?)
+    if exit then for i = 1, #exit.produced do self.exits[exit.produced[i]] = true end end
+  end)
+  case node.term
+  when invoke(op, normal) then
+    case op
+    when convert(_, plan, implicit) then
+      case plan
+      when strict() then
+        if implicit then
+          self.has_pins = true
+          const params = self.nodes[normal.continuation.target].body.parameters
+          for i = 1, #normal.produced do self.pinned[normal.produced[i]] = true end
+          for i = 1, #params do self.pinned[params[i]] = true end
+        end
+      end
+    end
+  end
+end
+
+local function Graph:reads_pinned(op: tir.Op): boolean
+  if not self.has_pins then return false end
+  local found = false
+  op:each_input(function(def: tir.Def) if self.pinned[self:resolve(def)] then found = true end end)
+  return found
+end
+
+local function Graph:resolve(def: tir.Def): tir.Def
+  local current = def
+  while true do
+    const next? = self.replaced[current]
+    if next == nil then return current end
+    current = next
+  end
+end
+
+local function Graph:replace(old: tir.Def, new: tir.Def)
+  self.replaced[old] = self:resolve(new)
+end
+
+-- Two blocks in one immediate call share root ownership, so either may name the
+-- other's values without changing when a home is cleared.
+local function Graph:same_frame(def: tir.Def, node: Node): boolean
+  const home = self.sites[def].body
+  return home.inline_frame == node.body.inline_frame and home.root_frame == node.body.root_frame
+end
+
+-- Rebuild reachability, edges and dominators from the current terminators. Only
+-- reachable blocks keep an order, and block numbering follows edge order.
+local function Graph:connect()
+  for i = 1, #self.fn.blocks do
+    const node = self.nodes[self.fn.blocks[i]]
+    node.order, node.incoming, node.outgoing, node.children, node.parent = 0, {}, {}, {}, nil
+  end
+  const entry = self.nodes[self.fn.entry]
+  const postorder: {Node} = {}
+  const stack, cursors = {entry}, {1}
+  entry.order = -1
+  self:expand(entry)
+  while #stack > 0 do
+    const top = #stack
+    const node, index = stack[top], cursors[top]
+    if index > #node.outgoing then
+      postorder[#postorder + 1] = node
+      stack[top], cursors[top] = nil, nil
+    else
+      cursors[top] = index + 1
+      const next = node.outgoing[index].dest
+      if next.order == 0 then
+        next.order = -1
+        self:expand(next)
+        stack[top + 1], cursors[top + 1] = next, 1
+      end
+    end
+  end
+  const order: {Node} = {}
+  for i = 1, #postorder do
+    const node = postorder[#postorder + 1 - i]
+    order[i], node.order = node, i
+  end
+  self.order = order
+  self:dominators()
+end
+
+local function Graph:expand(node: Node)
+  node.term:each_edge(function(edge: tir.Edge, exit: tir.ExitEdge?)
+    const dest = self.nodes[edge.target]
+    const arc = Arc(node, dest, edge, exit)
+    node.outgoing[#node.outgoing + 1] = arc
+    dest.incoming[#dest.incoming + 1] = arc
+  end)
+end
+
+local function intersect(a: Node, b: Node): Node
+  while a ~= b do
+    if a.order > b.order then a = a.parent else b = b.parent end
+  end
+  return a
+end
+
+-- Cooper, Harvey and Kennedy over reverse postorder.
+local function Graph:dominators()
+  const order = self.order
+  order[1].parent = order[1]
+  local changed = true
+  while changed do
+    changed = false
+    for i = 2, #order do
+      const node = order[i]
+      local parent: Node?
+      for j = 1, #node.incoming do
+        const pred = node.incoming[j].origin
+        if pred.parent then parent = parent and intersect(parent, pred) or pred end
+      end
+      if node.parent ~= parent then node.parent, changed = parent, true end
+    end
+  end
+  for i = 2, #order do
+    const siblings = (order[i].parent as Node).children
+    siblings[#siblings + 1] = order[i]
+  end
+end
+
+-- Visit the dominator tree in preorder without recursion: generated functions
+-- can nest thousands of blocks deep.
+local function Graph:walk(enter: function(Node): (), leave: function(): ())
+  const stack, cursors = {self.order[1]}, {0}
+  while #stack > 0 do
+    const top = #stack
+    const node, index = stack[top], cursors[top]
+    if index == 0 then enter(node) end
+    if index >= #node.children then
+      leave()
+      stack[top], cursors[top] = nil, nil
+    else
+      cursors[top] = index + 1
+      stack[top + 1], cursors[top + 1] = node.children[index + 1], 0
+    end
+  end
+end
+
+local record Redirect
+  const node: Node
+  const before: tir.Term
+  const after: tir.Edge
+end
+
+-- The uses of each pinned value and the predecessors of its block.
+local function Graph:guard_uses(): {tir.Def: integer}
+  const uses: {tir.Def: integer} = {}
+  const visit = function(def: tir.Def)
+    const value = self:resolve(def)
+    if self.pinned[value] then uses[value] = (uses[value] or 0) + 1 end
+  end
+  for i = 1, #self.order do
+    const node = self.order[i]
+    for j = 1, #node.body.parameters do
+      const param = node.body.parameters[j]
+      if self.pinned[param] then uses[param] = (uses[param] or 0) + (#node.incoming << 32) end
+    end
+    for j = 1, #node.code do node.code[j].op:each_input(visit) end
+    node.term:each_input(visit)
+    for j = 1, #node.outgoing do
+      const args = node.outgoing[j].edge.arguments
+      for k = 1, #args do visit(args[k]) end
+    end
+  end
+  return uses
+end
+
+-- Take known branches. Losing a block can drop a use of a pinned guard that is
+-- still reachable, which would move or cancel its error, so keep every branch then.
+local function Graph:redirect(edits: {Redirect})
+  if #edits == 0 then return end
+  const before = self:guard_uses()
+  for i = 1, #edits do edits[i].node.term = tir.Term.jump(edits[i].after) end
+  self:connect()
+  if self.has_pins then
+    const now = self:guard_uses()
+    for i = 1, #self.order do
+      const node = self.order[i]
+      for j = 1, #node.body.parameters do
+        const param = node.body.parameters[j]
+        if self.pinned[param] and before[param] ~= now[param] then
+          for k = 1, #edits do edits[k].node.term = edits[k].before end
+          self:connect()
+          return
+        end
+      end
+    end
+  end
+  self.stats.branches_folded = self.stats.branches_folded + #edits
+end
+
+-- An invocation that cannot fail becomes a jump, provided the failure edge only
+-- reported the error.
+local function Graph:settles(failure: tir.ExitEdge?, abandon: tir.Edge?): boolean
+  if abandon then return false end
+  if not failure then return true end
+  const node = self.nodes[failure.continuation.target]
+  if #node.code > 0 then return false end
+  case node.term when propagate() then return true end
+  return false
+end

@@ -1,0 +1,145 @@
+local const mixed_source = [[
+record Point
+  const x: integer
+  y: integer
+end
+union Shape
+  dot(Point)
+  line(from: Point, to: Point)
+  none()
+end
+interface Measured
+  function size(): integer
+end
+function Point:size(): integer return self.x * self.x + self.y * self.y end
+local function skip<|T|>(_: T): integer return 11 end
+function measure(shape: Shape?): integer
+  if not shape then return 1 + 2 end
+  case shape
+  when dot(p) then
+    case shape
+    when dot(q) then return p.x + q.x
+    when line(from) then return from.x
+    when none() then return 0
+    end
+  when line(from, to) then return from.x * to.x + from.x * to.x
+  when none() then return 0
+  end
+end
+function loops(items: {integer}, limit: integer?): integer
+  local total = 0
+  for i = 1, #items do
+    if limit ~= nil and i > limit then break end
+    if limit ~= nil then total = total + limit end
+    total = total + items[i]
+  end
+  while total > 100 do total = total // 2 end
+  return total
+end
+function recover(text: string): integer
+  local count = 1 + 1
+  defer count = count + 1
+  if text == "" then raise "empty" end
+  return #text + #text
+catch
+  return -1
+end
+function calls(v: value, ...: integer): integer
+  local seen = 0
+  const add = function(n: integer) seen = seen + n end
+  add(2 * 3); add(#...)
+  const kept = (function(n: integer): integer
+    if n > 3 then return n + (4 - 4) end
+    return 0
+  end)(seen)
+  return kept + skip<|integer|>(v)
+end
+function view(p: Point): Measured return p end
+]]
+
+function test_disabled_policy_returns_the_module_itself(_: test.Context)
+  const ir = semantic(mixed_source)
+  const result = ok(opt.rewrite(ir, opt.disabled(), active))
+  test.assert(result.module == ir and result.stats:total() == 0)
+end
+
+function test_only_changed_functions_are_cloned(_: test.Context)
+  const ir = semantic([[
+function plain(x: integer, y: integer): integer return x + y end
+function constant(): integer return 2 + 3 end
+function caught(): integer
+  return 2 + 3
+catch
+  return 0
+end
+]])
+  const result = ok(opt.rewrite(ir, checked, active))
+  test.assert(function_named(result.module, "plain") == function_named(ir, "plain"))
+  test.assert(function_named(result.module, "constant") ~= function_named(ir, "constant"))
+  test.assert(function_named(result.module, "caught") == function_named(ir, "caught"),
+              "a function with recovery regions must not be rewritten")
+end
+
+function test_every_pass_keeps_a_varied_module_valid(_: test.Context)
+  const result = optimize(mixed_source)
+  const stats = result.stats
+  test.assert(stats.const_folded > 0 and stats.guards_elided > 0 and stats.gvn_hits > 0 and
+              stats.branches_folded > 0 and stats.dead_removed > 0,
+              strings.format("%d %d %d %d %d", stats.const_folded, stats.guards_elided, stats.gvn_hits,
+                             stats.branches_folded, stats.dead_removed))
+  same(ok(opt.rewrite(semantic(mixed_source), opt.full(), active)).module:dump(), result.module:dump(),
+                    "the result depends on something besides the input")
+end
+
+function test_policy_selection_and_keys(_: test.Context)
+  const production, validation = make_spec(target.Profile.production()), make_spec(target.Profile.validation())
+  test.assert(opt.select(production, false, nil):enabled())
+  test.assert(not opt.select(production, true, nil):enabled())
+  test.assert(not opt.select(validation, false, nil):enabled())
+  test.assert(opt.select(validation, true, true):enabled())
+  test.assert(not opt.select(production, false, false):enabled())
+  test.assert(opt.full():key() ~= opt.disabled():key())
+  test.assert(opt.Policy(true, false, false, false):key() ~= opt.Policy(false, true, false, false):key())
+end
+
+function test_cancellation_and_invalid_input(_: test.Context)
+  const ir = semantic("function f(): integer return 1 + 1 end")
+  case opt.rewrite(ir, opt.full(), Cancel(true)) when cancelled() then else raise "ignored cancellation" end
+  const lowered = ok(physical.lower(ir, active)).ir
+  case opt.rewrite(lowered, opt.full(), active) when failed() then else raise "accepted physical TIR" end
+end
+
+-- Lowering renames every frame, so a name must follow its own frame across.
+function test_frame_names_follow_lowering(_: test.Context)
+  const ir = semantic([[
+function twice(n: integer): integer
+  const a = (function(x: integer): integer if x > 1 then return x end; return 1 end)(n)
+  const b = (function(x: integer): integer if x > 2 then return x end; return 2 end)(n)
+  return a + b
+end
+]])
+  const names: {tir.InlineFrame: string} = {}
+  local count = 0
+  const fn = function_named(ir, "twice")
+  for i = 1, #fn.blocks do
+    const frame? = fn.blocks[i]:body().inline_frame
+    if frame and not names[frame] then
+      count = count + 1
+      names[frame] = "frame " .. frame.call_site.first
+    end
+  end
+  same(count, 2)
+  const lowered = ok(physical.lower_with(ir, opt.SemanticEvidence(names), active))
+  const seen: {string: boolean} = {}
+  local found = 0
+  const after = function_named(lowered.module.ir, "twice")
+  for i = 1, #after.blocks do
+    const frame? = after.blocks[i]:body().inline_frame
+    if frame then
+      const name = lowered.evidence.inline_names[frame]
+      same(name, "frame " .. frame.call_site.first)
+      if not seen[name] then seen[name], found = true, found + 1 end
+    end
+  end
+  same(found, 2)
+end

@@ -1,0 +1,99 @@
+local function expect_constant(body: string, result: string, expected: string)
+  const ir = optimize("function f(): " .. result .. " return " .. body .. " end").module
+  const text = shown(ir, "f")
+  test.assert(strings.find(text, " = const " .. expected .. "\n") ~= nil and occurrences(text, " = ") == 1,
+              body .. " should fold to " .. expected .. ":\n" .. text)
+end
+
+function test_integer_folding_matches_lua(_: test.Context)
+  expect_constant("7 // 2 + 3 * 4", "integer", "15")
+  expect_constant("-7 // 2", "integer", "-4")
+  expect_constant("-7 % 3", "integer", "2")
+  expect_constant("7 % -3", "integer", "-2")
+  expect_constant("(1 << 63) // -1", "integer", "-9223372036854775808")
+  expect_constant("(1 << 63) % -1", "integer", "0")
+  expect_constant("9223372036854775807 + 1", "integer", "-9223372036854775808")
+  expect_constant("1 << 64", "integer", "0")
+  expect_constant("1 << -1", "integer", "0")
+  expect_constant("8 << -2", "integer", "2")
+  expect_constant("-1 >> 63", "integer", "1")
+  expect_constant("~5 & 12 | 3 ~ 1", "integer", "10")
+end
+
+function test_other_scalar_folding(_: test.Context)
+  expect_constant("#\"a\\0bc\"", "integer", "4")
+  expect_constant("\"a\" == \"a\"", "boolean", "true")
+  expect_constant("\"a\" ~= \"a\"", "boolean", "false")
+  expect_constant("not (1 < 2)", "boolean", "false")
+  expect_constant("1.5 + 2.25", "float", "0x1.ep+1")
+  expect_constant("1.0 / 0.0 > 1.0", "boolean", "true")
+  expect_constant("0.0 * -1.0", "float", "-0x0p+0")
+end
+
+-- Results that another target, locale or handler could see differently.
+function test_unportable_results_stay_at_run_time(_: test.Context)
+  const ir = optimize([[
+function zero_div(): integer return 1 // 0 end
+function zero_mod(): integer return 1 % 0 end
+function power(): float return 2.0 ^ 0.5 end
+function float_mod(): float return 5.5 % 2.0 end
+function float_floor(): float return 5.5 // 2.0 end
+function not_a_number(): float return 0.0 / 0.0 end
+function ordered(): boolean return "a" < "b" end
+function mixed(): boolean return 1 == 1.5 end
+]]).module
+  expect_count(ir, "zero_div", "div.floor", 1)
+  expect_count(ir, "zero_mod", " mod ", 1)
+  expect_count(ir, "power", " pow ", 1)
+  expect_count(ir, "float_mod", " mod ", 1)
+  expect_count(ir, "float_floor", "div.floor", 1)
+  expect_count(ir, "not_a_number", "div.float", 1)
+  expect_count(ir, "ordered", " lt ", 1)
+  expect_count(ir, "mixed", " eq ", 1)
+end
+
+local function signed(op: tir.Arithmetic, a: integer, b: integer, bits: integer, expected: integer?)
+  const result? = opt.c_signed(op, a, b, bits)
+  test.assert(result == expected, a .. " and " .. b .. " in " .. bits .. " signed bits")
+end
+
+local function unsigned(op: tir.Arithmetic, a: integer, b: integer, bits: integer, expected: integer?)
+  const result? = opt.c_unsigned(op, a, b, bits)
+  test.assert(result == expected, a .. " and " .. b .. " in " .. bits .. " unsigned bits")
+end
+
+function test_c_integers_fold_only_where_c_defines_them(_: test.Context)
+  const add, sub, mul, div = tir.Arithmetic.add(), tir.Arithmetic.sub(), tir.Arithmetic.mul(), tir.Arithmetic.div()
+  const mod, shl, shr = tir.Arithmetic.mod(), tir.Arithmetic.shl(), tir.Arithmetic.shr()
+  const min32, max32 = -2147483648, 2147483647
+  const min64: integer, max64: integer = 1 << 63, (1 << 63) - 1
+  signed(add, max32, 1, 32, nil); signed(add, max32, 1, 64, max32 + 1); signed(add, max64, 1, 64, nil)
+  signed(sub, min32, 1, 32, nil); signed(sub, 0, min64, 64, nil); signed(sub, 3, 5, 32, -2)
+  signed(mul, 65536, 65536, 32, nil); signed(mul, min64, -1, 64, nil); signed(mul, -1, min64, 64, nil)
+  signed(mul, 1 << 32, 1 << 32, 64, nil); signed(mul, -3, 7, 32, -21)
+  -- C truncates toward zero, unlike Titan's floor division.
+  signed(div, -7, 2, 32, -3); signed(mod, -7, 2, 32, -1); signed(div, 7, -2, 32, -3); signed(mod, 7, -2, 32, 1)
+  signed(div, 1, 0, 32, nil); signed(mod, 1, 0, 32, nil)
+  signed(div, min32, -1, 32, nil); signed(mod, min32, -1, 32, nil); signed(div, min64, -1, 64, nil)
+  signed(shl, 1, 31, 32, nil); signed(shl, 1, 30, 32, 1 << 30); signed(shl, -1, 1, 32, nil)
+  signed(shl, 1, 32, 32, nil); signed(shl, 1, -1, 32, nil)
+  signed(shr, -8, 1, 32, nil); signed(shr, 8, 1, 32, 4); signed(shr, 8, 64, 64, nil)
+  unsigned(add, 4294967295, 1, 32, 0); unsigned(sub, 0, 1, 32, 4294967295); unsigned(mul, 65536, 65536, 32, 0)
+  unsigned(div, 1, 0, 32, nil); unsigned(mod, 1, 0, 64, nil); unsigned(div, -1, 2, 64, nil)
+  unsigned(shl, 1, 32, 32, nil); unsigned(shl, 3, 31, 32, 1 << 31); unsigned(shr, -1, 63, 64, 1)
+  unsigned(shr, 1, 64, 64, nil)
+end
+
+function test_known_branches_and_unused_work_disappear(_: test.Context)
+  const ir = optimize([[
+function pick(x: integer): integer
+  local unused = x * 3
+  if 1 > 2 then return x // 0 end
+  return x
+end
+]]).module
+  const text = shown(ir, "pick")
+  same(occurrences(text, "branch"), 0, text)
+  same(#function_named(ir, "pick").blocks, 2, text)
+  expect_count(ir, "pick", " = ", 0)
+end

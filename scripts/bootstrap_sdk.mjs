@@ -22,7 +22,7 @@ const stdlib = {
   browser: 'test coroutine gc math iteration reflect json protobuf transfer peg string url path browser async timer os io fs lua sqlite3 http websocket thread',
 };
 const compiler = ('source diagnostic sha256 target syntax parser cmodel bridge clang types checker analysis abi tir verifier ' +
-  'lower physical metaread metadata backend llvm objects resolver browsertrace build driver lint').split(' ').map(s => `titan-compiler.${s}`);
+  'lower opt physical metaread metadata backend llvm objects resolver browsertrace build driver lint').split(' ').map(s => `titan-compiler.${s}`);
 const imageName = /^compiler\.(?:mjs|worker\.mjs|sqlite3\.wasm|wasm(?:\.trace\.gz|\.map)?)$/;
 const browserAssets = ['titan-wasm-factory.mjs', 'titan-browser.mjs', 'titan-protobuf.mjs', 'titan-browser-run',
   'titan-browser-run.mjs', 'titan-browser-node-worker.mjs', 'titan-browser-page.mjs', 'titan-browser-vfs.mjs',

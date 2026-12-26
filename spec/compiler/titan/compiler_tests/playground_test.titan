@@ -1483,6 +1483,45 @@ function test_inspect_tir_module_selection_errors_and_generated_sources(_: test.
   end
 end
 
+local const foldable_src = [[
+record Node
+  const id: integer
+end
+function twice(node: Node?): integer
+  if node ~= nil then return node.id + node.id * (2 + 3) end
+  if 1 > 2 then return 0 end
+  return 6 // 2
+end
+]]
+
+function test_inspect_tir_opt_shows_both_views(_: test.Context)
+  const svc = inspect_service(nil)
+  const files = {["main.titan"] = foldable_src}
+  const plain = expect_ok(svc:inspect_tir(files, nil, never), "inspect")
+  const before = expect_ok(svc:inspect_tir_opt(files, nil, false, never), "unoptimized")
+  const after = expect_ok(svc:inspect_tir_opt(files, nil, true, never), "optimized")
+  test.assert(not before.optimized and after.optimized)
+  local applied = 0
+  for i = 1, #after.opt_stats do
+    test.assert(before.opt_stats[i].name == after.opt_stats[i].name and before.opt_stats[i].count == 0)
+    applied = applied + after.opt_stats[i].count
+  end
+  test.assert(applied > 0)
+  test.assert(#after.result.semantic == #plain.semantic and #after.result.physical == #plain.physical)
+  for i = 1, #plain.semantic do
+    test.assert(before.result.semantic[i].dump == plain.semantic[i].dump)
+    test.assert(before.result.physical[i].dump == plain.physical[i].dump)
+    test.assert(after.result.semantic[i].name == plain.semantic[i].name)
+    if plain.semantic[i].name == "twice" then
+      test.assert(after.result.semantic[i].inst_total < plain.semantic[i].inst_total, after.result.semantic[i].dump)
+      test.assert(#after.result.semantic[i].blocks < #plain.semantic[i].blocks, after.result.semantic[i].dump)
+      test.assert(#after.result.physical[i].blocks < #plain.physical[i].blocks, after.result.physical[i].dump)
+    end
+  end
+  const small?, large? = after.result.tlb, plain.tlb
+  test.assert(small ~= nil and large ~= nil and small.commands < large.commands)
+end
+
 function test_inspect_tir_wire_frames(_: test.Context)
   const spec = browser_spec()
   const sdk_sha = strings.rep("9", 64)
@@ -1498,6 +1537,9 @@ function test_inspect_tir_wire_frames(_: test.Context)
   test.assert(call({"inspect_tir"})[2] == "malformed inspect_tir request")
   test.assert(call({"inspect_tir", "", "main.titan"})[2] == "malformed project files")
   test.assert(call({"inspect_tir", "", "../main.titan", ""})[1] == "error")
+  test.assert(call({"inspect_tir_opt", ""})[2] == "malformed inspect_tir_opt request")
+  test.assert(call({"inspect_tir_opt", "", "true", "main.titan", inspect_src})[2] == "malformed inspect_tir_opt request")
+  test.assert(call({"inspect_tir_opt", "", "1", "main.titan"})[2] == "malformed project files")
 
   const unknown = call({"inspect_tir", 'a"b', "main.titan", inspect_src})
   test.assert(#unknown == 2 and unknown[1] == "ok" and
@@ -1517,6 +1559,17 @@ function test_inspect_tir_wire_frames(_: test.Context)
   end
   test.assert(cut(json.encode(tree)) == cut(reply[2]), "inspect_tir keys are not sorted")
   test.assert(cut(call({"inspect_tir", "", "main.titan", inspect_src})[2]) == cut(reply[2]), "inspect_tir replies differ")
+
+  const optimized = call({"inspect_tir_opt", "main", "1", "main.titan", foldable_src})[2]
+  const decoded: {string: value} = json.decode(optimized)
+  test.assert(decoded["optimized"] == true and decoded["opt_ms"] is float and decoded["semantic"] ~= nil)
+  const stats: {value} = decoded["opt_stats"]
+  const first: {string: value} = stats[1]
+  test.assert(first["name"] == "const_folded" and (first["count"] as integer) > 0)
+  const upto = function(text: string): string
+    return strings.sub(text, 1, (strings.find(text, ',"opt_ms":')) as integer)
+  end
+  test.assert(upto(json.encode(decoded)) == upto(optimized), "inspect_tir_opt keys are not sorted")
 
   const direct = expect_ok(inspect_service(nil):inspect_tir({["main.titan"] = inspect_src}, nil, never), "direct")
   const functions: {value} = tree["physical"]

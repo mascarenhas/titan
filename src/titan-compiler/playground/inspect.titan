@@ -94,6 +94,31 @@ record TirInspectResult
   const timings: TirTimings
 end
 
+--- How often one rewrite of Titan's optimizer applied.
+record TirOptStat
+  const name: string
+  const count: integer
+end
+
+--- An inspection with Titan's optimizer on or off. With `optimized` set, both
+-- graphs, `tlb` and the later timings in `result` describe the optimized module.
+record TirInspectOptResult
+  const result: TirInspectResult
+  const optimized: boolean
+  const opt_ms: float
+  const opt_stats: const {TirOptStat}
+end
+
+local function opt_counts(stats: opt.Stats): const {TirOptStat}
+  return {
+    TirOptStat("const_folded", stats.const_folded),
+    TirOptStat("branches_folded", stats.branches_folded),
+    TirOptStat("guards_elided", stats.guards_elided),
+    TirOptStat("gvn_hits", stats.gvn_hits),
+    TirOptStat("dead_removed", stats.dead_removed),
+  }
+end
+
 local function project_span(span: source.Span): TirSpan?
   const full = span.file.canonical_path
   const rel = strip_project_prefix(full)
@@ -372,6 +397,18 @@ end
 -- reuses the snapshot of earlier check, hover and complete requests.
 function Service:inspect_tir(files: {string: string}, module_name: string?,
                              cancel: diagnostic.Cancel): diagnostic.Result<|TirInspectResult|>
+  case self:inspect_tir_opt(files, module_name, false, cancel)
+  when ok(seen) then return diagnostic.Result.ok(seen.result)
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end
+
+--- Like `inspect_tir`, with the choice of showing the module as written or as
+-- Titan's optimizer rewrites it, and how often each rewrite applied.
+function Service:inspect_tir_opt(files: {string: string}, module_name: string?, optimize: boolean,
+                                 cancel: diagnostic.Cancel): diagnostic.Result<|TirInspectOptResult|>
+  const policy = optimize and opt.full() or opt.disabled()
   const started = timer.monotonic_ns()
   const clock = StageClock(started, started)
   local snap: CachedSnapshot
@@ -381,15 +418,16 @@ function Service:inspect_tir(files: {string: string}, module_name: string?,
   when ok(found) then snap = found
   end
   const snapshot_ms = clock:lap()
-  local lower_ms, verify_ms, physical_ms, llvm_ms = 0.0, 0.0, 0.0, 0.0
+  local lower_ms, verify_ms, opt_ms, physical_ms, llvm_ms = 0.0, 0.0, 0.0, 0.0, 0.0
+  local opt_stats: const {TirOptStat} = {}
   local selected = ""
   const modules: {TirModuleEntry} = {}
   const finish = function(diagnostics: const {PgDiagnostic}, before: const {TirFuncGraph},
-                          after: const {TirFuncGraph}, tlb: TirTlbStats?): diagnostic.Result<|TirInspectResult|>
+                          after: const {TirFuncGraph}, tlb: TirTlbStats?): diagnostic.Result<|TirInspectOptResult|>
     const timings = TirTimings(snapshot_ms, lower_ms, verify_ms, physical_ms, llvm_ms,
                                elapsed_ms(started, timer.monotonic_ns()))
-    return diagnostic.Result.ok(TirInspectResult(diagnostics, modules as const {TirModuleEntry}, selected,
-                                                 before, after, tlb, timings))
+    const result = TirInspectResult(diagnostics, modules as const {TirModuleEntry}, selected, before, after, tlb, timings)
+    return diagnostic.Result.ok(TirInspectOptResult(result, optimize, opt_ms, opt_stats))
   end
 
   const graph? = snap.graph
@@ -430,18 +468,30 @@ function Service:inspect_tir(files: {string: string}, module_name: string?,
   when ok(ir) then semantic = ir
   end
 
-  const planned = physical.lower(semantic, cancel)
+  -- Rewriting can remove a closure whose lambda remains, so name lambdas first.
+  -- No later stage changes a function symbol.
+  const parents = enclosing_functions(semantic)
+  clock:lap()
+  const rewritten = opt.rewrite(semantic, policy, cancel)
+  opt_ms = clock:lap()
+  local evidence: opt.SemanticEvidence
+  case rewritten
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
+  when ok(optimized) then
+    semantic, evidence, opt_stats = optimized.module, optimized.evidence, opt_counts(optimized.stats)
+  end
+
+  const planned = physical.lower_with(semantic, evidence, cancel)
   physical_ms = clock:lap()
   local verified: verifier.VerifiedModule
   case planned
   when cancelled() then return diagnostic.Result.cancelled()
   when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
-  when ok(module) then verified = module
+  when ok(lowered) then verified = lowered.module
   end
 
-  const spec = self.bundle.target
-  const pack = target.TargetPack(spec, sdk_root, "", {}, {}, {}, {}, {}, {}, spec.abi_key)
-  const emitter = llvm.open(pack, CaptureHost(), false)
+  const emitter = open_emitter(self.bundle.target, policy)
   defer emitter:close()
   const emitted = emitter:emit(verified, cancel)
   llvm_ms = clock:lap()
@@ -449,8 +499,6 @@ function Service:inspect_tir(files: {string: string}, module_name: string?,
   when cancelled() then return diagnostic.Result.cancelled()
   when failed(issues) then return finish(format_issues(issues), {}, {}, nil)
   when ok(object) then
-    -- Physical lowering keeps every function symbol of the Semantic module.
-    const parents = enclosing_functions(semantic)
     return finish(snap.diagnostics, function_graphs(semantic, parents), function_graphs(verified.ir, parents),
                   tlb_stats(object.primary.bytes))
   end
