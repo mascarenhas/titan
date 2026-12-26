@@ -50,7 +50,9 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
       end
       const value = self:component(fn, state, module, from, to:required(), input, inner, span)
       return wrap and self:wrap(state,to:required(),to,value) or value
-    when array_freeze() then return self:array_copy(state, input)
+    when array_freeze(in_place) then
+      if in_place then return self:array_freeze(state, input) end
+      return self:array_copy(state, input)
     when array_check(q) then
       return self:check_array(fn, state, self:boxed(state, from, input), q, span, nil)
     when view() then return input

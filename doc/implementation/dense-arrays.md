@@ -63,11 +63,12 @@ In Titan 0.7.0, dense Arrays are implemented across `titan-runtime/titan.c`,
   invoking Map `__len` metamethods
   ([Code generator: constructs](codegen-constructs.md#length)).
 - **Freezing (`checker/linear.titan`, `llvm/adjustments.titan`):** linear-use
-  analysis records the consumption proof on `array_freeze(in_place)`, and
-  `llvm/adjustments.titan:41` lowers `array_freeze` via `Image:array_copy`
-  (`titan_vector_copy` in `abi3_values.c:650`), preserving the `const {T}`
-  immutability invariant without promising zero-copy in-place elision
-  ([Const values](const-values.md#array-relations-and-linear-use-analysis)).
+  analysis records the consumption proof on `array_freeze(in_place)`. With the
+  proof, `Image:array_freeze` calls `titan_array_freeze`, which gives the
+  existing proxy the `const` metatable and drops its writer: the backing Table
+  and the proxy keep their identities, and nothing is allocated. Without it,
+  `Image:array_copy` calls `titan_vector_copy`
+  ([Const values](const-values.md#linear-freeze-checkerlineartitan)).
 
 ---
 

@@ -55,12 +55,21 @@ mutable Array into a `const {T}` sink) is analyzed by
 - **Consumption proof (`array_freeze(in_place)`):** `checker/linear.titan`
   sets `in_place = true` when its narrow consumption proof establishes that
   no surviving mutable alias exists, and `in_place = false` otherwise.
-- **Current ABI 3 lowering (`llvm/adjustments.titan:41`):** `llvm/adjustments.titan`
-  lowers `array_freeze` through `Image:array_copy` (`llvm/arrays.titan` →
-  `titan_vector_copy` in `titan-runtime/abi3_values.c:650`), always preserving
-  the `const {T}` immutability invariant safely without promising in-place
-  copy elision in emitted machine code. `tir.effects` therefore treats every
-  freeze as an allocation that can collect.
+  A builder must be frozen in the block that declares it, by its last use in the
+  function. A read, a capture or a `defer` that mentions it anywhere later
+  withdraws the proof, and so does a freeze inside a nested block, which a loop
+  could run twice. Titan has no `goto`, so nothing else runs a block again
+  without also making a new builder.
+- **Lowering (`llvm/adjustments.titan`), the same with `--opt` and `--no-opt`:**
+  - `array_freeze(true)` calls `titan_array_cached_metatables` and
+    `titan_array_freeze` in `titan-runtime/titan.c`. The source proves that the
+    metatables exist, so the freeze neither allocates nor raises, and
+    `tir.effects` classes it as a write.
+  - `array_freeze(false)` calls `titan_vector_copy`, an allocation that can
+    collect and raise.
+- **Finalizers:** all mutable Arrays share a metatable, so `gc.finalizable` on one
+  of them also marks every mutable Array made later. A builder frozen in place
+  leaves that metatable and never runs the callback. A copied source keeps it.
 
 - **Dynamic boundary checks:** crossing from `value` into `{T}` or `const {T}`
   emits `types.Adjustment.array_check(qualifier)` (`Image:check_array`) so

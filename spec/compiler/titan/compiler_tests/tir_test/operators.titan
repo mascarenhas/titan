@@ -16,14 +16,19 @@ function test_array_freeze_carries_only_a_consumed_proof(_: test.Context)
         case node.instructions[k].op
         when type_test(_, _, plan) then
           case plan when array_freeze(inplace) then test.assert(not inplace); predicate = predicate + 1 end
+        when adjust(_, _, plan) then
+          -- Consuming an Array allocates nothing, so it neither raises nor collects.
+          case plan when array_freeze(inplace) then
+            test.assert(inplace and not tir.effects(node.instructions[k].op).collects)
+            consuming = consuming + 1
+          end
         end
       end
       case node.terminator when invoke(op) then
         case op when adjust(_, _, plan) then
           case plan when array_freeze(inplace) then
-            -- The emitter copies even a consumed Array, so each freeze can collect.
-            test.assert(tir.effects(op).collects and inplace == (i ~= 2))
-            if inplace then consuming = consuming + 1 else copying = copying + 1 end
+            test.assert(not inplace and tir.effects(op).collects)
+            copying = copying + 1
           end
         end
       end
