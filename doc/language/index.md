@@ -148,7 +148,7 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 
 | App. | Appendix | Summary |
 | --- | --- | --- |
-| A.1 | [Installing Titan on Linux and macOS](installation.md) | Default prefix setup (`titan-0.7.2-1` and `titan-browser-0.7.2-1`), LLVM/Clang 23.1 and Node 26 prerequisites, checkout and browser SDK builds, OpenSSL/Readline options, installed layout (`target.tpk` and `sdk-files`), and uninstalling. |
+| A.1 | [Installing Titan on Linux and macOS](installation.md) | Default prefix setup (`titan-0.7.3-1` and `titan-browser-0.7.3-1`), LLVM/Clang 23.1 and Node 26 prerequisites, checkout and browser SDK builds, OpenSSL/Readline options, installed layout (`target.tpk` and `sdk-files`), and uninstalling. |
 | A.2 | [Installing and Using Titan on Windows](windows-build.md) | MSYS2 CLANG64 LLVM/Clang + LLD build, `0.7` layout, system/bundled OpenSSL DLL discovery and distribution, Lua DLL and C helpers, browser builds, and Windows notes. |
 | B | [The `titanc` Toolchain, Linking, and Coverage](toolchain.md) | LLVM/Clang + LLD CLI flags (`-h`/`--help`, `-V`/`--version`, `--export-lib`, `--export-framework`, `--target-pack`, `--binary-root`, `--no-uv-bootstrap`), [`--lint` style diagnostics and in-source exceptions](toolchain.md#linting-with---lint), environment variables, `-o` layout and POSIX backslash limits, `TITAN_PATH_0_7`, [shared and static provider composition](toolchain.md#paired-so--a-outputs-and---static), `TTMD` metadata, DSO replacement, `--incremental` and `.titan-links/`, build profiles, and coverage status. |
 | C | [Lexical, Conversion, and Grammar Reference](grammar.md) | Reserved and contextual words, member-name rules, operator precedence, conversion boundary matrix, and complete EBNF grammar. |

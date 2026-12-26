@@ -2,7 +2,7 @@
 
 The executable definitions are `.github/workflows/ci.yml`,
 `.github/workflows/macos.yml`, `.github/workflows/windows.yml`, and
-`.github/workflows/bundled-deps.yml`. Every Titan 0.7.2 CI lane builds and
+`.github/workflows/bundled-deps.yml`. Every Titan 0.7.3 CI lane builds and
 verifies the self-hosted ABI 3 compiler using **LLVM/Clang 23.1**, **LLD**,
 **Node 26.15.0 (JSPI)**, **Lua 5.5.1**, and **zero Python** (plus `wasi-sdk`
 34 and Binaryen `version_133` for browser targets), qualifying
@@ -36,7 +36,7 @@ GitHub-hosted `ubuntu-24.04` runners:
 | `test-linux-browser-gates` | `build-sdk` | 90 min | Runs `make compiler-browser-gates-test` (browser-SDK, WASI, DTS, minicoro, and TCQ6 compiler gate suites against Node 26 + Chrome for Testing headless shell `156.0.8078.80`). |
 | `browser-playwright` (matrix: `chromium`, `firefox`, `webkit`) | `build-sdk` | 60 min | Builds ABI 3 trace, bridge, net, and thread fixtures and executes live Playwright trace, degraded-mode, bridge, durable storage, net, and thread gates per engine. |
 | `sanitizer` | `build-sdk` | 30 min | Runs `make sanitizer-test` (ASan + UBSan instrumented C runtime views/reflection/closures/protection, dense Array, and minicoro suites). |
-| `packaging-smoke` | `bootstrap-seed` | 45 min | Packs (`node scripts/pack_source_rocks.mjs pack`), audits, offline-installs, relocates, and uninstalls both `titan-0.7.2-1.src.rock` and `titan-browser-0.7.2-1.src.rock`. |
+| `packaging-smoke` | `bootstrap-seed` | 45 min | Packs (`node scripts/pack_source_rocks.mjs pack`), audits, offline-installs, relocates, and uninstalls both `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock`. |
 | `macos` | `bootstrap-seed` | 120 min | Reusable `.github/workflows/macos.yml` (`macos-15` arm64, native + browser). |
 | `windows` | `bootstrap-seed` | 180 min | Reusable `.github/workflows/windows.yml` (`windows-latest` MSYS2 CLANG64 x64, native 5-DLL + browser). |
 
@@ -105,8 +105,8 @@ engine.
 
 ### `browser-packaging` job
 
-`packaging-smoke` packs both `titan-0.7.2-1.src.rock` and
-`titan-browser-0.7.2-1.src.rock` via `node scripts/pack_source_rocks.mjs pack`
+`packaging-smoke` packs both `titan-0.7.3-1.src.rock` and
+`titan-browser-0.7.3-1.src.rock` via `node scripts/pack_source_rocks.mjs pack`
 (also wrapped by `make pack-source-rocks`), audits their archives, performs
 offline source-rock installation into a fresh prefix, verifies relocation and
 `titanc --print-root`, and verifies clean uninstallation via `sdk-files`

@@ -22,9 +22,9 @@ make lua
 make luarocks
 ```
 
-For Titan 0.7.2 (ABI 3), release installations come from the two offline
-source rocks packed by `scripts/pack_source_rocks.mjs` (`titan-0.7.2-1.src.rock`
-and `titan-browser-0.7.2-1.src.rock`, built via `scripts/abi3.mk` against
+For Titan 0.7.3 (ABI 3), release installations come from the two offline
+source rocks packed by `scripts/pack_source_rocks.mjs` (`titan-0.7.3-1.src.rock`
+and `titan-browser-0.7.3-1.src.rock`, built via `scripts/abi3.mk` against
 LLVM/Clang 23.1, LLD, Node 26 with JSPI, CMake, `pkg-config`, and OpenSSL 3+,
 plus `wasi-sdk` 34 and Binaryen 133 for `titan-browser`). Full 7-stage offline
 self-hosting verification runs out-of-tree via:
@@ -39,7 +39,7 @@ and run via `titanc --test` on both native and `--target browser`
 (`scripts/check_*.mjs`).
 
 A bare Git checkout contains only `bootstrap/s1/` (not `bootstrap/verified/` or
-`distfiles/`), so running `make all` or `luarocks make titan-0.7.2-1.rockspec`
+`distfiles/`), so running `make all` or `luarocks make titan-0.7.3-1.rockspec`
 without a verified seed and `SEED_SHA256` fails with `Missing seed lock`. To
 build from a bare checkout on Linux x64, run `make bootstrap-distfiles`, run
 `make bootstrap-full` into an external workspace outside the checkout, copy and
@@ -47,7 +47,7 @@ verify `bootstrap/verified/`, export `SEED_SHA256`, and run `make all install`
 (and `make browser-sdk install-browser-sdk` for the browser SDK), as shown in
 [From a Git checkout](../language/installation.md#from-a-git-checkout).
 For release installs on Linux, macOS, or Windows, install the packed
-`titan-0.7.2-1.src.rock` and `titan-browser-0.7.2-1.src.rock` archives, which
+`titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock` archives, which
 embed the verified bundle and pinned `SEED_SHA256` lock.
 
 Use a distinct prefix and source copy for each concurrent repository build. A
@@ -158,7 +158,7 @@ runtime code that writes the stack through Lua internals is not checked.
 | `make browser-stdlib-audit` | Run `compiler_tests.browser_stdlib_audit_test` to audit native-vs-browser `titan.a` `TTMD` member names/statuses/test associations, excluded symbols, and synthetic import-allowlist rows. |
 | `make titan-stdlib-browser-test` | Build all browser-portable stdlib owners into one `--target browser --test` image, check closure and import allowlist via `scripts/check_browser_gate.lua`, run `browser-stdlib-audit`, and run under `TITAN_BROWSER_TEST_ENGINES` (default `node chromium`). |
 | `make titan-stdlib-lint` / `make titan-stdlib-browser-lint` | Lint the native or browser standard library and `spec/stdlib/titan` roots with `TITAN_LINT_FLAGS` (`--lint-enable=all --lint-deny=warnings --lint-deny=hints`); browser lint verifies full coverage via `scripts/check_browser_gate.lua lint-roots`. |
-| `make bootstrap-full` / `make bootstrap-check` / `make pack-source-rocks` | Run or verify the offline 7-stage ABI 3 fixed-point bootstrap proof and pack/audit `titan-0.7.2-1.src.rock` and `titan-browser-0.7.2-1.src.rock`. |
+| `make bootstrap-full` / `make bootstrap-check` / `make pack-source-rocks` | Run or verify the offline 7-stage ABI 3 fixed-point bootstrap proof and pack/audit `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock`. |
 | `make playground-sdk` / `make playground-provider` | Build the offline ABI 3 browser playground bundle (requires a **validation** browser SDK, `WASI_SDK_PATH`, and `TITAN_WASM_LLVM_WORKER` or `TITAN_WASM_LLVM_BUILD` unless staged in the SDK) or an extra lock-authenticated provider package. |
 | `lua -E spec/browser/build-delivery.lua OUT`, then `"$TITAN_NODE" spec/fixtures/browser_delivery/hosted.mjs --engine chromium --root OUT` | Build the browser chapter's complete application by its documented commands, then load it with `http-dev-server` in Playwright or under Node (`titan-browser-run --engine node --root OUT --js-test OUT/dod.test.mjs`). |
 | `lua scripts/doc_check.lua --clean-checkout --workspace WS --checkout "$PWD" --vite-root DIR doc/language/installation.md doc/language/browser-target.md` | Clean-checkout documentation gate: clone committed `HEAD`, install into `WS/prefix`, then run both chapters' marked commands. Needs `wasi-sdk` 34, Binaryen `version_133`, Node 26, Lua 5.4+, and absolute paths (`WS` must not exist). |
@@ -185,7 +185,7 @@ Because `titanc --incremental` certifies source objects, `--c-source` helpers,
 and final links by content and semantic interface digests rather than installed
 file timestamps or inodes, republishing an identical SDK (`make all install
 PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"` or reinstalling an identical
-packed `titan-0.7.2-1.src.rock`, which refreshes mtimes and inodes) followed by
+packed `titan-0.7.3-1.src.rock`, which refreshes mtimes and inodes) followed by
 `make titan-stdlib-test-build` or `make titan-native-coverage-build` reuses
 every certified module object, `--c-source` object, and final link without
 recompiling or relinking.

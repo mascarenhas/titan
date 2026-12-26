@@ -19,7 +19,7 @@ In Titan 0.7.0, the browser compiler pipeline lives in:
 
 * `lib/titan-browser/0.7/target.tpk` (`TPK\1`) + `sdk-files` receipt, built
   from `scripts/abi3.mk` / `scripts/bootstrap_sdk.mjs` and packaged by
-  `titan-browser-0.7.2-1.rockspec` (which also installs the decoupled offline
+  `titan-browser-0.7.3-1.rockspec` (which also installs the decoupled offline
   `.d.ts` generator `bin/titan-dts-gen` and `titan-compiler/{dts.lua,path.lua,dts/*.lua}`);
 * `src/titan-compiler/llvm/` + `src/bridge/{llvm_replay.c,clang.cpp,query.cpp}`:
   emit `wasm32-unknown-wasip1` relocatable objects directly via `TLB\1`/`TLE\2`
@@ -46,7 +46,7 @@ In Titan 0.7.0, the browser compiler pipeline lives in:
   `scripts/bootstrap_sdk.mjs`, `scripts/bootstrap_stage.mjs`,
   `scripts/pack_source_rocks.mjs`, `scripts/lua_browser.sh`, and
   `scripts/browser_imports.lua`: the ABI 3 browser build, target-pack, SDK,
-  and source-rock packaging pipeline used by `titan-browser-0.7.2-1.rockspec`
+  and source-rock packaging pipeline used by `titan-browser-0.7.3-1.rockspec`
   (which also installs `bin/titan-dts-gen` and `titan-compiler/dts*.lua`).
 
 The source label and the target name are both `browser`. `wasm32` is a
@@ -82,8 +82,8 @@ live Wasm toolchain.
 ### Bootstrap order
 
 Both the repository proof (`scripts/bootstrap_stage.mjs`) and the companion
-source rock `titan-browser-0.7.2-1.rockspec` (depending on `lua ~> 5.5`,
-`titan == 0.7.2-1`, `lpeglabel >= 1.6.2`, and `argparse >= 0.7.0`) use the
+source rock `titan-browser-0.7.3-1.rockspec` (depending on `lua ~> 5.5`,
+`titan == 0.7.3-1`, `lpeglabel >= 1.6.2`, and `argparse >= 0.7.0`) use the
 same ABI 3 pipeline in `scripts/abi3.mk`, `scripts/abi3_base.mjs`,
 `scripts/target_pack.mjs`, and `scripts/bootstrap_sdk.mjs`:
 
@@ -103,7 +103,7 @@ same ABI 3 pipeline in `scripts/abi3.mk`, `scripts/abi3_base.mjs`,
    `include/`, `sysroot/`, and the `sdk-files` transaction receipt) plus
    `bin/titan-dts-gen`.
 
-The main `titan-0.7.2-1.src.rock` stays completely independent of `wasi-sdk`
+The main `titan-0.7.3-1.src.rock` stays completely independent of `wasi-sdk`
 and Binaryen.
 
 ## The fork's `browser` target
@@ -216,7 +216,7 @@ the fork's `install-browser` with the selected tools and flags (the fork's
 configuration stamp rebuilds stale objects in its separate browser object
 directory), and verifies the installed archive again. Corrupt installed files
 are rebuilt from verified build outputs, never blessed by rewriting the record.
-The main `titan` rock (`luarocks make titan-0.7.2-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
+The main `titan` rock (`luarocks make titan-0.7.3-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
 
 ## Installed paths
 
@@ -248,7 +248,7 @@ that pages import directly (never embedded by `titanc`).
 
 ### Publishing the browser source rock
 
-`scripts/pack_source_rocks.mjs` packages `titan-browser-0.7.2-1.src.rock`
+`scripts/pack_source_rocks.mjs` packages `titan-browser-0.7.3-1.src.rock`
 (embedding the verified `bootstrap/verified/` portable seed, pinned
 `SEED_SHA256`, browser runtime assets, and archive utilities in
 `scripts/archive_util.lua` / `scripts/browser_extract_zip.lua`) for offline
@@ -271,7 +271,7 @@ inside `target.tpk` (`build-profile`), preventing mixed `production` and
 browser SDK (Lua browser archive, ABI 3 runtime archive, `target.tpk`,
 `titan-sqlite3-service.wasm`, JS/runner assets, 24-module `titan.a`, and
 28-module `titan-compiler.a`) into `<root>/lib/titan-browser/0.7/` via
-`titan-browser-0.7.2-1.rockspec` or the repository ABI 3 build targets.
+`titan-browser-0.7.3-1.rockspec` or the repository ABI 3 build targets.
 
 ## The browser standard library
 
@@ -2750,7 +2750,7 @@ module script; on Node, `titan-browser-node-worker.mjs` installs a scoped
 `titan-browser-run: harness failure: <detail>` (without usage). CLI
 option-parsing misuse prints `titan-browser-run: <detail>` and the usage to
 stderr and exits 2; `--help` prints the usage and `--version` prints
-`titan-browser-run: Titan 0.7.2 browser runner (Node 26+)`, both to stderr with
+`titan-browser-run: Titan 0.7.3 browser runner (Node 26+)`, both to stderr with
 exit 0. `FILE` must be a
 regular `.mjs` file beneath the root, which defaults to its directory. Stdout
 carries only program bytes; every runner diagnostic goes to stderr. The module
@@ -3296,11 +3296,11 @@ under `titan-compiler/dts/` (`lexer.lua`, `parser.lua`, `jsdoc.lua`,
 `naming.lua`, `lower.lua`, `emit_titan.lua`, `emit_js.lua`) form a decoupled,
 pure-Lua compiler pipeline with zero host I/O, zero dependency on the legacy
 0.6 Lua compiler, zero `lfs`, and zero `argparse`. In Titan 0.7.0,
-`titan-browser-0.7.2-1.rockspec` (via `scripts/abi3.mk`'s `install-browser-sdk`
+`titan-browser-0.7.3-1.rockspec` (via `scripts/abi3.mk`'s `install-browser-sdk`
 target) installs `scripts/titan-dts-gen` to `$(INST_BINDIR)/titan-dts-gen`
 and `titan-compiler/{dts.lua,path.lua,dts/*.lua}` under
 `$(INST_LUADIR)/titan-compiler/` (alongside `lpeglabel >= 1.6.2` and
-`argparse >= 0.7.0` rock dependencies), keeping the core `titan-0.7.2-1` rock
+`argparse >= 0.7.0` rock dependencies), keeping the core `titan-0.7.3-1` rock
 free of Lua compiler dependencies.
 
 ### Linear-time and browser-Lua-safe invariants
@@ -3391,7 +3391,7 @@ and Playwright browser runs:
   `scripts/bootstrap_stage.mjs` and `scripts/pack_source_rocks.mjs` verify
   byte-identical browser SDK (`lib/titan-browser/0.7/`) and portable Wasm
   compiler outputs across bootstrap stages and offline
-  `titan-browser-0.7.2-1.src.rock` installs.
+  `titan-browser-0.7.3-1.src.rock` installs.
 * **Browser standard library & Playwright gates:**
   the 24-module browser standard library suites under `titan-browser-run`
   (`--engine node` and `--engine chromium`), the reviewed Wasm import

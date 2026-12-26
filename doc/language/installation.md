@@ -68,7 +68,7 @@ LuaRocks itself is unmodified.
 | Requirement | Needed for |
 | --- | --- |
 | LLVM and Clang 23.1, LLD (`ld.lld`), `llvm-ar`, `llvm-ranlib`, `make` | Building Titan (`llvm-worker` and `query` host bridges), compiling C helpers (`--c-source`), and linking native executables and providers. |
-| Node 26+ with WebAssembly JSPI | Bootstrapping `titan-0.7.2-1.src.rock` and `titan-browser-0.7.2-1.src.rock` from the embedded portable compiler, and `titan-browser-run` (`TITAN_NODE` or `PATH`). |
+| Node 26+ with WebAssembly JSPI | Bootstrapping `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock` from the embedded portable compiler, and `titan-browser-run` (`TITAN_NODE` or `PATH`). |
 | CMake | Building bundled libuv. |
 | `curl` or `wget`, `tar`, `sha256sum` or `shasum` | Downloading, verifying, and unpacking sources. |
 | Readline development files | Lua's `linux-readline` and `macosx` targets. |
@@ -92,12 +92,12 @@ xcode-select --install
 brew install llvm cmake readline openssl@3 pkgconf
 ```
 
-The `titan-0.7.2-1.src.rock` source rock bundles the SHA-256-verified portable
+The `titan-0.7.3-1.src.rock` source rock bundles the SHA-256-verified portable
 WebAssembly bootstrap compiler (`bootstrap/verified/bundle/`) together with
 its pinned C dependency tarballs (libuv 1.53.0, llhttp 9.4.4, SQLite 3.54.1,
 and libbacktrace) and builds the self-hosted native compiler, runtime, and
 standard library offline without requiring a prior Titan installation.
-`titan-0.7.2-1.rockspec` depends only on `lua ~> 5.5`,
+`titan-0.7.3-1.rockspec` depends only on `lua ~> 5.5`,
 `luafilesystem >= 1.9.0`, and `luv >= 1.52.1`—it requires **no** legacy Lua
 compiler rocks (`lpeglabel`, `inspect`, or `argparse`).
 
@@ -113,7 +113,7 @@ layout.
   executable path, so executable-relative `!` paths follow a moved directory
   when `TITAN_ROOT` is unset. Set `TITAN_ROOT` explicitly if you split the
   compiler binary from its rocks tree.
-- **Versions and ABI 3:** Titan `0.7.2` uses library series `0.7` in paths
+- **Versions and ABI 3:** Titan `0.7.3` uses library series `0.7` in paths
   such as `lib/titan/0.7` and `TITAN_PATH_0_7`, and uses **ABI 3**. Patch
   releases in the same series share that namespace and stay compatible when
   the ABI (`TITAN_ABI_VERSION`), target-pack facts, and (for browser
@@ -131,10 +131,10 @@ layout.
 
 ### From a Git checkout
 
-There are two ways to build Titan 0.7.2 from source:
+There are two ways to build Titan 0.7.3 from source:
 
 1. **Packed release source rocks (recommended on Linux, macOS, and Windows):**
-   `titan-0.7.2-1.src.rock` and `titan-browser-0.7.2-1.src.rock` (installed via
+   `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock` (installed via
    `luarocks install titan` / `luarocks install titan-browser` or from local
    `.src.rock` archives) embed the verified `bootstrap/verified/` portable seed,
    pinned `SEED_SHA256` lock, and C dependency tarballs, so they build offline
@@ -223,7 +223,7 @@ building a standalone `liblua.a` to link into shared objects, compile it with
 
 ### Toolchain overrides and parallelism
 
-Titan 0.7.2 uses LLVM/Clang 23.1, LLD (`ld.lld`), and `llvm-ar` for C FFI
+Titan 0.7.3 uses LLVM/Clang 23.1, LLD (`ld.lld`), and `llvm-ar` for C FFI
 queries, `--c-source` C helpers, and linking. Override tool locations with
 `TITAN_CLANG`, `TITAN_LLD`, `TITAN_AR`, `TITAN_CLANG_RESOURCES`,
 `TITAN_LLVM_WORKER`, `TITAN_CLANG_WORKER`, and `TITAN_SYSTEM_INCLUDES` (see
@@ -255,7 +255,7 @@ own prefix:
 
 ```sh
 TITAN_BUILD_PROFILE=validation make lua luarocks PREFIX="$PWD/.lua-validation"
-TITAN_BUILD_PROFILE=validation .lua-validation/bin/luarocks install --force titan-0.7.2-1.src.rock
+TITAN_BUILD_PROFILE=validation .lua-validation/bin/luarocks install --force titan-0.7.3-1.src.rock
 ```
 
 The installed target pack (`lib/titan/0.7/target.tpk`) and
@@ -294,8 +294,8 @@ make browser-sdk PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"
 make install-browser-sdk PREFIX="$PREFIX"
 ```
 
-`titan-browser` (`titan-browser-0.7.2-1.src.rock`) depends on the matching
-`titan` release (`titan == 0.7.2-1`) plus `lpeglabel >= 1.6.2` and
+`titan-browser` (`titan-browser-0.7.3-1.src.rock`) depends on the matching
+`titan` release (`titan == 0.7.3-1`) plus `lpeglabel >= 1.6.2` and
 `argparse >= 0.7.0` for the bundled `titan-dts-gen` `.d.ts` binding generator.
 It inherits `TITAN_BUILD_PROFILE` (`production` by default; set
 `TITAN_BUILD_PROFILE=validation` for a validation prefix) and installs into
@@ -309,7 +309,7 @@ the active rocks tree (pass `--tree "$ROCKS_TREE"` for a
   locates `wasm-opt` from `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`,
   then `PATH`, and verifies exact Binaryen **133** (`version_133`).
 
-- `titan-browser-0.7.2-1.src.rock` builds the browser Lua archive, browser
+- `titan-browser-0.7.3-1.src.rock` builds the browser Lua archive, browser
   runtime, `target.tpk` pack, loader, storage worker, SQLite service, runner,
   24-module browser standard library (`titan.a`), and 28-module browser
   compiler library (`titan-compiler.a`) into `lib/titan-browser/0.7/`, and

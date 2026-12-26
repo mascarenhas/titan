@@ -196,7 +196,7 @@ function test_sdk_publish_timestamps_permissions_and_lua_preservation(_: test.Co
   run_installer_lua([[
 local installer = load_installer(false)
 local prefix = WORK .. "/SDK 'quoted'"
-local private = prefix .. "/lib/luarocks/rocks-5.5/titan/0.7.2-1"
+local private = prefix .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
 local payload = private .. "/titan-sdk"
 write(payload .. "/lib/titan/0.7/titan.so", "built provider")
 write(payload .. "/lib/titan/0.7/titan.so.dSYM/Contents/Resources/DWARF/titan.so", "debug symbols")
@@ -232,7 +232,7 @@ function test_sdk_windows_path_and_helper_guards(_: test.Context)
 local win = load_installer(true)
 -- 1. Rejects Windows backslash traversal before copying SDK files (L208).
 local prefix = WORK .. "/SDK"
-local private = prefix .. "/lib/luarocks/rocks-5.5/titan/0.7.2-1"
+local private = prefix .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
 write(private .. "/titan-sdk/lib/titan/0.7/include/..\\..\\escape.h", "escape")
 mkdir(prefix)
 local ok, msg = pcall(win.publish, private, prefix, prefix, prefix .. "/bin/luarocks.exe")
@@ -242,7 +242,7 @@ assert(lfs.symlinkattributes(prefix .. "/lib/titan/0.7") == nil)
 -- 2. Rejects a separate Windows tree before copying SDK files (L411).
 local lua_dir = WORK .. "/Lua"
 local separate = WORK .. "/separate tree"
-local priv2 = lua_dir .. "/lib/luarocks/rocks-5.5/titan/0.7.2-1"
+local priv2 = lua_dir .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
 write(priv2 .. "/titan-sdk/lib/titan/0.7/target.tpk", "pack")
 mkdir(lua_dir)
 ok, msg = pcall(win.publish, priv2, separate, lua_dir, lua_dir .. "/bin/luarocks.exe")
@@ -253,7 +253,7 @@ assert(lfs.symlinkattributes(separate .. "/lib/titan/0.7") == nil)
 --    and verifies exact CR+LF bin/titan-uninstall.bat rewrite & reinstall idempotence
 --    (pins the gsub-count fix; live Windows CMD execution remains Windows-pending).
 local p3 = WORK .. "/SDKWin"
-local priv3 = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.2-1"
+local priv3 = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
 write(priv3 .. "/titan-sdk/lib/titan/0.7/target.tpk", "pack")
 write(p3 .. "/bin/titanc.exe", "native titanc")
 local helper = p3 .. "/bin/titanc.lua"
@@ -293,7 +293,7 @@ local orig_exec = os.execute
 
 -- 1. Preserves external files when LuaRocks refuses dependency-breaking removal (L232).
 local p1 = WORK .. "/SDK1"
-local priv1 = p1 .. "/lib/luarocks/rocks-5.5/titan/0.7.2-1"
+local priv1 = p1 .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
 write(priv1 .. "/titan-sdk/lib/titan/0.7/titan.so", "provider")
 assert(installer.publish(priv1, p1, p1, p1 .. "/bin/luarocks"))
 local prog = WORK .. "/external tools/luarocks"
@@ -308,7 +308,7 @@ assert(removed == nil and msg:find("SDK files were preserved", 1, true), tostrin
 assert(read(p1 .. "/lib/titan/0.7/titan.so") == "provider")
 
 -- 2. Replaces installed files without mutating an already-open image inode (L284).
-local priv1b = p1 .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
+local priv1b = p1 .. "/lib/luarocks/rocks-5.5/titan/0.7.4-1"
 write(priv1b .. "/titan-sdk/lib/titan/0.7/titan.so", "replacement")
 write(priv1b .. "/titan-sdk/lib/titan/0.7/target.tpk", "pack")
 local open_img <close> = assert(io.open(p1 .. "/lib/titan/0.7/titan.so", "rb"))
@@ -319,7 +319,7 @@ assert(open_img:read("a") == "provider")
 -- 3. Rejects linked destination parents before publishing or removing (L256).
 local p2 = WORK .. "/SDK2"
 local outside = WORK .. "/outside"
-local priv2 = p2 .. "/lib/luarocks/rocks-5.5/titan/0.7.2-1"
+local priv2 = p2 .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
 write(priv2 .. "/titan-sdk/lib/titan/0.7/titan.a", "packaged")
 write(outside .. "/titan.a", "external owner")
 mkdir(p2 .. "/lib/titan")
@@ -337,8 +337,8 @@ assert(read(outside .. "/titan.a") == "external owner")
 
 -- 4. Removes stale paths on ABI 3 upgrade without touching unrelated files (L367).
 local p3 = WORK .. "/SDK3"
-local priv3a = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.2-1"
-local priv3b = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
+local priv3a = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
+local priv3b = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.4-1"
 write(priv3a .. "/titan-sdk/lib/titan/0.7/include/stale.h", "old")
 write(priv3a .. "/titan-sdk/lib/titan/0.7/target.tpk", "old pack")
 write(p3 .. "/include/unrelated.h", "other SDK")
@@ -353,7 +353,7 @@ assert(read(p3 .. "/include/unrelated.h") == "other SDK")
 local lua_p = WORK .. "/LuaOrig"
 local alias = WORK .. "/Lua alias"
 local sep = WORK .. "/separate tree"
-local priv4 = WORK .. "/rocks4/titan/0.7.2-1"
+local priv4 = WORK .. "/rocks4/titan/0.7.3-1"
 write(priv4 .. "/titan-sdk/lib/liblua.a", "packaged SDK")
 write(priv4 .. "/titan-sdk/src/lua-5.5.1/lua.h", "packaged internal")
 write(priv4 .. "/titan-sdk/lib/titan/0.7/target.tpk", "pack")
@@ -368,13 +368,13 @@ assert(read(sep .. "/lib/liblua.a") == "packaged SDK")
 assert(read(sep .. "/src/lua-5.5.1/lua.h") == "packaged internal")
 assert(read(lua_p .. "/lib/liblua.a") == "Lua owner")
 
--- 6. Captures EVERY installed native version (0.7.2-1 AND legacy 0.6.7-1) plus browser SDKs
+-- 6. Captures EVERY installed native version (0.7.3-1 AND legacy 0.6.7-1) plus browser SDKs
 --    before removal and cleans only Titan-owned files (L459).
 local p5 = WORK .. "/SDK5"
 local versions = p5 .. "/lib/luarocks/rocks-5.5/titan"
-local curr = versions .. "/0.7.2-1"
+local curr = versions .. "/0.7.3-1"
 local legacy = versions .. "/0.6.7-1"
-local brows = p5 .. "/lib/luarocks/rocks-5.5/titan-browser/0.7.2-1"
+local brows = p5 .. "/lib/luarocks/rocks-5.5/titan-browser/0.7.3-1"
 write(curr .. "/titan-sdk/lib/titan/0.7/titan.so", "native 0.7 so")
 write(curr .. "/titan-sdk/lib/titan/0.7/titan.a", "native 0.7 a")
 write(curr .. "/titan-sdk/lib/titan/0.7/titan.so.ttin", "native bodies")
@@ -410,7 +410,7 @@ local bf_removed, bf_msg = installer.uninstall(curr)
 os.execute = orig_exec
 assert(bf_removed == nil and bf_msg:find("SDK files were preserved", 1, true), tostring(bf_msg))
 assert(#fail_cmds == 1 and fail_cmds[1]:find("remove", 1, true) and fail_cmds[1]:find("titan-browser", 1, true) and
-  not fail_cmds[1]:find("--force", 1, true) and not fail_cmds[1]:find("0.7.2-1", 1, true),
+  not fail_cmds[1]:find("--force", 1, true) and not fail_cmds[1]:find("0.7.3-1", 1, true),
   tostring(fail_cmds[1]))
 assert(read(p5 .. "/lib/titan/0.7/titan.so") == "native 0.7 so")
 assert(read(p5 .. "/lib/titan-browser/0.7/titan.a") == "browser 0.7 a")
@@ -420,7 +420,7 @@ local cmds = {}
 os.execute = function(cmd)
   cmds[#cmds + 1] = cmd
   assert(cmd:find("--tree", 1, true) and cmd:find("remove", 1, true) and
-    not cmd:find("--force", 1, true) and not cmd:find("0.7.2-1", 1, true), tostring(cmd))
+    not cmd:find("--force", 1, true) and not cmd:find("0.7.3-1", 1, true), tostring(cmd))
   if #cmds == 1 then
     assert(cmd:find("titan-browser", 1, true), tostring(cmd))
     remove_tree(browser_dir)
@@ -450,7 +450,7 @@ assert(read(p5 .. "/include/openssl/ssl.h") == "third-party SSL")
 
 -- 7. Reports actionable recovery when a native image stays locked after LuaRocks removal (L300).
 local p6 = WORK .. "/SDK6"
-local priv6 = p6 .. "/lib/luarocks/rocks-5.5/titan/0.7.2-1"
+local priv6 = p6 .. "/lib/luarocks/rocks-5.5/titan/0.7.3-1"
 local locked = p6 .. "/lib/titan/0.7/titan.so"
 write(priv6 .. "/titan-sdk/lib/titan/0.7/titan.so", "locked image")
 assert(installer.publish(priv6, p6, p6, p6 .. "/bin/luarocks"))
@@ -483,7 +483,7 @@ local function fresh()
   local root = WORK .. "/" .. next_id("m")
   local prefix = root .. "/SDK"
   local rocks = prefix .. "/lib/luarocks/rocks-5.5"
-  local sdk = rocks .. "/titan/0.7.2-1"
+  local sdk = rocks .. "/titan/0.7.3-1"
   write(sdk .. "/installer/location.lua", string.format(
     "return { tree = %q, lua_dir = %q, luarocks = %q }\n", prefix, prefix, "unused"))
   local function stage(rock, rel, value, ver)
@@ -673,7 +673,7 @@ local function fresh(with_browser_sdk)
   local root = WORK .. "/" .. next_id("b")
   local prefix = root .. "/SDK"
   local rocks = prefix .. "/lib/luarocks/rocks-5.5"
-  local sdk = rocks .. "/titan/0.7.2-1"
+  local sdk = rocks .. "/titan/0.7.3-1"
   write(sdk .. "/installer/location.lua", string.format(
     "return { tree = %q, lua_dir = %q, luarocks = %q }\n", prefix, prefix, "unused"))
   copy_file(ABI3 .. "/bin/titanc", prefix .. "/bin/titanc", 493)
