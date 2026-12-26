@@ -1,0 +1,545 @@
+-- Recipes of a published library, in a file next to it: `<library>.ttin`. The
+-- file is only a hint. It has to name the exact library it came with, and every
+-- body in it is rebuilt, verified and encoded again before anyone copies it.
+-- Whatever is wrong with it, the library works as if the file were not there.
+local const sidecar_magic = "TTIN\1"
+local const sidecar_version = 1
+--- Limits of one file, and of all the files that one build reads.
+const sidecar_bytes = 1 << 20
+const sidecar_build_bytes = 16 << 20
+const sidecar_build_ops = 65536
+local const sidecar_recipes = 1024
+local const sidecar_edges = 4096
+
+--- The recipes of one module, still encoded.
+record Section
+  const name: string
+  const bytes: string
+  const digest: string
+  const ops: integer
+end
+
+record Sidecar
+  const sections: {string: Section}
+  -- What decoding all of it can cost.
+  const ops: integer
+end
+
+local record Malformed end
+
+local record Reader
+  const bytes: string
+  position: integer
+end
+
+local function Reader:take(size: integer): string
+  const first = self.position
+  if size > #self.bytes - first + 1 then raise Malformed() end
+  self.position = first + size
+  return strings.sub(self.bytes, first, first + size - 1)
+end
+
+local function Reader:tag(): integer return strings.byte(self:take(1)) end
+local function Reader:number(): integer
+  const n: integer = strings.unpack("<I4", self:take(4))
+  return n
+end
+local function Reader:text(): string return self:take(self:number()) end
+local function Reader:flag(): boolean
+  const n = self:tag()
+  if n > 1 then raise Malformed() end
+  return n == 1
+end
+local function Reader:done() if self.position ~= #self.bytes + 1 then raise Malformed() end end
+
+--- Encode the recipes of a library's modules, or nil if there are none.
+function encode_catalogs(names: const {string}, catalogs: {string: Catalog}): string?
+  const out = strings.writer()
+  defer out:close()
+  const sorted: {string} = {}
+  for i = 1, #names do
+    local j = #sorted
+    while j > 0 and names[i] < sorted[j] do sorted[j + 1] = sorted[j]; j = j - 1 end
+    sorted[j + 1] = names[i]
+  end
+  local modules, total, calls, size = 0, 0, 0, 0
+  for i = 1, #sorted do
+    const catalog? = catalogs[sorted[i]]
+    if catalog and #catalog.recipes > 0 then
+      const recipes = catalog.recipes
+      const part = strings.writer()
+      defer part:close()
+      local ops, edges = 0, 0
+      for j = 1, #recipes do ops, edges = ops + recipes[j].ops, edges + #recipes[j].calls end
+      part:write(strings.pack("<s4I4I4I4", sorted[i], ops, edges, #recipes))
+      for j = 1, #recipes do part:write(strings.pack("<s4s4", recipes[j].key, recipes[j].bytes)) end
+      const section = part:drain()
+      -- A module that no longer fits is left out. The margin is for the header.
+      if total + #recipes <= sidecar_recipes and calls + edges <= sidecar_edges and
+         size + #section + 1024 <= sidecar_bytes then
+        modules, total, calls, size = modules + 1, total + #recipes, calls + edges, size + #section + 4
+        out:write(strings.pack("<s4", section))
+      end
+    end
+  end
+  if modules == 0 then return nil end
+  return strings.pack("<I4", modules) .. out:drain()
+end
+
+--- The file for a library with this SHA-256 digest.
+function sidecar_file(spec: target.TargetSpec, library: string, encoded: string): string
+  return sidecar_magic .. strings.pack("<I2s4s4s4", sidecar_version, spec.triple, spec.abi_key, library) .. encoded
+end
+
+--- Open the file of a library with this SHA-256 digest. Nil if it does not
+-- belong to that library or breaks a limit.
+function read_sidecar(bytes: string, spec: target.TargetSpec, library: string): Sidecar?
+  const expected = sidecar_file(spec, library, "")
+  if #bytes > sidecar_bytes or strings.sub(bytes, 1, #expected) ~= expected then return nil end
+  const reader = Reader(bytes, #expected + 1)
+  const sections: {string: Section} = {}
+  local total, recipes, edges = 0, 0, 0
+  for _ = 1, reader:number() do
+    const section = reader:text()
+    const head = Reader(section, 1)
+    const name, ops = head:text(), head:number()
+    edges, recipes, total = edges + head:number(), recipes + head:number(), total + ops
+    if sections[name] or edges > sidecar_edges or recipes > sidecar_recipes then return nil end
+    sections[name] = Section(name, section, sha256.digest(section), ops)
+  end
+  reader:done()
+  return Sidecar(sections, total)
+catch
+  if error is Malformed then return nil end
+  raise
+end
+
+local function find_function(view: types.InterfaceSnapshot, name: string): types.Callable?
+  for i = 1, #view.exports do
+    case view.exports[i]
+    when func(symbol) then if symbol:qualified_name() == name then return symbol end
+    when record_type(_, _, _, constructor) then
+      if constructor and constructor:qualified_name() == name then return constructor end
+    end
+  end
+  return nil
+end
+
+local record PublicRecord
+  const owner: types.Owner
+  const fields: const {types.Field}
+  const literal: boolean
+  const constructor: types.Callable?
+end
+
+local function find_record(view: types.InterfaceSnapshot, name: string): PublicRecord?
+  for i = 1, #view.exports do
+    case view.exports[i]
+    when record_type(owner, fields, literal, constructor, scheme) then
+      if owner.name == name and not scheme then return PublicRecord(owner, fields, literal, constructor) end
+    end
+  end
+  return nil
+end
+
+-- What the bodies of one module refer to.
+local record Decoder
+  const view: types.InterfaceSnapshot
+  const views: function(string): types.InterfaceSnapshot?
+  const file: source.SourceFile
+  const shapes: {string: PublicRecord}
+  const own_shapes: {PublicRecord}
+  const requirements: {types.Requirement}
+  const required: {string: types.Callable}
+  -- Operations that the section still has left.
+  ops: integer
+end
+
+local function Decoder:interface(module: string): types.InterfaceSnapshot
+  if module == self.view.name then return self.view end
+  const imports = self.view.imports
+  for i = 1, #imports do
+    if imports[i].name == module then
+      const view? = self.views(module)
+      if view then return view end
+    end
+  end
+  raise Malformed()
+end
+
+local function Decoder:shape(module: string, name: string): PublicRecord
+  const key = module .. "\0" .. name
+  const known? = self.shapes[key]
+  if known then return known end
+  const shape? = find_record(self:interface(module), name)
+  if not shape then raise Malformed() end
+  self.shapes[key] = shape
+  if module == self.view.name then self.own_shapes[#self.own_shapes + 1] = shape
+  else
+    self.requirements[#self.requirements + 1] = types.Requirement.record_shape(shape.owner, shape.fields, shape.literal, nil)
+  end
+  return shape
+end
+
+local function Decoder:callee(module: string, name: string): types.Callable
+  const key = module .. "\0" .. name
+  const known? = self.required[key]
+  if known then return known end
+  const symbol? = find_function(self:interface(module), name)
+  if not symbol or module == self.view.name then raise Malformed() end
+  self.required[key] = symbol
+  self.requirements[#self.requirements + 1] = types.Requirement.callable(symbol, nil)
+  return symbol
+end
+
+-- Reads what Encoder writes, in the same order.
+local record BodyReader
+  const reader: Reader
+  const owner: Decoder
+  const span: source.Span
+  const symbol: types.Callable
+  const calls: {types.Callable}
+  const defs: {tir.Def}
+  const homes: {tir.Home}
+  const blocks: {tir.Block}
+  ops: integer
+end
+
+local function BodyReader:shape(): PublicRecord
+  const module = self.reader:text()
+  return self.owner:shape(module, self.reader:text())
+end
+
+local function BodyReader:type(nested: boolean?): types.Type
+  const tag = self.reader:tag()
+  if tag == 1 then return types.Type.nil_type()
+  elseif tag == 2 then return types.Type.boolean()
+  elseif tag == 3 then return types.Type.integer()
+  elseif tag == 4 then return types.Type.float()
+  elseif tag == 5 then return types.Type.string()
+  elseif tag == 6 then return types.Type.value()
+  elseif tag == 7 and not nested then
+    const inner = self:type(true)
+    if not scalar(inner) then raise Malformed() end
+    return types.Type.option(inner)
+  elseif tag == 8 then return types.Type.nominal(self:shape().owner, {})
+  else raise Malformed() end
+end
+
+local function BodyReader:define(): tir.Def
+  const def = tir.Def(self:type(), nil, self.span)
+  self.defs[#self.defs + 1] = def
+  return def
+end
+
+local function BodyReader:defines(): const {tir.Def}
+  const result: {tir.Def} = {}
+  for i = 1, self.reader:number() do result[i] = self:define() end
+  return result as const {tir.Def}
+end
+
+local function BodyReader:use(): tir.Def
+  const def? = self.defs[self.reader:number()]
+  if not def then raise Malformed() end
+  return def
+end
+
+local function BodyReader:uses(): const {tir.Def}
+  const result: {tir.Def} = {}
+  for i = 1, self.reader:number() do result[i] = self:use() end
+  return result as const {tir.Def}
+end
+
+local function BodyReader:home(): tir.Home
+  const id = self.reader:number()
+  if id > 0 then
+    const known? = self.homes[id]
+    if not known then raise Malformed() end
+    return known
+  end
+  local kind = tir.HomeKind.root_slot()
+  const tag = self.reader:tag()
+  if tag == 1 then
+  elseif tag == 2 then kind = tir.HomeKind.tail_backing(nil)
+  else raise Malformed() end
+  const home = tir.Home(self:type(), kind, self.span)
+  self.homes[#self.homes + 1] = home
+  return home
+end
+
+local function BodyReader:constant(): types.Constant
+  const tag = self.reader:tag()
+  if tag == 1 then return types.Constant.nil_value()
+  elseif tag == 2 then return types.Constant.boolean(false)
+  elseif tag == 3 then return types.Constant.boolean(true)
+  elseif tag == 4 then
+    const n: integer = strings.unpack("<i8", self.reader:take(8))
+    return types.Constant.integer(n)
+  elseif tag == 5 then
+    const x: float = strings.unpack("<d", self.reader:take(8))
+    return types.Constant.float(x)
+  else raise Malformed() end
+end
+
+local function BodyReader:arithmetic(): tir.Arithmetic
+  const tag = self.reader:tag()
+  if tag == 1 then return tir.Arithmetic.add()
+  elseif tag == 2 then return tir.Arithmetic.sub()
+  elseif tag == 3 then return tir.Arithmetic.mul()
+  elseif tag == 4 then return tir.Arithmetic.div()
+  elseif tag == 5 then return tir.Arithmetic.bit_or()
+  elseif tag == 6 then return tir.Arithmetic.bit_xor()
+  elseif tag == 7 then return tir.Arithmetic.bit_and()
+  elseif tag == 8 then return tir.Arithmetic.shl()
+  elseif tag == 9 then return tir.Arithmetic.shr()
+  else raise Malformed() end
+end
+
+local function BodyReader:predicate(): tir.Predicate
+  const tag = self.reader:text()
+  if tag == "==" then return tir.Predicate.eq()
+  elseif tag == "~=" then return tir.Predicate.ne()
+  elseif tag == "<" then return tir.Predicate.lt()
+  elseif tag == "<=" then return tir.Predicate.le()
+  elseif tag == ">" then return tir.Predicate.gt()
+  elseif tag == ">=" then return tir.Predicate.ge()
+  else raise Malformed() end
+end
+
+local function BodyReader:unary(): tir.Unary
+  const tag = self.reader:tag()
+  if tag == 1 then return tir.Unary.negate()
+  elseif tag == 2 then return tir.Unary.logical_not()
+  elseif tag == 3 then return tir.Unary.bit_not()
+  else raise Malformed() end
+end
+
+local function BodyReader:conversion(): types.Conversion
+  const tag = self.reader:tag()
+  if tag == 1 then return types.Conversion.identity()
+  elseif tag == 2 then return types.Conversion.int_to_float()
+  elseif tag == 3 then return types.Conversion.test(self:type())
+  elseif tag == 4 then return types.Conversion.wrap(self:type())
+  else raise Malformed() end
+end
+
+local function BodyReader:tail(): types.Type
+  const element? = self.symbol.declared.vararg
+  if not element then raise Malformed() end
+  return element
+end
+
+local function BodyReader:field(owner: tir.Def): types.Field
+  const reader = self.reader
+  const name = reader:text()
+  reader:number()
+  reader:tag()
+  self:type()
+  case owner.ty
+  when nominal(id) then
+    const fields = self.owner:shape(id.module, id.name).fields
+    for i = 1, #fields do if fields[i].name == name then return fields[i] end end
+  end
+  raise Malformed()
+end
+
+local function BodyReader:op(): tir.Op
+  self.ops, self.owner.ops = self.ops + 1, self.owner.ops - 1
+  if self.ops > recipe_ops or self.owner.ops < 0 then raise Malformed() end
+  const reader = self.reader
+  const kind = reader:tag()
+  if kind == 1 then return tir.Op.constant(self:constant())
+  elseif kind >= 2 and kind <= 7 then
+    const a, b = self:use(), self:use()
+    if kind == 2 then return tir.Op.add_wrap(a, b)
+    elseif kind == 3 then return tir.Op.sub_wrap(a, b)
+    elseif kind == 4 then return tir.Op.mul_wrap(a, b)
+    elseif kind == 5 then return tir.Op.less_signed(a, b)
+    elseif kind == 6 then return tir.Op.arithmetic(self:arithmetic(), a, b)
+    else return tir.Op.compare(self:predicate(), a, b, types.Comparison.numeric()) end
+  elseif kind == 8 then
+    const input = self:use()
+    return tir.Op.unary(self:unary(), input)
+  elseif kind == 9 then return tir.Op.is_nil(self:use())
+  elseif kind == 10 then
+    const first, last, step = self:use(), self:use(), self:use()
+    local mode = types.Step.floating()
+    case first.ty when integer() then mode = types.Step.integer() end
+    return tir.Op.for_init(first, last, step, mode)
+  elseif kind == 11 then
+    const index, last, step = self:use(), self:use(), self:use()
+    return tir.Op.for_step(index, last, step, self:use())
+  elseif kind == 20 then
+    const input = self:use()
+    return tir.Op.convert(input, self:conversion(), nil)
+  elseif kind == 21 then return tir.Op.gc_poll()
+  elseif kind == 22 then return tir.Op.dots_count(nil)
+  elseif kind == 23 then return tir.Op.run_range(tir.RunSource.dots(nil), self:type(), nil, nil)
+  elseif kind == 24 then
+    const first, count, index = self:use(), self:use(), self:use()
+    return tir.Op.run_read(tir.Run(tir.RunSource.dots(nil), self:tail(), first, count), index, false)
+  elseif kind == 25 then
+    const home = self:home()
+    return tir.Op.pack(home, self:uses(), nil)
+  elseif kind == 26 then
+    const symbol? = self.calls[reader:number()]
+    if not symbol then raise Malformed() end
+    local receiver: tir.Def?, input: tir.Home?
+    if reader:flag() then receiver = self:use() end
+    const arguments = self:uses()
+    if reader:flag() then input = self:home() end
+    return tir.Op.direct(symbol, receiver, arguments, nil, input, nil)
+  elseif kind == 27 then
+    const owner = self:use()
+    return tir.Op.field_read(owner, self:field(owner))
+  elseif kind == 28 then
+    const owner = self:shape().owner
+    return tir.Op.alloc_record(owner, self:uses())
+  elseif kind == 29 then
+    const home = self:home()
+    return tir.Op.store(home, self:use())
+  elseif kind == 30 then return tir.Op.root_clear(self:home())
+  elseif kind == 31 then return tir.Op.keep_alive(self:use())
+  else raise Malformed() end
+end
+
+local function BodyReader:edge(): tir.Edge
+  const block? = self.blocks[self.reader:number()]
+  if not block then raise Malformed() end
+  return tir.Edge(block, self:uses())
+end
+
+local function BodyReader:exit(): tir.ExitEdge?
+  if not self.reader:flag() then return nil end
+  const produced = self:defines()
+  return tir.ExitEdge(produced, self:edge())
+end
+
+local function BodyReader:term(): tir.Term
+  const tag = self.reader:tag()
+  if tag == 1 then return tir.Term.jump(self:edge())
+  elseif tag == 2 then
+    const condition, yes = self:use(), self:edge()
+    return tir.Term.branch(condition, yes, self:edge())
+  elseif tag == 3 then
+    const op, normal? = self:op(), self:exit()
+    if not normal then raise Malformed() end
+    const failure? = self:exit()
+    local abandon: tir.Edge?
+    if self.reader:flag() then abandon = self:edge() end
+    return tir.Term.invoke(op, normal, failure, abandon, self.span)
+  elseif tag == 4 then return tir.Term.ret(self:uses())
+  elseif tag == 5 then
+    const failure = self:use()
+    return tir.Term.propagate(failure, self:use())
+  elseif tag == 6 then return tir.Term.unwind()
+  elseif tag == 7 then return tir.Term.unreachable()
+  else raise Malformed() end
+end
+
+local function BodyReader:body(): tir.Func
+  const reader = self.reader
+  const total = reader:number()
+  if total < 1 or total > recipe_blocks then raise Malformed() end
+  for i = 1, total do self.blocks[i] = tir.Block(self.span) end
+  for i = 1, total do
+    const parameters = self:defines()
+    const code: {tir.Inst} = {}
+    for j = 1, reader:number() do
+      const op = self:op()
+      code[j] = tir.Inst(self:defines(), op, self.span)
+    end
+    self.blocks[i]:seal(tir.Body(parameters, code as const {tir.Inst}, self:term(), nil, nil, nil))
+  end
+  reader:done()
+  return tir.Func(self.symbol, tir.Role.body(), nil, self.blocks[1], self.blocks as const {tir.Block},
+                  self.homes as const {tir.Home}, {})
+end
+
+-- The keys and the signature are only skipped: they come out again when the
+-- finished body is encoded, and then all bytes have to match.
+local function Decoder:recipe(bytes: string): tir.Func
+  if #bytes > recipe_bytes then raise Malformed() end
+  const reader = Reader(bytes, 1)
+  reader:take(#key_domain + 4)
+  reader:text()
+  reader:text()
+  const module = reader:text()
+  const symbol? = find_function(self.view, reader:text())
+  if module ~= self.view.name or not symbol then raise Malformed() end
+  reader:text()
+  reader:text()
+  const body = BodyReader(reader, self, source.Span(self.file, 1, 1), symbol, {}, {}, {}, {}, 0)
+  if reader:flag() then body:type() end
+  for _ = 1, reader:number() do body:type() end
+  if reader:flag() then body:type() end
+  for _ = 1, reader:number() do body:type() end
+  for i = 1, reader:number() do
+    const owner = reader:text()
+    body.calls[i] = self:callee(owner, reader:text())
+    reader:text()
+    reader:text()
+  end
+  return body:body()
+end
+
+-- A module that contains nothing but the decoded functions.
+local function Decoder:module(spec: target.TargetSpec, functions: const {tir.Func}): tir.TirModule
+  const view = self.view
+  const built: {types.Callable: boolean} = {}
+  for i = 1, #functions do built[functions[i].symbol] = true end
+  const exports: {types.Export} = {}
+  for i = 1, #self.own_shapes do
+    const shape = self.own_shapes[i]
+    local constructor: types.Callable?
+    if shape.constructor and built[shape.constructor] then
+      constructor = shape.constructor
+      built[shape.constructor] = nil
+    end
+    exports[i] = types.Export.record_type(shape.owner, shape.fields, shape.literal, constructor, nil)
+  end
+  for i = 1, #functions do
+    if built[functions[i].symbol] then exports[#exports + 1] = types.Export.func(functions[i].symbol) end
+  end
+  const declared = types.InterfaceSnapshot(view.name, view.abi_key, exports as const {types.Export}, view.imports,
+                                           {}, {}, {}, nil)
+  return tir.TirModule(view.name, spec, tir.Phase.semantic(), declared, self.requirements as const {types.Requirement},
+                       functions, nil, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, false)
+end
+
+--- Rebuild the recipes of a module. `view` is the interface that the library
+-- gives the module, and `views` finds those of its imports. The result holds nil
+-- if any of the recipes is not exactly what an optimizer could have written.
+function Section:decode(spec: target.TargetSpec, view: types.InterfaceSnapshot,
+                        views: function(string): types.InterfaceSnapshot?,
+                        cancel: diagnostic.Cancel): diagnostic.Result<|Catalog?|>
+  const reader = Reader(self.bytes, 1)
+  if reader:text() ~= view.name then raise Malformed() end
+  const ops, edges, total = reader:number(), reader:number(), reader:number()
+  const decoder = Decoder(view, views, source.SourceFile(view.name, view.name, "", 0), {}, {}, {}, {}, ops)
+  const keys: {string}, encoded: {string}, functions: {tir.Func} = {}, {}, {}
+  for i = 1, total do
+    if cancel:cancelled() then return diagnostic.Result.cancelled() end
+    keys[i], encoded[i] = reader:text(), reader:text()
+    functions[i] = decoder:recipe(encoded[i])
+  end
+  reader:done()
+  const ir = decoder:module(spec, functions as const {tir.Func})
+  case verifier.semantic(ir, cancel)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed() then return diagnostic.Result.ok(nil)
+  end
+  const catalog = open_unit(ir, disabled(), Stats(0, 0, 0, 0, 0, 0, 0, 0, 0)):catalog()
+  if #catalog.recipes ~= total then return diagnostic.Result.ok(nil) end
+  local spent, called = 0, 0
+  for i = 1, total do
+    const recipe = catalog.recipes[i]
+    if recipe.key ~= keys[i] or recipe.bytes ~= encoded[i] then return diagnostic.Result.ok(nil) end
+    spent, called = spent + recipe.ops, called + #recipe.calls
+  end
+  if spent ~= ops or called ~= edges then return diagnostic.Result.ok(nil) end
+  return diagnostic.Result.ok(catalog)
+catch
+  if error is Malformed then return diagnostic.Result.ok(nil) end
+  raise
+end

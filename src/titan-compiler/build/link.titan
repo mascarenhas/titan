@@ -142,6 +142,35 @@ local function Transaction:program(name: string, inputs: const {string}, cancel:
   self:execute(Command.program(exported, native_links, providers, nil), inputs, self:reserve(filename), cancel, progress)
 end
 
+-- Write the companion of each library just linked, or remove what an earlier
+-- build left there. It names the library's digest, so it comes last.
+local function Transaction:sidecars(encoded: string?): diagnostic.Result<|boolean|>
+  return guarded<|boolean|>(diagnostic.Stage.link(), self.root, function(): boolean
+    const files = resolver.filesystem()
+    const libraries: {string: boolean} = {}
+    for i = 1, #self.link_outputs do
+      if not self.link_outputs[i].is_dir then libraries[self.link_outputs[i].path] = true end
+    end
+    for i = 1, #self.pending do
+      const entry = self.pending[i]
+      const staged? = entry.staged
+      if staged and libraries[entry.final] then
+        checkpoint(self.cancel)
+        const filename = entry.final .. sidecar_suffix
+        if encoded then
+          const digest = sha256.digest(take(files:read(staged, file_limit)))
+          fs.write_file(self:reserve(filename), opt.sidecar_file(self.host.pack.spec, digest, encoded))
+          self.link_outputs[#self.link_outputs + 1] = LinkOutput(filename, false, false)
+        else
+          const old? = fs.lstat(filename)
+          if old and old.kind == "file" then self:retire(filename) end
+        end
+      end
+    end
+    return true
+  end)
+end
+
 function Transaction:link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                           image_key: string?, exported: const {types.LinkInput},
                           support: (const {backend.ObjectFile})?,

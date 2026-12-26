@@ -433,6 +433,7 @@ end
 
 local function Job:finish(): Report
   self:plan()
+  self:read_sidecars()
   local support: Support?
   if self.request.support then support = self:read_support(self.request.support) end
   local extra: ExtraObjects?
@@ -532,6 +533,11 @@ local function Job:finish(): Report
       take(self.stage:link(product, self.roots, self.inputs as const {string}, self.cancel, key,
                            exported, support and support.members, self.request.native_links,
                            self.request.test_build, provider_archives, progress, cov_out))
+      case product
+      when library() then
+        const stage = self.stage
+        if stage is Transaction then take<|boolean|>((stage as Transaction):sidecars(self:sidecar())) end
+      end
       link_ok = true
       if progress and #link_name > 0 then progress:link_done(link_name) end
     end
@@ -731,7 +737,7 @@ function run_with(files: resolver.Files, source_roots: const {string}, binary_ro
     reused = {}, inputs = {}, link_key = sha256.Context(), runner_source = runner_source,
     synthetic_name = synthetic_name, coverage_target = coverage_target,
     coverage_selected = cov_selected, coverage_modules = cov_modules,
-    synthetic_item = nil, bodies = Bodies({}, {}), recipes = {}, entry = nil, link = true,
+    synthetic_item = nil, bodies = Bodies({}, {}, {}, {}, {}), recipes = {}, entry = nil, link = true,
   }
   return diagnostic.Result.ok(job:finish())
 catch

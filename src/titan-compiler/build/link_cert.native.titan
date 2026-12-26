@@ -114,16 +114,22 @@ local function expected_outputs(root: string, product: Product, roots: const {st
   case product
   when library() then
     const stem = canonical_leaf(path.join(root, slash(common_prefix(roots))))
+    local libraries: const {string} = {stem .. ".a", stem .. ".so"}
+    const items: {LinkOutput} = {}
     case format
-    when coff() then return {LinkOutput(stem .. ".dll", false, false)}
-    when wasm() then return {LinkOutput(stem .. ".a", false, false)}
-    when macho() then
-      return sort_outputs({
-        LinkOutput(stem .. ".a", false, false),
-        LinkOutput(stem .. ".so", false, false),
-        LinkOutput(stem .. ".so.dSYM", false, true),
-      })
-    else return sort_outputs({LinkOutput(stem .. ".a", false, false), LinkOutput(stem .. ".so", false, false)}) end
+    when coff() then libraries = {stem .. ".dll"}
+    when wasm() then libraries = {stem .. ".a"}
+    when macho() then items[1] = LinkOutput(stem .. ".so.dSYM", false, true)
+    end
+    const companions = row_count == #items + 2 * #libraries
+    for i = 1, #libraries do
+      const filename = libraries[i]
+      items[#items + 1] = LinkOutput(filename, false, false)
+      if companions then items[#items + 1] = LinkOutput(filename .. sidecar_suffix, false, false)
+      -- Left by a build that had recipes to offer.
+      elseif fs.lstat(filename .. sidecar_suffix) then return nil end
+    end
+    return sort_outputs(items)
   when program(filename) then
     case format
     when wasm() then

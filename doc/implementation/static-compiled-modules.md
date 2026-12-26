@@ -163,3 +163,8 @@ native and browser providers via `titanc --check-provider -T <target>
 --target-pack <dir>` before writing into `lib/titan/0.7/` or
 `lib/titan-browser/0.7/` and record every installed path in `sdk-files` for
 clean removal by `titan-uninstall`.
+
+A provider can have a companion `<provider>.ttin` with [bodies that importers may
+copy](driver.md#bodies-from-other-modules). It is a separate file that the provider
+does not depend on: objects, archives, shared libraries and `target.tpk` never
+contain or mention it.

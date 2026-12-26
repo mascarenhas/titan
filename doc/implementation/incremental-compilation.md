@@ -118,6 +118,14 @@ no copied body changed. The key never depends on which objects were reused, and 
 reused module's bodies are derived again from its source, so an incremental build
 produces the same objects as a clean one. Without the optimizer, keys do not change.
 
+For a module of an installed library, the recipe hashes its part of the library's
+[`.ttin` file](driver.md#bodies-from-other-modules) (`titan.bodies.library.1`), the
+interfaces of the modules it imports, and in turn what those offer. It counts only
+if the build accepted the file, so adding, removing or damaging a file, or running
+into a limit, recompiles exactly the modules that could have copied from it. An
+incremental library build writes the same `.ttin` files as a clean one, and the
+final-link record covers them.
+
 ### Compiler-owned root relocation
 
 Because `pack.build_key` depends on sealed asset digests rather than the

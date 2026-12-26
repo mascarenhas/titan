@@ -377,12 +377,16 @@ local legacy = versions .. "/0.6.7-1"
 local brows = p5 .. "/lib/luarocks/rocks-5.5/titan-browser/0.7.2-1"
 write(curr .. "/titan-sdk/lib/titan/0.7/titan.so", "native 0.7 so")
 write(curr .. "/titan-sdk/lib/titan/0.7/titan.a", "native 0.7 a")
+write(curr .. "/titan-sdk/lib/titan/0.7/titan.so.ttin", "native bodies")
 write(curr .. "/titan-sdk/lib/titan/0.7/target.tpk", "native 0.7 tpk")
 write(curr .. "/titan-sdk/bin/titanc", "launcher")
 write(brows .. "/titan-sdk/lib/titan-browser/0.7/titan.a", "browser 0.7 a")
+write(brows .. "/titan-sdk/lib/titan-browser/0.7/titan.a.ttin", "browser bodies")
 write(brows .. "/titan-sdk/lib/titan-browser/0.7/target.tpk", "browser 0.7 tpk")
 assert(installer.publish(curr, p5, p5, p5 .. "/bin/luarocks"))
 assert(installer.publish(brows, p5, p5, p5 .. "/bin/luarocks"))
+assert(read(p5 .. "/lib/titan/0.7/titan.so.ttin") == "native bodies")
+assert(read(p5 .. "/lib/titan-browser/0.7/titan.a.ttin") == "browser bodies")
 -- Co-installed prior native version 0.6.7-1 with its own location.lua + legacy browser SDK files.
 write(legacy .. "/titan-sdk/lib/titan/0.6/titan.so", "legacy 0.6 provider")
 write(legacy .. "/installer/location.lua", string.format(
@@ -430,6 +434,8 @@ assert(installer.uninstall(curr))
 os.execute = orig_exec
 assert(#cmds == 2, "expected titan-browser removal followed by titan removal, got " .. tostring(#cmds))
 assert(lfs.symlinkattributes(p5 .. "/lib/titan/0.7/titan.so") == nil)
+assert(lfs.symlinkattributes(p5 .. "/lib/titan/0.7/titan.so.ttin") == nil)
+assert(lfs.symlinkattributes(p5 .. "/lib/titan-browser/0.7/titan.a.ttin") == nil)
 assert(lfs.symlinkattributes(p5 .. "/lib/titan/0.7/target.tpk") == nil)
 assert(lfs.symlinkattributes(p5 .. "/bin/titanc") == nil)
 assert(lfs.symlinkattributes(p5 .. "/lib/titan-browser/0.7/titan.a") == nil)
@@ -507,7 +513,7 @@ local reserved = {
   "lib/titan/0.6/bypass.titan", "lib/titan-browser/0.6/foo.a",
   "lib/browser/include/lua.h",
   "lib/titan/0.7/bypass.titan", "lib/titan-browser/0.7/foo.a",
-  "modules/target.tpk", "modules/titan-compiler",
+  "modules/target.tpk", "modules/titan-compiler", "modules/titan.so.ttin",
 }
 for _, p in ipairs(reserved) do
   local prefix, _, _, stage, reject = fresh()
@@ -698,6 +704,9 @@ do
   local prefix, rocks, sdk, stage = fresh(true)
   local priv = stage("first", "browser/cui.a", WASM_A)
   stage("first", "browser/pkg/sub.a", WASM_PKG)
+  stage("first", "browser/cui.a.ttin", "bodies")
+  stage("first", "browser/pkg/sub.a.ttin", "bodies")
+  stage("first", "modules/cui.a.ttin", "bodies")
   stage("first", "browser/cui/host.mjs", "export {}\n")
   stage("first", "browser/cui/types/host.d.ts", "export {};\n")
   stage("first", "browser/cui/LICENSE", "MIT\n")
@@ -710,9 +719,9 @@ do
   assert(read(prefix .. "/lib/titan/0.7/cui.a") == NATIVE_A)
   assert(read(prefix .. "/lib/titan/.module-rocks/first.paths") == table.concat({
     "1.0-1", "",
-    BROWSER .. "/cui.a", BROWSER .. "/cui/LICENSE", BROWSER .. "/cui/NOTICE.txt",
+    BROWSER .. "/cui.a", BROWSER .. "/cui.a.ttin", BROWSER .. "/cui/LICENSE", BROWSER .. "/cui/NOTICE.txt",
     BROWSER .. "/cui/host.mjs", BROWSER .. "/cui/types/host.d.ts",
-    BROWSER .. "/pkg/sub.a", "lib/titan/0.7/cui.a", "",
+    BROWSER .. "/pkg/sub.a", BROWSER .. "/pkg/sub.a.ttin", "lib/titan/0.7/cui.a", "lib/titan/0.7/cui.a.ttin", "",
   }, "\n"))
 
   local upg = stage("first", "browser/cui.a", WASM_A2, "1.1-1")
@@ -721,6 +730,7 @@ do
   assert(read(prefix .. "/" .. BROWSER .. "/cui.a") == WASM_A2)
   assert(read(prefix .. "/" .. BROWSER .. "/cui/host.mjs") == "export const next = true\n")
   assert(lfs.symlinkattributes(prefix .. "/" .. BROWSER .. "/pkg/sub.a") == nil)
+  assert(lfs.symlinkattributes(prefix .. "/" .. BROWSER .. "/pkg/sub.a.ttin") == nil)
   assert(lfs.symlinkattributes(prefix .. "/lib/titan/0.7/cui.a") == nil)
 
   remove_tree(rocks .. "/first")

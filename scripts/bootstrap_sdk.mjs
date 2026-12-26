@@ -252,6 +252,7 @@ export class Destination {
     this.approved = [];
     this.layers = [];
     this.archives = [];
+    this.companions = [];
     this.dsyms = [];
     this.ir = producer.ir === true;
     // TS1 counts include all framing, SDK mounts and inspection plans. Only
@@ -388,7 +389,7 @@ export class Destination {
       const {files: products, planned} = library ? await this.runner.provider(request) : {files: await this.runner(request)};
       for (const [path, data] of products) {
         const name = path.slice('/out/'.length);
-        if (library ? name === tag + '.a' || name === tag + '.so' || name === tag + '.dll'
+        if (library ? ['.a', '.so', '.dll'].some(suffix => name === tag + suffix || name === tag + suffix + '.ttin')
             : !name.includes('/') && !name.startsWith('.')) {
           put(join(out, name), data);
         }
@@ -449,6 +450,13 @@ export class Destination {
     for (const file of names) {
       copy(join(out, file), join(this.providers, file));
       this.archives.push(file);
+      // A production compiler with an optimizer also writes small bodies that
+      // importers may copy.
+      const companion = file + '.ttin';
+      if (existsSync(join(out, companion))) {
+        copy(join(out, companion), join(this.providers, companion));
+        this.companions.push(companion);
+      }
     }
     if (this.darwin) {
       for (const file of names) {
@@ -477,7 +485,7 @@ export class Destination {
     if (this.runner) assert(this.highWater.transfers > 0, 'missing compiler transport receipt');
     assert.deepEqual(snapshot(this.pack), this.baseInventory, 'base pack changed during SDK construction');
     assert.deepEqual(inventoryTools(this.toolInventory.map(tool => tool.name)), this.toolInventory, 'host service changed');
-    for (const file of this.archives) copy(join(this.providers, file), join(this.sdk, file));
+    for (const file of [...this.archives, ...this.companions]) copy(join(this.providers, file), join(this.sdk, file));
     for (const dsym of this.dsyms) cpSync(join(this.providers, dsym), join(this.sdk, dsym), {recursive: true});
     const {abiKey, buildKey} = sealProviders(this.sdk, this.archives);
     assert(abiKey.equals(this.base.abiKey), 'changed the target ABI while sealing providers');

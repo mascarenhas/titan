@@ -240,13 +240,7 @@ local function Job:recipe(item: resolver.SourceModule): Recipe
   if self.request.coverage then
     token(hash, self.coverage_selected[item.checked.name] and "titan.coverage.2.1" or "titan.coverage.2.0")
   end
-  -- The key of a module covers its own sources and, in turn, what it could copy.
-  const bodies = self:body_sources(item)
-  if #bodies > 0 then
-    token(hash, "titan.bodies.1")
-    count(hash, #bodies)
-    for i = 1, #bodies do token(hash, bodies[i].checked.name); token(hash, self:recipe(bodies[i]).key) end
-  end
+  self:copies_key(hash, item)
   const recipe = Recipe(hash:finish(), sources as const {metadata.Input}, dependencies as const {metadata.Dependency})
   self.recipes[item.checked.name] = recipe
   return recipe
@@ -315,6 +309,11 @@ end
 
 local function Job:revalidate()
   const seen: {string: boolean} = {}
+  for filename, digest in iteration.pairs(self.bodies.files) do
+    checkpoint(self.cancel)
+    const bytes? = self:optional_file(filename, opt.sidecar_bytes)
+    if not bytes or sha256.digest(bytes) ~= digest then fail("ChangedInput", "library companion changed during build: " .. filename) end
+  end
   const installed? = self.options and self.options.installed_source
   const sources = take(resolver.sources(self.files, self.source_roots, self.services.pack.spec.source_label, {}, installed))
   for i = 1, #self.graph.bindings do

@@ -74,3 +74,17 @@ function test_a_key_depends_only_on_what_the_body_computes(_: test.Context)
   -- Equal numbers can still be different values.
   test.assert(key_of("function z(): float return 0.0 end", "z") ~= key_of("function z(): float return -0.0 end", "z"))
 end
+
+function test_a_key_is_lowercase_hex(_: test.Context)
+  -- Enough bodies for every byte to occur in some digest.
+  const text = strings.writer()
+  for i = 1, 100 do text:write(strings.format("function f%d(): integer return %d end\n", i, i)) end
+  const catalog? = optimize(text:drain()).catalog
+  if not catalog then raise "no catalog" end
+  same(#catalog.recipes, 100)
+  for i = 1, #catalog.recipes do
+    const key = catalog.recipes[i].key
+    same(#key, 64)
+    for j = 1, #key do test.assert(strings.find("0123456789abcdef", strings.sub(key, j, j), 1, true) ~= nil, key) end
+  end
+end

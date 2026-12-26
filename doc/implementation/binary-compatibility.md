@@ -107,4 +107,6 @@ When a consumer initializes (`<prefix>init` → `titan_runtime_import` or
 A consumer can hold copies of small provider functions. It uses a copy only if the
 provider it was bound to still has the same body, and [calls the
 provider](driver.md#bodies-from-other-modules) otherwise, so a replacement can
-change a body, or drop a dependency, without recompiling its consumers.
+change a body, or drop a dependency, without recompiling its consumers. The same
+holds for bodies that came from a library's `.ttin` file: the file matters only
+while a consumer is compiled, and is never read when it runs.

@@ -266,6 +266,7 @@ local function sdk_pack(relative)
         end
         if browser and (head:match("%.mjs$") or head:match("%.wasm$") or
             head:match("%.wasm%.map$") or head:match("%.wasm%.trace%.gz$") or
+            head == "titan.a.ttin" or head == "titan-compiler.a.ttin" or
             head == "titan-browser-run" or head == "absent-modules" or head == "libtitan-lpeglabel.a") then
             return browser_pack
         end
@@ -630,10 +631,11 @@ local function browser_module_path(relative, browser_release, rest, release)
     end
     assert(not sdk_owned, "reserved SDK path: " .. relative)
     local base = rest:match("[^/]+$")
-    if base:match("[.]a$") then
-        -- A provider archive at any depth: the resolver's candidates for
-        -- module `pkg.sub` are `pkg.a` and `pkg/sub.a`.
-        local stem = relative:sub(#relative - #rest + 1, -3)
+    local archive = base:gsub("[.]ttin$", "")
+    if archive:match("[.]a$") then
+        -- A provider archive at any depth, or its companion: the resolver's
+        -- candidates for module `pkg.sub` are `pkg.a` and `pkg/sub.a`.
+        local stem = relative:sub(#relative - #rest + 1, -3 - (#base - #archive))
         -- ABI 3 validates a *physical prefix* against every declaration at
         -- publication. Inventory and uninstall need only pure path checks.
         assert(not stem:find(".", 1, true) and (release ~= "0.6" or

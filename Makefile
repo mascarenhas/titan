@@ -591,6 +591,7 @@ compiler-cli-test: | check-titan-test-sdk ## Run migrated M4 ABI 3 CLI harnesses
 	  run_cli scripts/check_incremental_cli.mjs "$$work/incremental" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
 	  run_cli scripts/check_opt_cli.mjs "$$work/opt" "$$driver" "$$val_sdk"; \
 	  run_cli scripts/check_opt_modules_cli.mjs "$$work/opt-modules" "$$driver" "$$val_sdk"; \
+	  run_cli scripts/check_opt_sidecars_cli.mjs "$$work/opt-sidecars" "$$driver" "$$val_sdk"; \
 	  run_cli scripts/check_lint_cli.mjs "$$work/lint" "$$driver" "$$linux_pack" "$$browser_sdk" "$$query_worker" "$$llvm_worker"; \
 	  run_cli scripts/check_progress_cli.mjs "$$work/progress" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
 	  run_cli scripts/check_final_link_cert.mjs "$$work/final-link-cert" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$browser_sdk"; \
