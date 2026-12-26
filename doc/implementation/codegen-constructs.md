@@ -76,6 +76,29 @@ in rooted stack slots across any allocating evaluation
 
 ---
 
+### Equality
+
+With `--opt`, `Flow:compare` decides `==` and `~=` in line, without boxing, if both
+operands have the same base type and their carriers settle the answer:
+
+- `boolean`, `integer` and `float` compare as numbers. Floats use the ordered
+  comparison, so NaN differs from itself and the two zeros are equal.
+- Records, unions, Interfaces, Arrays and owned C storage compare by address. The
+  carrier of an Array is its backing Table, and each proxy has exactly one.
+- `string` (`Image:text_equal`): the same address is equal, and two different short
+  strings are not. All other pairs call `titan_value_equal`. One long string is
+  enough for that: an external string has the long variant whatever its length, so
+  it can equal a short one.
+
+If either operand is an Option, `Flow:compare_items` compares presence first, then
+what the two hold. C operands take the same path in every build.
+
+All other operands are boxed, except in a comparison with `nil`: those of type
+`value`, type parameters, callables, an `integer?` against a `float?`, and Maps. If
+both operands are plain Maps, or one is a Map and the other a `value`,
+`titan_map_equal` runs their `__eq` metamethod. Behind an Option, a Map is compared
+raw.
+
 ## Maps and Arrays
 
 - **Dense Arrays (`llvm/arrays.titan`):** read/write through the dense-array

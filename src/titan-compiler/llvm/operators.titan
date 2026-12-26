@@ -115,23 +115,72 @@ local function Image:common_float(input: integer, bits: integer, signed: boolean
   return input
 end
 
-local function Flow:foreign_comparison(a: tir.Def, b: tir.Def, relation: integer): integer
+-- Compare what two Options hold if both hold something. Otherwise they are
+-- equal if neither does. The items have the carriers of the required types.
+local function Flow:compare_items(a: tir.Def, b: tir.Def, compare: function (integer, integer): integer): integer
   const image = self.image
-  local x, y = self.values[a], self.values[b]
-  if a.ty ~= a.ty:required() or b.ty ~= b.ty:required() then
-    const left, right = image:present(a.ty,x),image:present(b.ty,y)
-    const compare, done = image:block(self.fn),image:block(self.fn)
-    const out = image:storage(4,4)
-    image:store(out,image:cast(zext,image:binary(eq,left,right),i32),4)
-    image:branch(image:binary(54,left,right),compare,done)
-    image:position(compare)
-    x, y = image:present_item(a.ty,x),image:present_item(b.ty,y)
-    image:store(out,image:scalar_comparison(a.ty:required(),x,b.ty:required(),y,relation),4)
-    image:jump(done)
-    image:position(done)
-    return image:load(out,i32,4)
+  const x, y = self.values[a], self.values[b]
+  if a.ty == a.ty:required() and b.ty == b.ty:required() then return compare(x,y) end
+  const left, right = image:present(a.ty,x),image:present(b.ty,y)
+  const both, done = image:block(self.fn),image:block(self.fn)
+  const out = image:storage(4,4)
+  image:store(out,image:cast(zext,image:binary(eq,left,right),i32),4)
+  image:branch(image:binary(54,left,right),both,done)
+  image:position(both)
+  image:store(out,compare(image:present_item(a.ty,x),image:present_item(b.ty,y)),4)
+  image:jump(done)
+  image:position(done)
+  return image:load(out,i32,4)
+end
+
+local function Flow:foreign_comparison(a: tir.Def, b: tir.Def, relation: integer): integer
+  return self:compare_items(a, b, function (x: integer, y: integer): integer
+    return self.image:scalar_comparison(a.ty:required(),x,b.ty:required(),y,relation)
+  end)
+end
+
+-- Two different short strings are never equal, because Lua interns them. An
+-- external string has the long variant whatever its length, so that a short
+-- string can equal it: ask the runtime unless both are short.
+local function Image:text_equal(state: integer, x: integer, y: integer): integer
+  const out, field = self:storage(4,4), self:field("TString", "shrlen")
+  const differ, long, done = self:block(self.active), self:block(self.active), self:block(self.active)
+  const same = self:binary(eq,x,y)
+  self:store(out,self:cast(zext,same,i32),4)
+  self:branch(same,done,differ)
+  self:position(differ)
+  const either = self:binary(55,self:load(self:offset(x,field),i8,1),self:load(self:offset(y,field),i8,1))
+  self:branch(self:binary(slt,either,self:byte(0)),long,done)
+  self:position(long)
+  const ty: types.Type = types.Type.string()
+  self:store(out,self:external("titan_value_equal", i32, {ptr,ptr}, {self:boxed(state,ty,x),self:boxed(state,ty,y)}),4)
+  self:jump(done)
+  self:position(done)
+  return self:load(out,i32,4)
+end
+
+-- Whether two operands of these base types have carriers that decide raw
+-- equality. An Array's carrier is its backing Table, one for each proxy.
+local function decided_by_carriers(left: types.Type, right: types.Type): boolean
+  case left
+  when nominal() then case right when nominal() then return true end
+  when array() then case right when array() then return true end
+  when owned() then case right when owned() then return true end
+  when boolean() then return right:same(left)
+  when integer() then return right:same(left)
+  when float() then return right:same(left)
+  when string() then return right:same(left)
   end
-  return image:scalar_comparison(a.ty,x,b.ty,y,relation)
+  return false
+end
+
+local function Image:carriers_equal(state: integer, ty: types.Type, x: integer, y: integer): integer
+  case ty
+  when string() then return self:text_equal(state,x,y)
+  when float() then return self:cast(zext,self:binary(58,x,y),i32)
+  when boolean() then x, y = self:binary(ne,x,self:int(0)), self:binary(ne,y,self:int(0))
+  end
+  return self:cast(zext,self:binary(eq,x,y),i32)
 end
 
 local function Image:scalar_comparison(a: types.Type, x: integer, b: types.Type, y: integer, relation: integer): integer
@@ -197,14 +246,23 @@ local function Flow:compare(op: tir.Predicate, a: tir.Def, b: tir.Def, mode: typ
   if not result then
     case mode
     when foreign() then result = self:foreign_comparison(a, b, relation)
+    when map() then
     else
-      const left, right = image:boxed(self.state,a.ty,x), image:boxed(self.state,b.ty,y)
-      case mode
-      when map() then result = image:helper(abi.Helper.map_equal(), {self.state,left,right})
-      else
-        if relation == 0 then result = image:external("titan_value_equal", i32, {ptr,ptr}, {left,right})
-        else result = image:external("titan_string_order", i32, {ptr,ptr,ptr,i32}, {self.state,left,right,image:int(relation)}) end
+      const base = a.ty:required()
+      if relation == 0 and image:inline_paths() and decided_by_carriers(base, b.ty:required()) then
+        result = self:compare_items(a, b, function (left: integer, right: integer): integer
+          return image:carriers_equal(self.state, base, left, right)
+        end)
       end
+    end
+  end
+  if not result then
+    const left, right = image:boxed(self.state,a.ty,x), image:boxed(self.state,b.ty,y)
+    case mode
+    when map() then result = image:helper(abi.Helper.map_equal(), {self.state,left,right})
+    else
+      if relation == 0 then result = image:external("titan_value_equal", i32, {ptr,ptr}, {left,right})
+      else result = image:external("titan_string_order", i32, {ptr,ptr,ptr,i32}, {self.state,left,right,image:int(relation)}) end
     end
   end
   if invert then return image:binary(56,result,image:int(1)) end
