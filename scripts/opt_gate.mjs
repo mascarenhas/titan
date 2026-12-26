@@ -147,7 +147,7 @@ export function workspace(out, prefix, driver, sdk) {
   const run = (command, args, extra) => {
     const child = attempt(command, args, extra);
     assert.equal(child.status, 0, `${command} ${args.join(' ')}: ${child.stdout}${child.stderr}`);
-    return child.stdout;
+    return child.stdout.replaceAll('\r\n', '\n');
   };
   const titanc = (...args) => run(resolve(driver), args);
   const write = (directory, modules) => {
@@ -161,7 +161,7 @@ export function workspace(out, prefix, driver, sdk) {
 
   const runner = join(resolve(sdk), 'lib/titan-browser/0.7/titan-browser-run.mjs');
   const targets = {
-    native: { flags: [], suffix: '', start: (image) => run(image, []) },
+    native: { flags: [], suffix: process.platform === 'win32' ? '.exe' : '', start: (image) => run(image, []) },
     browser: { flags: ['-T', 'browser'], suffix: '.mjs', start: (image) => run(process.execPath, [runner, '--engine', 'node', image]) },
   };
   const objects = (directory) => Object.fromEntries(readdirSync(join(root, directory)).filter((name) => name.endsWith('.o'))

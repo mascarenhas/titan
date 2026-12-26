@@ -74,6 +74,21 @@ function test_a_file_gives_back_every_recipe(_: test.Context)
   test.assert(opt.encode_catalogs({from.view.name}, {}) == nil)
 end
 
+function test_modules_are_sorted_by_their_bytes(_: test.Context)
+  const from = publish("function f(x: integer): integer return x + 1 end")
+  const names: const {string} = {"b", "a.b", "a", "B", "a_b", "é"}
+  const catalogs: {string: opt.Catalog} = {}
+  for i = 1, #names do catalogs[names[i]] = from.catalog end
+  const encoded = opt.encode_catalogs(names, catalogs) as string
+  const sorted = {"B", "a", "a.b", "a_b", "b", "é"}
+  local at = 1
+  for i = 1, #sorted do
+    const found? = strings.find(encoded, strings.pack("<s4", sorted[i]) .. strings.pack("<I4", from.catalog.recipes[1].ops), at, true)
+    if not found then raise sorted[i] end
+    at = found + 1
+  end
+end
+
 function test_a_file_belongs_to_one_library_and_target(_: test.Context)
   const from = publish(offered)
   const bytes = encode(from)
@@ -124,6 +139,22 @@ function test_a_matching_key_does_not_make_a_body_valid(_: test.Context)
   test.assert(accepted > 0 and refused > 10 * accepted)
 end
 
+-- An importer can build a record only if all its fields are public. Otherwise it
+-- cannot tell what is missing, wherever the private field is.
+function test_a_file_cannot_build_a_record_with_private_fields(_: test.Context)
+  const text = function(fields: string): string
+    return "record Sealed " .. fields .. " end\nfunction make(n: integer): Sealed return {shown = n" ..
+           (strings.find(fields, "hidden", 1, true) and ", hidden = n" or "") .. "} end\n"
+  end
+  const public = publish(text("const shown: integer"))
+  const make? = public.catalog.by_name["make"]
+  if not make then raise "make was not offered" end
+  const forged_file = encode(Published(public.view, public.spec, opt.Catalog({make}, {})))
+  test.assert(open(forged_file, public) ~= nil)
+  test.assert(open(forged_file, publish(text("local hidden: integer; const shown: integer"))) == nil)
+  test.assert(open(forged_file, publish(text("const shown: integer; local hidden: integer"))) == nil)
+end
+
 function test_a_file_has_limits(_: test.Context)
   const from = publish("function f(x: integer): integer return x + 1 end")
   const recipe, name = from.catalog.recipes[1], from.view.name
@@ -141,6 +172,13 @@ function test_a_file_has_limits(_: test.Context)
   test.assert(opt.read_sidecar(section(2, 1, 2048, 512), from.spec, library_digest) ~= nil)
   test.assert(opt.read_sidecar(section(2, 1, 2049, 512), from.spec, library_digest) == nil)
   test.assert(opt.read_sidecar(section(2, 1, 2048, 513), from.spec, library_digest) == nil)
+  -- Every module has recipes, so there cannot be more modules than those.
+  test.assert(opt.read_sidecar(section(0, 0, 0, 0), from.spec, library_digest) == nil)
+  test.assert(opt.read_sidecar(section(1, 0, 0, 0), from.spec, library_digest) == nil)
+  test.assert(opt.read_sidecar(section(1024, 1, 0, 1), from.spec, library_digest) ~= nil)
+  test.assert(opt.read_sidecar(section(1025, 1, 0, 1), from.spec, library_digest) == nil)
+  test.assert(opt.read_sidecar(section(1, opt.sidecar_build_ops, 0, 1), from.spec, library_digest) ~= nil)
+  test.assert(opt.read_sidecar(section(1, opt.sidecar_build_ops + 1, 0, 1), from.spec, library_digest) == nil)
   -- The counts that a build budgets by have to be right.
   test.assert(open(section(1, recipe.ops - 1, 0, 1), from) == nil)
   test.assert(open(section(1, recipe.ops + 1, 0, 1), from) == nil)

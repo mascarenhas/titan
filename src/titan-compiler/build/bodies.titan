@@ -3,13 +3,21 @@
 -- Whoever needs a module first optimizes it: its own compilation, or that of a
 -- module that calls it. The work is done once, and it does not depend on the
 -- order or on whether the module's own object is up to date.
+local record Companion
+  const filename: string
+  const limit: integer
+  -- Empty if there was no file to read.
+  const digest: string
+end
+
 local record Bodies
   -- Results that their own compilation has yet to use.
   const waiting: {string: opt.OptResult}
   const catalogs: {string: opt.Catalog}
-  -- Encoded recipes of library modules, and the files they came from.
+  -- Encoded recipes of library modules, and every file that was looked for. One
+  -- that was refused or missing also decides what the others may use.
   const sections: {string: opt.Section}
-  const files: {string: string}
+  const files: {Companion}
   const decoded: {string: boolean}
 end
 
@@ -47,13 +55,15 @@ local function Job:read_sidecars()
       if not seen[library] then
         seen[library] = true
         const filename = library .. sidecar_suffix
-        const bytes? = self:optional_file(filename, math.min(bytes_left, opt.sidecar_bytes))
+        const limit = math.min(bytes_left, opt.sidecar_bytes)
+        const bytes? = self:optional_file(filename, limit)
+        bodies.files[#bodies.files + 1] = Companion(filename, limit, bytes and sha256.digest(bytes) or "")
         if bytes then
           bytes_left = bytes_left - #bytes
           const sidecar? = opt.read_sidecar(bytes, spec, provider.digest)
           if sidecar and sidecar.ops <= ops_left then
             ops_left = ops_left - sidecar.ops
-            open[library], bodies.files[filename] = sidecar, sha256.digest(bytes)
+            open[library] = sidecar
             take(self.stage:protect(filename))
           end
         end

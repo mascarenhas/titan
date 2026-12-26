@@ -365,11 +365,12 @@ Paths relative to `out/` on Linux and macOS:
   app-owned modules directly into the `.exe`—no per-app DLL is created (see
   [Windows](windows-build.md)).
 - With Titan's optimizer (`--opt`, or a `production` SDK), a library build also
-  writes `app/main.so.ttin` and `app/main.a.ttin` if the library has small public
-  functions that its users could inline. Ship each file next to its library. It is
-  optional: programs work the same without it, and one that does not match its
-  library is ignored.
-- On **browser**, library builds emit only `out/app/main.a`, and programs emit
+  writes `app/main.so.ttin` and `app/main.a.ttin` (`app/main.dll.ttin` on Windows,
+  only `app/main.a.ttin` for the browser) if the library has small public functions
+  that its users could inline. Ship each file next to its library. It is optional:
+  programs work the same without it, and one that does not match its library is
+  ignored.
+- On **browser**, library builds emit `out/app/main.a` and no `.so`, and programs emit
   `out/app/main.mjs`, `out/app/main.wasm`, `out/app/main.wasm.trace.gz`, and
   `out/app/main.wasm.map` (see [Browser target](browser-target.md)).
 - Omitting `-o` writes compiled objects beside each source file and places

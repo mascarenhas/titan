@@ -402,8 +402,9 @@ compilation](incremental-compilation.md#bodies-copied-from-other-modules).
 to `<library>.ttin`, next to each `.a`, `.so` or `.dll`. A build without the
 optimizer, or without any recipe, removes the file that an earlier one left there.
 The file starts with `TTIN\1`, a format version, the target's triple and ABI key,
-and the SHA-256 of the library. For each module it then holds the forms that
-`Encoder` wrote and their keys. Nothing goes into the library itself, and
+and the SHA-256 of the library. For each module, sorted by the bytes of its name,
+it then holds the forms that `Encoder` wrote and their keys, in the order of the
+source. Nothing goes into the library itself, and
 `--check-provider` does not look at the file.
 
 An optimized build that selects a library reads the file next to it. The file is a
@@ -415,7 +416,8 @@ hint, never an authority:
   build has loaded, runs the Semantic verifier, and encodes the result again. The
   bytes and the key must come out the same, or the whole module is ignored.
 - Any problem with a file only means that its bodies are not copied. It never
-  fails a build. Changing the file while a build uses it does, like any other input.
+  fails a build. A file that appears, changes or goes away during the build does,
+  like any other input.
 - The checks at run time are the same as for modules of one build.
 
 | Limit | One recipe | One file | One build |
@@ -428,8 +430,10 @@ hint, never an authority:
 
 `Job:read_sidecars` applies the limits of the build to whole files, in the order of
 the module graph and before compiling anything. The result therefore depends
-neither on the number of jobs nor on what is reused. A module's recipes are decoded
-when something first needs them.
+neither on the number of jobs nor on what is reused. A missing or refused file also
+decides what later ones may use, so the build remembers every file it looked for
+and fails if one of them has changed by the time it publishes. A module's recipes
+are decoded when something first needs them.
 
 ### Batch planning
 

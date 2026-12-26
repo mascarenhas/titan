@@ -30,6 +30,11 @@ function maybe(x: integer?): integer return x or 3 end
 local function helper(x: integer): integer return x * 5 end
 function inlined(x: integer): integer return helper(x) end
 
+record Counted
+  const n: integer
+end
+function Counted.new(): Counted return {n = 1} end
+
 function Sealed:closed(): integer return self.hidden end
 function seal(x: integer): Sealed return {shown = x, hidden = x} end
 function divide(x: integer, y: integer): integer return x // y end
@@ -49,7 +54,7 @@ function cleans(x: integer): integer defer total = x; return x end
 ]]
   const offered = {"add", "make", "Pair.new", "Pair.sum", "Sealed.open", "inlined", "least"}
   for i = 1, #offered do test.assert(recipe(shapes, offered[i]) ~= nil, offered[i]) end
-  const kept = {"maybe", "helper", "Sealed.closed", "seal", "divide", "fails", "text", "counted", "deep", "recursive", "any",
+  const kept = {"maybe", "helper", "Counted.new", "Sealed.closed", "seal", "divide", "fails", "text", "counted", "deep", "recursive", "any",
                 "cleans", "drains"}
   for i = 1, #kept do test.assert(recipe(shapes, kept[i]) == nil, kept[i]) end
 end

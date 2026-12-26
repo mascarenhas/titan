@@ -309,10 +309,12 @@ end
 
 local function Job:revalidate()
   const seen: {string: boolean} = {}
-  for filename, digest in iteration.pairs(self.bodies.files) do
-    checkpoint(self.cancel)
-    const bytes? = self:optional_file(filename, opt.sidecar_bytes)
-    if not bytes or sha256.digest(bytes) ~= digest then fail("ChangedInput", "library companion changed during build: " .. filename) end
+  for i = 1, #self.bodies.files do
+    const file = self.bodies.files[i]
+    const bytes? = self:optional_file(file.filename, file.limit)
+    if (bytes and sha256.digest(bytes) or "") ~= file.digest then
+      fail("ChangedInput", "library companion changed during build: " .. file.filename)
+    end
   end
   const installed? = self.options and self.options.installed_source
   const sources = take(resolver.sources(self.files, self.source_roots, self.services.pack.spec.source_label, {}, installed))

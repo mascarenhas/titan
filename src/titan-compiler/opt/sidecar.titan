@@ -44,7 +44,11 @@ local function Reader:number(): integer
   const n: integer = strings.unpack("<I4", self:take(4))
   return n
 end
-local function Reader:text(): string return self:take(self:number()) end
+local function Reader:text(limit: integer?): string
+  const size = self:number()
+  if limit and size > limit then raise Malformed() end
+  return self:take(size)
+end
 local function Reader:flag(): boolean
   const n = self:tag()
   if n > 1 then raise Malformed() end
@@ -52,14 +56,24 @@ local function Reader:flag(): boolean
 end
 local function Reader:done() if self.position ~= #self.bytes + 1 then raise Malformed() end end
 
---- Encode the recipes of a library's modules, or nil if there are none.
+-- Bytewise, so that no locale can reorder a file.
+local function precedes(a: string, b: string): boolean
+  for i = 1, #a < #b and #a or #b do
+    const x, y = strings.byte(a, i), strings.byte(b, i)
+    if x ~= y then return x < y end
+  end
+  return #a < #b
+end
+
+--- Encode the recipes of a library's modules, or nil if there are none. Modules
+-- are sorted by name; the recipes of one stay in the order of its source.
 function encode_catalogs(names: const {string}, catalogs: {string: Catalog}): string?
   const out = strings.writer()
   defer out:close()
   const sorted: {string} = {}
   for i = 1, #names do
     local j = #sorted
-    while j > 0 and names[i] < sorted[j] do sorted[j + 1] = sorted[j]; j = j - 1 end
+    while j > 0 and precedes(names[i], sorted[j]) do sorted[j + 1] = sorted[j]; j = j - 1 end
     sorted[j + 1] = names[i]
   end
   local modules, total, calls, size = 0, 0, 0, 0
@@ -99,12 +113,17 @@ function read_sidecar(bytes: string, spec: target.TargetSpec, library: string): 
   const reader = Reader(bytes, #expected + 1)
   const sections: {string: Section} = {}
   local total, recipes, edges = 0, 0, 0
-  for _ = 1, reader:number() do
+  const modules = reader:number()
+  if modules == 0 or modules > sidecar_recipes then return nil end
+  for _ = 1, modules do
     const section = reader:text()
     const head = Reader(section, 1)
-    const name, ops = head:text(), head:number()
-    edges, recipes, total = edges + head:number(), recipes + head:number(), total + ops
-    if sections[name] or edges > sidecar_edges or recipes > sidecar_recipes then return nil end
+    const name, ops, calls, count = head:text(), head:number(), head:number(), head:number()
+    edges, recipes, total = edges + calls, recipes + count, total + ops
+    if sections[name] or count == 0 or edges > sidecar_edges or recipes > sidecar_recipes or
+       total > sidecar_build_ops then
+      return nil
+    end
     sections[name] = Section(name, section, sha256.digest(section), ops)
   end
   reader:done()
@@ -151,8 +170,9 @@ local record Decoder
   const own_shapes: {PublicRecord}
   const requirements: {types.Requirement}
   const required: {string: types.Callable}
-  -- Operations that the section still has left.
+  -- Operations and calls that the section still has left.
   ops: integer
+  edges: integer
 end
 
 local function Decoder:interface(module: string): types.InterfaceSnapshot
@@ -393,8 +413,9 @@ local function BodyReader:op(): tir.Op
     const owner = self:use()
     return tir.Op.field_read(owner, self:field(owner))
   elseif kind == 28 then
-    const owner = self:shape().owner
-    return tir.Op.alloc_record(owner, self:uses())
+    const shape = self:shape()
+    if not shape.literal then raise Malformed() end
+    return tir.Op.alloc_record(shape.owner, self:uses())
   elseif kind == 29 then
     const home = self:home()
     return tir.Op.store(home, self:use())
@@ -459,7 +480,6 @@ end
 -- The keys and the signature are only skipped: they come out again when the
 -- finished body is encoded, and then all bytes have to match.
 local function Decoder:recipe(bytes: string): tir.Func
-  if #bytes > recipe_bytes then raise Malformed() end
   const reader = Reader(bytes, 1)
   reader:take(#key_domain + 4)
   reader:text()
@@ -474,7 +494,10 @@ local function Decoder:recipe(bytes: string): tir.Func
   for _ = 1, reader:number() do body:type() end
   if reader:flag() then body:type() end
   for _ = 1, reader:number() do body:type() end
-  for i = 1, reader:number() do
+  const calls = reader:number()
+  self.edges = self.edges - calls
+  if self.edges < 0 then raise Malformed() end
+  for i = 1, calls do
     const owner = reader:text()
     body.calls[i] = self:callee(owner, reader:text())
     reader:text()
@@ -516,14 +539,15 @@ function Section:decode(spec: target.TargetSpec, view: types.InterfaceSnapshot,
   const reader = Reader(self.bytes, 1)
   if reader:text() ~= view.name then raise Malformed() end
   const ops, edges, total = reader:number(), reader:number(), reader:number()
-  const decoder = Decoder(view, views, source.SourceFile(view.name, view.name, "", 0), {}, {}, {}, {}, ops)
+  const decoder = Decoder(view, views, source.SourceFile(view.name, view.name, "", 0), {}, {}, {}, {}, ops, edges)
   const keys: {string}, encoded: {string}, functions: {tir.Func} = {}, {}, {}
   for i = 1, total do
     if cancel:cancelled() then return diagnostic.Result.cancelled() end
-    keys[i], encoded[i] = reader:text(), reader:text()
+    keys[i], encoded[i] = reader:text(64), reader:text(recipe_bytes)
     functions[i] = decoder:recipe(encoded[i])
   end
   reader:done()
+  if decoder.ops ~= 0 or decoder.edges ~= 0 then raise Malformed() end
   const ir = decoder:module(spec, functions as const {tir.Func})
   case verifier.semantic(ir, cancel)
   when cancelled() then return diagnostic.Result.cancelled()
@@ -531,13 +555,10 @@ function Section:decode(spec: target.TargetSpec, view: types.InterfaceSnapshot,
   end
   const catalog = open_unit(ir, disabled(), Stats(0, 0, 0, 0, 0, 0, 0, 0, 0)):catalog()
   if #catalog.recipes ~= total then return diagnostic.Result.ok(nil) end
-  local spent, called = 0, 0
   for i = 1, total do
     const recipe = catalog.recipes[i]
     if recipe.key ~= keys[i] or recipe.bytes ~= encoded[i] then return diagnostic.Result.ok(nil) end
-    spent, called = spent + recipe.ops, called + #recipe.calls
   end
-  if spent ~= ops or called ~= edges then return diagnostic.Result.ok(nil) end
   return diagnostic.Result.ok(catalog)
 catch
   if error is Malformed then return diagnostic.Result.ok(nil) end

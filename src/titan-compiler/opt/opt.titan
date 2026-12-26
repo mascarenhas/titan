@@ -57,7 +57,7 @@ end
 --- A stable spelling for object recipes: differing policies never share objects.
 function Policy:key(): string
   return "titan.opt.2:" .. (self.fold and "f" or "-") .. (self.guards and "g" or "-") .. (self.gvn and "v" or "-") ..
-         (self.inline and "i" or "-") .. (self.objects and "o" or "-") .. (self.cross and "x1" or "")
+         (self.inline and "i" or "-") .. (self.objects and "o" or "-") .. (self.cross and "x2" or "")
 end
 
 --- How often each rewrite applied.

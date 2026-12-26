@@ -18,6 +18,7 @@ const shared = process.platform === 'win32' ? '.dll' : '.so';
 write('app', { user: sources.user, main: sources.main });
 const layers = ['lowest', 'a', 'b', 'vec', 'move', 'pose', 'glance', 'least', 'sealed'];
 for (const name of layers) write(`tree/${name}`, { [name]: sources[name] });
+const clean = (path) => assert(!readFileSync(path).includes('TTIN\x01'), path);
 const companions = (directory) => readdirSync(join(root, directory)).filter((name) => name.endsWith('.ttin')).sort();
 // Build one library. It cannot copy from the others, because their files are away.
 const library = (directory, name, flags = [], tree = `tree/${name}`) => {
@@ -55,10 +56,14 @@ for (const [target, { flags, suffix, start }] of Object.entries(targets)) {
     libraries(libs, flags);
     assert.deepEqual(companions(libs), layers.flatMap((name) => extensions.map((extension) => `${name}${extension}.ttin`)).sort());
     for (const file of readdirSync(join(root, libs))) {
-      if (/\.(o|a|so|dll)$/.test(file)) assert(!readFileSync(join(root, libs, file)).includes('TTIN\x01'), file);
+      if (/\.(o|a|so|dll)$/.test(file)) clean(join(root, libs, file));
     }
   });
-  test(`copied_bodies_replace_calls_${target}`, () => assert.deepEqual(copied(ir(libs, flags)), everything));
+  test(`copied_bodies_replace_calls_${target}`, () => {
+    assert.deepEqual(copied(ir(libs, flags)), everything);
+    // A static build reads the file of the archive.
+    if (extensions.length === 2) assert.deepEqual(copied(ir(libs, ['--static'])), everything);
+  });
   for (const flag of ['--no-opt', '--opt']) {
     for (const link of target === 'native' && shared !== '.dll' ? [[], ['--static']] : [[]]) {
       const id = `${target}${[flag, ...link].join('').replaceAll('-', '_')}`;
@@ -66,6 +71,7 @@ for (const [target, { flags, suffix, start }] of Object.entries(targets)) {
         const image = join(root, libs, `main${id}${suffix}`);
         titanc('-q', flag, ...flags, ...link, '-t', 'app', '--binary-root', libs, '-o', `main-${id}`, '--exe', image, 'main');
         assert.equal(start(image), printed);
+        clean(target === 'browser' ? image.replace(/mjs$/, 'wasm') : image);
       });
     }
   }
@@ -92,7 +98,7 @@ function main(args: {string}): integer
   return 0
 end
 ` });
-for (const [target, { flags }] of Object.entries(targets)) {
+for (const [target, { flags, suffix }] of Object.entries(targets)) {
   test(`standard_library_${target}`, () => {
     const libs = `math-${target}`;
     titanc('-q', '--opt', ...flags, '-t', resolve('.'), '-o', libs, 'titan.math');
@@ -101,7 +107,7 @@ for (const [target, { flags }] of Object.entries(targets)) {
     for (const name of ['low', 'high']) assert.doesNotMatch(bodies(text, name).fast, /\bcall\b/, name);
     // One browser image cannot hold this module and the SDK's archive.
     if (target === 'browser') return;
-    const image = join(root, libs, 'program');
+    const image = join(root, libs, `program${suffix}`);
     titanc('-q', '--opt', '-t', 'ranges', '--binary-root', libs, '-o', `${libs}.program`, '--exe', image, 'main');
     assert.equal(run(image, [], { TITAN_PATH_0_7: [join(root, libs), join(resolve(sdk), 'lib/titan/0.7')].join(';') }), '3\t0\t9\n');
   });
@@ -151,13 +157,14 @@ test('file_of_an_older_library_is_ignored', () => {
   assert.deepEqual(copied(ir('stale', [])), everything.filter((name) => name !== 'run'));
 });
 
-if (shared === '.so') {
-  // The program is built with one set of libraries and runs with another.
+// The program is built with one set of libraries and runs with another.
+{
   const replaced = (id, change) => {
     copy('libs-native', id);
-    titanc('-q', '--opt', '-t', 'app', '--binary-root', id, '-o', `${id}.out`, '--exe', join(root, id, 'program'), 'main');
+    const image = join(root, id, `program${targets.native.suffix}`);
+    titanc('-q', '--opt', '-t', 'app', '--binary-root', id, '-o', `${id}.out`, '--exe', image, 'main');
     change(id);
-    return run(join(root, id, 'program'), [], { TITAN_PATH_0_7: [join(root, id), join(resolve(sdk), 'lib/titan/0.7')].join(';') });
+    return run(image, [], { TITAN_PATH_0_7: [join(root, id), join(resolve(sdk), 'lib/titan/0.7')].join(';') });
   };
   const answer = (n, m) => printed.replace('41\t16', `${n}\t${m}`);
   test('unchanged_libraries', () => assert.equal(replaced('same', () => {}), answer(41, 16)));
@@ -174,7 +181,7 @@ if (shared === '.so') {
     write('tree/b-new', { b: 'function f(x: integer): integer return 7 end\nfunction other(x: integer): integer return 8 end\n' });
     assert.equal(replaced('drop', (id) => {
       library(id, 'b', ['--opt'], 'tree/b-new');
-      for (const name of ['a', 'lowest']) rmSync(join(root, id, `${name}.so`));
+      for (const name of ['a', 'lowest']) rmSync(join(root, id, `${name}${shared}`));
     }), answer(7, 8));
   });
 }
@@ -182,7 +189,7 @@ if (shared === '.so') {
 const verbose = (...args) => {
   const child = attempt(resolve(driver), ['-v', ...args]);
   assert.equal(child.status, 0, child.stderr);
-  return [...child.stderr.matchAll(/^compiled (\w+)$/gm)].map((match) => match[1]).sort();
+  return [...child.stderr.matchAll(/^compiled (\w+)\r?$/gm)].map((match) => match[1]).sort();
 };
 test('incremental_importers_follow_the_file', () => {
   copy('libs-native', 'follow');
@@ -204,8 +211,8 @@ test('incremental_importers_follow_the_file', () => {
 test('incremental_libraries_match_clean_ones', () => {
   write('pair', { 'pair/one': lowest(1), 'pair/two': 'local one = import "pair.one"\nfunction g(x: integer): integer return one.h(x) * 2 end\n' });
   const build = (output, flag = '--opt') => verbose(flag, '--incremental', '-t', 'pair', '-o', output, 'pair.one', 'pair.two');
-  const files = (output) => Object.fromEntries(readdirSync(join(root, output)).filter((name) => /^pair\./.test(name)).sort()
-    .map((name) => [name, readFileSync(join(root, output, name)).toString('base64')]));
+  const files = (output) => Object.fromEntries(readdirSync(join(root, output), { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.startsWith('pair.')).map((entry) => entry.name).sort().map((name) => [name, readFileSync(join(root, output, name)).toString('base64')]));
   const extensions = shared === '.dll' ? ['.dll'] : ['.a', '.so'];
   const names = (companion) => extensions.flatMap((extension) => [`pair${extension}`, ...(companion ? [`pair${extension}.ttin`] : [])]).sort();
   build('pair.inc');

@@ -264,8 +264,7 @@ local function Encoder:op(op: tir.Op)
   when alloc_record(owner, fields) then
     self:tag(28)
     self:owner(owner)
-    const shared? = self.surface.records[owner_name(owner)]
-    if not shared or #shared ~= #fields then self:refuse() end
+    if not self.surface.literals[owner_name(owner)] then self:refuse() end
     for i = 1, #fields do if not scalar(fields[i].ty) then self:refuse() end end
     self:uses(fields)
   when store(home, input) then self:tag(29); self:home(home); self:use(input)
@@ -386,29 +385,33 @@ end
 -- of those it requires, and the public functions of other modules that it calls.
 local record Surface
   const records: {string: const {types.Field}}
+  -- Records that any module may build. The public view of another one does not
+  -- tell whether it has private fields.
+  const literals: {string: boolean}
   const imports: {string: boolean}
   -- Its own public functions, constructors included.
   const offers: {string: boolean}
 end
 
 local function surface_of(ir: tir.TirModule): Surface
-  const found: {string: const {types.Field}}, imports: {string: boolean}, offers: {string: boolean} = {}, {}, {}
+  const found: {string: const {types.Field}}, literals: {string: boolean} = {}, {}
+  const imports: {string: boolean}, offers: {string: boolean} = {}, {}
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
     when func(symbol) then offers[global_name(symbol)] = true
-    when record_type(owner, fields, _, constructor, scheme) then
-      if not scheme then found[owner_name(owner)] = fields end
+    when record_type(owner, fields, literal, constructor, scheme) then
+      if not scheme then found[owner_name(owner)], literals[owner_name(owner)] = fields, literal end
       if constructor then offers[global_name(constructor)] = true end
     end
   end
   for i = 1, #ir.requirements do
     case ir.requirements[i]
-    when record_shape(owner, fields, _, scheme) then
-      if not scheme then found[owner_name(owner)] = fields end
+    when record_shape(owner, fields, literal, scheme) then
+      if not scheme then found[owner_name(owner)], literals[owner_name(owner)] = fields, literal end
     when callable(symbol, private) then if not private then imports[global_name(symbol)] = true end
     end
   end
-  return Surface(found, imports, offers)
+  return Surface(found, literals, imports, offers)
 end
 
 local function Unit:recipe(fn: tir.Func, surface: Surface): Recipe?
