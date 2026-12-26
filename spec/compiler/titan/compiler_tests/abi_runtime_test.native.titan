@@ -135,7 +135,7 @@ function test_runtime_header_and_abi3_sync(_: test.Context)
   const runtime_suffix = extract_define(abi3, "TITAN_LIBRARY_VERSION_SUFFIX")
 
   test.assert(runtime_abi == "3")
-  test.assert(runtime_version == "0.7.2")
+  test.assert(runtime_version == "0.7.3")
   test.assert(runtime_lib == "0.7")
   test.assert(runtime_suffix == "_0_7")
   test.assert(runtime_abi ~= runtime_lib)

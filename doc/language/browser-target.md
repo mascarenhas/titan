@@ -1,6 +1,6 @@
 # WebAssembly and the Browser Target
 
-`titanc --target browser` compiles Titan programs, tests, and libraries directly to WebAssembly object files through LLVM 23.1, links them with `wasi-sdk` 34 (`wasm-ld`), and optimizes them with Binaryen `version_133` so they run in web pages, bundled web apps, and Node 26+. The compiler itself also compiles to a portable WebAssembly image (`compiler.mjs` / `compiler.wasm`), used to bootstrap both `titan-0.7.2-1.src.rock` and `titan-browser-0.7.2-1.src.rock`. A compiled program consists of an ES module (`.mjs`), its WebAssembly binary (`.wasm`), and its gzip-compressed trace table (`.wasm.trace.gz`), plus a source map (`.wasm.map`) for browser developer tools; programs that use the browser filesystem or SQLite also emit companion runtime files (`.worker.mjs` and, for SQLite, `.sqlite3.wasm`). Pages run the program through Titan's embedded JavaScript [loader](#the-loader-api); command-line tests run the same files through [`titan-browser-run`](#testing-from-the-command-line) under Node or headless Chrome.
+`titanc --target browser` compiles Titan programs, tests, and libraries directly to WebAssembly object files through LLVM 23.1, links them with `wasi-sdk` 34 (`wasm-ld`), and optimizes them with Binaryen `version_133` so they run in web pages, bundled web apps, and Node 26+. The compiler itself also compiles to a portable WebAssembly image (`compiler.mjs` / `compiler.wasm`), used to bootstrap both `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock`. A compiled program consists of an ES module (`.mjs`), its WebAssembly binary (`.wasm`), and its gzip-compressed trace table (`.wasm.trace.gz`), plus a source map (`.wasm.map`) for browser developer tools; programs that use the browser filesystem or SQLite also emit companion runtime files (`.worker.mjs` and, for SQLite, `.sqlite3.wasm`). Pages run the program through Titan's embedded JavaScript [loader](#the-loader-api); command-line tests run the same files through [`titan-browser-run`](#testing-from-the-command-line) under Node or headless Chrome.
 
 ## A first web page
 
@@ -261,7 +261,7 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 ```
 
   Titan checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then `PATH`, and verifies `wasm-opt --version` reports `133`.
-- **Node 26+ with WebAssembly JSPI:** Used for bootstrapping `titan-browser-0.7.2-1.src.rock` and by `titan-browser-run`. `titanc` itself does not invoke Node, and hosted browser applications do not need Node at runtime. Set `TITAN_NODE` or put Node 26+ on `PATH`.
+- **Node 26+ with WebAssembly JSPI:** Used for bootstrapping `titan-browser-0.7.3-1.src.rock` and by `titan-browser-run`. `titanc` itself does not invoke Node, and hosted browser applications do not need Node at runtime. Set `TITAN_NODE` or put Node 26+ on `PATH`.
 - **JSPI-capable browser:** Chrome/Chromium 137+, Firefox 153+, or Safari 27+ (the loader checks `WebAssembly.promising` and `WebAssembly.Suspending`). For `titan-browser-run --engine chromium`, set `TITAN_CHROME` or put Chrome/Chromium on `PATH`.
 - **Browser Lua and Browser SDK:** Installed into your Titan `PREFIX` via LuaRocks:
 
@@ -271,7 +271,7 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
-  `titan-browser` (`titan-browser-0.7.2-1.src.rock`) depends on the matching `titan` release (`titan == 0.7.2-1`) plus `lpeglabel >= 1.6.2` and `argparse >= 0.7.0` (for `titan-dts-gen`), and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
+  `titan-browser` (`titan-browser-0.7.3-1.src.rock`) depends on the matching `titan` release (`titan == 0.7.3-1`) plus `lpeglabel >= 1.6.2` and `argparse >= 0.7.0` (for `titan-dts-gen`), and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
 
 ### Wasm-EH longjmp contract
 

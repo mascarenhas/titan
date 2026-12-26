@@ -1,6 +1,6 @@
 # The Titan compiler and runtime
 
-This manual documents how Titan 0.7.2 is implemented: a **self-hosted
+This manual documents how Titan 0.7.3 is implemented: a **self-hosted
 Titan-in-Titan compiler** (`src/titan-compiler/`) targeting **LLVM 23.1** (ABI
 3) directly against the **Lua 5.5.1** object model, paired with host Clang/LLVM
 bridges (`src/bridge/`), a small C runtime (`titan-runtime/`), and a portable
@@ -224,7 +224,7 @@ owning section.
 | `titan/` | Standard-library sources: 26 native roots linked into `titan.so`/`titan.a`, and 24 browser modules (including browser-only folder module `titan/browser/`); see [root list](multi-module-libraries.md#reserved-titan-and-the-standard-library-image) and [browser standard library](browser-target.md#the-browser-standard-library). |
 | `titan-runtime/` | C runtime (`titan.h`/`titan.c`, `abi3_values.{c,h}`, `abi3_entry.{c,h}`, `abi3_codecs.c`, `titan_path.c`, `minicoro`, `transfer.h`, `ltitanlib.c`, Windows loader, SDK `titan/ffi.h`, `titan/scope.h`, and `titan/browser.h`) and `titan-runtime/browser/` (JS loader/bridge modules, runner, trace header). |
 | `bootstrap/s1/` | S1-only bootstrap `metaread.titan` (`install_manifest`) used during cold `S0 → S1` bootstrap; excluded from ordinary builds and shipping rocks. |
-| `titan-compiler/dts.lua`, `titan-compiler/dts/`, `titan-compiler/path.lua` | Decoupled offline `.d.ts` binding generator (`titan-dts-gen`) shipped by `titan-browser-0.7.2-1.rockspec`. |
+| `titan-compiler/dts.lua`, `titan-compiler/dts/`, `titan-compiler/path.lua` | Decoupled offline `.d.ts` binding generator (`titan-dts-gen`) shipped by `titan-browser-0.7.3-1.rockspec`. |
 | `scripts/` | Build, bootstrap, rock-packing, and install tooling: `abi3.mk`, `abi3_base.mjs`, `bootstrap_sdk.mjs`, `bootstrap_stage.mjs`, `pack_source_rocks.mjs`, `target_pack.mjs`, `provider_support.mjs`, `seed_integrity.mjs`, `titan_install.lua`, `titan-install`, `titan-uninstall`, `titan-dts-gen`, `titan_support_exports.map`, and live verification harnesses (`check_*.mjs`). |
 | `spec/` | Self-hosted Titan compiler suites (`spec/compiler/titan/compiler_tests/`), native/browser standard-library suites (`spec/stdlib/titan/`), and remaining transitional specs. |
 | `doc/` | This implementation manual, [*The Titan Programming Language*](../language/index.md), and the [style guide](../style-guide.md). |
