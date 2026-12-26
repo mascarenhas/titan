@@ -135,21 +135,39 @@ through `titan_relay_callable` (`titan-runtime/abi3_values.c`) instead:
   planned key gives the direct native call. Any other goes through the closure's
   strict entry, with checked results, as an indirect call would.
 
+`titan_adapter_origin` recognizes an adapter by its shape. It has the Lua entry
+of the closure in its last capture and one upvalue more. Every other closure has
+a Lua entry of its own, and all closures with that entry have the same number of
+upvalues.
+
 ---
 
 ## Runtime eligibility and fallback
 
 Because every Titan closure carries its exact `TAK\1` callable key in its
-reserved upvalue, `llvm/relays.titan` dispatches across three distinct cases:
+reserved upvalue, `Image:dispatch` (`llvm/closures.titan`) distinguishes three
+cases for indirect calls and for relays that accept any closure:
 
 - **Exact key match:** jumps straight to the closure's native body pointer
-  with zero Lua-stack boxing.
+  with zero Lua-stack boxing. A closure made in the same module has the same key
+  address, which is compared in line. Otherwise `titan_callable_mode` compares
+  the bytes.
 - **Mismatched Titan closure:** dispatches through that closure's strict
   trampoline (`_titanentry_strict`) on the Lua stack, enforcing strict Titan
   parameter checks and validating every returned value strictly.
 - **Foreign Lua callable (`lua_CFunction`, Lua closure, or `__call` table):**
   dispatches through `lua_callk` on the Lua stack and validates every returned
   value strictly against the call site's expected types (`Image:require`).
+
+An ordinary adapter needs none of this. Its source had the planned key when the
+adapter was made, so its native body loads the source from the last capture and
+calls it.
+
+None of these paths looks up a manifest or a module activation. Closures are
+trusted to have the upvalues that the runtime gave them. Lua code that changes
+them with `debug.setupvalue` has undefined behavior, as in Lua itself. Only
+[transfer](transfer-library.md#abi-3-closure-authority) and reflection resolve a
+closure's manifest row.
 
 ---
 

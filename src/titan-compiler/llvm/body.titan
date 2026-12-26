@@ -323,7 +323,7 @@ local function Flow:operation(inst: tir.Inst): integer
     image:write_global(self.state, owner, address, input.ty, values[input])
     return 0
   when closure(symbol, captures) then return self:closure(symbol, captures)
-  when capture(ordinal) then return self:capture(ordinal, inst.outputs[1].ty, inst.span)
+  when capture(ordinal) then return image:captured(self.state, inst.outputs[1].ty, self:captured_slot(ordinal))
   when cell_new(home, initial) then
     const raw? = image:raw_capture_extent(home.ty)
     if raw then
@@ -338,31 +338,20 @@ local function Flow:operation(inst: tir.Inst): integer
     if initial then value = image:capture_box(self.state, initial.ty, values[initial]) end
     return image:helper(abi.Helper.cell_new(), {self.state, self:offset(self.slots[home]), value})
   when cell_capture(home, ordinal) then
-    const item = self:captured_slot(ordinal)
-    const raw? = image:raw_capture_extent(home.ty)
-    if raw then
-      image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type}, {self.state, item, image:size(raw.size)})
-    else image:external("titan_checked_cell", ptr, {ptr,ptr}, {self.state,item}) end
-    image:copy_value(self:slot(self.slots[home]), item)
+    image:copy_value(self:slot(self.slots[home]), self:captured_slot(ordinal))
     return 0
   when cell_get(home) then
+    const cell = self:cell(home)
     const raw? = image:raw_capture_extent(home.ty)
-    if raw then
-      const payload = image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type},
-                                     {self.state, self:slot(self.slots[home]), image:size(raw.size)})
-      return image:load_c(payload, raw, nil)
-    end
-    return self:capture_value(self:cell_item(home), home.ty, inst.span)
+    if raw then return image:load_c(image:raw_cell_payload(cell), raw, nil) end
+    return image:captured(self.state, home.ty, image:offset(cell, image:uv(0)))
   when cell_set(home, input) then
-    const cell = self:slot(self.slots[home])
+    const object = self:cell(home)
     const raw? = image:raw_capture_extent(home.ty)
     if raw then
-      const payload = image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type},
-                                     {self.state, cell, image:size(raw.size)})
-      image:store_c(payload, raw, values[input], nil)
+      image:store_c(image:raw_cell_payload(object), raw, values[input], nil)
       return 0
     end
-    const object = image:pointer(cell, image:field("TValue","value_"))
     const destination = image:offset(object, image:uv(0))
     image:box_capture(self.state, destination, input.ty, values[input])
     return image:external("titan_value_barrier", void, {ptr,ptr,ptr}, {self.state,object,destination})
@@ -531,7 +520,7 @@ local function Flow:operation(inst: tir.Inst): integer
     local target: Function, address: integer?
     if symbol.owner then
       case symbol.owner.kind
-      when interface_type() then return image:invoke_interface(symbol, self.values[self.owner], args) end
+      when interface_type() then return image:invoke_interface(symbol, args) end
     end
     if symbol.module == image.name then target = image.declarations[name]
     else

@@ -191,20 +191,7 @@ static Udata *receiver(lua_State *L, Udata *mod, lua_Integer n) {
 }
 
 static int validate(lua_State *L) {
-  titan_checked_callable(L, s2v(L->ci->func.p + 1), &caller_key);
-  return 0;
-}
-static int invoke(lua_State *L) {
-  lua_pushinteger(L, 1);
-  lua_call(L, 1, 1);
-  return 1;
-}
-static int projection(lua_State *L) {
-  project_bound(L, clCvalue(s2v(L->ci->func.p + 1)));
-  return 0;
-}
-static int handoff(lua_State *L) {
-  titan_codec_handoff_valid(L, lua_totvalue(L, 1));
+  titan_transfer_entry(L, clCvalue(s2v(L->ci->func.p + 1)));
   return 0;
 }
 static int manifest_owner(lua_State *L) {
@@ -234,19 +221,8 @@ static int adjust_wrong(lua_State *L) {
   titan_transfer_restore_adapter(L, mod, 2, &wrong, &adapted, NATIVE(adjust), relay);
   return 0;
 }
-static void reject_field(lua_State *L, int slot, lua_CFunction probe, const char *why) {
-  /* Values at -2 and -1 are an otherwise legitimate closure and a bad UV.
-  ** Use real Lua upvalue writes (with barriers) and restore the rooted UV. */
-  int closure = lua_absindex(L, -2);
-  CHECK(lua_getupvalue(L, closure, slot + 1));
-  lua_insert(L, -2);
-  CHECK(lua_setupvalue(L, closure, slot + 1));
-  lua_pushvalue(L, closure);
-  expect(L, probe, 1, why);
-  CHECK(lua_setupvalue(L, closure, slot + 1));
-}
-
-static void reject_forgery(lua_State *L, Udata *mod) {
+/* A manifest vouches only for its own module, native entries, keys and rows. */
+static void reject_claims(lua_State *L, Udata *mod) {
   receiver(L, mod, 10);
   restore_bound(L, mod, -1);
   CClosure *fn = clCvalue(s2v(L->top.p - 1));
@@ -257,44 +233,13 @@ static void reject_forgery(lua_State *L, Udata *mod) {
   }
   CHECK(!titan_callable_matches(L, fn, &wrong));
   CHECK(titan_callable_matches(L, fn, &caller_key));
-  lua_pushlightuserdata(L, (void *)(uintptr_t)1);
-  reject_field(L, 1, validate, "manifest entry");
-  lua_pushconstlightuserdata(L, &caller_key);
-  reject_field(L, 1, validate, "manifest entry");
-  lua_pushlightuserdata(L, (void *)(uintptr_t)1);
-  reject_field(L, 1, strict, "manifest entry");
-  lua_pushlightuserdata(L, (void *)(uintptr_t)1);
-  reject_field(L, 1, invoke, "manifest entry");
-  lua_pushlightuserdata(L, (void *)(uintptr_t)1);
-  reject_field(L, 1, handoff, "manifest entry");
-  lua_pushinteger(L, 42);
-  reject_field(L, 0, validate, "invalid Titan closure module");
-  lua_pushinteger(L, 42);
-  reject_field(L, 2, validate, "invalid Titan closure native entry");
-  lua_pushinteger(L, 42);
-  reject_field(L, 5, validate, "invalid Titan closure strict entry");
-  lua_pushlightuserdata(L, (void *)(uintptr_t)1);
-  reject_field(L, 2, validate, "absent from its module manifest");
-  lua_pushlightuserdata(L, NATIVE(plain));
-  reject_field(L, 2, validate, "capture shape");
-  lua_pushnil(L);
-  reject_field(L, 3, validate, "header");
-  lua_pushcfunction(L, relay);
-  reject_field(L, 5, validate, "manifest entry");
-  lua_newuserdatauv(L, 0, 0);
-  reject_field(L, 4, projection, "bound receiver");
-  TitanModuleData *fake = lua_newuserdatauv(L, sizeof(*fake), 2);
-  fake->symbols = symbols;
-  lua_pushvalue(L, -1);
+  CHECK(!titan_callable_matches(L, fn, NULL) && !titan_callable_matches(L, NULL, &caller_key));
+  CHECK(!titan_adapter_origin(L, NULL));
+  lua_newuserdatauv(L, sizeof(TitanModuleData), 2);
   expect(L, manifest_owner, 1, "noncanonical");
-  reject_field(L, 0, validate, "noncanonical");
-  ((TitanModuleData *)getudatamem(mod))->symbols = foreign_symbols;
-  lua_pushvalue(L, -1);
-  expect(L, validate, 1, "wrong Titan callable resolver");
-  ((TitanModuleData *)getudatamem(mod))->symbols = symbols;
   titan_pushmodule(L, mod);
   lua_pushvalue(L, -2);
-  expect(L, adjust_wrong, 2, "wrong Titan callable signature");
+  expect(L, adjust_wrong, 2, "invalid source closure");
   for (int slot = -2; slot <= 2; ++slot) {
     titan_pushmodule(L, mod);
     lua_pushinteger(L, slot);
@@ -385,8 +330,6 @@ static int fail_init(lua_State *L) {
 static void invalidated(lua_State *L) {
   CHECK(lua_getfield(L, LUA_REGISTRYINDEX, "escaped") == LUA_TFUNCTION);
   expect(L, validate, 1, "noncanonical");
-  lua_getfield(L, LUA_REGISTRYINDEX, "escaped");
-  expect(L, invoke, 1, "noncanonical");
   lua_pushnil(L);
   lua_setfield(L, LUA_REGISTRYINDEX, "escaped");
   lua_gc(L, LUA_GCCOLLECT);
@@ -473,6 +416,7 @@ static void snapshot(lua_State *L, lua_State *T, Udata *owner, Udata *destinatio
   entry = titan_transfer_entry(L, inner);
   entry->project(L, inner);
   CHECK(lua_gettop(L) == 5 && uvalue(s2v(L->top.p - 1)) == object);
+  CHECK(titan_adapter_origin(L, adjusted) == inner && !titan_adapter_origin(L, inner));
   Udata *other = receiver(T, destination, ivalue(&object->uv[0].uv));
   setivalue(&object->uv[0].uv, 90);
   CHECK(dispatch(L, inner, 1) == 91);
@@ -510,7 +454,7 @@ static int run(void) {
   CHECK(L && T && LUA_VERSION_RELEASE_NUM == 50501);
   reject_roster(L);
   Udata *owner = activation(L), *destination = initialize(T);
-  reject_forgery(L, owner);
+  reject_claims(L, owner);
   check_collections(L, owner, receiver(L, owner, 7));
   lua_settop(L, 0);
   snapshot(L, T, owner, destination);

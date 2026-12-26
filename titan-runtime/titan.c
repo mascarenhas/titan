@@ -2204,8 +2204,8 @@ void titan_check_module_compatibility(lua_State *L, TitanModuleProvider provider
 }
 #else
 int titan_runtime_key_equal(const TitanStringConst *a, const TitanStringConst *b) {
-    return a->len == b->len &&
-        (a->len == 0 || memcmp(a->data, b->data, a->len) == 0);
+  return a == b || (a->len == b->len &&
+      (a->len == 0 || memcmp(a->data, b->data, a->len) == 0));
 }
 
 const TitanRuntimeSchema *titan_runtime_schema(const TitanRuntimeModule *module,
@@ -3202,15 +3202,8 @@ const char *titan_found_type_name(lua_State *L, const TValue *v) {
   return lua_typename(L, ttype(v));
 }
 
-#ifdef TITAN_BUILD_ABI3
-static const TitanTransferEntry *titan_callable_entry(lua_State *, CClosure *, int);
-#endif
-
 /* Implementation notes: doc/implementation/lua-interop-internals.md#the-two-lua-stack-entries-genluaentry */
 CClosure *titan_lua_entry_unwrap(lua_State *L, CClosure *fn, void *native) {
-#ifdef TITAN_BUILD_ABI3
-  (void)titan_callable_entry(L, fn, 1);
-#endif
   while (fn->nupvalues >= 6 &&
          ttisfulluserdata(&fn->upvalue[0]) &&
          ttislightuserdata(&fn->upvalue[3]) &&
@@ -3226,10 +3219,6 @@ CClosure *titan_lua_entry_unwrap(lua_State *L, CClosure *fn, void *native) {
     }
     fn = source;
   }
-#ifdef TITAN_BUILD_ABI3
-  if (pvalue(&fn->upvalue[2]) != native)
-    luaL_error(L, "wrong Titan Lua-entry owner");
-#endif
   return fn;
 }
 
@@ -3242,10 +3231,6 @@ CClosure *titan_strict_entry_carrier(lua_State *L, lua_CFunction lua_entry,
     luaL_error(L, "invalid Titan strict-call carrier");
   }
   CClosure *fn = clCvalue(s2v(func + 1));
-#ifdef TITAN_BUILD_ABI3
-  if (!titan_callable_entry(L, fn, 1)->coercive)
-    luaL_error(L, "invalid Titan strict-call closure");
-#endif
   if (TITAN_UNLIKELY(fn->nupvalues < 5 ||
                      fn->f != lua_entry ||
                      !ttisfulluserdata(&fn->upvalue[0]) ||
@@ -3271,10 +3256,6 @@ CClosure *titan_strict_adapter_carrier(lua_State *L, void *adapter,
     luaL_error(L, "invalid callable strict-relay carrier");
   }
   CClosure *fn = clCvalue(s2v(func + 1));
-#ifdef TITAN_BUILD_ABI3
-  if (titan_callable_entry(L, fn, 1)->coercive)
-    luaL_error(L, "invalid callable strict-relay wrapper");
-#endif
   if (TITAN_UNLIKELY(fn->nupvalues < 6 ||
                      !ttisfulluserdata(&fn->upvalue[0]) ||
                      !ttislightuserdata(&fn->upvalue[1]) ||
@@ -3305,9 +3286,10 @@ void titan_lua_entry_pad_nil(lua_State *L, ptrdiff_t missing) {
 }
 
 #ifdef TITAN_BUILD_ABI3
-/* All reads on the successful dispatch path are raw and stack-neutral.
-** The registry lookup by actual Udata identity must precede trusting even
-** the module resolver: arbitrary user data can have the same payload size. */
+/* Transfer, reflection and Interface witnesses need the published manifest of
+** a module. All reads are raw and stack-neutral. The registry lookup by actual
+** Udata identity must precede trusting even the module resolver: arbitrary
+** user data can have the same payload size. Calls never come here. */
 static Udata *titan_active_owner(lua_State *L, Udata *module, int initializing) {
     Udata *guard = titan_activation(L, module);
     if (!guard) return NULL;
@@ -3473,26 +3455,16 @@ static int titan_wrapper_shape(Udata *wrapper, Table *mt, int fields, int method
         ttisfulluserdata(&wrapper->uv[0].uv) && ttisfulluserdata(&wrapper->uv[1].uv);
 }
 
+/* Only objects compiled by 0.7.0 to 0.7.2 call this. Newer ones load the
+** method in line (llvm/interfaces.titan). */
 TitanInterfaceMethod titan_interface_method(lua_State *L, Udata *wrapper, Table *expected_mt,
                                             int fields, int methods, int ordinal) {
-    if (!titan_wrapper_shape(wrapper, expected_mt, fields, methods) ||
+    (void)expected_mt;
+    (void)fields;
+    if (!wrapper || wrapper->len != (size_t)methods * sizeof(TitanInterfaceMethod) ||
         ordinal < 0 || ordinal >= methods)
         luaL_error(L, "malformed Titan Interface wrapper");
-    Udata *emitter = uvalue(&wrapper->uv[0].uv);
-    Udata *concrete = uvalue(&wrapper->uv[1].uv);
-    (void)titan_callable_owner(L, emitter, 1);
-    Table *pair = concrete->metatable ? titan_witnesses(L, concrete->metatable, expected_mt) : NULL;
-    for (Udata *row = pair ? titan_witness_head(L, pair, emitter) : NULL;
-         row; row = titan_witness_link(L, &row->uv[1].uv)) {
-        const TitanWitness *witness = (const TitanWitness *)getudatamem(row);
-        if (witness->fields == fields && witness->methods == methods &&
-            row->len - sizeof(*witness) == wrapper->len &&
-            uvalue(&row->uv[0].uv) == emitter &&
-            !memcmp(witness->entries, getudatamem(wrapper), wrapper->len))
-            return witness->entries[ordinal];
-    }
-    luaL_error(L, "unregistered Titan Interface method vector");
-    return NULL;
+    return ((const TitanInterfaceMethod *)getudatamem(wrapper))[ordinal];
 }
 
 int titan_interface_coerce(lua_State *L, const TValue *source, Table *expected_mt,
@@ -3550,7 +3522,8 @@ static const TitanTransferEntry *titan_callable_row(lua_State *L, Udata *guard,
     return (const TitanTransferEntry *)pvalue(&value);
 }
 
-/* A realized adapter preserves the source prefix and adds one immediate
+/* The manifest row of a closure, for transfer and reflection.
+** A realized adapter preserves the source prefix and adds one immediate
 ** source before its strict trailer. Each step decreases nupvalues, including
 ** for a forged chain. Never dereference the key supplied by the closure. */
 static const TitanTransferEntry *titan_callable_entry(lua_State *L, CClosure *fn,
@@ -3606,9 +3579,14 @@ const TitanTransferEntry *titan_transfer_resolve(lua_State *L, Udata *module,
     return NULL;
 }
 
+/* Whether this is a Titan closure with the expected signature. Modules hold
+** different copies of equal keys. */
 int titan_callable_matches(lua_State *L, CClosure *fn, const TitanStringConst *expected) {
-    const TitanTransferEntry *entry = titan_callable_entry(L, fn, 1);
-    return expected && titan_runtime_key_equal(entry->callable_key, expected);
+    (void)L;
+    return fn && expected && fn->nupvalues >= 5 &&
+        ttislightuserdata(&fn->upvalue[1]) && pvalue(&fn->upvalue[1]) &&
+        ttislightuserdata(&fn->upvalue[3]) && pvalue(&fn->upvalue[3]) == TITAN_BRAND &&
+        titan_runtime_key_equal((const TitanStringConst *)pvalue(&fn->upvalue[1]), expected);
 }
 
 CClosure *titan_checked_callable(lua_State *L, const TValue *boxed,
@@ -3620,10 +3598,14 @@ CClosure *titan_checked_callable(lua_State *L, const TValue *boxed,
     return fn;
 }
 
-/* The closure that an adapter wraps, or NULL for any other closure. */
+/* The closure that an adapter wraps, or NULL for any other closure. An adapter
+** keeps its source's Lua entry and adds one upvalue. Any other closure has a Lua
+** entry of its own, whose closures all have the same number of upvalues. */
 CClosure *titan_adapter_origin(lua_State *L, CClosure *fn) {
-    const TitanTransferEntry *entry = titan_callable_entry(L, fn, 1);
-    return entry->coercive ? NULL : clCvalue(&fn->upvalue[fn->nupvalues - 2]);
+    (void)L;
+    if (!fn || fn->nupvalues < 6 || !ttisCclosure(&fn->upvalue[fn->nupvalues - 2])) return NULL;
+    CClosure *source = clCvalue(&fn->upvalue[fn->nupvalues - 2]);
+    return source->f == fn->f && source->nupvalues + 1 == fn->nupvalues ? source : NULL;
 }
 
 /* ABI 3 reflection. A descriptor is compiler-generated image data, not a
@@ -4248,11 +4230,6 @@ void titan_transfer_restore_bound(lua_State *L, Udata *module, int capture_base,
                                    lua_CFunction coercive, const TitanStringConst *key,
                                    void *native, lua_CFunction strict, int expected_mt_slot,
                                    TitanModuleSymbols resolver) {
-    Udata *guard = titan_callable_owner(L, module, 1);
-    const TitanTransferEntry *entry = titan_callable_row(L, guard, native);
-    if (entry->capture_count != 1 || entry->coercive != coercive || !coercive ||
-        entry->strict != strict || entry->callable_key != key)
-        luaL_error(L, "invalid Titan bound method");
     TValue receiver = titan_capture_value(L, capture_base);
     titan_check_receiver(L, module, expected_mt_slot, &receiver, resolver);
     luaL_checkstack(L, 1, "restoring bound receiver");
@@ -4321,19 +4298,13 @@ void titan_transfer_restore_adapter(lua_State *L, Udata *mod, int capture_base,
                                     const void *target_tag, void *native,
                                     lua_CFunction strict) {
 #ifdef TITAN_BUILD_ABI3
+  /* A null source_tag accepts a Titan closure of any signature. */
   TValue source_value = titan_capture_value(L, capture_base);
-  CClosure *source;
-  if (source_tag) source = titan_checked_callable(L, &source_value, source_tag);
-  else {
-    if (!ttisCclosure(&source_value)) luaL_error(L, "expected a Titan callable");
-    source = clCvalue(&source_value);
-    (void)titan_callable_entry(L, source, 1);
-  }
-  Udata *guard = titan_callable_owner(L, mod, 1);
-  const TitanTransferEntry *entry = titan_callable_row(L, guard, native);
-  if (source->nupvalues >= MAXUPVAL || entry->coercive ||
-      entry->strict != strict || entry->callable_key != target_tag)
-    luaL_error(L, "invalid target for transferred adjustment");
+  CClosure *source = ttisCclosure(&source_value) ? clCvalue(&source_value) : NULL;
+  if (!source || source->nupvalues < 5 || source->nupvalues >= MAXUPVAL ||
+      !ttislightuserdata(&source->upvalue[3]) || pvalue(&source->upvalue[3]) != TITAN_BRAND ||
+      (source_tag && !titan_callable_matches(L, source, source_tag)))
+    luaL_error(L, "invalid source closure for transferred adjustment");
   luaL_checkstack(L, 1, "restoring adjusted closure");
 #else
   capture_base = lua_absindex(L, capture_base);

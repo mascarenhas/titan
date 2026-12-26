@@ -206,7 +206,7 @@ export async function checkEmission(native, image, worker, buildPack) {
       const { object, launcher, ir, identity } = transcript(result);
       assert.match(ir, /!DISubprogram\(name: "fixture.adjust"/);
       assert.match(ir, /!DISubprogram\(name: "fixture\.View:read", linkageName: "[^"]+View\.read_titan"/);
-      assert.match(ir, /call .*@titan_interface_method\(/);
+      assert.doesNotMatch(ir, /call .*@titan_(?:interface_method|adapter_source)\(/);
       assert.match(ir, /call .*@titan_interface_witness\(/);
       assert.match(ir, /call .*@titan_transfer_restore_bound\(/);
       assert.match(ir, /call .*@titan_transfer_restore_adapter\(/);

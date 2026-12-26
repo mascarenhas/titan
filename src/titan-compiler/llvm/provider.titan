@@ -1,5 +1,5 @@
--- All resident keys, callable tags, typed rows and transfer descriptors are
--- distinct constants. The resolver never references the compiler-only TTMD.
+-- Resident keys, typed rows and transfer descriptors are constants. The
+-- resolver never references the compiler-only TTMD.
 local record Entry
   const symbol: types.Callable
   const span: source.Span
@@ -70,7 +70,11 @@ local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
   else native = self:native(body_name(ir.symbol), ir.signature, nil, #ir.regions > 0) end
   const lua = self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, uwtable | noinline | nomerge)
   const strict = self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
-  const key = self:global(self:counted(abi.callable_key(ir.symbol)), stem .. "_key", self.pointer_bytes)
+  local key: integer
+  -- A method's own key also names its receiver.
+  if ir.symbol.receiver then
+    key = self:global(self:counted(abi.callable_key(ir.symbol)), stem .. "_key", self.pointer_bytes)
+  else key = self:call_type(ir.symbol.erased).key end
   return Entry(ir.symbol, ir.entry.span, native, lua, strict, key, false, captures)
 end
 

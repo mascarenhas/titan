@@ -67,7 +67,7 @@ local function browser_spec(): target.TargetSpec
        target.RecordLayout("GCObject", 8, 4, {fl("marked", 5)}),
        target.RecordLayout("TString", 28, 4, {fl("tt", 4)}),
        target.RecordLayout("Table", 28, 4, {fl("asize", 8), fl("array", 12)}),
-       target.RecordLayout("CClosure", 40, 8, {fl("upvalue", 24)}),
+       target.RecordLayout("CClosure", 40, 8, {fl("nupvalues", 6), fl("upvalue", 24)}),
        target.RecordLayout("CallInfo", 32, 4, {fl("func", 0)}),
        target.RecordLayout("lua_State", 124, 4, {fl("top", 8), fl("ci", 16), fl("stack", 24), fl("errfunc", 88)}),
        target.RecordLayout("TitanModuleData", 32, 8, {}),

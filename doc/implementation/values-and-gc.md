@@ -160,7 +160,7 @@ Whenever Titan mutates a traced field inside an already-allocated GC object:
   access](dense-arrays.md#inline-element-access).
 - **Nominals and module storage (`Udata*`):** traced user-value slot writes
   call `titan_value_barrier` (backed by `luaC_barrierback`).
-- **Closures (`CClosure*`) and capture cells (`llvm/body.titan:323–347`):**
+- **Closures (`CClosure*`) and capture cells (`llvm/body.titan:325–357`):**
   mutable captured Titan bindings allocate single-slot traced capture cells
   (`titan_value_barrier` on write), whereas mutable raw C captures allocate
   untraced native C cells, distinct from uncaptured `StorageClass.stable()`

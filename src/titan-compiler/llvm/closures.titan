@@ -1,5 +1,6 @@
--- The LLVM function type witness is never the callee. The latter comes
--- only from the runtime-checked closure and its elected module.
+-- The LLVM function type witness is never the callee. The latter comes from a
+-- closure with this key. Every closure and call site of one signature in this
+-- module shares the key, so that dispatch can compare addresses.
 local record CallType
   const key: integer
   const witness: Function
@@ -18,6 +19,32 @@ end
 
 local function Image:upvalue(index: integer): integer
   return self:field("CClosure", "upvalue") + index * self.spec.runtime_layout:structure("TValue").size
+end
+
+local function Image:upvalue_count(closure: integer): integer
+  return self:load(self:offset(closure, self:field("CClosure", "nupvalues")), i8, 1)
+end
+
+-- Branch to `fast` if a boxed callable is a Titan closure with this key, and to
+-- `slow` otherwise, with the mode in which titan_lua_call must call it. The
+-- helper recognizes the equal key of another module.
+local function Image:dispatch(fn: Function, state: integer, boxed: integer, key: integer,
+                              fast: integer, slow: integer): integer
+  const data = self:field("TValue", "value_")
+  const closure, header, other = self:block(fn), self:block(fn), self:block(fn)
+  self:branch(self:binary(eq, self:tag(boxed), self:byte(tag_closure)), closure, other)
+  self:position(closure)
+  const callee = self:pointer(boxed, data)
+  -- No Titan closure has fewer than five upvalues.
+  self:branch(self:binary(57, self:byte(4), self:upvalue_count(callee)), header, other)
+  self:position(header)
+  const tagged = self:offset(callee, self:upvalue(1))
+  const same = self:binary(eq, self:pointer(tagged, data), key)
+  self:branch(self:binary(54, self:binary(eq, self:tag(tagged), self:byte(tag_pointer)), same), fast, other)
+  self:position(other)
+  const mode = self:helper(abi.Helper.callable_mode(), {state, boxed, key})
+  self:branch(self:binary(eq, mode, self:int(1)), fast, slow)
+  return mode
 end
 
 -- The Lua helper adjusts only numbers and booleans. Nominals, callables
@@ -74,7 +101,6 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
                               raw_tail: tir.Append?, span: source.Span): integer
   const image, state, boxed = self.image, self.state, self.values[callee]
   const shape = image:call_type(sig)
-  const mode = image:helper(abi.Helper.callable_mode(), {state, boxed, shape.key})
   const witness = shape.witness
   const open_tail = output_tail ~= nil and output_tail.want < 0
   const slots: {integer} = {}
@@ -86,7 +112,7 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   local output, want = 0, 0
   if output_tail then output, want = self:prepare_output(output_tail) end
   const fast, slow, join = image:block(self.fn), image:block(self.fn), image:block(self.fn)
-  image:branch(image:binary(eq, mode, image:int(1)), fast, slow)
+  const mode = image:dispatch(self.fn, state, boxed, shape.key, fast, slow)
   image:position(fast)
   image:location(self.body_scope, span)
   const data = image:field("TValue", "value_")
@@ -227,18 +253,16 @@ end
 
 local function Image:bound_entry(original: Entry, payload: integer): Entry
   const symbol, stem = original.symbol, original.native.name .. "_bound"
-  const key = self:global(self:counted(abi.function_key(symbol.erased)), stem .. "_key", self.pointer_bytes)
+  const key = self:call_type(symbol.erased).key
   const signature = abi.callable_signature(symbol.erased, nil, self.spec)
   const native = self:native(stem, signature, internal, false, true)
   const flags = uwtable | noinline | nomerge
   const entry = Entry(symbol, original.span, native, self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, flags),
                       self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, flags), key, true)
   const display = trace_display(symbol.module, symbol, original.span, false)
-  const span = original.span
   self:start(native)
   const state, module, fn = self:parameter(native, 0), self:parameter(native, 1), self:parameter(native, 2)
-  const capture = self:offset(fn, self:upvalue(4))
-  const receiver = self:checked(native, state, module, symbol.receiver, capture, span, nil)
+  const receiver = self:pointer(fn, self:upvalue(4) + self:field("TValue", "value_"))
   const args = {state, module, fn, receiver}
   for i = 4, #signature.parameters do args[i + 1] = self:parameter(native, i - 1) end
   self:ret(self:call(original.native, args as const {integer}))

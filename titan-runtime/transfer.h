@@ -48,8 +48,8 @@ typedef struct TitanTransferModule {
 } TitanTransferModule;
 
 #ifdef TITAN_BUILD_ABI3
-/* An authenticated nonmatch selects a strict relay. Malformed Titan claims
- * raise before dereferencing any closure-supplied key or entry pointer. */
+/* Whether this is a Titan closure with the expected key. This reads only the
+ * closure's own upvalues, never the manifest. */
 TITAN_RUNTIME_FUNC int titan_callable_matches(
     lua_State *L, CClosure *fn, const TitanStringConst *expected);
 
@@ -654,7 +654,7 @@ static inline void titan_codec_end(lua_State *L, TitanCodecState *state,
  * spells TITAN_CODEC_HANDOFF_TYPE (titan_codec_handoff_valid), so a handoff
  * whose Titan signature no longer matches TitanCodecHandoffEntry fails
  * module initialization instead of calling through a mismatched pointer.
- * ABI 3 also authenticates the owner and binding before each indirect call.
+ * ABI 3 compares the closure's key before each indirect call instead.
  * spec/coder/nominal_codec_spec.lua pins both spellings to the compiler's own
  * function-type identity and native-entry signature. */
 #ifndef TITAN_BUILD_ABI3

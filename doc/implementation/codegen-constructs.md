@@ -27,7 +27,7 @@ unions, and loops lower through three clean phases:
 - `local_value()`: pure SSA value in `lower` when never reassigned across a
   protected boundary or captured; otherwise backed by a `tir.Home`.
 - `captured_cell()`: mutable captured binding shared with inner closures
-  (`llvm/captures.titan`, `llvm/body.titan:323–347`)—single-slot GC-traced
+  (`llvm/captures.titan`, `llvm/body.titan:325–357`)—single-slot GC-traced
   capture cells for Titan values (`titan_value_barrier` on write), or untraced
   native cells for mutable raw C captures.
 - `stable()`: address-taken or pinned local (`tir.HomeKind.stable_local()`).

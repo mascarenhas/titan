@@ -244,6 +244,9 @@ function test_soundness_methods_views_c_scalars_owned_tvalue_and_floats(_: test.
     assert(not m.nan_is_float()); fails(m.nan_as_float)
     assert(m.double_infinity() == math.huge and m.float_infinity() == math.huge)
     local nan = m.double_nan(); assert(nan ~= nan)
+    nan = m.captured_nan(); assert(nan ~= nan)
+    assert(m.captured_infinity() == math.huge and m.captured_finite() == 1.5)
+    assert(m.captured_option(true) == math.huge and m.captured_option(false) == nil)
     fails(m.long_double_infinity)
 
     -- L1001: recursive Option dynamic sinks (global variable, record, Array, formal, result)

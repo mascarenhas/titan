@@ -364,17 +364,20 @@ The runtime indexes the entries once, when initializing the module:
    guard. On failure or abandonment, ordinary Lua closing unlinks the guard
    before its nonallocating close method drops the initializer thread.
    Neither action relies on the module root above it: that slot may now hold
-   an error. A leaked closure cannot outlive its initializer's authority
-   unless its module was elected.
+   an error. A leaked closure cannot be transferred or reflected after its
+   initializer ends unless its module was elected.
 
-`titan_callable_matches` first checks the brand, actual module, resolver
-and entry pointers. Upvalue 1 must equal the manifest's key **address**
-before any counted bytes are read. The expected key of an importing image
-can have a different address; equality uses the length and all the bytes.
-An authentic nonmatch selects the strict relay, not the permissive Lua
-fallback. `titan_checked_callable` requires an exact match. Genuine Lua
-functions are a separate case. Lua entry unwrapping and strict entry
-validation also authenticate the closure before inspecting its captures.
+`titan_transfer_entry` returns the manifest row of a closure. It checks the
+brand, actual module, resolver and entry pointers, and that upvalue 1 equals the
+manifest's key **address**, for every link of an adapter chain. Projection,
+transfer and reflection start from it.
+
+Calls do not. `titan_callable_matches` checks only the brand and the key of the
+closure itself. The expected key of an importing image can have a different
+address; equality uses the length and all the bytes. A nonmatch selects the
+strict entry, not the permissive Lua fallback. `titan_checked_callable` requires
+a match. Genuine Lua functions are a separate case. See
+[Runtime eligibility and fallback](closure-adjustment-wrappers.md#runtime-eligibility-and-fallback).
 
 The header occupies slots 0–3: defining module, key, native entry and brand.
 The strict entry is last. A bound method has six slots, with the receiver
@@ -395,7 +398,7 @@ browser workers still use the ordinal protocol below. The independent
 `scripts/check_runtime_closures.mjs` gate transfers projected captures
 between two Lua states and calls a reconstructed adapter after closing
 the source. It also checks denial of allocation during cleanup, failed and
-losing owners, fresh mutable cells, malformed headers, and forged keys.
+losing owners, fresh mutable cells, and wrong modules, rows, keys and receivers.
 
 ## Scoped resource table and manual resource ownership
 

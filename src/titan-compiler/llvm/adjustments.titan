@@ -230,8 +230,11 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     args[4] = self:parameter(fn, 3)
   else
     const source_type = self:call_type(source_sig)
-    const closure = self:helper(abi.Helper.adapter_source(), {state, self:parameter(fn, 2), self:source_key(relay)})
-    const data = self:field("TValue", "value_")
+    -- The source closure is the last capture, before the strict entry.
+    const wrapper, data = self:parameter(fn, 2), self:field("TValue", "value_")
+    const count = self:cast(zext, self:upvalue_count(wrapper), self.size_type)
+    const stride = self:size(self.spec.runtime_layout:structure("TValue").size)
+    const closure = self:pointer(self:binary(gep, wrapper, self:binary(37, count, stride)), self:upvalue(-2) + data)
     source_fn = source_type.witness
     args[2], args[3] = self:pointer(closure, self:upvalue(0) + data), closure
     pointer = self:pointer(closure, self:upvalue(2) + data)

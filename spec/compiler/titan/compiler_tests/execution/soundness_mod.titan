@@ -435,6 +435,24 @@ function nan_as_float(): float return (ffi.ts_double_nan() as foreign ts_float) 
 function double_infinity(): float return ffi.ts_double_inf() as float end
 function double_nan(): float return ffi.ts_double_nan() as float end
 function float_infinity(): float return ffi.ts_float_inf() as float end
+
+-- A closure reads back the C float that it captured, without narrowing it.
+local function captured(x: foreign ts_float): function (): float
+  return function (): float return x as float end
+end
+function captured_infinity(): float return captured(ffi.ts_float_inf())() end
+function captured_nan(): float return captured(ffi.ts_float_nan())() end
+function captured_finite(): float return captured(1.5 as foreign ts_float)() end
+function captured_option(present: boolean): float?
+  local source: (foreign ts_float)? = nil
+  if present then source = ffi.ts_float_inf() end
+  const x? = source
+  const read = function (): float?
+    if x then return x as float end
+    return nil
+  end
+  return read()
+end
 function long_double_infinity(): float return ffi.ts_long_double_inf() as float end
 
 -- === L1001: recursive Option dynamic sinks including mutable module variable ===

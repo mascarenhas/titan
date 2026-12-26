@@ -105,13 +105,22 @@ local function Image:initialize_interfaces(state: integer, module: integer)
   end
 end
 
-local function Image:invoke_interface(symbol: types.Callable, module: integer, args: {integer}): integer
+local function Image:invoke_interface(symbol: types.Callable, args: {integer}): integer
   const id = symbol.owner
   const plan = self.interfaces[record_name(id)]
   const ordinal = plan.ordinals[symbol.name]
   const object = args[4]
-  const method = self:helper(abi.Helper.interface_method(), {args[1], object, self:metatable(module, id),
-      self:int(#plan.fields), self:int(#plan.methods), self:int(ordinal)})
+  const length = self:load(self:offset(object, self:field("Udata", "len")), self.size_type, self.pointer_bytes)
+  const valid, malformed = self:block(self.active), self:block(self.active)
+  self:branch(self:binary(eq, length, self:size(#plan.methods * self.pointer_bytes)), valid, malformed)
+  self:position(malformed)
+  self:helper(abi.Helper.value_error(), {args[1], self:c_string("malformed Titan Interface wrapper")})
+  self:command(25, "")
+  self:position(valid)
+  -- The payload holds the pair's method vector, after the module, the receiver
+  -- and one user value per field.
+  const vector = self:field("Udata", "uv") + (2 + #plan.fields) * self.spec.runtime_layout:structure("UValue").size
+  const method = self:pointer(object, vector + ordinal * self.pointer_bytes)
   args[2], args[3], args[4] = self:object_at(object, 0), self:none(), self:object_at(object, 1)
   local fn: Function
   if id.module == self.name then fn = plan.entries[ordinal + 1].native
@@ -130,7 +139,7 @@ local function Image:emit_interfaces(payload: integer)
       self:location(scope, entry.span)
       const args: {integer} = {}
       for k = 1, #entry.native.params do args[k] = self:parameter(entry.native, k - 1) end
-      self:ret(self:invoke_interface(entry.symbol, args[2], args))
+      self:ret(self:invoke_interface(entry.symbol, args))
       self:wrapper(entry, name, payload, false)
       self:wrapper(entry, name, payload, true)
     end

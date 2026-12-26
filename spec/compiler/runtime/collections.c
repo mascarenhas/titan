@@ -244,13 +244,6 @@ static void interfaces(lua_State *L, Udata *module, Udata *object) {
   CHECK(titan_interface_method(L, b, target, 1, 2, 0) == second[0]);
   reject_method(L, a, -1);
   reject_method(L, a, 2);
-  TitanInterfaceMethod *slots = (TitanInterfaceMethod *)getudatamem(a);
-  slots[1] = second[1];
-  reject_method(L, a, 0);
-  slots[1] = first[1];
-  titan_pushmodule(L, module);
-  lua_setiuservalue(L, base + 2, 1);
-  reject_method(L, a, 0);
   lua_newuserdatauv(L, sizeof(first) - 1, 3);
   Udata *short_wrapper = uvalue(s2v(L->top.p - 1));
   sethvalue2s(L, L->top.p, target); L->top.p++;

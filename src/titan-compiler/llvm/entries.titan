@@ -159,13 +159,8 @@ local function Wrapper:carrier(entry: Entry, payload: integer): integer
     const active = image:pointer(self:argument(0), 0)
     return image:external("titan_lua_entry_unwrap", ptr, {ptr, ptr, ptr}, {state, active, image:address(entry.native)})
   end
-  const fn = image:external("titan_strict_entry_carrier", ptr, {ptr, ptr, ptr, image.size_type},
-                            {state, image:address(entry.lua), image:address(entry.strict), image:size(payload)})
-  const offset = image:field("CClosure", "upvalue") + image.spec.runtime_layout:structure("TValue").size
-  const key = image:pointer(fn, offset + image:field("TValue", "value_"))
-  const ok = image:external("titan_runtime_key_equal", i32, {ptr, ptr}, {key, entry.key})
-  self:check(image:binary(ne, ok, image:int(0)), 0, "")
-  return fn
+  return image:external("titan_strict_entry_carrier", ptr, {ptr, ptr, ptr, image.size_type},
+                        {state, image:address(entry.lua), image:address(entry.strict), image:size(payload)})
 end
 
 local function Wrapper:output(ty: types.Type, result: integer)

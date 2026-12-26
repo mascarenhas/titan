@@ -319,6 +319,33 @@ function mk_copy_int(): function (): integer
   return function (): integer return n as integer end
 end
 
+-- Each C carrier takes its own path into a closure and back.
+function copy_captures(): function (): string
+  const saved = ffi.i128_make(-1, -9)
+  const yes: foreign bool, no: foreign bool = true, false
+  const plain: foreign char, tiny: foreign signed char = 65, -128
+  const byte: foreign Byte, half: foreign unsigned short = 255, 65535
+  const word: foreign unsigned int, long_min: foreign long long = 4294967295, (-9223372036854775807 - 1)
+  const wide: foreign unsigned long long = 9223372036854775807
+  const single: foreign float, double: foreign double = 0.1, -0.0
+  const precise: foreign long double = 1.25 as foreign long double
+  const fn: foreign Identity, none: foreign Identity = identity, ffi.no_callback()
+  const some: (foreign float)?, absent: (foreign int)? = 2.5, nil
+  const low: (foreign bool)? = false
+  return function (): string
+    local out = (yes and "t" or "f") .. (no and "t" or "f") .. (plain as integer) .. (tiny as integer)
+    out = out .. "," .. (byte as integer) .. "," .. (half as integer) .. "," .. (word as integer)
+    if long_min as integer ~= (-9223372036854775807 - 1) or wide as integer ~= 9223372036854775807 then return "integers" end
+    if saved ~= ffi.i128_make(-1, -9) then return "int128" end
+    if single ~= 0.1 as foreign float or 1.0 / (double as float) ~= -1.0 / 0.0 then return "floats" end
+    if precise ~= 1.25 as foreign long double then return "long double" end
+    if ffi.invoke_now(fn, 7) ~= 7 or none ~= nil then return "functions" end
+    if some == nil or (some as foreign float) ~= 2.5 as foreign float then return "present option" end
+    if absent ~= nil or low == nil or (low as foreign bool) then return "options" end
+    return out
+  end
+end
+
 function mk_cell_int(): function (): integer
   local n: foreign int = 5
   return function (): integer n = n + 1; return n as integer end

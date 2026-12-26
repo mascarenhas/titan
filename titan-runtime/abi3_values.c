@@ -17,6 +17,9 @@
 _Static_assert(FIELD_SIZE(TValue, tt_) == 1 && FIELD_SIZE(TString, tt) == 1, "tags are bytes");
 _Static_assert(FIELD_SIZE(Udata, nuvalue) == 2 && offsetof(Udata, nuvalue) == offsetof(Udata0, nuvalue),
                "both userdata headers count user values alike");
+_Static_assert(FIELD_SIZE(CClosure, nupvalues) == 1, "a closure counts its upvalues in a byte");
+_Static_assert(FIELD_SIZE(Udata, len) == sizeof(void *) && sizeof(TitanInterfaceMethod) == sizeof(void *),
+               "an Interface payload is a vector of pointers");
 _Static_assert(offsetof(StackValue, val) == 0 && sizeof(ptrdiff_t) == sizeof(void *), "stack slots are values");
 _Static_assert(LUA_VNIL == 0 && novariant(0xFF) == 0x0F, "nil is any tag whose basic type is zero");
 _Static_assert(LUA_VFALSE == 0x01 && LUA_VTRUE == (LUA_VFALSE | 1 << 4), "boolean tags");
@@ -31,10 +34,13 @@ _Static_assert(udatamemoffset(0) == offsetof(Udata0, bindata) &&
 _Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128, "llvm/casts.titan spells FLT_MAX");
 
 /* Mutable cells carry their current value in a traced slot. They are shared
- * by live siblings but never cross a transfer boundary as an object. */
+ * by live siblings but never cross a transfer boundary as an object. Compiled
+ * code reads and writes its own cells in line (llvm/captures.titan spells the
+ * raw payload's offset). Only a transfer checks the cookies. */
 static const char cell_cookie;
 static const char raw_cell_cookie;
 #define TITAN_RAW_CELL_OFFSET 16u
+_Static_assert(TITAN_RAW_CELL_OFFSET == 16, "llvm/captures.titan spells this offset");
 
 static Udata *cell_at(lua_State *L, ptrdiff_t root, const TValue *initial) {
     Udata *cell = luaS_newudata(L, sizeof(void *), 1);
@@ -1047,15 +1053,15 @@ Udata *titan_interface_receiver(const TValue *value, Table *interface_mt, Table 
     return uvalue(&wrapper->uv[1].uv);
 }
 
-/* A claimed Titan closure must authenticate against its owner's roster
- * before either the raw call or the trailing strict entry can be selected.
- * No closure-supplied tag pointer is dereferenced during classification. */
+/* How to call a value: 0 through Lua, 1 through its native entry, because it is
+ * a Titan closure with this key, or 2 through its strict entry. Compiled code
+ * recognizes a closure that has the key's own address without this call. */
 int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringConst *key) {
     /* Unbranded values retain Lua's dispatch, including __call and its
      * ordinary invocation-time failure for a non-callable value. */
     if (!ttisCclosure(value)) return 0;
     CClosure *fn = clCvalue(value);
-    if (fn->nupvalues < 4 || !ttislightuserdata(&fn->upvalue[3]) ||
+    if (fn->nupvalues < 5 || !ttislightuserdata(&fn->upvalue[3]) ||
         pvalue(&fn->upvalue[3]) != TITAN_BRAND) return 0;
     return titan_callable_matches(L, fn, key) ? 1 : 2;
 }
@@ -1116,7 +1122,7 @@ void titan_relay_callable(lua_State *L, Udata *module, const TValue *input,
 CClosure *titan_adapter_source(lua_State *L, CClosure *adapter, const TitanStringConst *source_key) {
     if (adapter->nupvalues < 6) luaL_error(L, "invalid adjusted closure");
     const TValue *source = &adapter->upvalue[adapter->nupvalues - 2];
-    if (!source_key && ttisCclosure(source)) return clCvalue(source); /* the caller checks its key */
+    if (!source_key) return clCvalue(source); /* the caller checks its key */
     return titan_checked_callable(L, source, source_key);
 }
 
