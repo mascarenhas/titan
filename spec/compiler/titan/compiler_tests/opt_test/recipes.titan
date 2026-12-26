@@ -30,6 +30,11 @@ function maybe(x: integer?): integer return x or 3 end
 local function helper(x: integer): integer return x * 5 end
 function inlined(x: integer): integer return helper(x) end
 
+record Counted
+  const n: integer
+end
+function Counted.new(): Counted return {n = 1} end
+
 function Sealed:closed(): integer return self.hidden end
 function seal(x: integer): Sealed return {shown = x, hidden = x} end
 function divide(x: integer, y: integer): integer return x // y end
@@ -49,7 +54,7 @@ function cleans(x: integer): integer defer total = x; return x end
 ]]
   const offered = {"add", "make", "Pair.new", "Pair.sum", "Sealed.open", "inlined", "least"}
   for i = 1, #offered do test.assert(recipe(shapes, offered[i]) ~= nil, offered[i]) end
-  const kept = {"maybe", "helper", "Sealed.closed", "seal", "divide", "fails", "text", "counted", "deep", "recursive", "any",
+  const kept = {"maybe", "helper", "Counted.new", "Sealed.closed", "seal", "divide", "fails", "text", "counted", "deep", "recursive", "any",
                 "cleans", "drains"}
   for i = 1, #kept do test.assert(recipe(shapes, kept[i]) == nil, kept[i]) end
 end
@@ -73,4 +78,18 @@ function test_a_key_depends_only_on_what_the_body_computes(_: test.Context)
   end
   -- Equal numbers can still be different values.
   test.assert(key_of("function z(): float return 0.0 end", "z") ~= key_of("function z(): float return -0.0 end", "z"))
+end
+
+function test_a_key_is_lowercase_hex(_: test.Context)
+  -- Enough bodies for every byte to occur in some digest.
+  const text = strings.writer()
+  for i = 1, 100 do text:write(strings.format("function f%d(): integer return %d end\n", i, i)) end
+  const catalog? = optimize(text:drain()).catalog
+  if not catalog then raise "no catalog" end
+  same(#catalog.recipes, 100)
+  for i = 1, #catalog.recipes do
+    const key = catalog.recipes[i].key
+    same(#key, 64)
+    for j = 1, #key do test.assert(strings.find("0123456789abcdef", strings.sub(key, j, j), 1, true) ~= nil, key) end
+  end
 end

@@ -9,6 +9,7 @@ The build coordinator lives in the folder module `src/titan-compiler/build/`:
 | `stage.titan` | Output-domain lock acquisition, `.titan-stage-*` atomic staging, input-path protection |
 | `certificates.titan` | Object (`titan.object.3.4`), interface (`titan.interface.3.1`), requirement (`titan.requirements.3.1`), and link (`titan.link.3.2`) digests; `Job:restore` and `Job:revalidate` |
 | `c_sources.native.titan` | `--c-source` compilation, `-MD`/`-MP` depfile parsing, `.native/` `TNC\1` certification |
+| `bodies.titan` | Bodies that modules copy from each other, and from the `.ttin` files of libraries |
 | `exports.titan` | Transitive `--export-lib` / `--export-framework` link-input ordering and conflict checks |
 | `support.titan` | `--provider-support` (`TPS\1`) manifest verification and `-X` / `--extra-object` target/metadata checks |
 | `link.titan` | Target link/optimizer argument lists and link orchestration |
@@ -238,7 +239,8 @@ max 16 outputs):
    linker environment variables (`LIBRARY_PATH`, `COMPILER_PATH`, `LD_RUN_PATH`,
    `GCC_EXEC_PREFIX`, `DYLD_*`) are non-empty on native targets.
 4. On a candidate `TLC\1` hit, `expected_outputs` derives the authoritative
-   output inventory directly from `(product, roots, format)`—never trusting
+   output inventory directly from `(product, roots, format)`, with or without the
+   `.ttin` files of a library—never trusting
    cached path lists—checks regular-file / non-symlink status and executable
    mode, and verifies the exact SHA-256 of every output file on disk before
    skipping the link. On a cacheable miss, the new `TLC\1` record is written

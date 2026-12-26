@@ -189,6 +189,8 @@ jobs:
           mingw32-make -f Makefile.win titan-stdlib-test PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
           mingw32-make -f Makefile.win titan-stdlib-browser-lint PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
           mingw32-make -f Makefile.win titan-stdlib-browser-test PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT" TITAN_BROWSER_TEST_ENGINES=node
+          PATH="$(cygpath -u "$PREFIX")/bin:$PATH" node scripts/check_opt_sidecars_cli.mjs \
+            "$WINDOWS_BUILD_ROOT/opt-sidecars" "$PREFIX/bin/titanc.exe" "$PREFIX"
           runner="$PREFIX/lib/titan-browser/0.7/titan-browser-run"
           out="$WINDOWS_BUILD_ROOT/browser-runner"
           loader="$WINDOWS_BUILD_ROOT/browser-loader"

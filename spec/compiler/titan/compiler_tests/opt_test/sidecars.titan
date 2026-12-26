@@ -1,0 +1,198 @@
+-- The file next to a library. Nothing in it is taken on trust, and whatever is
+-- wrong with it only makes it useless.
+local const offered = [[
+record Pair
+  const a: integer
+  const b: float
+end
+function add(x: integer, y: integer): integer return x + y end
+function make(x: integer): Pair return Pair(x, 1.5) end
+function Pair:sum(): float return self.a + self.b end
+function pick(x: integer, y: float, z: boolean): float?
+  if not z and x > 3 then return -y end
+  return (x << 2) / 2.0
+end
+function sum(x: integer): float
+  const pair = Pair(x, 2.0)
+  return pair:sum() * pair.b
+end
+function least(x: integer, ...: integer): integer
+  local low = x
+  for i = 1, #... do if ...[i] < low then low = ...[i] end end
+  return low
+end
+]]
+
+local record Published
+  const view: types.InterfaceSnapshot
+  const spec: target.TargetSpec
+  const catalog: opt.Catalog
+end
+
+local const library_digest = strings.rep("L", 32)
+
+local function publish(text: string): Published
+  const result = optimize(text)
+  const catalog? = result.catalog
+  if not catalog then raise "no catalog" end
+  return Published(result.module.declared, result.module.target, catalog)
+end
+
+local function encode(from: Published): string
+  const name = from.view.name
+  const encoded? = opt.encode_catalogs({name}, {[name] = from.catalog})
+  if not encoded then raise "nothing to encode" end
+  return opt.sidecar_file(from.spec, library_digest, encoded)
+end
+
+local function open(bytes: string, from: Published): opt.Catalog?
+  const file? = opt.read_sidecar(bytes, from.spec, library_digest)
+  const section? = file and file.sections[from.view.name]
+  if not section then return nil end
+  return ok<|opt.Catalog?|>(section:decode(from.spec, from.view, function(_: string): types.InterfaceSnapshot? return nil end, active))
+end
+
+local function flip(bytes: string, at: integer, bit: integer): string
+  return strings.sub(bytes, 1, at - 1) .. strings.char(strings.byte(bytes, at) ~ (1 << bit)) .. strings.sub(bytes, at + 1)
+end
+
+function test_a_file_gives_back_every_recipe(_: test.Context)
+  const from = publish(offered)
+  const bytes = encode(from)
+  const back? = open(bytes, from)
+  if not back then raise "the file was refused" end
+  local names = ""
+  for i = 1, #back.recipes do names = names .. " " .. back.recipes[i].symbol:qualified_name() end
+  same(names, " Pair.new add make Pair.sum pick sum least")
+  for i = 1, #back.recipes do
+    const recipe, original = back.recipes[i], from.catalog.recipes[i]
+    same(recipe.key, original.key)
+    same(recipe.bytes, original.bytes)
+    test.assert(recipe.symbol == original.symbol)
+  end
+  same(encode(Published(from.view, from.spec, back)), bytes)
+  test.assert(opt.encode_catalogs({from.view.name}, {}) == nil)
+end
+
+function test_modules_are_sorted_by_their_bytes(_: test.Context)
+  const from = publish("function f(x: integer): integer return x + 1 end")
+  const names: const {string} = {"b", "a.b", "a", "B", "a_b", "é"}
+  const catalogs: {string: opt.Catalog} = {}
+  for i = 1, #names do catalogs[names[i]] = from.catalog end
+  const encoded = opt.encode_catalogs(names, catalogs) as string
+  const sorted = {"B", "a", "a.b", "a_b", "b", "é"}
+  local at = 1
+  for i = 1, #sorted do
+    const found? = strings.find(encoded, strings.pack("<s4", sorted[i]) .. strings.pack("<I4", from.catalog.recipes[1].ops), at, true)
+    if not found then raise sorted[i] end
+    at = found + 1
+  end
+end
+
+function test_a_file_belongs_to_one_library_and_target(_: test.Context)
+  const from = publish(offered)
+  const bytes = encode(from)
+  test.assert(opt.read_sidecar(bytes, from.spec, strings.rep("M", 32)) == nil)
+  test.assert(opt.read_sidecar(bytes, make_spec(target.Profile.production()), library_digest) ~= nil)
+  -- The same functions, but one of them now has another type.
+  const from_here = strings.find(offered, "function add(", 1) as integer
+  const other = publish(strings.sub(offered, 1, from_here + #"function add(" - 1) .. "z: integer, " ..
+                        strings.sub(offered, from_here + #"function add("))
+  test.assert(open(bytes, other) == nil)
+end
+
+function test_damage_only_makes_a_file_useless(_: test.Context)
+  const from = publish(offered)
+  const bytes = encode(from)
+  for size = 0, #bytes - 1 do test.assert(open(strings.sub(bytes, 1, size), from) == nil, "size " .. size) end
+  for at = 1, #bytes do
+    test.assert(open(flip(bytes, at, at & 7), from) == nil, "byte " .. at)
+  end
+end
+
+local function forged(from: Published, index: integer, bytes: string): string
+  const recipes: {opt.Recipe} = {}
+  for i = 1, #from.catalog.recipes do
+    const it = from.catalog.recipes[i]
+    recipes[i] = i == index and opt.Recipe(it.symbol, it.fn, bytes, opt.hex(sha256.digest(bytes)), it.ops, it.calls, it.names) or it
+  end
+  return encode(Published(from.view, from.spec, opt.Catalog(recipes as const {opt.Recipe}, {})))
+end
+
+-- Whoever can write the file can also compute a key. It then has to be the key of
+-- a body that is valid and does what the key says.
+function test_a_matching_key_does_not_make_a_body_valid(_: test.Context)
+  const from = publish(offered)
+  local accepted, refused = 0, 0
+  for index = 1, #from.catalog.recipes do
+    const bytes = from.catalog.recipes[index].bytes
+    for at = 1, #bytes do
+      const changed = flip(bytes, at, at % 3)
+      const back? = open(forged(from, index, changed), from)
+      if back then
+        same(back.recipes[index].bytes, changed)
+        accepted = accepted + 1
+      else refused = refused + 1 end
+    end
+  end
+  -- Another constant or operator is a body like any other.
+  test.assert(accepted > 0 and refused > 10 * accepted)
+end
+
+-- An importer can build a record only if all its fields are public. Otherwise it
+-- cannot tell what is missing, wherever the private field is.
+function test_a_file_cannot_build_a_record_with_private_fields(_: test.Context)
+  const text = function(fields: string): string
+    return "record Sealed " .. fields .. " end\nfunction make(n: integer): Sealed return {shown = n" ..
+           (strings.find(fields, "hidden", 1, true) and ", hidden = n" or "") .. "} end\n"
+  end
+  const public = publish(text("const shown: integer"))
+  const make? = public.catalog.by_name["make"]
+  if not make then raise "make was not offered" end
+  const forged_file = encode(Published(public.view, public.spec, opt.Catalog({make}, {})))
+  test.assert(open(forged_file, public) ~= nil)
+  test.assert(open(forged_file, publish(text("local hidden: integer; const shown: integer"))) == nil)
+  test.assert(open(forged_file, publish(text("const shown: integer; local hidden: integer"))) == nil)
+end
+
+function test_a_file_has_limits(_: test.Context)
+  const from = publish("function f(x: integer): integer return x + 1 end")
+  const recipe, name = from.catalog.recipes[1], from.view.name
+  const section = function(modules: integer, ops: integer, edges: integer, count: integer): string
+    const parts: {string} = {strings.pack("<I4", modules)}
+    for i = 1, modules do
+      parts[#parts + 1] = strings.pack("<s4", strings.pack("<s4I4I4I4s4s4", i == 1 and name or "m" .. i, ops, edges, count,
+                                                         recipe.key, recipe.bytes))
+    end
+    local all = ""
+    for i = 1, #parts do all = all .. parts[i] end
+    return opt.sidecar_file(from.spec, library_digest, all)
+  end
+  test.assert(open(section(1, recipe.ops, 0, 1), from) ~= nil)
+  test.assert(opt.read_sidecar(section(2, 1, 2048, 512), from.spec, library_digest) ~= nil)
+  test.assert(opt.read_sidecar(section(2, 1, 2049, 512), from.spec, library_digest) == nil)
+  test.assert(opt.read_sidecar(section(2, 1, 2048, 513), from.spec, library_digest) == nil)
+  -- Every module has recipes, so there cannot be more modules than those.
+  test.assert(opt.read_sidecar(section(0, 0, 0, 0), from.spec, library_digest) == nil)
+  test.assert(opt.read_sidecar(section(1, 0, 0, 0), from.spec, library_digest) == nil)
+  test.assert(opt.read_sidecar(section(1024, 1, 0, 1), from.spec, library_digest) ~= nil)
+  test.assert(opt.read_sidecar(section(1025, 1, 0, 1), from.spec, library_digest) == nil)
+  test.assert(opt.read_sidecar(section(1, opt.sidecar_build_ops, 0, 1), from.spec, library_digest) ~= nil)
+  test.assert(opt.read_sidecar(section(1, opt.sidecar_build_ops + 1, 0, 1), from.spec, library_digest) == nil)
+  -- The counts that a build budgets by have to be right.
+  test.assert(open(section(1, recipe.ops - 1, 0, 1), from) == nil)
+  test.assert(open(section(1, recipe.ops + 1, 0, 1), from) == nil)
+  test.assert(open(section(1, recipe.ops, 1, 1), from) == nil)
+  test.assert(open(section(1, recipe.ops, 0, 2), from) == nil)
+  const large = encode(from) .. strings.rep("x", opt.sidecar_bytes)
+  test.assert(opt.read_sidecar(large, from.spec, library_digest) == nil)
+end
+
+function test_only_cancellation_stops_a_build(_: test.Context)
+  const from = publish(offered)
+  const file? = opt.read_sidecar(encode(from), from.spec, library_digest)
+  if not file then raise "refused" end
+  case file.sections[from.view.name]:decode(from.spec, from.view, function(_: string): types.InterfaceSnapshot? return nil end, Cancel(true))
+  when cancelled() then
+  else raise "decoding ignored the cancellation" end
+end

@@ -6,13 +6,16 @@ local const key_domain = "TTIN-KEY\1"
 local const key_revision = 1
 local const recipe_ops = 128
 local const recipe_blocks = 16
+local const recipe_bytes = 16384
 
 --- One public body, as its module's own optimizer left it.
 record Recipe
   const symbol: types.Callable
   const fn: tir.Func
-  -- Digest of everything the body computes, in lowercase hex.
+  -- Everything the body computes, and the digest of that in lowercase hex.
+  const bytes: string
   const key: string
+  const ops: integer
   -- Functions of other modules that it calls, in order of first use.
   const calls: const {types.Callable}
   -- Names of the functions that were inlined into it.
@@ -261,8 +264,7 @@ local function Encoder:op(op: tir.Op)
   when alloc_record(owner, fields) then
     self:tag(28)
     self:owner(owner)
-    const shared? = self.surface.records[owner_name(owner)]
-    if not shared or #shared ~= #fields then self:refuse() end
+    if not self.surface.literals[owner_name(owner)] then self:refuse() end
     for i = 1, #fields do if not scalar(fields[i].ty) then self:refuse() end end
     self:uses(fields)
   when store(home, input) then self:tag(29); self:home(home); self:use(input)
@@ -352,7 +354,10 @@ local function Encoder:body()
 end
 
 local function hex(bytes: string): string
-  return (strings.gsub(bytes, ".", function(byte: string): string return strings.format("%02x", strings.byte(byte)) end))
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #bytes do out:write(strings.format("%02x", (strings.byte(bytes, i)))) end
+  return out:drain()
 end
 
 local function describe(out: strings.StringWriter, symbol: types.Callable)
@@ -380,29 +385,33 @@ end
 -- of those it requires, and the public functions of other modules that it calls.
 local record Surface
   const records: {string: const {types.Field}}
+  -- Records that any module may build. The public view of another one does not
+  -- tell whether it has private fields.
+  const literals: {string: boolean}
   const imports: {string: boolean}
   -- Its own public functions, constructors included.
   const offers: {string: boolean}
 end
 
 local function surface_of(ir: tir.TirModule): Surface
-  const found: {string: const {types.Field}}, imports: {string: boolean}, offers: {string: boolean} = {}, {}, {}
+  const found: {string: const {types.Field}}, literals: {string: boolean} = {}, {}
+  const imports: {string: boolean}, offers: {string: boolean} = {}, {}
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
     when func(symbol) then offers[global_name(symbol)] = true
-    when record_type(owner, fields, _, constructor, scheme) then
-      if not scheme then found[owner_name(owner)] = fields end
+    when record_type(owner, fields, literal, constructor, scheme) then
+      if not scheme then found[owner_name(owner)], literals[owner_name(owner)] = fields, literal end
       if constructor then offers[global_name(constructor)] = true end
     end
   end
   for i = 1, #ir.requirements do
     case ir.requirements[i]
-    when record_shape(owner, fields, _, scheme) then
-      if not scheme then found[owner_name(owner)] = fields end
+    when record_shape(owner, fields, literal, scheme) then
+      if not scheme then found[owner_name(owner)], literals[owner_name(owner)] = fields, literal end
     when callable(symbol, private) then if not private then imports[global_name(symbol)] = true end
     end
   end
-  return Surface(found, imports, offers)
+  return Surface(found, literals, imports, offers)
 end
 
 local function Unit:recipe(fn: tir.Func, surface: Surface): Recipe?
@@ -414,15 +423,21 @@ local function Unit:recipe(fn: tir.Func, surface: Surface): Recipe?
   defer out:close()
   const encoder: Encoder = {out = out, graph = graph, surface = surface, defs = {}, blocks = {}, homes = {}, calls = {},
                             ordinals = {}, numbered = 0, housed = 0, ops = 0, fits = true}
+  encoder:signature(symbol)
+  const signature = out:drain()
+  if encoder.fits then encoder:body() end
+  if not encoder.fits then return nil end
+  const body = out:drain()
   out:write(key_domain)
   out:write(strings.pack("<I4s4s4", key_revision, self.ir.target.triple, self.ir.target.abi_key))
   describe(out, symbol)
-  encoder:signature(symbol)
-  if encoder.fits then encoder:body() end
-  if not encoder.fits then return nil end
+  out:write(signature)
   out:write(strings.pack("<I4", #encoder.calls))
   for i = 1, #encoder.calls do describe(out, encoder.calls[i]) end
-  return Recipe(symbol, fn, hex(sha256.digest(out:drain())), encoder.calls as const {types.Callable}, self.names)
+  out:write(body)
+  const bytes = out:drain()
+  if #bytes > recipe_bytes then return nil end
+  return Recipe(symbol, fn, bytes, hex(sha256.digest(bytes)), encoder.ops, encoder.calls as const {types.Callable}, self.names)
 end
 
 local function Unit:catalog(): Catalog

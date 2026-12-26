@@ -4,6 +4,7 @@
 *.a
 *.so
 *.dll
+*.ttin
 *.exe
 *.dSYM/
 

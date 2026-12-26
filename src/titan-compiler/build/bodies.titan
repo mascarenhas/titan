@@ -1,11 +1,84 @@
--- Optimized bodies that modules of one build copy from each other. Whoever needs
--- a module first optimizes it: its own compilation, or that of a module that
--- calls it. The work is done once, and it does not depend on the order or on
--- whether the module's own object is up to date.
+-- Optimized bodies that modules copy from each other. For a module of this build,
+-- they come from its source; for one of a library, from the file next to it.
+-- Whoever needs a module first optimizes it: its own compilation, or that of a
+-- module that calls it. The work is done once, and it does not depend on the
+-- order or on whether the module's own object is up to date.
+local record Companion
+  const filename: string
+  const limit: integer
+  -- Empty if there was no file to read.
+  const digest: string
+end
+
 local record Bodies
   -- Results that their own compilation has yet to use.
   const waiting: {string: opt.OptResult}
   const catalogs: {string: opt.Catalog}
+  -- Encoded recipes of library modules, and every file that was looked for. One
+  -- that was refused or missing also decides what the others may use.
+  const sections: {string: opt.Section}
+  const files: {Companion}
+  const decoded: {string: boolean}
+end
+
+local const sidecar_suffix = ".ttin"
+
+local function Job:optional_file(filename: string, limit: integer): string?
+  checkpoint(self.cancel)
+  case self.files:inspect(filename)
+  when cancelled() then raise Stop.cancelled()
+  when failed() then return nil
+  when ok(entry) then
+    case entry
+    when file(canonical) then
+      case self.files:read(canonical, limit)
+      when cancelled() then raise Stop.cancelled()
+      when failed() then return nil
+      when ok(bytes) then return bytes
+      end
+    else return nil end
+  end
+end
+
+-- Decide which recipes of libraries this build may use before any module needs
+-- one. The limits apply in the order of the graph, so the result depends neither
+-- on the number of jobs nor on which objects are reused.
+local function Job:read_sidecars()
+  if not self.policy.cross then return end
+  const spec, bodies = self.services.pack.spec, self.bodies
+  const seen: {string: boolean}, open: {string: opt.Sidecar} = {}, {}
+  local bytes_left, ops_left = opt.sidecar_build_bytes, opt.sidecar_build_ops
+  for i = 1, #self.graph.bindings do
+    const name, provider? = self.graph.bindings[i].name, self.graph.bindings[i].provider
+    if provider then
+      const library = provider.canonical_path
+      if not seen[library] then
+        seen[library] = true
+        const filename = library .. sidecar_suffix
+        const limit = math.min(bytes_left, opt.sidecar_bytes)
+        const bytes? = self:optional_file(filename, limit)
+        bodies.files[#bodies.files + 1] = Companion(filename, limit, bytes and sha256.digest(bytes) or "")
+        if bytes then
+          bytes_left = bytes_left - #bytes
+          const sidecar? = opt.read_sidecar(bytes, spec, provider.digest)
+          if sidecar and sidecar.ops <= ops_left then
+            ops_left = ops_left - sidecar.ops
+            open[library] = sidecar
+            take(self.stage:protect(filename))
+          end
+        end
+      end
+      const sidecar? = open[library]
+      if sidecar then bodies.sections[name] = sidecar.sections[name] end
+    end
+  end
+end
+
+local function Job:interface(name: string): types.InterfaceSnapshot?
+  const item? = self.by_name[name]
+  if item then return item.checked:declared_interface() end
+  const provider? = self.providers[name]
+  return provider and provider.view
 end
 
 local function Job:optimize(item: resolver.SourceModule): opt.OptResult
@@ -20,10 +93,19 @@ local function Job:optimize(item: resolver.SourceModule): opt.OptResult
   return result
 end
 
--- The recipes of another module of this build.
+-- The recipes of another module.
 function Job:catalog(name: string): opt.Catalog?
   const known? = self.bodies.catalogs[name]
   if known then return known end
+  const section? = self.bodies.sections[name]
+  if section then
+    if self.bodies.decoded[name] then return nil end
+    self.bodies.decoded[name] = true
+    const find = function(module: string): types.InterfaceSnapshot? return self:interface(module) end
+    const catalog? = take<|opt.Catalog?|>(section:decode(self.services.pack.spec, self.providers[name].view, find, self.cancel))
+    if catalog then self.bodies.catalogs[name] = catalog end
+    return catalog
+  end
   const item? = self.by_name[name]
   if not item or self.obligations:check_only(name) then return nil end
   self.bodies.waiting[name] = self:optimize(item)
@@ -36,22 +118,58 @@ local function Job:optimized(item: resolver.SourceModule): opt.OptResult
   return take(opt.specialize(result, self.policy, self, self.cancel))
 end
 
--- Modules of this build whose functions a module could copy.
-local function Job:body_sources(item: resolver.SourceModule): {resolver.SourceModule}
-  const found: {resolver.SourceModule} = {}
-  if not self.policy.cross then return found end
-  const seen: {string: boolean} = {}
+-- The bodies that a module could copy, and all that those could copy in turn.
+local function Job:copies_key(hash: sha256.Context, item: resolver.SourceModule)
+  if not self.policy.cross then return end
+  const seen: {string: boolean}, names: {string} = {}, {}
+  const visit = function(name: string)
+    if not seen[name] then seen[name], names[#names + 1] = true, name end
+  end
   for i = 1, #item.checked.requirements do
     case item.checked.requirements[i]
-    when callable(symbol) then
-      const source? = self.by_name[symbol.module]
-      -- A module that is only checked offers nothing.
-      if source and not seen[symbol.module] and not self.obligations:check_only(symbol.module) and
-         opt.may_copy(symbol) then
-        seen[symbol.module] = true
-        found[#found + 1] = source
+    when callable(symbol) then if opt.may_copy(symbol) then visit(symbol.module) end
+    end
+  end
+  local next_index = 1
+  while next_index <= #names do
+    const name = names[next_index]
+    next_index = next_index + 1
+    const source? = self.by_name[name]
+    const section? = self.bodies.sections[name]
+    -- A module that is only checked offers nothing.
+    if source and not self.obligations:check_only(name) then
+      token(hash, "titan.bodies.1")
+      token(hash, name)
+      token(hash, self:recipe(source).key)
+    elseif section then
+      token(hash, "titan.bodies.library.1")
+      token(hash, name)
+      token(hash, section.digest)
+      -- Decoding looks at the interfaces of what the module imports.
+      const imports = self.providers[name].view.imports
+      for i = 1, #imports do
+        const import_name = imports[i].name
+        if self:interface(import_name) then
+          token(hash, import_name)
+          token(hash, self:projection(import_name).interface_digest)
+          visit(import_name)
+        end
       end
     end
   end
-  return found
+end
+
+-- What to write next to a library.
+local function Job:sidecar(): string?
+  if not self.policy.cross then return nil end
+  const names: {string} = {}
+  for i = 1, #self.graph.ordered do
+    const name = self.graph.ordered[i].checked.name
+    if not self.obligations:check_only(name) then
+      names[#names + 1] = name
+      self:catalog(name)
+      self.bodies.waiting[name] = nil
+    end
+  end
+  return opt.encode_catalogs(names as const {string}, self.bodies.catalogs)
 end

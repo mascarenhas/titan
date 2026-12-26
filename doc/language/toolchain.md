@@ -44,7 +44,7 @@ Compilation, module-resolution, and build failures omit the usage hint.
 | `-c`, `--compile-only` | Emit owned objects only without linking. Plain non-`main`, non-`--test`, non-`--static` `-c` compiles as a prospective library (leaving installed fallback sources external). Rebuilds owned sources unless combined with `--incremental`. |
 | `--no-source-records` | Omit the `.titan.source` private source record each module object normally carries. The build links and archives as usual, but its objects can never be reused or restored by a later build, so the option cannot be combined with `--incremental` or `-c`. Use it for a link-only library whose size matters, such as the [playground's browser provider](../implementation/playground-bundle.md#the-link-only-provider). |
 | `--no-uv-bootstrap` | Call `main(args)` directly in standalone or `--test` executables even if `titan.uv` installs its bootstrap hook. |
-| `--opt`, `--no-opt` | Turn Titan's own optimizer on or off; the last one given wins. By default it runs only in a `production` build without `--test` or `--coverage`. It folds constants and known branches, inlines small functions of the modules in the same build, and removes repeated checks, unused work and temporary objects. It never changes what a program does, but a traceback can omit or merge inlined functions; use `--no-opt` when you need every frame. LLVM optimizes in either case. |
+| `--opt`, `--no-opt` | Turn Titan's own optimizer on or off; the last one given wins. By default it runs only in a `production` build without `--test` or `--coverage`. It folds constants and known branches, inlines small functions, also from other modules and from libraries that come with a [`.ttin` file](#output-directories), and removes repeated checks, unused work and temporary objects. It never changes what a program does, but a traceback can omit or merge inlined functions; use `--no-opt` when you need every frame. LLVM optimizes in either case. |
 | `--emit-llvm` | Write textual LLVM IR (`.ll`) alongside compiled module objects (disables `--incremental` reuse for that invocation). |
 | `--print-root` | Print the active Titan installation root to stdout and exit. Ignores `--target` and `TITAN_TARGET`. |
 
@@ -364,7 +364,13 @@ Paths relative to `out/` on Linux and macOS:
   `out/bin/<logical-module>.exe` (with `__main` for folder roots) linking all
   app-owned modules directly into the `.exe`—no per-app DLL is created (see
   [Windows](windows-build.md)).
-- On **browser**, library builds emit only `out/app/main.a`, and programs emit
+- With Titan's optimizer (`--opt`, or a `production` SDK), a library build also
+  writes `app/main.so.ttin` and `app/main.a.ttin` (`app/main.dll.ttin` on Windows,
+  only `app/main.a.ttin` for the browser) if the library has small public functions
+  that its users could inline. Ship each file next to its library. It is optional:
+  programs work the same without it, and one that does not match its library is
+  ignored.
+- On **browser**, library builds emit `out/app/main.a` and no `.so`, and programs emit
   `out/app/main.mjs`, `out/app/main.wasm`, `out/app/main.wasm.trace.gz`, and
   `out/app/main.wasm.map` (see [Browser target](browser-target.md)).
 - Omitting `-o` writes compiled objects beside each source file and places

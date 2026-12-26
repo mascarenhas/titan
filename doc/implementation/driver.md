@@ -277,6 +277,7 @@ typed equality.
 | `tails.titan` | Copies of a variadic function for a fixed number of trailing arguments |
 | `recipe.titan` | Bodies that other modules may copy, and the key of each |
 | `cross.titan` | Second versions of functions that copy bodies from other modules |
+| `sidecar.titan` | The `.ttin` file that carries the recipes of a published library |
 | `clone.titan` | Building the new function with fresh identities, and copying inlined bodies into it |
 
 Callees are optimized before their callers, so a call copies a finished body.
@@ -360,9 +361,9 @@ the identities it created, and `llvm.emit_lowered` uses them. Set `verify_each_p
 
 ### Bodies from other modules
 
-A module can also copy small public functions of the modules it is built with.
-Those modules can be replaced later, so the copy is used only while the module
-that runs still has the same body.
+A module can also copy small public functions of other modules, whether they are
+in the same build or in an installed library. Those modules can be replaced later,
+so the copy is used only while the module that runs still has the same body.
 
 **Recipes.** After its own optimization, a module offers the public functions that
 compute with `boolean`, `integer`, `float`, and public records of them. The body
@@ -395,8 +396,44 @@ original bodies.
 shares the result, so objects do not depend on the number of jobs. The recipe of a
 module whose object is reused is derived again from its source. An object's key
 includes the keys of the modules it could copy from; see [incremental
-compilation](incremental-compilation.md#bodies-copied-from-other-modules). Only
-modules compiled in the same build offer recipes, not installed libraries.
+compilation](incremental-compilation.md#bodies-copied-from-other-modules).
+
+**Libraries.** A library build with the optimizer writes the recipes of its modules
+to `<library>.ttin`, next to each `.a`, `.so` or `.dll`. A build without the
+optimizer, or without any recipe, removes the file that an earlier one left there.
+The file starts with `TTIN\1`, a format version, the target's triple and ABI key,
+and the SHA-256 of the library. For each module, sorted by the bytes of its name,
+it then holds the forms that `Encoder` wrote and their keys, in the order of the
+source. Nothing goes into the library itself, and
+`--check-provider` does not look at the file.
+
+An optimized build that selects a library reads the file next to it. The file is a
+hint, never an authority:
+
+- It must name the exact library that was selected, so a file left from another
+  version is ignored.
+- `Section:decode` rebuilds every body of a module against the interfaces that the
+  build has loaded, runs the Semantic verifier, and encodes the result again. The
+  bytes and the key must come out the same, or the whole module is ignored.
+- Any problem with a file only means that its bodies are not copied. It never
+  fails a build. A file that appears, changes or goes away during the build does,
+  like any other input.
+- The checks at run time are the same as for modules of one build.
+
+| Limit | One recipe | One file | One build |
+|---|---:|---:|---:|
+| Bytes | 16 KiB | 1 MiB | 16 MiB |
+| Operations | 128 | – | 65,536 |
+| Blocks | 16 | – | – |
+| Recipes | – | 1,024 | – |
+| Calls to other modules | – | 4,096 | – |
+
+`Job:read_sidecars` applies the limits of the build to whole files, in the order of
+the module graph and before compiling anything. The result therefore depends
+neither on the number of jobs nor on what is reused. A missing or refused file also
+decides what later ones may use, so the build remembers every file it looked for
+and fails if one of them has changed by the time it publishes. A module's recipes
+are decoded when something first needs them.
 
 ### Batch planning
 

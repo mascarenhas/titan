@@ -9,6 +9,7 @@ local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local metadata = import "titan-compiler.metadata"
 local objects = import "titan-compiler.objects"
+local opt = import "titan-compiler.opt"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
 local target = import "titan-compiler.target"
@@ -512,6 +513,42 @@ function test_recipe_keys_preserve_boundaries_and_domains(_: test.Context)
   const e8 = WasmEmitter({}, false, nil)
   const r8 = expect_ok(run_build(store, {"cmod"}, "out", true, e8, make_pack("m"), nil, q, opts_6))
   test.assert(#r8.compiled == 1 and #r8.reused == 0)
+end
+
+function test_revalidation_detects_changes_next_to_libraries(_: test.Context)
+  const library = function(name: string, text: string): string
+    const store = make_store({["src/" .. name .. ".titan"] = text})
+    expect_ok(run_build(store, {name}, "out", false, WasmEmitter({}, false, nil)))
+    const object = backend.ObjectFile(name .. ".o", store:get("out/" .. name .. ".o") as string)
+    const stripped = expect_ok(objects.for_link(backend.ObjectSet(object, {}, nil), make_spec(), name))
+    return make_archive({backend.ObjectFile(name .. ".o", stripped.primary.bytes)})
+  end
+  const store = make_store({
+    ["src/app.titan"] = 'local one = import "one"\nlocal two = import "two"\nfunction f(): integer return one.f() + two.f() end\n',
+    ["bin/one.a"] = library("one", "function f(): integer return 1 end\n"),
+    ["bin/two.a"] = library("two", "function f(): integer return 2 end\n"),
+  })
+  -- The build looks for both files, finds only one, and cannot use that.
+  const attempt = function(change: function()): diagnostic.Result<|build.Report|>
+    store:remove("bin/one.a.ttin")
+    store:put("bin/two.a.ttin", "damaged")
+    store:remove("out/app.o")
+    const emitter = WasmEmitter({}, false, function(name: string) if name == "app" then change() end end)
+    const request = build.Request({"app"}, "out", build.Product.objects(), true, false, nil, nil, false, nil, 1)
+    return build.run_with(store, {"src"}, {"bin"}, nil, build.Services(make_pack(), emitter, MemoryTools(store, nil)), request,
+                          opt.select(make_spec(), false, true), running(), nil)
+  end
+  expect_ok(attempt(function() end))
+  expect_ok(attempt(function() store:put("bin/two.a.ttin", "damaged") end))
+  const changes: {string: function()} = {
+    ["appears"] = function() store:put("bin/one.a.ttin", "damaged") end,
+    ["changes"] = function() store:put("bin/two.a.ttin", "smaller") end,
+    ["vanishes"] = function() store:remove("bin/two.a.ttin") end,
+  }
+  for name, change in iteration.pairs(changes) do
+    expect_failed(attempt(change), "ChangedInput")
+    test.assert(store:get("out/app.o") == nil, name)
+  end
 end
 
 -- L218, L246, L924, L2651: mid-build source and provider edits fail revalidation before publish.
