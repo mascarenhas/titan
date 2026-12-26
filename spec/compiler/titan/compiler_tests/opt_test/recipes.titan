@@ -1,0 +1,76 @@
+-- Bodies that a module offers to the others of its build.
+local function recipe(text: string, name: string): opt.Recipe?
+  const catalog? = optimize(text).catalog
+  if not catalog then raise "no catalog" end
+  return catalog.by_name[name]
+end
+
+local function key_of(text: string, name: string): string
+  const found? = recipe(text, name)
+  if not found then raise "no recipe for " .. name end
+  return found.key
+end
+
+function test_recipes_need_public_values_and_total_operations(_: test.Context)
+  const shapes = [[
+record Pair
+  const a: integer
+  const b: float
+end
+record Sealed
+  const shown: integer
+  local hidden: integer
+end
+total: integer = 0
+function add(x: integer, y: integer): integer return x + y end
+function make(x: integer): Pair return Pair(x, 1.5) end
+function Pair:sum(): float return self.a + self.b end
+function Sealed:open(): integer return self.shown end
+function maybe(x: integer?): integer return x or 3 end
+local function helper(x: integer): integer return x * 5 end
+function inlined(x: integer): integer return helper(x) end
+
+function Sealed:closed(): integer return self.hidden end
+function seal(x: integer): Sealed return {shown = x, hidden = x} end
+function divide(x: integer, y: integer): integer return x // y end
+function fails(x: integer): integer if x > 3 then raise "no" end; return x end
+function text(x: integer): string return "x" end
+function counted(x: integer): integer return x + total end
+local function deep(n: integer): integer if n < 1 then return 0 end; return deep(n - 1) + 1 end
+function recursive(n: integer): integer return deep(n) end
+function any<|T|>(x: T): T return x end
+function drains(x: integer): integer while x > 0 do x = x - 1 end; return x end
+function least(x: integer, ...: integer): integer
+  local low = x
+  for i = 1, #... do if ...[i] < low then low = ...[i] end end
+  return low
+end
+function cleans(x: integer): integer defer total = x; return x end
+]]
+  const offered = {"add", "make", "Pair.new", "Pair.sum", "Sealed.open", "inlined", "least"}
+  for i = 1, #offered do test.assert(recipe(shapes, offered[i]) ~= nil, offered[i]) end
+  const kept = {"maybe", "helper", "Sealed.closed", "seal", "divide", "fails", "text", "counted", "deep", "recursive", "any",
+                "cleans", "drains"}
+  for i = 1, #kept do test.assert(recipe(shapes, kept[i]) == nil, kept[i]) end
+end
+
+function test_a_key_depends_only_on_what_the_body_computes(_: test.Context)
+  const base = key_of("function f(x: integer, y: integer): integer return x - y end", "f")
+  -- Another place, another local name and another neighbor.
+  same(key_of("function g(): integer return 1 end\n\n\nfunction f(x: integer, y: integer): integer const d = x - y; return d end", "f"), base)
+  const others = {
+    "function f(x: integer, y: integer): integer return y - x end",
+    "function f(x: integer, y: integer): integer return x + y end",
+    "function f(x: integer, y: integer): integer return x - y + 1 end",
+    "function f(x: integer, y: integer): integer? return x - y end",
+  }
+  const seen: {string: boolean} = {}
+  seen[base] = true
+  for i = 1, #others do
+    const key = key_of(others[i], "f")
+    test.assert(not seen[key], others[i])
+    seen[key] = true
+  end
+  -- Equal numbers can still be different values.
+  test.assert(key_of("function z(): float return 0.0 end", "z") ~= key_of("function z(): float return -0.0 end", "z"))
+end

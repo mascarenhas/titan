@@ -107,6 +107,17 @@ policy](driver.md#titans-optimizer), switching target packs, switching between
 `production` and `validation`, or updating Lua/runtime headers invalidates all
 cached objects automatically.
 
+### Bodies copied from other modules
+
+The optimizer can [copy small functions](driver.md#bodies-from-other-modules) from
+other modules of the build. If a module requires a public function whose signature
+has only scalars and records (`opt.may_copy`), its recipe also hashes the key of
+that function's module (`titan.bodies.1`), which in turn covers what that module
+could copy. Editing such a module therefore recompiles its possible users even if
+no copied body changed. The key never depends on which objects were reused, and a
+reused module's bodies are derived again from its source, so an incremental build
+produces the same objects as a clean one. Without the optimizer, keys do not change.
+
 ### Compiler-owned root relocation
 
 Because `pack.build_key` depends on sealed asset digests rather than the

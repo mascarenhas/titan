@@ -4,6 +4,7 @@
 -- other function is reused by reference. Physical lowering verifies the result
 -- again, so nothing here can vouch for its own output.
 local math = import "math"
+local sha256 = import "titan-compiler.sha256"
 local source = import "titan-compiler.source"
 local abi = import "titan-compiler.abi"
 local iteration = import "iteration"
@@ -23,17 +24,19 @@ record Policy
   const gvn: boolean
   const inline: boolean
   const objects: boolean
+  -- Copy small functions from the other modules of the build.
+  const cross: boolean
   const verify_each_pass: boolean
 end
 
 --- Leave Semantic TIR exactly as lowering built it.
 function disabled(): Policy
-  return Policy(false, false, false, false, false, false)
+  return Policy(false, false, false, false, false, false, false)
 end
 
 --- Run every pass.
 function full(): Policy
-  return Policy(true, true, true, true, true, false)
+  return Policy(true, true, true, true, true, true, false)
 end
 
 --- The policy of one build. An explicit request always wins; otherwise only a
@@ -48,13 +51,13 @@ function select(spec: target.TargetSpec, instrumented: boolean, requested: boole
 end
 
 function Policy:enabled(): boolean
-  return self.fold or self.guards or self.gvn or self.inline or self.objects
+  return self.fold or self.guards or self.gvn or self.inline or self.objects or self.cross
 end
 
 --- A stable spelling for object recipes: differing policies never share objects.
 function Policy:key(): string
   return "titan.opt.2:" .. (self.fold and "f" or "-") .. (self.guards and "g" or "-") .. (self.gvn and "v" or "-") ..
-         (self.inline and "i" or "-") .. (self.objects and "o" or "-")
+         (self.inline and "i" or "-") .. (self.objects and "o" or "-") .. (self.cross and "x1" or "")
 end
 
 --- How often each rewrite applied.
@@ -84,12 +87,23 @@ end
 -- the invocation that produced them and are keyed by the module's own identities.
 record SemanticEvidence
   const inline_names: {tir.InlineFrame: string}
+  -- Bodies that other modules may have copied from this one.
+  const published: const {Recipe}
+  const versions: const {Version}
+end
+
+--- Evidence of a lowering. The lists default to empty, for a module that neither
+-- offers nor copies bodies.
+function SemanticEvidence.new(inline_names: {tir.InlineFrame: string}, published: (const {Recipe})?,
+                              versions: (const {Version})?): SemanticEvidence
+  return {inline_names = inline_names, published = published or {}, versions = versions or {}}
 end
 
 record OptResult
   const module: tir.TirModule
   const evidence: SemanticEvidence
   const stats: Stats
+  const catalog: Catalog?
 end
 
 -- Raw bodies and adopted scopes have their own frame protocols, and a function
@@ -102,7 +116,8 @@ local function eligible(fn: tir.Func): boolean
   return #fn.regions == 0
 end
 
-local function with_functions(ir: tir.TirModule, functions: const {tir.Func}): tir.TirModule
+--- The same module with other function bodies.
+function with_functions(ir: tir.TirModule, functions: const {tir.Func}): tir.TirModule
   return tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, functions, ir.environment,
                        ir.adapters, ir.local_entries, ir.imported_layouts, ir.local_layouts, ir.c_declarations,
                        ir.source_shapes, ir.witnesses, ir.method_sites, ir.local_surface, ir.coverage_enabled,
@@ -122,25 +137,32 @@ end
 local const pipeline: const {Pass} = {Pass.fold(), Pass.guards(), Pass.gvn(), Pass.fold(), Pass.forward(),
                                       Pass.dissolve(), Pass.prune()}
 
+-- Clean up a copy whose values became constants.
+local function Graph:tidy()
+  self:fold()
+  self:prune()
+  self:merge_chains()
+end
+
 local record Rewriter
   const unit: Unit
   const cancel: diagnostic.Cancel
 end
 
 -- Run one pass and return whether it changed the graph.
-local function Rewriter:apply(pass: Pass, graph: Graph): boolean
-  const stats, policy = self.unit.stats, self.unit.policy
+local function Graph:apply(pass: Pass): boolean
+  const stats, policy = self.stats, self.unit.policy
   const before = stats:total()
   case pass
-  when fold() then if policy.fold then graph:fold() end
-  when guards() then if policy.guards then graph:refine() end
-  when gvn() then if policy.gvn then graph:number_values() end
-  when forward() then if policy.objects then graph:forward_values(); graph:thread_cases() end
-  when dissolve() then if policy.objects then graph:dissolve_objects(); graph:dissolve_cells() end
+  when fold() then if policy.fold then self:fold() end
+  when guards() then if policy.guards then self:refine() end
+  when gvn() then if policy.gvn then self:number_values() end
+  when forward() then if policy.objects then self:forward_values(); self:thread_cases() end
+  when dissolve() then if policy.objects then self:dissolve_objects(); self:dissolve_cells() end
   when prune() then
-    if policy.objects then graph:drop_empty_roots() end
-    graph:prune()
-    graph:merge_chains()
+    if policy.objects then self:drop_empty_roots() end
+    self:prune()
+    self:merge_chains()
   end
   return stats:total() ~= before
 end
@@ -158,16 +180,17 @@ local function Rewriter:check(index: integer, fn: tir.Func)
 end
 
 -- Removing an object can expose another inside it, so passes over one graph
--- repeat while they find objects or calls to rewrite, but only so often.
-local function Rewriter:simplify(index: integer, graph: Graph): boolean
+-- repeat while they find objects or calls to rewrite, but only so often. `check`
+-- sees the graph after every change.
+local function Graph:simplify(check: (function(): ())?): boolean
   local changed = false
-  const stats = self.unit.stats
+  const stats = self.stats
   for _ = 1, 3 do
     const before = stats:exposed()
     for i = 1, #pipeline do
-      if self:apply(pipeline[i], graph) then
+      if self:apply(pipeline[i]) then
         changed = true
-        if self.unit.policy.verify_each_pass then self:check(index, graph:materialize({})) end
+        if check then check() end
       end
     end
     if stats:exposed() == before then break end
@@ -177,9 +200,9 @@ end
 
 -- Raises the issues of a graph the verifier rejects. Such a graph is a compiler
 -- error, never a fallback.
-local function Rewriter:optimize(index: integer)
+local function Rewriter:improve(index: integer, original: tir.Func): tir.Func
   const unit = self.unit
-  local fn = unit.functions[index]
+  local fn = original
   const limit = math.min(2 * weight_of(fn) + 120, caller_limit)
   -- An initializer runs once: copying a body into it only costs space.
   local inlines = unit.policy.inline
@@ -187,7 +210,11 @@ local function Rewriter:optimize(index: integer)
   for round = 1, depth_limit do
     const graph = view(fn, unit)
     if round == 1 then graph:hold_operands() end
-    const changed = self:simplify(index, graph)
+    local check: (function(): ())?
+    if unit.policy.verify_each_pass then
+      check = function() self:check(index, graph:materialize({})) end
+    end
+    const changed = graph:simplify(check)
     local sites: {tir.Term: Site} = {}
     if inlines and round < depth_limit then sites = graph:plan_sites(limit) end
     local spliced = false
@@ -195,7 +222,7 @@ local function Rewriter:optimize(index: integer)
     if changed or spliced then fn = graph:materialize(sites) end
     if spliced then self:check(index, fn) else break end
   end
-  unit.functions[index] = fn
+  return fn
 end
 
 -- Callees come before their callers. A cycle is entered at its first function
@@ -240,7 +267,7 @@ end
 --- Optimize a Semantic module. A disabled policy returns the module itself.
 function rewrite(ir: tir.TirModule, policy: Policy, cancel: diagnostic.Cancel): diagnostic.Result<|OptResult|>
   const stats = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0)
-  if not policy:enabled() then return diagnostic.Result.ok(OptResult(ir, SemanticEvidence({}), stats)) end
+  if not policy:enabled() then return diagnostic.Result.ok(OptResult(ir, SemanticEvidence({}), stats, nil)) end
   case verifier.semantic(ir, cancel)
   when ok() then
   when failed(issues) then return diagnostic.Result.failed(issues)
@@ -251,14 +278,19 @@ function rewrite(ir: tir.TirModule, policy: Policy, cancel: diagnostic.Cancel): 
   const order = unit:callees_first()
   for i = 1, #order do
     if cancel:cancelled() then return diagnostic.Result.cancelled() end
-    if eligible(unit.functions[order[i]]) then rewriter:optimize(order[i]) end
+    if eligible(unit.functions[order[i]]) then
+      unit.functions[order[i]] = rewriter:improve(order[i], unit.functions[order[i]])
+    end
     if policy.inline then unit:finish(order[i]) end
   end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   local changed = false
   for i = 1, #order do if unit.functions[i] ~= ir.functions[i] then changed = true; break end end
   const module = changed and with_functions(ir, unit.functions as const {tir.Func}) or ir
-  return diagnostic.Result.ok(OptResult(module, SemanticEvidence(unit.names), stats))
+  local catalog: Catalog?
+  if policy.cross then catalog = unit:catalog() end
+  const evidence = SemanticEvidence(unit.names, catalog and catalog.recipes)
+  return diagnostic.Result.ok(OptResult(module, evidence, stats, catalog))
 catch
   if not (error is Rejected) then raise end
   return diagnostic.Result.failed((error as Rejected).issues)

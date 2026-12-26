@@ -181,6 +181,8 @@ local record Job
   const coverage_selected: {string: boolean}
   const coverage_modules: const {string}
   synthetic_item: resolver.SourceModule?
+  const bodies: Bodies
+  const recipes: {string: Recipe}
   entry: string?
   exported: types.LinkGroup?
   link: boolean
@@ -234,10 +236,7 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel:
     take(metadata.check_c_inputs(environment.headers, checked.c_declarations, checked.target, self.reader, cancel))
   end
   if progress then progress:module_phase(name, "lowering", nil) end
-  const measure = self.coverage_selected[item.checked.name] == true
-  const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name),
-                              self.exported, measure, self.request.coverage ~= nil))
-  const optimized = take(opt.rewrite(ir, self.policy, cancel))
+  const optimized = self:optimized(item)
   const lowered = take(physical.lower_with(optimized.module, optimized.evidence, cancel, self.policy:enabled()))
   const verified = lowered.module
   if progress then progress:module_phase(name, "compiling", nil) end
@@ -732,7 +731,7 @@ function run_with(files: resolver.Files, source_roots: const {string}, binary_ro
     reused = {}, inputs = {}, link_key = sha256.Context(), runner_source = runner_source,
     synthetic_name = synthetic_name, coverage_target = coverage_target,
     coverage_selected = cov_selected, coverage_modules = cov_modules,
-    synthetic_item = nil, entry = nil, link = true,
+    synthetic_item = nil, bodies = Bodies({}, {}), recipes = {}, entry = nil, link = true,
   }
   return diagnostic.Result.ok(job:finish())
 catch

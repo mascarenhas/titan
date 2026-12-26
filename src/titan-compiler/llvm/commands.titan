@@ -45,6 +45,10 @@ local record Image
   const policy: Policy
   -- Functions whose bodies were inlined, by the frame that marks each copy.
   const frame_names: {tir.InlineFrame: string}
+  -- Second bodies by function position, and the bodies other modules may copy.
+  const versions: {integer: Alternative}
+  const alternatives: {Alternative}
+  published: const {opt.Recipe}
   const size_type: integer
   const pointer_bytes: integer
   const out: strings.StringWriter
@@ -107,7 +111,8 @@ end
 local function Image.new(name: string, spec: targets.TargetSpec, policy: Policy,
                          frame_names: {tir.InlineFrame: string}): Image
   const size_type = spec.pointer_bits == 32 and i32 or i64
-  return { name = name, spec = spec, policy = policy, frame_names = frame_names, size_type = size_type, pointer_bytes = spec.pointer_bits // 8,
+  return { name = name, spec = spec, policy = policy, frame_names = frame_names,
+           versions = {}, alternatives = {}, published = {}, size_type = size_type, pointer_bytes = spec.pointer_bits // 8,
            out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
            modules = {}, bindings = {}, records = {}, unions = {}, variants = {}, call_types = {}, closures = {},
            public_count = 0, interfaces = {}, interface_order = {}, pairs = {}, pool = {}, pool_slot = -1,

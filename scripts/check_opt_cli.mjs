@@ -92,6 +92,12 @@ const cases = [
   ['inline C array waits for a call that always raises', 'never_bundled()', 'later'],
   ['address of a C temporary', 'reads_temporary(5)', '5'],
   ['address of a C temporary waits for a call', 'temporary_waits(5, false)', '45'],
+  ['smallest of a fixed list', 'smallest(7) + smallest(5, 3) + smallest(4, 6, 2, 8)', '12'],
+  ['library minimum', 'math.imin(5, 3) + math.imax(5, 3, 9)', '12'],
+  ['library float minimum keeps the sign of zero', '1.0 / math.min(-0.0, 0.0) < 0.0', 'true'],
+  ['index past a fixed list', 'past_the_end(1)', 'true'],
+  ['trailing object is kept until the call ends', 'waits_in_tail()', 'true'],
+  ['guard in a variadic body raises after the call', 'guards_late(123, false, 42)', 'early'],
   ['unread payload waits before a shared case', 'waits_before_case(true)', 'true'],
   ['unused union checks its bound', 'unused_bound()', 'raised'],
   ['matched union checks its bound', 'matched_bound()', 'raised'],
@@ -99,6 +105,7 @@ const cases = [
   ['unused record checks its bound', 'unused_record_bound()', 'raised'],
 ];
 writeFileSync(join(root, 'main.titan'), `local io = import "io"
+local math = import "math"
 local gc = import "gc"
 local strings = import "string"
 foreign import "carriers.h"
@@ -690,6 +697,41 @@ end
 local function reads_temporary(x: integer): integer return read(x as foreign int) end
 local function temporary_waits(x: integer, fail: boolean): integer
   return weigh(x as foreign int, mark(fail))
+end
+local function smallest(first: integer, ...: integer): integer
+  local result = first
+  for i = 1, #... do if ...[i] < result then result = ...[i] end end
+  return result
+end
+local function second_of(...: integer): integer return ...[2] end
+local function past_the_end(n: integer): boolean
+  return second_of(n) > 0
+catch
+  return true
+end
+local function counts_tail(seen: {string: Token}, ...: Token): boolean
+  gc.collect()
+  return #... == 1 and seen["token"] ~= nil
+end
+local function waits_in_tail(): boolean
+  const seen: {string: Token} = {}
+  return counts_tail(seen, tracked(seen))
+end
+local function skip_value<|T|>(_: T, n: integer): integer return n end
+local function late_guard(v: value, flag: boolean, ...: integer): integer
+  if flag then return 5 end
+  return skip_value<|string|>(v, (function(c: integer): integer
+    if c == 1 then raise "early" end
+    return 7
+  end)(#...))
+end
+-- A function with a handler is not optimized, so the call has its own.
+local function calls_guard(v: value, flag: boolean, n: integer): integer return late_guard(v, flag, n) end
+local function guards_late(v: value, flag: boolean, n: integer): value
+  return calls_guard(v, flag, n)
+catch
+  if error == "early" then return error end
+  return "another error"
 end
 local function waits_before_case(flag: boolean): boolean
   const seen: {string: Token} = {}
