@@ -1,5 +1,6 @@
 // Titan's optimizer must not change what a program does. Build one program
-// with --opt and with --no-opt, and compare both outputs with the expected one.
+// with --opt and with --no-opt for each target, and compare every output with the
+// expected one. A second program checks that inlined calls keep their traceback.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -49,8 +50,56 @@ const cases = [
   ['array equality', 'array_equality({1})', 'true:true:false'],
   ['string equality', 'string_equality(40)', 'true:false:false'],
   ['long string equality', 'string_equality(41)', 'true:false:false'],
+  // Inlined bodies, removed objects and calls that skip their dispatch.
+  ['temporary records', 'records_in_loop(10)', '165.0'],
+  ['mutable record', 'mutable_record(5)', '75'],
+  ['union chain', 'union_chain(41) .. ":" .. union_chain(-1) .. ":" .. union_chain(900)', '23:-8:-5'],
+  ['generic union', 'generic_union(8) + generic_union(-8)', '-4'],
+  ['callback', 'callback_total()', '60'],
+  ['early return', 'first_above(15) .. ":" .. first_above(99)', '20:-1'],
+  ['separate cells', 'separate_cells()', '1:1:2'],
+  ['bound method', 'bound_twice(Node(4))', '8'],
+  ['wrapper field', 'wrapper_field(Node(4))', '4.5'],
+  ['wrapper escape', 'wrapper_escape(Node(4))', 'false'],
+  ['nil callback', 'call_through(nil)', 'raised'],
+  ['late failure', 'raises_after_write()', '1'],
+  // A removed object must not let go of what it kept alive.
+  ['record keeps its field', 'kept_by_record()', 'true'],
+  ['closure keeps its capture', 'kept_by_closure()', 'true'],
+  ['bound method keeps its receiver', 'kept_by_method()', 'true'],
+  ['call keeps its argument', 'kept_by_call()', 'true'],
+  ['kept after its field is cleared', 'kept_from_field()', 'true'],
+  ['argument kept after its field is cleared', 'kept_from_argument()', 'true'],
+  ['argument kept until a raise', 'kept_until_raise()', 'true'],
+  ['closure keeps a shared variable', 'kept_by_shared_variable()', 'true'],
+  ['call keeps a shared variable', 'kept_by_shared_call()', 'true'],
+  ['unused argument waits for the next one', 'waits_in_call()', 'true'],
+  ['unused member waits for the next one', 'waits_in_record()', 'true'],
+  ['unused payload waits for the next one', 'waits_in_union()', 'true'],
+  ['operand waits for a nil result', 'waits_in_comparison()', 'true'],
+  ['operand waits for a nil member', 'waits_for_member()', 'true'],
+  ['called closure waits for its argument', 'waits_as_closure()', 'true'],
+  ['called method waits for its argument', 'waits_as_method()', 'true'],
+  ['receiver waits for its argument', 'waits_as_receiver()', 'true'],
+  ['called method kept during its body', 'kept_as_method(false)', 'true'],
+  ['called method kept until its body raises', 'kept_as_method(true)', 'true'],
+  ['operand waits for a call that raises', 'waits_for_raise()', 'true'],
+  ['unread guard stays unread across a call', 'skips_guard(123, false)', '7'],
+  ['object waits in an unread integer guard', 'waits_unchecked()', 'true'],
+  ['record argument waits for a call that raises', 'raises_in_record()', 'true'],
+  ['union waits on a path that skips its test', 'waits_on_path(looked)', 'true'],
+  ['inline C array waits for a call that can raise', 'bundled(false).marker + bundled(false).left[1]', '7'],
+  ['inline C array waits for a call that always raises', 'never_bundled()', 'later'],
+  ['address of a C temporary', 'reads_temporary(5)', '5'],
+  ['address of a C temporary waits for a call', 'temporary_waits(5, false)', '45'],
+  ['unread payload waits before a shared case', 'waits_before_case(true)', 'true'],
+  ['unused union checks its bound', 'unused_bound()', 'raised'],
+  ['matched union checks its bound', 'matched_bound()', 'raised'],
+  ['joined union checks its bound', 'joined_bound(true)', 'raised'],
+  ['unused record checks its bound', 'unused_record_bound()', 'raised'],
 ];
 writeFileSync(join(root, 'main.titan'), `local io = import "io"
+local gc = import "gc"
 local strings = import "string"
 foreign import "carriers.h"
 
@@ -175,6 +224,518 @@ local function string_equality(size: integer): string
   return strings.tostring(held == same) .. ":" .. strings.tostring(other == same) .. ":" .. strings.tostring(held == other)
 end
 
+record Vec
+  const x: float
+  const y: float
+end
+function Vec:add(other: Vec): Vec return Vec(self.x + other.x, self.y + other.y) end
+function Vec:scaled(k: float): Vec return Vec(self.x * k, self.y * k) end
+local function records_in_loop(n: integer): float
+  local total = 0.0
+  local step = Vec(1.0, 2.0)
+  for i = 1, n do total = total + step:scaled(i + 0.0):add(step).y end
+  return total + n * 3.5
+end
+record Tally
+  sum: integer
+  count: integer
+end
+local function mutable_record(n: integer): integer
+  local t = Tally(0, 0)
+  for i = 1, n do
+    t.sum = t.sum + i
+    t.count = t.count + 1
+  end
+  return t.sum * t.count
+end
+union Checked
+  ok(integer)
+  err(string)
+end
+local function halve(n: integer): Checked
+  if n < 0 then return Checked.err("negative") end
+  return Checked.ok(n >> 1)
+end
+local function bump(n: integer): Checked
+  if n > 400 then return Checked.err("large") end
+  return Checked.ok(n + 3)
+end
+local function union_chain(n: integer): integer
+  case halve(n)
+  when ok(half) then
+    case bump(half)
+    when ok(next) then return next
+    when err(message) then return -#message
+    end
+  when err(message) then return -#message
+  end
+end
+union Result<|T, E|>
+  good(T)
+  bad(E)
+end
+local function parsed(n: integer): Result<|integer, string|>
+  if n < 0 then return Result<|integer, string|>.bad("negative") end
+  return Result<|integer, string|>.good(n >> 1)
+end
+local function generic_union(n: integer): integer
+  case parsed(n)
+  when good(half) then return half
+  when bad(message) then return -#message
+  end
+end
+local function each(items: {integer}, visit: function(integer): ())
+  for i = 1, #items do visit(items[i]) end
+end
+local function callback_total(): integer
+  local total = 0
+  for _round = 1, 2 do
+    local sum = 0
+    each({5, 10, 15}, function(n: integer) sum = sum + n end)
+    total = total + sum
+  end
+  return total
+end
+local function find(items: {integer}, accept: function(integer): (boolean)): integer
+  for i = 1, #items do if accept(items[i]) then return items[i] end end
+  return -1
+end
+local function first_above(limit: integer): integer
+  return find({10, 20, 30}, function(n: integer): boolean return n > limit end)
+end
+local function separate_cells(): string
+  local counters: {function(): (integer)} = {}
+  for i = 1, 2 do
+    local n = 0
+    counters[i] = function(): integer n = n + 1; return n end
+  end
+  const first, second, again = counters[1](), counters[2](), counters[1]()
+  return first .. ":" .. second .. ":" .. again
+end
+local function bound_twice(node: Node): integer
+  local get: function(): (integer) = node:get
+  return get() + get()
+end
+interface Weighed
+  weight: float
+  function get(): integer
+end
+record Stone
+  const weight: integer
+  const spread: float
+end
+function Stone:get(): integer return self.weight end
+local function wrapper_field(node: Node): float
+  local held: Weighed = Stone(node.id, 0.5)
+  return held.weight + 0.5
+end
+local kept: {Identified} = {}
+local function wrapper_escape(node: Node): boolean
+  local held: Identified = node
+  kept[1] = held
+  local other: Identified = node
+  return held:get() == 4 and kept[1] == other
+end
+local function apply(f: function(integer): (integer), n: integer): integer return f(n) end
+local function call_through(v: value): integer
+  local f: function(integer): (integer) = v
+  return apply(f, 1)
+end
+local progress: integer = 0
+local function advance(tally: Tally): integer
+  tally.sum = tally.sum + 1
+  progress = tally.sum
+  return 1 // (tally.sum - 1)
+end
+local function raises_after_write(): integer
+  advance(Tally(0, 0))
+  return 0
+catch
+  return progress
+end
+
+record Token
+  id: integer
+end
+record Keeper
+  const token: Token
+end
+function Token:number(): integer return self.id end
+local function tracked(seen: {string: Token}): Token
+  const token = Token(1)
+  gc.weak(seen)
+  seen["token"] = token
+  return token
+end
+local function kept_by_record(): boolean
+  const seen: {string: Token} = {}
+  local keeper = Keeper(tracked(seen))
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function kept_by_closure(): boolean
+  const seen: {string: Token} = {}
+  local read: (function(): (integer))
+  do
+    const token = tracked(seen)
+    read = function(): integer return token.id end
+  end
+  const before = read()
+  gc.collect()
+  return before == 1 and seen["token"] ~= nil
+end
+local function kept_by_method(): boolean
+  const seen: {string: Token} = {}
+  local read: function(): (integer) = tracked(seen):number
+  const before = read()
+  gc.collect()
+  return before == 1 and seen["token"] ~= nil
+end
+local function survives(token: Token, seen: {string: Token}): boolean
+  const id = token.id
+  gc.collect()
+  return id == 1 and seen["token"] ~= nil
+end
+local function kept_by_call(): boolean
+  const seen: {string: Token} = {}
+  return survives(tracked(seen), seen)
+end
+-- The holder drops its reference while a local or a call still has one.
+record Drawer
+  item: value
+end
+record Envelope
+  const item: value
+end
+local function reads_and_clears(drawer: Drawer, seen: {string: Token}): boolean
+  local envelope = Envelope(drawer.item)
+  drawer.item = nil
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function kept_from_field(): boolean
+  const seen: {string: Token} = {}
+  return reads_and_clears(Drawer(tracked(seen)), seen)
+end
+local function clears(item: value, drawer: Drawer, seen: {string: Token}): boolean
+  drawer.item = nil
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function passes_field(drawer: Drawer, seen: {string: Token}): boolean
+  return clears(drawer.item, drawer, seen)
+end
+local function kept_from_argument(): boolean
+  const seen: {string: Token} = {}
+  return passes_field(Drawer(tracked(seen)), seen)
+end
+local function consume(token: Token, seen: {string: Token}, fail: boolean): boolean
+  if fail then
+    gc.collect()
+    raise seen["token"] ~= nil
+  end
+  return token.id == 1
+end
+local function consumes(seen: {string: Token}, fail: boolean): boolean
+  return consume(tracked(seen), seen, fail)
+end
+local function kept_until_raise(): value
+  const seen: {string: Token} = {}
+  return consumes(seen, true) and "returned"
+catch
+  return error
+end
+local function counter(seen: {string: Token}): function(): (integer)
+  local item = tracked(seen)
+  return function(): integer
+    item = Token(item.id + 1)
+    return item.id
+  end
+end
+local function kept_by_shared_variable(): boolean
+  const seen: {string: Token} = {}
+  local read = counter(seen)
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function collector(seen: {string: Token}): function(boolean): (boolean)
+  local item = tracked(seen)
+  return function(change: boolean): boolean
+    if change then item = Token(2) end
+    gc.collect()
+    return seen["token"] ~= nil
+  end
+end
+local function kept_by_shared_call(): boolean
+  const seen: {string: Token} = {}
+  return collector(seen)(false)
+end
+-- An operand is evaluated and then waits while the next one collects.
+record Pair
+  const token: Token
+  const seen: boolean
+end
+union Report
+  found(token: Token, seen: boolean)
+  missing()
+end
+local function look(seen: {string: Token}): boolean
+  gc.collect()
+  return seen["token"] ~= nil
+end
+local function second(token: Token, found: boolean): boolean return found end
+local function waits_in_call(): boolean
+  const seen: {string: Token} = {}
+  return second(tracked(seen), look(seen))
+end
+local function waits_in_record(): boolean
+  const seen: {string: Token} = {}
+  return Pair(tracked(seen), look(seen)).seen
+end
+local looked = false
+local function look_and_note(seen: {string: Token}): boolean
+  looked = look(seen)
+  return looked
+end
+local function ignore(flag: boolean, n: integer): integer return n end
+local function tests_report(seen: {string: Token}): integer
+  return ignore(Report.found(tracked(seen), look_and_note(seen)) is Report, 1)
+end
+local function waits_in_union(): boolean
+  const seen: {string: Token} = {}
+  return tests_report(seen) == 1 and looked
+end
+local function look_quietly(seen: {string: Token}): nil
+  looked = look(seen)
+  return nil
+end
+local function waits_in_comparison(): boolean
+  const seen: {string: Token} = {}
+  const same = (tracked(seen) as value) == look_quietly(seen)
+  return looked and not same
+end
+record Blank
+  const empty: nil
+end
+local function look_blankly(seen: {string: Token}): Blank
+  looked = look(seen)
+  return Blank(nil)
+end
+local function waits_for_member(): boolean
+  const seen: {string: Token} = {}
+  const same = (tracked(seen) as value) == look_blankly(seen).empty
+  return looked and not same
+end
+-- What is called can itself be watched, and its maker's variables are gone.
+interface Passing
+  function pass(flag: boolean): boolean
+end
+record Relay
+  const id: integer
+end
+function Relay:pass(flag: boolean): boolean return flag end
+local function make_closure(seen: {string: function(boolean): (boolean)}): function(boolean): (boolean)
+  const made = function(flag: boolean): boolean return flag end
+  seen["made"] = made
+  return made
+end
+local function make_method(seen: {string: function(boolean): (boolean)}): function(boolean): (boolean)
+  const made: function(boolean): (boolean) = Relay(1):pass
+  seen["made"] = made
+  return made
+end
+local function look_callable(seen: {string: function(boolean): (boolean)}): boolean
+  gc.collect()
+  return seen["made"] ~= nil
+end
+local function make_receiver(seen: {string: Passing}): Passing
+  const made: Passing = Relay(1)
+  seen["made"] = made
+  return made
+end
+local function look_receiver(seen: {string: Passing}): boolean
+  gc.collect()
+  return seen["made"] ~= nil
+end
+local function waits_as_closure(): boolean
+  const seen: {string: function(boolean): (boolean)} = {}
+  gc.weak(seen)
+  return make_closure(seen)(look_callable(seen))
+end
+local function waits_as_method(): boolean
+  const seen: {string: function(boolean): (boolean)} = {}
+  gc.weak(seen)
+  return make_method(seen)(look_callable(seen))
+end
+local function waits_as_receiver(): boolean
+  const seen: {string: Passing} = {}
+  gc.weak(seen)
+  return make_receiver(seen):pass(look_receiver(seen))
+end
+record Watcher
+  const seen: {string: function(boolean): (boolean)}
+end
+function Watcher:check(fail: boolean): boolean
+  gc.collect()
+  if fail then raise self.seen["made"] ~= nil end
+  return self.seen["made"] ~= nil
+end
+local function make_check(seen: {string: function(boolean): (boolean)}): function(boolean): (boolean)
+  const made: function(boolean): (boolean) = Watcher(seen):check
+  seen["made"] = made
+  return made
+end
+local function calls_check(seen: {string: function(boolean): (boolean)}, fail: boolean): boolean
+  return make_check(seen)(fail)
+end
+local function kept_as_method(fail: boolean): value
+  const seen: {string: function(boolean): (boolean)} = {}
+  gc.weak(seen)
+  return calls_check(seen, fail)
+catch
+  return error
+end
+local function look_or_raise(seen: {string: Token}, fail: boolean): boolean
+  if fail then
+    gc.collect()
+    raise seen["token"] ~= nil
+  end
+  return fail
+end
+local function pairs_up(seen: {string: Token}, fail: boolean): boolean
+  return second(tracked(seen), look_or_raise(seen, fail))
+end
+local function waits_for_raise(): value
+  const seen: {string: Token} = {}
+  return pairs_up(seen, true)
+catch
+  return error
+end
+local function skip<|T|>(_: T, n: integer): integer return n end
+local function later(flag: boolean): integer
+  if flag then raise "later" end
+  return 7
+end
+local function skips_guard(v: value, flag: boolean): integer
+  return skip<|string|>(v, later(flag))
+end
+local function object_in_guard(seen: {string: Token}): integer
+  return skip<|integer|>(tracked(seen) as value, look_or_raise(seen, true) and 1 or 2)
+end
+local function waits_unchecked(): value
+  const seen: {string: Token} = {}
+  return object_in_guard(seen)
+catch
+  return error
+end
+record Paired
+  const token: Token
+  const flag: boolean
+end
+local function pairs_record(seen: {string: Token}): Paired
+  return Paired(tracked(seen), look_or_raise(seen, true))
+end
+local function raises_in_record(): value
+  const seen: {string: Token} = {}
+  return pairs_record(seen).flag
+catch
+  return error
+end
+union Step
+  go(integer)
+  stop()
+end
+local function waits_on_path(flag: boolean): boolean
+  const seen: {string: Step} = {}
+  gc.weak(seen)
+  local alive = false
+  local step = Step.stop()
+  if flag then
+    step = Step.go(3)
+    seen["step"] = step
+    gc.collect()
+    alive = seen["step"] ~= nil
+  end
+  case step
+  when go(n) then return alive and n == 3
+  when stop() then return false
+  end
+end
+local record Bundle
+  const left: foreign int[]
+  marker: integer
+end
+local function mark(fail: boolean): integer
+  if fail then raise "later" end
+  return 3
+end
+local function bundled(fail: boolean): Bundle
+  const made = Bundle.new {left = foreign int.new_array(2), marker = mark(fail)}
+  made.left[1] = 4
+  return made
+end
+local function never_bundled(): value
+  return Bundle.new {left = foreign int.new_array(2), marker = mark(true)}.marker
+catch
+  return error
+end
+local function read(p: foreign const *int): integer return p[0] as integer end
+local function weigh(p: foreign const *int, n: integer): integer
+  local total = 0
+  for i = 1, n do total = total + (p[0] as integer) * i end
+  for i = 1, n do total = total + (p[0] as integer) * i end
+  for i = 1, n do total = total - (p[0] as integer) end
+  return total
+end
+local function reads_temporary(x: integer): integer return read(x as foreign int) end
+local function temporary_waits(x: integer, fail: boolean): integer
+  return weigh(x as foreign int, mark(fail))
+end
+local function waits_before_case(flag: boolean): boolean
+  const seen: {string: Token} = {}
+  local report: Report
+  if flag then report = Report.found(tracked(seen), look(seen)) else report = Report.missing() end
+  case report
+  when found(_, there) then return there
+  else return false end
+end
+
+-- Storing a member of a bounded type parameter converts it to the Interface,
+-- which can raise even if nothing reads the object.
+interface Sized
+  size: integer
+end
+record Loose
+  const size: value
+end
+union Bounded<|T: Sized|>
+  wrap(T)
+  empty()
+end
+record Slot<|T: Sized|>
+  const item: T
+end
+local function unused_bound(): integer
+  local held = Bounded<|Loose|>.wrap(Loose("bad"))
+  return 1
+end
+local function matched_bound(): integer
+  case Bounded<|Loose|>.wrap(Loose("bad"))
+  when empty() then return 2
+  else return 1 end
+end
+local function joined_bound(flag: boolean): integer
+  local held: Bounded<|Loose|>
+  if flag then held = Bounded<|Loose|>.wrap(Loose("bad")) else held = Bounded<|Loose|>.empty() end
+  case held
+  when empty() then return 2
+  else return 1 end
+end
+local function unused_record_bound(): integer
+  local held = Slot<|Loose|>(Loose("bad"))
+  return 1
+end
+
 local function show(name: string, run: function (): value)
   io.print(name .. ": " .. strings.tostring(run()))
 catch
@@ -198,17 +759,170 @@ function records(a: Node, b: Node, c: Node?): boolean return a == b or b == c en
 function arrays(a: {integer}, b: {integer}, c: {integer}?): boolean return a == b or c ~= a end
 `);
 
+// C code can borrow the bytes of a string, so strings must live as long as other
+// objects do. The allocator of these counts how often one is freed too early.
+writeFileSync(join(root, 'counted.h'), `#include <stdlib.h>
+#include <string.h>
+#include <lua.h>
+static int counted_releases = 0;
+static void *counted_free(void *ud, void *block, size_t old, size_t size) {
+    (void)ud; (void)old; (void)size;
+    counted_releases++;
+    free(block);
+    return NULL;
+}
+static void counted_push(lua_State *L) {
+    char *bytes = malloc(65);
+    memset(bytes, 'x', 64);
+    bytes[64] = 0;
+    lua_pushexternalstring(L, bytes, 64, counted_free, NULL);
+}
+static int counted_total(void) { return counted_releases; }
+`);
+writeFileSync(join(root, 'borrowed.titan'), `foreign import "lua.h"
+foreign import "titan/ffi.h"
+foreign import "counted.h"
+local io = import "io"
+local gc = import "gc"
+record Label
+  const text: string
+end
+record Tag
+  text: string
+end
+local function counted(): string
+  const top = ffi.lua_gettop(L)
+  ffi.counted_push(L)
+  const text = ffi.lua_totvalue(L, -1) as string
+  ffi.lua_settop(L, top)
+  return text
+end
+local function released(): integer return ffi.counted_total() as integer end
+local function held(): integer
+  local label = Label(counted())
+  const before = released()
+  gc.collect()
+  const during = released() - before
+  gc.keep_alive(label)
+  return during
+end
+local function written(): integer
+  local tag = Tag("none")
+  tag.text = counted()
+  const before = released()
+  gc.collect()
+  const during = released() - before
+  gc.keep_alive(tag)
+  return during
+end
+local function reader(): function(): (integer)
+  local text = counted()
+  return function(): integer text = text .. "y"; return #text end
+end
+local function shared(): integer
+  local read = reader()
+  const before = released()
+  gc.collect()
+  return released() - before
+end
+local function second(text: string, count: integer): integer return count end
+local function collected(): integer
+  const before = released()
+  gc.collect()
+  return released() - before
+end
+local function waits(): integer return second(counted(), collected()) end
+local freed: integer = 0
+local function other(): string
+  freed = collected()
+  return "other"
+end
+local function ignore(same: boolean, n: integer): integer return n end
+local function compares(): integer
+  return ignore(counted() == other(), 0) + freed
+end
+function main(_: {string}): integer
+  io.print("compares", compares()); gc.collect()
+  io.print("held", held()); gc.collect()
+  io.print("written", written()); gc.collect()
+  io.print("shared", shared()); gc.collect()
+  io.print("waits", waits()); gc.collect()
+  io.print("released in the end", released() > 0)
+  return 0
+end
+`);
+const borrowed = 'compares\t0\nheld\t0\nwritten\t0\nshared\t0\nwaits\t0\nreleased in the end\ttrue\n';
+
+// Each frame is named and placed as if nothing had been inlined. LLVM may merge
+// equal calls of two inlined functions, so every call here is the only one.
+writeFileSync(join(root, 'trace.titan'), `record Gate
+  const limit: integer
+end
+function Gate:check(n: integer): integer
+  if n > self.limit then raise "too large" end
+  return n
+end
+local function once(n: integer, f: function(integer): (integer)): integer
+  return f(n) + 1
+end
+local function guarded(gate: Gate, n: integer): integer
+  return once(n, function(k: integer): integer
+    return gate:check(k) + 1
+  end)
+end
+function main(args: {string}): integer
+  return guarded(Gate(3), 4 + #args)
+end
+`);
+const frames = [
+  '5: in trace.Gate:check',
+  '13: in anonymous function at trace.titan:12',
+  '9: in trace.once',
+  '12: in trace.guarded',
+  '17: in trace.main',
+];
+
+const attempt = (command, args) => spawnSync(command, args, { cwd: root, env, encoding: 'utf8' });
 const run = (command, args) => {
-  const child = spawnSync(command, args, { cwd: root, env, encoding: 'utf8' });
+  const child = attempt(command, args);
   assert.equal(child.status, 0, `${command} ${args.join(' ')}: ${child.stdout}${child.stderr}`);
   return child.stdout;
 };
+const runner = join(resolve(sdk), 'lib/titan-browser/0.7/titan-browser-run.mjs');
+const targets = {
+  native: { flags: [], suffix: '', start: (image) => [image, []] },
+  browser: { flags: ['-T', 'browser'], suffix: '.mjs', start: (image) => [process.execPath, [runner, '--engine', 'node', image]] },
+};
 const expected = cases.map(([name, , result]) => `${name}: ${result}\n`).join('');
-await runCases(join(out, 'opt.log'), ['--no-opt', '--opt'].map((flag) => [`cli.opt.test_program_behavior_with${flag.replaceAll('-', '_')}`, () => {
-  const exe = join(root, `program${flag}`);
-  run(resolve(driver), ['-q', flag, '-I', '.', '-t', '.', '-o', `out${flag}`, '--exe', exe, 'main']);
-  assert.equal(run(exe, []), expected);
-  run(resolve(driver), ['-q', flag, '-c', '--emit-llvm', '-t', '.', '-o', `ir${flag}`, 'typed_equality']);
-  const calls = /call .*@titan_value_equal\(/.test(readFileSync(join(root, `ir${flag}`, 'typed_equality.ll'), 'utf8'));
-  assert.equal(calls, flag === '--no-opt');
-}]));
+const tests = [];
+for (const [target, { flags, suffix, start }] of Object.entries(targets)) {
+  for (const flag of ['--no-opt', '--opt']) {
+    const build = (module) => {
+      const image = join(root, `${module}-${target}${flag}${suffix}`);
+      run(resolve(driver), ['-q', flag, ...flags, '-I', '.', '-t', '.', '-o', `out-${target}${flag}`, '--exe', image, module]);
+      return start(image);
+    };
+    const id = `${target}${flag.replaceAll('-', '_')}`;
+    tests.push([`cli.opt.test_program_behavior_${id}`, () => assert.equal(run(...build('main')), expected)]);
+    tests.push([`cli.opt.test_borrowed_strings_${id}`, () => assert.equal(run(...build('borrowed')), borrowed)]);
+    // A browser traceback has no inlined frames.
+    if (target === 'browser' && flag === '--opt') continue;
+    tests.push([`cli.opt.test_traceback_${id}`, () => {
+      const child = attempt(...build('trace'));
+      assert.notEqual(child.status, 0);
+      const seen = [...(child.stdout + child.stderr).matchAll(/^\s*trace\.titan:(.*)$/gm)].map((match) => match[1]);
+      assert.deepEqual(seen, frames, child.stderr);
+    }]);
+  }
+}
+for (const [target, { flags }] of Object.entries(targets)) {
+  for (const flag of ['--no-opt', '--opt']) {
+    const id = `${target}${flag.replaceAll('-', '_')}`;
+    tests.push([`cli.opt.test_typed_equality_ir_${id}`, () => {
+      run(resolve(driver), ['-q', flag, ...flags, '-c', '--emit-llvm', '-t', '.', '-o', `ir-${target}${flag}`, 'typed_equality']);
+      const calls = /call .*@titan_value_equal\(/.test(readFileSync(join(root, `ir-${target}${flag}`, 'typed_equality.ll'), 'utf8'));
+      assert.equal(calls, flag === '--no-opt');
+    }]);
+  }
+}
+await runCases(join(out, 'opt.log'), tests);

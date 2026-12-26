@@ -4,6 +4,9 @@
 -- other function is reused by reference. Physical lowering verifies the result
 -- again, so nothing here can vouch for its own output.
 local math = import "math"
+local source = import "titan-compiler.source"
+local abi = import "titan-compiler.abi"
+local iteration = import "iteration"
 local strings = import "string"
 local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
@@ -18,17 +21,19 @@ record Policy
   const fold: boolean
   const guards: boolean
   const gvn: boolean
+  const inline: boolean
+  const objects: boolean
   const verify_each_pass: boolean
 end
 
 --- Leave Semantic TIR exactly as lowering built it.
 function disabled(): Policy
-  return Policy(false, false, false, false)
+  return Policy(false, false, false, false, false, false)
 end
 
 --- Run every pass.
 function full(): Policy
-  return Policy(true, true, true, false)
+  return Policy(true, true, true, true, true, false)
 end
 
 --- The policy of one build. An explicit request always wins; otherwise only a
@@ -43,12 +48,13 @@ function select(spec: target.TargetSpec, instrumented: boolean, requested: boole
 end
 
 function Policy:enabled(): boolean
-  return self.fold or self.guards or self.gvn
+  return self.fold or self.guards or self.gvn or self.inline or self.objects
 end
 
 --- A stable spelling for object recipes: differing policies never share objects.
 function Policy:key(): string
-  return "titan.opt.1:" .. (self.fold and "f" or "-") .. (self.guards and "g" or "-") .. (self.gvn and "v" or "-")
+  return "titan.opt.2:" .. (self.fold and "f" or "-") .. (self.guards and "g" or "-") .. (self.gvn and "v" or "-") ..
+         (self.inline and "i" or "-") .. (self.objects and "o" or "-")
 end
 
 --- How often each rewrite applied.
@@ -58,10 +64,20 @@ record Stats
   guards_elided: integer
   gvn_hits: integer
   dead_removed: integer
+  calls_devirtualized: integer
+  calls_inlined: integer
+  reads_forwarded: integer
+  allocations_removed: integer
 end
 
 function Stats:total(): integer
-  return self.const_folded + self.branches_folded + self.guards_elided + self.gvn_hits + self.dead_removed
+  return self.const_folded + self.branches_folded + self.guards_elided + self.gvn_hits + self.dead_removed +
+         self.calls_devirtualized + self.calls_inlined + self.reads_forwarded + self.allocations_removed
+end
+
+-- Rewrites that can give the earlier passes something new to work on.
+local function Stats:exposed(): integer
+  return self.calls_devirtualized + self.reads_forwarded + self.allocations_removed
 end
 
 --- Facts about one rewritten module that TIR has no place for. They belong to
@@ -97,55 +113,124 @@ local union Pass
   fold()
   guards()
   gvn()
+  forward()
+  dissolve()
   prune()
 end
 
 -- Folding runs again after the other passes because they turn tests into constants.
-local const pipeline: const {Pass} = {Pass.fold(), Pass.guards(), Pass.gvn(), Pass.fold(), Pass.prune()}
+local const pipeline: const {Pass} = {Pass.fold(), Pass.guards(), Pass.gvn(), Pass.fold(), Pass.forward(),
+                                      Pass.dissolve(), Pass.prune()}
 
 local record Rewriter
-  const ir: tir.TirModule
-  const policy: Policy
+  const unit: Unit
   const cancel: diagnostic.Cancel
-  const stats: Stats
-  const functions: {tir.Func}
 end
 
 -- Run one pass and return whether it changed the graph.
 local function Rewriter:apply(pass: Pass, graph: Graph): boolean
-  const before = self.stats:total()
+  const stats, policy = self.unit.stats, self.unit.policy
+  const before = stats:total()
   case pass
-  when fold() then if self.policy.fold then graph:fold() end
-  when guards() then if self.policy.guards then graph:refine() end
-  when gvn() then if self.policy.gvn then graph:number_values() end
-  when prune() then graph:prune()
+  when fold() then if policy.fold then graph:fold() end
+  when guards() then if policy.guards then graph:refine() end
+  when gvn() then if policy.gvn then graph:number_values() end
+  when forward() then if policy.objects then graph:forward_values(); graph:thread_cases() end
+  when dissolve() then if policy.objects then graph:dissolve_objects(); graph:dissolve_cells() end
+  when prune() then
+    if policy.objects then graph:drop_empty_roots() end
+    graph:prune()
+    graph:merge_chains()
   end
-  return self.stats:total() ~= before
+  return stats:total() ~= before
 end
 
--- Returns nil when the function is unchanged, and raises the issues of a graph
--- the verifier rejects. Such a graph is a compiler error, never a fallback.
-local function Rewriter:optimize(index: integer): tir.Func?
-  const fn = self.functions[index]
-  const graph = view(fn, self.stats)
+local function Rewriter:check(index: integer, fn: tir.Func)
+  if not self.unit.policy.verify_each_pass then return end
+  const functions: {tir.Func} = {}
+  for i = 1, #self.unit.functions do functions[i] = self.unit.functions[i] end
+  functions[index] = fn
+  case verifier.semantic(with_functions(self.unit.ir, functions as const {tir.Func}), self.cancel)
+  when ok() then
+  when failed(issues) then raise Rejected(issues)
+  when cancelled() then
+  end
+end
+
+-- Removing an object can expose another inside it, so passes over one graph
+-- repeat while they find objects or calls to rewrite, but only so often.
+local function Rewriter:simplify(index: integer, graph: Graph): boolean
   local changed = false
-  for i = 1, #pipeline do
-    if self:apply(pipeline[i], graph) then
-      changed = true
-      if self.policy.verify_each_pass then
-        self.functions[index] = graph:materialize()
-        const partial: {tir.Func} = {}
-        for j = 1, #self.functions do partial[j] = self.functions[j] end
-        case verifier.semantic(with_functions(self.ir, partial as const {tir.Func}), self.cancel)
-        when ok() then
-        when failed(issues) then raise Rejected(issues)
-        when cancelled() then return nil
-        end
+  const stats = self.unit.stats
+  for _ = 1, 3 do
+    const before = stats:exposed()
+    for i = 1, #pipeline do
+      if self:apply(pipeline[i], graph) then
+        changed = true
+        if self.unit.policy.verify_each_pass then self:check(index, graph:materialize({})) end
+      end
+    end
+    if stats:exposed() == before then break end
+  end
+  return changed
+end
+
+-- Raises the issues of a graph the verifier rejects. Such a graph is a compiler
+-- error, never a fallback.
+local function Rewriter:optimize(index: integer)
+  const unit = self.unit
+  local fn = unit.functions[index]
+  const limit = math.min(2 * weight_of(fn) + 120, caller_limit)
+  -- An initializer runs once: copying a body into it only costs space.
+  local inlines = unit.policy.inline
+  case fn.role when initializer() then inlines = false end
+  for round = 1, depth_limit do
+    const graph = view(fn, unit)
+    if round == 1 then graph:hold_operands() end
+    const changed = self:simplify(index, graph)
+    local sites: {tir.Term: Site} = {}
+    if inlines and round < depth_limit then sites = graph:plan_sites(limit) end
+    local spliced = false
+    for _ in iteration.pairs(sites) do spliced = true; break end
+    if changed or spliced then fn = graph:materialize(sites) end
+    if spliced then self:check(index, fn) else break end
+  end
+  unit.functions[index] = fn
+end
+
+-- Callees come before their callers. A cycle is entered at its first function
+-- in the module, whose body is then not available to the others in it.
+local function Unit:callees_first(): {integer}
+  const order: {integer} = {}
+  const seen: {integer: boolean} = {}
+  for i = 1, #self.functions do
+    const stack: {integer}, cursors: {integer} = {i}, {0}
+    const pending: {{integer}} = {self:callees(i)}
+    if seen[i] then stack[1] = nil end
+    seen[i] = true
+    while #stack > 0 do
+      const top = #stack
+      cursors[top] = cursors[top] + 1
+      const next? = pending[top][cursors[top]]
+      if next == nil then
+        order[#order + 1] = stack[top]
+        stack[top], cursors[top], pending[top] = nil, nil, nil
+      elseif not seen[next] then
+        seen[next] = true
+        stack[top + 1], cursors[top + 1], pending[top + 1] = next, 0, self:callees(next)
       end
     end
   end
-  if changed then return graph:materialize() end
-  return nil
+  return order
+end
+
+local function Unit:callees(index: integer): {integer}
+  const found: {integer} = {}
+  self.functions[index]:each_op(function(op: tir.Op)
+    const callee? = self:callee(op)
+    if callee then found[#found + 1] = callee end
+  end)
+  return found
 end
 
 local record Rejected
@@ -154,26 +239,26 @@ end
 
 --- Optimize a Semantic module. A disabled policy returns the module itself.
 function rewrite(ir: tir.TirModule, policy: Policy, cancel: diagnostic.Cancel): diagnostic.Result<|OptResult|>
-  const stats = Stats(0, 0, 0, 0, 0)
+  const stats = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0)
   if not policy:enabled() then return diagnostic.Result.ok(OptResult(ir, SemanticEvidence({}), stats)) end
   case verifier.semantic(ir, cancel)
   when ok() then
   when failed(issues) then return diagnostic.Result.failed(issues)
   when cancelled() then return diagnostic.Result.cancelled()
   end
-  const rewriter = Rewriter(ir, policy, cancel, stats, {})
-  for i = 1, #ir.functions do rewriter.functions[i] = ir.functions[i] end
-  local changed = false
-  for i = 1, #ir.functions do
+  const unit = open_unit(ir, policy, stats)
+  const rewriter = Rewriter(unit, cancel)
+  const order = unit:callees_first()
+  for i = 1, #order do
     if cancel:cancelled() then return diagnostic.Result.cancelled() end
-    if eligible(ir.functions[i]) then
-      const next? = rewriter:optimize(i)
-      if next then rewriter.functions[i], changed = next, true end
-    end
+    if eligible(unit.functions[order[i]]) then rewriter:optimize(order[i]) end
+    if policy.inline then unit:finish(order[i]) end
   end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
-  const module = changed and with_functions(ir, rewriter.functions as const {tir.Func}) or ir
-  return diagnostic.Result.ok(OptResult(module, SemanticEvidence({}), stats))
+  local changed = false
+  for i = 1, #order do if unit.functions[i] ~= ir.functions[i] then changed = true; break end end
+  const module = changed and with_functions(ir, unit.functions as const {tir.Func}) or ir
+  return diagnostic.Result.ok(OptResult(module, SemanticEvidence(unit.names), stats))
 catch
   if not (error is Rejected) then raise end
   return diagnostic.Result.failed((error as Rejected).issues)

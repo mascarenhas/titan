@@ -2,7 +2,9 @@
 -- terminators here; the immutable input graph keeps every identity it had.
 local record Node
   const block: tir.Block
-  const body: tir.Body
+  -- Where the block belongs: its immediate or inlined call, if any.
+  body: tir.Body
+  const parameters: {tir.Def}
   code: {tir.Inst}
   term: tir.Term
   -- Parameter positions that no longer exist, here and on every incoming edge.
@@ -24,63 +26,84 @@ end
 
 local record Graph
   const fn: tir.Func
+  const unit: Unit
   const stats: Stats
   const nodes: {tir.Block: Node}
+  -- Every block in creation order, and every home a pass may refer to.
+  const blocks: {Node}
+  const homes: {tir.Home}
   order: {Node}
   const replaced: {tir.Def: tir.Def}
   const sites: {tir.Def: Node}
   const producers: {tir.Def: tir.Op}
   -- Values that exist only on one edge, until its continuation names them.
   const exits: {tir.Def: boolean}
+  -- The invocation behind each of those values.
+  made: {tir.Def: Node}
   -- Results of implicit strict guards; see `Graph:pin`.
   const pinned: {tir.Def: boolean}
   has_pins: boolean
 end
 
-local function view(fn: tir.Func, stats: Stats): Graph
-  const graph: Graph = {fn = fn, stats = stats, nodes = {}, order = {}, replaced = {}, sites = {}, producers = {},
-                        exits = {}, pinned = {}, has_pins = false}
-  for i = 1, #fn.blocks do
-    const block = fn.blocks[i]
-    const body = block:body()
-    const node: Node = {block = block, body = body, code = {}, term = body.terminator, dropped = {}, incoming = {},
-                        outgoing = {}, children = {}, order = 0, parent = nil}
-    graph.nodes[block] = node
-    for j = 1, #body.parameters do graph.sites[body.parameters[j]] = node end
-    for j = 1, #body.instructions do
-      const inst = body.instructions[j]
-      node.code[j] = inst
-      for k = 1, #inst.outputs do
-        graph.sites[inst.outputs[k]], graph.producers[inst.outputs[k]] = node, inst.op
-      end
-    end
-  end
-  for i = 1, #fn.blocks do graph:pin(graph.nodes[fn.blocks[i]]) end
+local function view(fn: tir.Func, unit: Unit): Graph
+  const graph: Graph = {fn = fn, unit = unit, stats = unit.stats, nodes = {}, blocks = {}, homes = {}, order = {},
+                        replaced = {}, sites = {}, producers = {}, exits = {}, made = {}, pinned = {}, has_pins = false}
+  for i = 1, #fn.homes do graph.homes[i] = fn.homes[i] end
+  for i = 1, #fn.blocks do graph:add_block(fn.blocks[i], fn.blocks[i]:body()) end
+  for i = 1, #fn.blocks do graph:pin(graph.blocks[i]) end
   graph:connect()
   return graph
+end
+
+local function Graph:add_block(block: tir.Block, body: tir.Body): Node
+  const node: Node = {block = block, body = body, parameters = {}, code = {}, term = body.terminator, dropped = {},
+                      incoming = {}, outgoing = {}, children = {}, order = 0, parent = nil}
+  self.nodes[block], self.blocks[#self.blocks + 1] = node, node
+  for i = 1, #body.parameters do self:add_parameter(node, body.parameters[i]) end
+  for i = 1, #body.instructions do self:append(node, body.instructions[i]) end
+  return node
+end
+
+local function Graph:add_parameter(node: Node, param: tir.Def)
+  node.parameters[#node.parameters + 1] = param
+  self.sites[param] = node
+end
+
+local function Node:prepend(inst: tir.Inst)
+  const code: {tir.Inst} = {inst}
+  for i = 1, #self.code do code[i + 1] = self.code[i] end
+  self.code = code
+end
+
+local function Graph:append(node: Node, inst: tir.Inst)
+  node.code[#node.code + 1] = inst
+  for i = 1, #inst.outputs do
+    self.sites[inst.outputs[i]], self.producers[inst.outputs[i]] = node, inst.op
+  end
 end
 
 -- Physical lowering defers an implicit strict guard to an erased parameter when
 -- that is the guard's only use (`physical.titan`, `Graph:find_peeled`). Whether
 -- it does so decides if and where a wrong value raises, so no pass may add or
--- remove a use of such a guard's result.
+-- remove a use of such a guard's result. The same goes for the space of an inline
+-- C array: the allocation it belongs to is its only use, and has to stay.
 local function Graph:pin(node: Node)
   node.term:each_edge(function(_: tir.Edge, exit: tir.ExitEdge?)
     if exit then for i = 1, #exit.produced do self.exits[exit.produced[i]] = true end end
   end)
   case node.term
   when invoke(op, normal) then
+    local single = false
     case op
     when convert(_, plan, implicit) then
-      case plan
-      when strict() then
-        if implicit then
-          self.has_pins = true
-          const params = self.nodes[normal.continuation.target].body.parameters
-          for i = 1, #normal.produced do self.pinned[normal.produced[i]] = true end
-          for i = 1, #params do self.pinned[params[i]] = true end
-        end
-      end
+      case plan when strict() then single = implicit == true end
+    when inline_storage() then single = true
+    end
+    if single then
+      self.has_pins = true
+      const params = self.nodes[normal.continuation.target].parameters
+      for i = 1, #normal.produced do self.pinned[normal.produced[i]] = true end
+      for i = 1, #params do self.pinned[params[i]] = true end
     end
   end
 end
@@ -90,6 +113,27 @@ local function Graph:reads_pinned(op: tir.Op): boolean
   local found = false
   op:each_input(function(def: tir.Def) if self.pinned[self:resolve(def)] then found = true end end)
   return found
+end
+
+-- In `object == call()` the object waits while the call runs. The comparison can
+-- fold or go unused, so give the object a use that stays.
+local function Graph:hold_operands()
+  for i = 1, #self.order do
+    const node = self.order[i]
+    const code: {tir.Inst} = {}
+    for j = 1, #node.code do
+      const inst = node.code[j]
+      case inst.op
+      when compare(_, left, right) then
+        local waits = self:watched(self:resolve(left))
+        const origin? = self.producers[self:resolve(right)]
+        if origin then case origin when constant() then waits = false end end
+        if waits then code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(left), inst.span) end
+      end
+      code[#code + 1] = inst
+    end
+    node.code = code
+  end
 end
 
 local function Graph:resolve(def: tir.Def): tir.Def
@@ -105,18 +149,37 @@ local function Graph:replace(old: tir.Def, new: tir.Def)
   self.replaced[old] = self:resolve(new)
 end
 
--- Two blocks in one immediate call share root ownership, so either may name the
--- other's values without changing when a home is cleared.
-local function Graph:same_frame(def: tir.Def, node: Node): boolean
-  const home = self.sites[def].body
-  return home.inline_frame == node.body.inline_frame and home.root_frame == node.body.root_frame
+-- The invocation whose result a value is, when every path agrees on one.
+local function Graph:source(def: tir.Def): Node?
+  local value = self:resolve(def)
+  while true do
+    const origin? = self.made[value]
+    if origin then return origin end
+    const node? = self.sites[value]
+    if not node or self.producers[value] or #node.incoming ~= 1 then return nil end
+    local argument: tir.Def?
+    for i = 1, #node.parameters do
+      if node.parameters[i] == value then argument = node.incoming[1].edge.arguments[i] end
+    end
+    if not argument then return nil end
+    value = self:resolve(argument)
+  end
+end
+
+-- The operation that built a value, by the same rule.
+local function Graph:construction(def: tir.Def): tir.Op?
+  const origin? = self:source(def)
+  if not origin then return nil end
+  case origin.term when invoke(op) then return op end
+  return nil
 end
 
 -- Rebuild reachability, edges and dominators from the current terminators. Only
 -- reachable blocks keep an order, and block numbering follows edge order.
 local function Graph:connect()
-  for i = 1, #self.fn.blocks do
-    const node = self.nodes[self.fn.blocks[i]]
+  self.made = {}
+  for i = 1, #self.blocks do
+    const node = self.blocks[i]
     node.order, node.incoming, node.outgoing, node.children, node.parent = 0, {}, {}, {}, nil
   end
   const entry = self.nodes[self.fn.entry]
@@ -156,6 +219,10 @@ local function Graph:expand(node: Node)
     node.outgoing[#node.outgoing + 1] = arc
     dest.incoming[#dest.incoming + 1] = arc
   end)
+  case node.term
+  when invoke(_, normal) then
+    for i = 1, #normal.produced do self.made[normal.produced[i]] = node end
+  end
 end
 
 local function intersect(a: Node, b: Node): Node
@@ -206,6 +273,48 @@ local function Graph:walk(enter: function(Node): (), leave: function(): ())
   end
 end
 
+local function same_place(a: tir.Body, b: tir.Body): boolean
+  return a.scope == b.scope and a.inline_frame == b.inline_frame and a.root_frame == b.root_frame
+end
+
+-- Whether one block can continue with the contents of its only successor. An
+-- operation must stay in the frame that a traceback reports for it, and the
+-- entry block also opens the function's own frame.
+local function Graph:absorbs(node: Node, next: Node): boolean
+  if next == node or #next.incoming ~= 1 then return false end
+  for i = 1, #next.parameters do if not next.dropped[i] then return false end end
+  if same_place(node.body, next.body) then return true end
+  if #node.code == 0 then return node.block ~= self.fn.entry end
+  if #next.code > 0 then return false end
+  case next.term
+  when jump() then return true
+  when branch() then return true
+  when select_variant() then return true
+  else return false end
+end
+
+-- Join blocks that always run one after the other.
+local function Graph:merge_chains()
+  local changed = false
+  for i = 1, #self.order do
+    const node = self.order[i]
+    while true do
+      local next: Node?
+      case node.term when jump(edge) then next = self.nodes[edge.target] end
+      if not next or not self:absorbs(node, next) then break end
+      if #node.code == 0 then node.body = next.body end
+      for j = 1, #next.code do
+        const inst = next.code[j]
+        node.code[#node.code + 1] = inst
+        for k = 1, #inst.outputs do self.sites[inst.outputs[k]] = node end
+      end
+      node.term, next.code, next.term = next.term, {}, tir.Term.unreachable()
+      changed = true
+    end
+  end
+  if changed then self:connect() end
+end
+
 local record Redirect
   const node: Node
   const before: tir.Term
@@ -221,8 +330,8 @@ local function Graph:guard_uses(): {tir.Def: integer}
   end
   for i = 1, #self.order do
     const node = self.order[i]
-    for j = 1, #node.body.parameters do
-      const param = node.body.parameters[j]
+    for j = 1, #node.parameters do
+      const param = node.parameters[j]
       if self.pinned[param] then uses[param] = (uses[param] or 0) + (#node.incoming << 32) end
     end
     for j = 1, #node.code do node.code[j].op:each_input(visit) end
@@ -246,8 +355,8 @@ local function Graph:redirect(edits: {Redirect})
     const now = self:guard_uses()
     for i = 1, #self.order do
       const node = self.order[i]
-      for j = 1, #node.body.parameters do
-        const param = node.body.parameters[j]
+      for j = 1, #node.parameters do
+        const param = node.parameters[j]
         if self.pinned[param] and before[param] ~= now[param] then
           for k = 1, #edits do edits[k].node.term = edits[k].before end
           self:connect()
@@ -262,7 +371,10 @@ end
 -- An invocation that cannot fail becomes a jump, provided the failure edge only
 -- reported the error.
 local function Graph:settles(failure: tir.ExitEdge?, abandon: tir.Edge?): boolean
-  if abandon then return false end
+  return not abandon and self:reports(failure)
+end
+
+local function Graph:reports(failure: tir.ExitEdge?): boolean
   if not failure then return true end
   const node = self.nodes[failure.continuation.target]
   if #node.code > 0 then return false end

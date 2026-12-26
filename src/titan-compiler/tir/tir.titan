@@ -102,6 +102,17 @@ record Func
   const regions: const {Region}
 end
 
+--- The name a traceback gives a function. A literal is named by where it starts.
+function trace_name(symbol: types.Callable, literal: source.Span?): string
+  if literal then
+    const line = literal:line_column()
+    return "anonymous function at " .. literal.file.display_path .. ":" .. line
+  end
+  const owner? = symbol.owner
+  if owner then return symbol.module .. "." .. owner.name .. (symbol.receiver and ":" or ".") .. symbol.name end
+  return symbol.module .. "." .. symbol.name
+end
+
 record Def
   const ty: types.Type
   const rep: abi.Rep?

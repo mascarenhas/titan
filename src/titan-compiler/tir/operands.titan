@@ -24,6 +24,15 @@ local function visit_place(place: ScopePlace, visit: function(Def))
   end
 end
 
+--- Visit every operation of a function, in block order.
+function Func:each_op(visit: function(Op))
+  for i = 1, #self.blocks do
+    const body = self.blocks[i]:body()
+    for j = 1, #body.instructions do visit(body.instructions[j].op) end
+    case body.terminator when invoke(op) then visit(op) end
+  end
+end
+
 function Op:each_input(visit: function(Def))
   case self
   when constant() then

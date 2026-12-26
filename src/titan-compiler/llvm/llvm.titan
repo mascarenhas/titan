@@ -44,6 +44,8 @@ end
 record Policy
   -- Expand frequent runtime operations in line, ahead of their helper calls.
   const inline_paths: boolean
+  -- Let LLVM inline functions, at the price of less exact tracebacks.
+  const inline_functions: boolean
 end
 
 local record Emitter
@@ -86,7 +88,7 @@ local function matches(source_spec: targets.TargetSpec, pack: targets.TargetPack
 end
 
 function open(pack: targets.TargetPack, host: Host, emit_ir: boolean): backend.Backend
-  return open_configured(pack, host, emit_ir, Policy(false))
+  return open_configured(pack, host, emit_ir, Policy(false, false))
 end
 
 --- Open an emitter with an explicit emission policy.
@@ -114,13 +116,28 @@ local function Emitter:submit(image: Image, environment: cmodel.Environment?, ad
 end
 
 function Emitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  return self:emit_module(module, {}, cancel)
+end
+
+--- Emit a lowered module with the names of its inlined frames. A backend that
+-- takes no names still emits the same code.
+function emit_lowered(emitter: backend.Backend, lowered: physical.Lowered,
+                      cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  if emitter is Emitter then
+    return (emitter as Emitter):emit_module(lowered.module, lowered.evidence.inline_names, cancel)
+  end
+  return emitter:emit(lowered.module, cancel)
+end
+
+local function Emitter:emit_module(module: verifier.VerifiedModule, frame_names: {tir.InlineFrame: string},
+                                 cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
   if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const ir = module.ir
   if not matches(ir.target, self.pack) then
     return diagnostic.Result.failed({issue("LLVMTarget", "verified target differs from the selected pack")})
   end
-  const image = Image(ir.name, self.pack.spec, self.policy)
+  const image = Image(ir.name, self.pack.spec, self.policy, frame_names)
   defer image.out:close()
   case metadata.encode_public(ir.declared, self.pack.spec)
   when ok(envelope) then
@@ -149,7 +166,7 @@ function Emitter:launcher(entry: string, modules: const {backend.Module}, cancel
                           coverage_modules: (const {string})?): diagnostic.Result<|backend.ObjectFile|>
   if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
-  const image = Image("titan.launcher", self.pack.spec, self.policy)
+  const image = Image("titan.launcher", self.pack.spec, self.policy, {})
   defer image.out:close()
   image:launcher(entry, modules, image_key, no_uv_bootstrap, coverage_modules)
   case self:submit(image, nil, {}, cancel)

@@ -32,20 +32,6 @@ local function qualified(symbol: types.Callable): string
   return symbol.name
 end
 
-local function trace_display(module_name: string, symbol: types.Callable,
-                             span: source.Span, is_lambda: boolean): string
-  if is_lambda then
-    const line = span:line_column()
-    return "anonymous function at " .. span.file.display_path .. ":" .. line
-  end
-  const owner? = symbol.owner
-  if owner then
-    const sep = symbol.receiver and ":" or "."
-    return module_name .. "." .. owner.name .. sep .. symbol.name
-  end
-  return module_name .. "." .. symbol.name
-end
-
 local function body_name(symbol: types.Callable): string
   return cmodel.public_entry(symbol.module, qualified(symbol))
 end
@@ -230,7 +216,7 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
                   {state, self:none(), self:none(),
                    self:address(entry.lua), self:address(entry.strict)})
     else
-      const display = trace_display(self.name, entry.symbol, entry.span, entry.captures ~= nil)
+      const display = tir.trace_name(entry.symbol, entry.captures and entry.span)
       self:helper(abi.Helper.trace_function(),
                   {state, self:c_string(entry.native.name), self:c_string(display),
                    self:address(entry.lua), self:address(entry.strict)})
@@ -526,7 +512,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     else
       const member = qualified(fn.symbol)
       const entry = entries[member]
-      const display = trace_display(ir.name, entry.symbol, entry.span, entry.captures ~= nil)
+      const display = tir.trace_name(entry.symbol, entry.captures and entry.span)
       if not self:body(fn, entry.native, display, cancel) then return false end
       self:wrapper(entry, display, payload, false)
       self:wrapper(entry, display, payload, true)

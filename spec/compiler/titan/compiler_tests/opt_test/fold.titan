@@ -94,6 +94,6 @@ end
 ]]).module
   const text = shown(ir, "pick")
   same(occurrences(text, "branch"), 0, text)
-  same(#function_named(ir, "pick").blocks, 2, text)
+  same(#function_named(ir, "pick").blocks, 1, text)
   expect_count(ir, "pick", " = ", 0)
 end

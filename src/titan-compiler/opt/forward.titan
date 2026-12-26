@@ -1,0 +1,458 @@
+-- Use what this function already knows about a value it built itself: which
+-- method or literal a call reaches, what a constant field holds, and which arm
+-- of a `case` runs. Only a construction in this function counts. A `const`
+-- variable of function type can hold any Lua function, so it proves nothing.
+
+-- Types whose value is the same before and after it is stored. Storing a C
+-- value can round or raise, and an erased position can add a check.
+local function carries(ty: types.Type): boolean
+  if not concrete(ty) then return false end
+  case ty
+  when foreign() then return false
+  when option(inner) then return carries(inner)
+  else return true end
+end
+
+-- Types that hold nothing the collector could free. A string is not one: C code
+-- may have borrowed its bytes. A raw C value is one, unless it points into Lua.
+local function inert(ty: types.Type): boolean return not abi.traced(ty) end
+
+local function survives_erasure(ty: types.Type): boolean
+  case ty
+  when string() then return true
+  when option(inner) then return survives_erasure(inner)
+  else return inert(ty) end
+end
+
+-- A generic owner stores its members in erased form, which only the types with
+-- one representation survive unchanged.
+local function stored_exactly(owner: types.Type, member: types.Type): boolean
+  case owner
+  when nominal(_, arguments) then return carries(member) and (#arguments == 0 or survives_erasure(member))
+  else return false end
+end
+
+local function all_stored_exactly(owner: types.Type, members: const {tir.Def}): boolean
+  for i = 1, #members do if not stored_exactly(owner, members[i].ty) then return false end end
+  return true
+end
+
+local function symbol_key(symbol: types.Callable): string
+  const owner? = symbol.owner
+  if owner then return symbol.module .. "." .. owner.name .. "." .. symbol.name end
+  return symbol.module .. "." .. symbol.name
+end
+
+-- The variant and payload of a union built by its own module's constructor.
+local function Graph:variant_of(op: tir.Op): (types.Variant?, const {tir.Def})
+  case op
+  when direct(symbol, receiver, arguments) then
+    if not receiver then return self.unit.constructors[symbol_key(symbol)], arguments end
+  end
+  return nil, {}
+end
+
+-- The implementing value inside a wrapper built in this function. Creating a
+-- wrapper reads and converts every Interface field once; the wrapper is only
+-- transparent when none of those conversions does anything.
+local function Graph:unwrapped(def: tir.Def): (tir.Def?, types.Witness?)
+  const op? = self:construction(def)
+  if not op then return nil, nil end
+  case op
+  when adjust(input, target, plan) then
+    case plan when wrapper() then else return nil, nil end
+    const witnesses = self.unit.ir.witnesses
+    for i = 1, #witnesses do
+      const pair = witnesses[i]
+      if pair.concrete:same(input.ty) and pair.interface_type:same(target) then
+        if is_nominal(input.ty) and exact_snapshot(pair) then return self:resolve(input), pair end
+        return nil, nil
+      end
+    end
+  end
+  return nil, nil
+end
+
+local function is_nominal(ty: types.Type): boolean
+  return is_record(ty) or is_union(ty)
+end
+
+local function exact_snapshot(pair: types.Witness): boolean
+  for i = 1, #pair.fields do
+    const item = pair.fields[i]
+    if not item.source.ty:same(item.target.ty) or not carries(item.source.ty) then return false end
+    case item.adjustment
+    when scalar(plan) then case plan when identity() then else return false end
+    else return false end
+  end
+  return true
+end
+
+-- The same call without the Interface dispatch or the closure in between.
+local function Graph:direct_call(op: tir.Op): tir.Op?
+  case op
+  when direct(symbol, receiver, arguments, application, input, output) then
+    if not receiver or application then return nil end
+    const inner?, pair? = self:unwrapped(receiver)
+    if not inner or not pair then return nil end
+    for i = 1, #pair.methods do
+      const slot = pair.methods[i]
+      if slot.direct and slot.target.name == symbol.name and not slot.source.scheme then
+        return tir.Op.direct(slot.source, inner, arguments, nil, input, output)
+      end
+    end
+  when indirect(callee, sig, arguments, _, input, output, raw_tail) then
+    if input ~= nil or output ~= nil or raw_tail ~= nil then return nil end
+    const origin? = self:construction(callee)
+    if not origin then return nil end
+    case origin
+    when bound_method(receiver, method) then
+      const expected? = method.receiver
+      if method.scheme or not expected or not concrete(expected) or not method.declared:same(sig) then return nil end
+      return tir.Op.direct(method, self:resolve(receiver), arguments, nil, nil, nil)
+    end
+  end
+  return nil
+end
+
+local record Part
+  const node: Node
+  const inst: tir.Inst
+  const variant: types.Variant
+  const field: types.Field
+end
+
+local record Forwarding
+  const graph: Graph
+  const parts: {tir.Def: {Part}}
+  const removed: {tir.Inst: boolean}
+  const edits: {Redirect}
+end
+
+local function Forwarding:collect()
+  for i = 1, #self.graph.order do
+    const node = self.graph.order[i]
+    for j = 1, #node.code do
+      const inst = node.code[j]
+      case inst.op
+      when case_part(subject, variant, field) then
+        const value = self.graph:resolve(subject)
+        local list? = self.parts[value]
+        if not list then list = {}; self.parts[value] = list end
+        list[#list + 1] = Part(node, inst, variant, field)
+      end
+    end
+  end
+end
+
+-- The parts of one variant read from a subject, or nil when a read could
+-- return anything but the constructor's argument.
+local function Forwarding:payload(subject: tir.Def, variant: types.Variant, arguments: const {tir.Def}): {Part}?
+  const found: {Part} = {}
+  const list? = self.parts[subject]
+  if not list then return found end
+  for i = 1, #list do
+    const item = list[i]
+    if item.variant.tag == variant.tag then
+      const argument = self.graph:resolve(arguments[item.field.logical_index + 1])
+      const ty = item.inst.outputs[1].ty
+      if not argument.ty:same(ty) or not stored_exactly(subject.ty, ty) or self.graph.pinned[argument] then return nil end
+      found[#found + 1] = item
+    end
+  end
+  return found
+end
+
+local function Forwarding:replace(item: Part, value: tir.Def)
+  self.graph:replace(item.inst.outputs[1], value)
+  self.removed[item.inst] = true
+  self.graph.stats.reads_forwarded = self.graph.stats.reads_forwarded + 1
+end
+
+local function arm_of(variant: types.Variant, choices: const {tir.Choice}, otherwise: tir.Edge): tir.Edge
+  for i = 1, #choices do if choices[i].variant.tag == variant.tag then return choices[i].target end end
+  return otherwise
+end
+
+-- An object stays alive until the operation that would have used it, even if
+-- that operation goes away.
+local function Graph:hold(node: Node, object: tir.Def, span: source.Span)
+  if self:watched(self:resolve(object)) then self:append(node, tir.Inst({}, tir.Op.keep_alive(object), span)) end
+end
+
+local function Forwarding:selection(node: Node, subject: tir.Def, choices: const {tir.Choice}, otherwise: tir.Edge)
+  const value = self.graph:resolve(subject)
+  const op? = self.graph:construction(value)
+  if not op then return end
+  const variant?, arguments = self.graph:variant_of(op)
+  if not variant then return end
+  const found? = self:payload(value, variant, arguments)
+  if not found then return end
+  for i = 1, #found do self:replace(found[i], arguments[found[i].field.logical_index + 1]) end
+  self.graph:hold(node, subject, node.block.span)
+  self.edits[#self.edits + 1] = Redirect(node, node.term, arm_of(variant, choices, otherwise))
+end
+
+local function Forwarding:instructions(node: Node)
+  const graph = self.graph
+  const code: {tir.Inst} = {}
+  for i = 1, #node.code do
+    const inst = node.code[i]
+    local kept: tir.Inst? = inst
+    case inst.op
+    when field_read(owner, field) then
+      const output = inst.outputs[1]
+      const origin? = graph:construction(owner)
+      if origin then
+        case origin
+        when alloc_record(_, values) then
+          const value = graph:resolve(values[field.logical_index + 1])
+          if field.is_const and value.ty:same(output.ty) and stored_exactly(owner.ty, output.ty) and not graph.pinned[value] then
+            graph:replace(output, value)
+            kept = nil
+            if graph:watched(graph:resolve(owner)) then code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(owner), inst.span) end
+            graph.stats.reads_forwarded = graph.stats.reads_forwarded + 1
+          end
+        when adjust() then
+          const inner?, pair? = graph:unwrapped(owner)
+          if inner and pair then
+            for j = 1, #pair.fields do
+              if pair.fields[j].target.name == field.name then
+                const op = tir.Op.field_read(inner, pair.fields[j].source)
+                kept, graph.producers[output] = tir.Inst(inst.outputs, op, inst.span), op
+                if graph:watched(graph:resolve(owner)) then code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(owner), inst.span) end
+                graph.stats.reads_forwarded = graph.stats.reads_forwarded + 1
+              end
+            end
+          end
+        end
+      end
+    end
+    if kept then code[#code + 1] = kept end
+  end
+  node.code = code
+end
+
+local function Forwarding:invocation(node: Node)
+  const graph = self.graph
+  case node.term
+  when invoke(op, normal, failure, abandon, span) then
+    const next? = graph:direct_call(op)
+    const after = graph.nodes[normal.continuation.target]
+    if next and #after.incoming == 1 then
+      -- The object that is no longer called through was alive during the call.
+      local passed: tir.Def?
+      case op
+      when direct(_, receiver) then passed = receiver
+      when indirect(callee) then passed = callee
+      end
+      if passed and graph:watched(graph:resolve(passed)) then after:prepend(tir.Inst({}, tir.Op.keep_alive(passed), span)) end
+      node.term = tir.Term.invoke(next, normal, failure, abandon, span)
+      graph.stats.calls_devirtualized = graph.stats.calls_devirtualized + 1
+      return
+    end
+    case op
+    when adjust(input, target, plan) then
+      case plan
+      when unwrap() then
+        const inner? = graph:unwrapped(input)
+        if inner and inner.ty:same(target) and graph:settles(failure, abandon) then
+          graph:hold(node, input, span)
+          graph:replace(normal.produced[1], inner)
+          node.term = tir.Term.jump(normal.continuation)
+          graph.stats.reads_forwarded = graph.stats.reads_forwarded + 1
+        end
+      end
+    end
+  when select_variant(subject, choices, otherwise) then self:selection(node, subject, choices, otherwise)
+  end
+end
+
+local function Graph:sweep(removed: {tir.Inst: boolean})
+  for i = 1, #self.order do
+    const node = self.order[i]
+    local kept = 0
+    for j = 1, #node.code do
+      if not removed[node.code[j]] then kept = kept + 1; node.code[kept] = node.code[j] end
+    end
+    for j = #node.code, kept + 1, -1 do node.code[j] = nil end
+  end
+end
+
+local function Graph:forward_values()
+  const pass = Forwarding(self, {}, {}, {})
+  pass:collect()
+  for i = 1, #self.order do pass:instructions(self.order[i]); pass:invocation(self.order[i]) end
+  self:sweep(pass.removed)
+  self:connect()
+  self:redirect(pass.edits)
+end
+
+-- Two or more paths that each build a variant and then meet at one `case` can
+-- each go straight to their arm. The arm takes the payload as parameters, and a
+-- path that brings an unknown union still selects and reads them first.
+local function Graph:thread_cases()
+  self:merge_chains()
+  self:skip_forwarders()
+  local i = 1
+  while i <= #self.order do
+    const node = self.order[i]
+    case node.term
+    when select_variant(subject, choices, otherwise) then
+      if #node.code == 0 and #node.incoming > 1 and self:thread(node, subject, choices, otherwise) then
+        self.stats.branches_folded = self.stats.branches_folded + 1
+        self:connect()
+        i = 0
+      end
+    end
+    i = i + 1
+  end
+end
+
+-- An inlined call that returned another call's result leaves a block that only
+-- passes a value on to the `case`. Jump past it.
+local function Graph:skip_forwarders()
+  local uses: {tir.Def: integer}?
+  local changed = false
+  for i = 1, #self.order do
+    const node = self.order[i]
+    case node.term
+    when jump(edge) then
+      const middle = self.nodes[edge.target]
+      if #middle.code == 0 and #middle.parameters == 1 and not middle.dropped[1] then
+        case middle.term
+        when jump(onward) then
+          const param = middle.parameters[1]
+          case self.nodes[onward.target].term
+          when select_variant() then
+            if not uses then uses = self:count_uses() end
+            if #onward.arguments == 1 and self:resolve(onward.arguments[1]) == param and uses[param] == 1 and
+               not self.pinned[param] then
+              node.term = tir.Term.jump(tir.Edge(onward.target, edge.arguments))
+              changed = true
+            end
+          end
+        end
+      end
+    end
+  end
+  if changed then self:connect() end
+end
+
+local record Arrival
+  const arc: Arc
+  const variant: types.Variant
+  const arguments: const {tir.Def}
+end
+
+local record Arm
+  const dest: Node
+  -- Payload positions the arm reads, in parameter order.
+  const fields: {types.Field}
+end
+
+local function Graph:thread(node: Node, subject: tir.Def, choices: const {tir.Choice}, otherwise: tir.Edge): boolean
+  local param: tir.Def?
+  local position = 0
+  for i = 1, #node.parameters do
+    if not node.dropped[i] then
+      if param then return false end
+      param, position = node.parameters[i], i
+    end
+  end
+  if not param or self:resolve(subject) ~= param then return false end
+  local built = false
+  for i = 1, #node.incoming do
+    const op? = self:construction(node.incoming[i].edge.arguments[position])
+    if op and self:variant_of(op) then built = true end
+  end
+  if not built then return false end
+  const pass = Forwarding(self, {}, {}, {})
+  pass:collect()
+  const reads = pass.parts[param] or {}
+  if self:count_uses()[param] ~= #reads + 1 then return false end
+  const arrivals: {Arrival} = {}
+  for i = 1, #node.incoming do
+    const arc = node.incoming[i]
+    const argument = arc.edge.arguments[position]
+    const op? = self:construction(argument)
+    if op then
+      const variant?, arguments = self:variant_of(op)
+      if variant and pass:payload(param, variant, arguments) then
+        const edge = arm_of(variant, choices, otherwise)
+        local plain = false
+        case arc.origin.term
+        when jump() then plain = true
+        when invoke(_, normal, failure) then
+          -- This path ends in the constructor call itself, which then goes away.
+          plain = arc.exit == normal and self:source(argument) == arc.origin and self:reports(failure) and
+                  self:ingredients(op, argument) ~= nil
+        end
+        if plain and #edge.arguments == 0 and #self.nodes[edge.target].incoming == 1 then
+          arrivals[#arrivals + 1] = Arrival(arc, variant, arguments)
+        end
+      end
+    end
+  end
+  if #arrivals == 0 then return false end
+  const arms: {integer: Arm} = {}
+  const targets: {tir.Choice} = {}
+  for i = 1, #choices do targets[i] = choices[i] end
+  for i = 1, #arrivals do
+    const item = arrivals[i]
+    const tag = item.variant.tag
+    local arm? = arms[tag]
+    if not arm then
+      const edge = arm_of(item.variant, choices, otherwise)
+      arm = Arm(self.nodes[edge.target], {})
+      arms[tag] = arm
+      self:split_arm(node, param, arm, pass:payload(param, item.variant, item.arguments) or {}, targets, item.variant)
+    end
+    const passed: {tir.Def} = {}
+    for j = 1, #arm.fields do passed[j] = item.arguments[arm.fields[j].logical_index + 1] end
+    case item.arc.origin.term
+    when invoke(op) then self:hold_parts(item.arc.origin, op, item.arc.edge.arguments[position])
+    when jump() then self:hold(item.arc.origin, item.arc.edge.arguments[position], node.block.span)
+    end
+    item.arc.origin.term = tir.Term.jump(tir.Edge(arm.dest.block, passed as const {tir.Def}))
+  end
+  node.term = tir.Term.select_variant(param, targets as const {tir.Choice}, otherwise)
+  return true
+end
+
+-- Give an arm one parameter for each payload position it reads.
+local function Graph:split_arm(node: Node, subject: tir.Def, arm: Arm, reads: {Part}, targets: {tir.Choice},
+                               variant: types.Variant)
+  if #reads == 0 then return end
+  const body = node.body
+  const span = arm.dest.block.span
+  const block = tir.Block(span)
+  const named: {integer: tir.Def} = {}
+  const code: {tir.Inst}, loaded: {tir.Def} = {}, {}
+  const removed: {tir.Inst: boolean} = {}
+  for i = 1, #reads do
+    const item = reads[i]
+    const old = item.inst.outputs[1]
+    local param? = named[item.field.logical_index]
+    if not param then
+      param = tir.Def(old.ty, nil, old.span)
+      named[item.field.logical_index] = param
+      self:add_parameter(arm.dest, param)
+      arm.fields[#arm.fields + 1] = item.field
+      const value = tir.Def(old.ty, nil, old.span)
+      code[#code + 1] = tir.Inst({value}, tir.Op.case_part(subject, item.variant, item.field), item.inst.span)
+      loaded[#loaded + 1] = value
+    end
+    self:replace(old, param)
+    removed[item.inst] = true
+    self.stats.reads_forwarded = self.stats.reads_forwarded + 1
+  end
+  self:sweep(removed)
+  const onward = tir.Term.jump(tir.Edge(arm.dest.block, loaded as const {tir.Def}))
+  self:add_block(block, tir.Body({}, code as const {tir.Inst}, onward, body.scope, body.inline_frame, body.root_frame))
+  for i = 1, #targets do
+    if targets[i].variant.tag == variant.tag then
+      targets[i] = tir.Choice(targets[i].variant, tir.Edge(block, {}))
+    end
+  end
+end

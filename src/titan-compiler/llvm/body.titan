@@ -47,8 +47,9 @@ local record Inlining
   const origin: integer
 end
 
--- An immediately called literal has no runtime entry or transfer ordinal.
--- Its debug-only subprogram instead points at the enclosing call site.
+-- An immediately called literal has no runtime entry or transfer ordinal, and
+-- an inlined copy of a function is not that function's own entry. Either gets a
+-- debug-only subprogram that points at the enclosing call site.
 local function Image:inlining(cache: {tir.InlineFrame: Inlining}, frame: tir.InlineFrame,
                               root: integer): Inlining
   const known? = cache[frame]
@@ -61,7 +62,7 @@ local function Image:inlining(cache: {tir.InlineFrame: Inlining}, frame: tir.Inl
   const origin = self:position_id(caller, frame.call_site, outer)
   const scope, file = self:node(), self:file(frame.declaration.file)
   const line = frame.declaration:line_column()
-  self:command(27, strings.pack("<I4I4I4s4I4", scope, 0, file, "<immediate>", line))
+  self:command(27, strings.pack("<I4I4I4s4I4", scope, 0, file, self.frame_names[frame] or "<immediate>", line))
   const result = Inlining(scope, origin)
   cache[frame] = result
   return result

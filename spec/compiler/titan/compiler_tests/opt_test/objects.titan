@@ -1,0 +1,446 @@
+-- Inlining, devirtualization and object removal.
+local const shapes = [[
+record Vec
+  const x: float
+  const y: float
+end
+function Vec:add(other: Vec): Vec return Vec(self.x + other.x, self.y + other.y) end
+function Vec:scaled(k: float): float return self.x * k end
+record Total
+  sum: integer
+  count: integer
+end
+union Checked
+  ok(integer)
+  err(string)
+  pair(left: Vec, right: Vec)
+end
+interface Scaled
+  x: float
+  function scaled(k: float): float
+end
+interface Widened
+  size: float
+end
+record Sized
+  const size: integer
+end
+]]
+
+local const calls_and_allocations: const {string} = {
+  "call.direct", "call.indirect", "record.alloc", "alloc.variant", "invoke closure", "invoke bind", "adjust", "cell.",
+}
+
+local function expect_flat(ir: tir.TirModule, name: string)
+  for i = 1, #calls_and_allocations do expect_count(ir, name, calls_and_allocations[i], 0) end
+end
+
+function test_temporary_records_disappear(_: test.Context)
+  const result = optimize(shapes .. [[
+function sum(n: integer): float
+  local total = 0.0
+  local base = Vec(1.0, 2.0)
+  for i = 1, n do total = total + base:add(base).y end
+  return total
+end
+function tally(n: integer): integer
+  local t = Total(0, 0)
+  for i = 1, n do
+    t.sum = t.sum + i
+    t.count = t.count + 1
+  end
+  return t.sum * t.count
+end
+]])
+  expect_flat(result.module, "sum")
+  expect_flat(result.module, "tally")
+  expect_count(result.module, "sum", "gc.poll", 1)
+end
+
+function test_escaping_records_stay(_: test.Context)
+  const result = optimize(shapes .. [[
+local kept: Total? = nil
+function keep(n: integer): integer
+  local t = Total(n, 0)
+  kept = t
+  t.sum = t.sum + 1
+  return t.sum
+end
+function same(): boolean
+  local a, b = Total(1, 1), Total(1, 1)
+  return a == b
+end
+function reads(v: Vec): (Vec, float)
+  local made = v:add(v)
+  return made, made.x
+end
+]])
+  expect_count(result.module, "keep", "field.read sum", 2)
+  expect_count(result.module, "keep", "record.alloc", 1)
+  expect_count(result.module, "same", "record.alloc", 2)
+  -- The object is returned, but its constant field is already known.
+  expect_count(result.module, "reads", "record.alloc", 1)
+  expect_count(result.module, "reads", "field.read x", 1)
+end
+
+function test_known_variants_go_straight_to_their_arm(_: test.Context)
+  const result = optimize(shapes .. [[
+local function half(n: integer): Checked
+  if n < 0 then return Checked.err("negative") end
+  return Checked.ok(n >> 1)
+end
+local function again(n: integer): Checked return half(n + 1) end
+function chain(n: integer): integer
+  case again(n)
+  when ok(h) then return h
+  when err(m) then return #m
+  else return 0 end
+end
+local function maybe(n: integer, other: Checked): Checked
+  if n < 0 then return other end
+  return Checked.ok(n)
+end
+function mixed(n: integer, other: Checked): integer
+  case maybe(n, other)
+  when ok(h) then return h
+  when err(m) then return #m
+  else return 0 end
+end
+function default_only(n: integer): integer
+  case Checked.err("x")
+  when ok(h) then return h
+  else return n end
+end
+]])
+  expect_flat(result.module, "chain")
+  expect_count(result.module, "chain", "select.variant", 0)
+  expect_count(result.module, "mixed", "select.variant", 1)
+  expect_count(result.module, "mixed", "call.direct", 0)
+  expect_flat(result.module, "default_only")
+  -- Constructors stay in the module, and no copy of their allocation leaves them.
+  same(occurrences(result.module:dump(), "alloc.variant"), 3)
+end
+
+function test_callbacks_and_their_cells_disappear(_: test.Context)
+  const result = optimize(shapes .. [[
+local function each(values: {integer}, visit: function(integer): ())
+  for i = 1, #values do visit(values[i]) end
+end
+function total(values: {integer}): integer
+  local sum = 0
+  each(values, function(v: integer) sum = sum + v end)
+  return sum
+end
+function bound(v: Vec): float
+  local f: function(float): (float) = v:scaled
+  return f(2.0)
+end
+]])
+  expect_flat(result.module, "total")
+  expect_flat(result.module, "bound")
+  local literals = 0
+  for i = 1, #result.module.functions do
+    case result.module.functions[i].role when lambda() then literals = literals + 1 end
+  end
+  same(literals, 1, "a literal keeps its body and ordinal")
+end
+
+-- A cell that becomes local storage is still a variable: its stores are read.
+function test_stores_to_former_cells_stay(_: test.Context)
+  const result = optimize([[
+function last(n: integer): integer?
+  local seen: integer? = nil
+  local set: function(integer): () = function(k: integer) seen = k end
+  for i = 1, n do set(i) end
+  return seen
+end
+]])
+  expect_count(result.module, "last", "invoke closure", 0)
+  expect_count(result.module, "last", "store h", 2)
+end
+
+-- Only the closure keeps the variable's object alive after the scope ends.
+function test_closures_that_share_an_object_stay(_: test.Context)
+  const result = optimize(shapes .. [[
+function last(n: integer): integer
+  local seen = Total(0, 0)
+  local set: function(integer): () = function(k: integer) seen = Total(k, 1) end
+  for i = 1, n do set(i) end
+  return seen.sum
+end
+]])
+  expect_count(result.module, "last", "invoke closure", 1)
+end
+
+-- An optional scalar is boxed even though it can hold no object.
+function test_optional_variables_leave_their_cells(_: test.Context)
+  const result = optimize([[
+record Slot
+  held: integer?
+end
+function last(n: integer): integer?
+  local seen: integer? = nil
+  local slot = Slot(nil)
+  local set: function(integer): () = function(k: integer) seen = k end
+  for i = 1, n do
+    set(i)
+    slot.held = i
+  end
+  if slot.held == seen then return seen end
+  return nil
+end
+]])
+  expect_flat(result.module, "last")
+  const homes = function_named(ok(physical.lower_with(result.module, result.evidence, active)).module.ir, "last").homes
+  for i = 1, #homes do
+    case homes[i].kind when stable_local() then raise "a boxed value needs a stack slot" end
+  end
+end
+
+-- Building one of these converts a member to an Interface, which can raise.
+function test_objects_with_bounded_members_stay(_: test.Context)
+  const result = optimize([[
+interface Sized
+  size: integer
+end
+record Loose
+  const size: value
+end
+union Bounded<|T: Sized|>
+  wrap(T)
+  empty()
+end
+function unused(item: Loose): integer
+  local held = Bounded<|Loose|>.wrap(item)
+  return 1
+end
+]])
+  expect_count(result.module, "unused", "Bounded.wrap", 1)
+end
+
+function test_unknown_callables_are_not_called_directly(_: test.Context)
+  const result = optimize(shapes .. [[
+const twice: function(integer): (integer) = function(n: integer): integer return n * 2 end
+function through_const(n: integer): integer return twice(n) end
+function chosen(flag: boolean, n: integer): integer
+  local f: function(integer): (integer) = twice
+  if flag then f = function(k: integer): integer return k end end
+  return f(n)
+end
+]])
+  expect_count(result.module, "through_const", "call.indirect", 1)
+  expect_count(result.module, "chosen", "call.indirect", 1)
+  expect_count(result.module, "chosen", "invoke closure", 1)
+end
+
+function test_c_captures_stay_boxed(_: test.Context)
+  const result = optimize([[
+function capture(n: integer): integer
+  local wide = n as foreign double
+  local f: function(): (integer) = function(): integer
+    if wide > (1.0 as foreign double) then return 1 end
+    return 0
+  end
+  return f()
+end
+function optional(n: integer): integer
+  local wide: (foreign double)? = n as foreign double
+  local f: function(): (integer) = function(): integer
+    if wide then return 1 end
+    return 0
+  end
+  return f()
+end
+function shared(n: integer): integer
+  local wide: foreign double = 0.0
+  local f: function(integer): () = function(k: integer) wide = wide + k end
+  f(n)
+  if wide > (1.0 as foreign double) then return 1 end
+  return 0
+end
+]])
+  const names: {string} = {"capture", "optional", "shared"}
+  for i = 1, #names do
+    expect_count(result.module, names[i], "invoke closure", 1)
+    expect_count(result.module, names[i], "call.indirect", 1)
+  end
+end
+
+function test_only_transparent_wrappers_are_unwrapped(_: test.Context)
+  const result = optimize(shapes .. [[
+function transparent(v: Vec): float
+  local s: Scaled = v
+  return s:scaled(2.0) + s.x
+end
+function converted(v: Sized): float
+  local w: Widened = v
+  return w.size
+end
+function unread(v: Sized): integer
+  local w: Widened = v
+  return 1
+end
+function identity(v: Vec): boolean
+  local a: Scaled, b: Scaled = v, v
+  return a == b
+end
+function returned(v: Vec): (Scaled, float)
+  local s: Scaled = v
+  return s, s:scaled(3.0)
+end
+]])
+  expect_flat(result.module, "transparent")
+  -- The wrapper holds the integer converted to a float once, at the coercion.
+  expect_count(result.module, "converted", "adjust", 1)
+  expect_count(result.module, "unread", "adjust", 1)
+  expect_count(result.module, "identity", "adjust", 2)
+  expect_count(result.module, "returned", "adjust", 1)
+  expect_count(result.module, "returned", "call.direct", 0)
+end
+
+function test_what_may_be_inlined(_: test.Context)
+  const result = optimize([[
+local function loops(n: integer): integer
+  if n <= 0 then return 0 end
+  return loops(n - 1) + 1
+end
+function recursive(n: integer): integer return loops(n) end
+local function guarded(n: integer): integer
+  defer n = 0
+  return n
+end
+function cleanup(n: integer): integer return guarded(n) end
+local function any<|T|>(x: T): T return x end
+function generic(n: integer): integer return any<|integer|>(n) end
+local function count(...: integer): integer return #... end
+function variadic(): integer return count(1, 2) end
+local function fail(n: integer): integer raise "bad" end
+function failing(n: integer): integer if n > 0 then return fail(n) end; return n end
+local function plain(n: integer): integer return n + 1 end
+function strict(v: value): integer return plain(v) end
+function typed(n: integer): integer return plain(n) end
+]])
+  expect_count(result.module, "recursive", "call.direct", 1)
+  expect_count(result.module, "cleanup", "call.direct", 1)
+  expect_count(result.module, "generic", "call.direct", 1)
+  expect_count(result.module, "variadic", "call.direct", 1)
+  expect_count(result.module, "failing", "call.direct", 1)
+  expect_count(result.module, "strict", "call.direct", 1)
+  expect_count(result.module, "typed", "call.direct", 0)
+end
+
+-- An object can be the only thing that keeps another one alive.
+function test_removed_objects_hand_over_what_they_kept_alive(_: test.Context)
+  const result = optimize([[
+record Part
+  n: integer
+end
+record Holder
+  const part: Part
+end
+local const parts: {Part} = {}
+function held(): integer
+  local h = Holder(parts[1])
+  parts[1] = Part(2)
+  return #parts
+end
+]])
+  expect_count(result.module, "held", "record.alloc demo.Holder", 0)
+  -- The element itself is a temporary: only the removed holder still rooted it.
+  expect_count(result.module, "held", "store h", 1)
+end
+
+-- The entry block opens the function's own frame before anything it inlined.
+-- The guard on `v` is deferred to a parameter that never reads it. Holding its
+-- result while `later` runs would check it, so that call stays.
+function test_calls_stay_while_an_unread_guard_waits(_: test.Context)
+  const result = optimize([[
+local function skip<|T|>(_: T, n: integer): integer return n end
+local function later(flag: boolean): integer
+  if flag then raise "later" end
+  return 7
+end
+function guarded(v: value, flag: boolean): integer return skip<|string|>(v, later(flag)) end
+function number(v: value, flag: boolean): integer return skip<|integer|>(v, later(flag)) end
+function free(v: string, flag: boolean): integer return skip<|string|>(v, later(flag)) end
+]])
+  expect_count(result.module, "guarded", "call.direct", 2)
+  expect_count(result.module, "number", "call.direct", 2)
+  expect_count(result.module, "free", "call.direct", 1)
+end
+
+-- The array's space is part of the record and needs that allocation. A call that
+-- can raise first stays, even if it always does.
+function test_calls_stay_while_an_inline_c_array_waits(_: test.Context)
+  const result = optimize([[
+record Bundle
+  const left: foreign int[]
+  marker: integer
+end
+local function later(flag: boolean): integer
+  if flag then raise "later" end
+  return 3
+end
+function pair(flag: boolean): Bundle
+  return Bundle.new {left = foreign int.new_array(2), marker = later(flag)}
+end
+function never(): Bundle
+  return Bundle.new {left = foreign int.new_array(2), marker = later(true)}
+end
+]])
+  expect_count(result.module, "pair", "call.direct", 1)
+  expect_count(result.module, "never", "call.direct", 1)
+end
+
+-- The address of a C temporary can only be passed to a call, so `read` stays
+-- one. Other calls can be inlined while the address waits.
+function test_addresses_of_c_temporaries_stay_arguments(_: test.Context)
+  const result = optimize([[
+local function read(p: foreign const *int, n: integer): integer return (p[0] as integer) + n end
+local function later(flag: boolean): integer
+  if flag then raise "later" end
+  return 3
+end
+function outer(x: integer, flag: boolean): integer return read(x as foreign int, later(flag)) end
+]])
+  expect_count(result.module, "outer", "call.direct", 1)
+end
+
+function test_the_entry_block_stays_in_its_own_frame(_: test.Context)
+  const result = optimize([[
+local function twice(n: integer): integer return n + n end
+function outer(n: integer): integer return twice(n) end
+local function choose(flag: boolean): integer
+  if flag then raise "bad" end
+  return 1
+end
+function branches(flag: boolean): integer return choose(flag) end
+]])
+  const names = {"outer", "branches"}
+  for i = 1, #names do
+    const name = names[i]
+    const entry = function_named(result.module, name).entry:body()
+    expect_count(result.module, name, "call.direct", 0)
+    test.assert(entry.inline_frame == nil and entry.root_frame == nil, name)
+  end
+end
+
+function test_inlined_frames_carry_the_name_of_their_function(_: test.Context)
+  const result = optimize([[
+record P
+  const x: integer
+end
+function P:check(n: integer): integer
+  if n > 3 then raise "too large" end
+  return n + self.x
+end
+function outer(p: P, n: integer): integer return p:check(n) end
+]])
+  const fn = function_named(result.module, "outer")
+  local found = false
+  for i = 1, #fn.blocks do
+    const frame? = fn.blocks[i]:body().inline_frame
+    if frame then same(result.evidence.inline_names[frame], "demo.P:check"); found = true end
+  end
+  test.assert(found, "the call was not inlined")
+end

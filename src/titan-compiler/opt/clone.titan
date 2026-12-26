@@ -1,6 +1,21 @@
 -- Publish an edited view as a new function. Every identity is fresh, so the
 -- clone and the original can be lowered side by side: first allocate blocks,
 -- definitions, homes, regions and frames, then seal bodies that refer to them.
+local record Product
+  const blocks: {tir.Block}
+  -- In order of first use. A home that nothing refers to any more is left out.
+  const homes: {tir.Home}
+end
+
+-- The call that an inlined body replaces.
+local record Call
+  const caller: Cloner
+  const site: Site
+  const frame: tir.InlineFrame
+  -- Failure blocks of the callee, for which the caller's own stand in.
+  const sinks: {tir.Block: boolean}
+end
+
 local record Cloner
   const graph: Graph
   const blocks: {tir.Block: tir.Block}
@@ -8,6 +23,9 @@ local record Cloner
   const homes: {tir.Home: tir.Home}
   const regions: {tir.Region: tir.Region}
   const frames: {tir.InlineFrame: tir.InlineFrame}
+  const product: Product
+  const sites: {tir.Term: Site}
+  const call: Call?
 end
 
 local function Cloner:declare(items: const {tir.Def}): const {tir.Def}
@@ -42,7 +60,7 @@ local function Cloner:home(home: tir.Home): tir.Home
   when tail_backing(roots) then if roots then kind = tir.HomeKind.tail_backing(self:home(roots)) end
   end
   const copy = tir.Home(home.ty, kind, home.span)
-  self.homes[home] = copy
+  self.homes[home], self.product.homes[#self.product.homes + 1] = copy, copy
   return copy
 end
 
@@ -80,9 +98,12 @@ local function Cloner:frame(frame: tir.InlineFrame?): tir.InlineFrame?
   if not frame then return nil end
   const known? = self.frames[frame]
   if known then return known end
-  const copy = tir.InlineFrame(self:frame(frame.parent), frame.declaration, frame.call_site, frame.signature,
+  const outer? = self.call and self.call.frame
+  const copy = tir.InlineFrame(self:frame(frame.parent) or outer, frame.declaration, frame.call_site, frame.signature,
                                self:maybe_home(frame.input), self:flex(frame.output), self:frame(frame.root_parent))
   self.frames[frame] = copy
+  const names = self.graph.unit.names
+  if names[frame] then names[copy] = names[frame] end
   return copy
 end
 
@@ -325,40 +346,175 @@ local function Cloner:term(term: tir.Term): tir.Term
   else return term end
 end
 
-local function Graph:materialize(): tir.Func
-  const cloner = Cloner(self, {}, {}, {}, {}, {})
-  const fn = self.fn
-  const kept: {Node}, blocks: {tir.Block} = {}, {}
-  const parameters: {const {tir.Def}} = {}
-  const outputs: {tir.Inst: const {tir.Def}} = {}
-  for i = 1, #fn.blocks do
-    const node = self.nodes[fn.blocks[i]]
-    if node.order > 0 then
+-- Give every reachable block and definition its new identity.
+local function Cloner:allocate()
+  const graph = self.graph
+  for i = 1, #graph.blocks do
+    const node = graph.blocks[i]
+    if node.order > 0 and not self.blocks[node.block] then
       const block = tir.Block(node.block.span)
-      kept[#kept + 1], blocks[#blocks + 1], cloner.blocks[node.block] = node, block, block
-      const live: {tir.Def} = {}
-      for j = 1, #node.body.parameters do
-        if not node.dropped[j] then live[#live + 1] = node.body.parameters[j] end
+      self.blocks[node.block], self.product.blocks[#self.product.blocks + 1] = block, block
+      for j = 1, #node.parameters do
+        -- The entry parameters of an inlined body are the caller's values.
+        if not node.dropped[j] and not self.defs[node.parameters[j]] then self:declare({node.parameters[j]}) end
       end
-      parameters[#parameters + 1] = cloner:declare(live as const {tir.Def})
-      for j = 1, #node.code do outputs[node.code[j]] = cloner:declare(node.code[j].outputs) end
+      for j = 1, #node.code do self:allocate_outputs(node.code[j]) end
     end
   end
-  const homes = cloner:all_homes(fn.homes)
+end
+
+-- An inlined literal reads its captures from the function that built it.
+local function Cloner:allocate_outputs(inst: tir.Inst)
+  if self.call then
+    case inst.op
+    when capture(ordinal) then
+      case self.call.site.captures[ordinal]
+      when copy(input) then self.defs[inst.outputs[1]] = self.call.caller:def(input); return
+      end
+    when cell_capture(home, ordinal) then
+      case self.call.site.captures[ordinal]
+      when cell(outer) then self.homes[home] = self.call.caller:home(outer); return
+      end
+    end
+  end
+  self:declare(inst.outputs)
+end
+
+local function Cloner:instructions(node: Node): const {tir.Inst}
+  const code: {tir.Inst} = {}
+  for i = 1, #node.code do
+    const inst = node.code[i]
+    local kept = true
+    if self.call then
+      case inst.op when capture() then kept = false when cell_capture() then kept = false end
+    end
+    if kept then code[#code + 1] = tir.Inst(self:all(inst.outputs), self:op(inst.op), inst.span) end
+  end
+  if self.call and node:ends_path() then
+    const retained = self.call.site.retained
+    for i = 1, #retained do
+      code[#code + 1] = tir.Inst({}, tir.Op.keep_alive(self.call.caller:def(retained[i])), node.block.span)
+    end
+  end
+  return code as const {tir.Inst}
+end
+
+-- Whether a path through the function can end here or go round a loop. Every
+-- other block leads to one of these, so a value used in all of them is alive
+-- in the whole body.
+local function Node:ends_path(): boolean
+  case self.term
+  when ret() then return true
+  when raise_error() then return true
+  when unreachable() then return true
+  end
+  for i = 1, #self.outgoing do if self.outgoing[i].dest.order <= self.order then return true end end
+  return false
+end
+
+local function Cloner:publish()
+  const graph = self.graph
+  for i = 1, #graph.blocks do
+    const node = graph.blocks[i]
+    if node.order > 0 and not (self.call and self.call.sinks[node.block]) then
+      const live: {tir.Def} = {}
+      for j = 1, #node.parameters do
+        if not node.dropped[j] and not (self.call and node.block == graph.fn.entry) then
+          live[#live + 1] = self.defs[node.parameters[j]]
+        end
+      end
+      const code = self:instructions(node)
+      local scope: tir.Region?
+      if node.body.scope then scope = self:region(node.body.scope) end
+      self.blocks[node.block]:seal(tir.Body(live as const {tir.Def}, code, self:transfer(node), scope,
+                                            self:frame(node.body.inline_frame) or (self.call and self.call.frame),
+                                            self:frame(node.body.root_frame)))
+    end
+  end
+end
+
+local function Cloner:transfer(node: Node): tir.Term
+  const site? = self.sites[node.term]
+  if site then return self:splice(site, node) end
+  if self.call then
+    case node.term when ret(results) then return self.call:finish(self:all(results)) end
+  end
+  return self:term(node.term)
+end
+
+-- An inlined return enters the call's continuation with the visible results.
+local function Call:finish(results: const {tir.Def}): tir.Term
+  const caller, normal = self.caller, self.site.normal
+  const edge = normal.continuation
+  const dropped = caller.graph.nodes[edge.target].dropped
+  const passed: {tir.Def} = {}
+  for i = 1, #edge.arguments do
+    if not dropped[i] then
+      local value: tir.Def?
+      for j = 1, #normal.produced do if normal.produced[j] == edge.arguments[i] then value = results[j] end end
+      passed[#passed + 1] = value or caller:def(edge.arguments[i])
+    end
+  end
+  return tir.Term.jump(tir.Edge(caller.blocks[edge.target], passed as const {tir.Def}))
+end
+
+local function Cloner:splice(site: Site, node: Node): tir.Term
+  const callee = site.callee
+  const fn = callee.fn
+  local literal: source.Span?
+  if site.captures then literal = fn.entry.span end
+  const frame = tir.InlineFrame(self:frame(node.body.inline_frame), fn.entry.span, site.span, fn.symbol.declared,
+                                nil, nil, self:frame(node.body.root_frame))
+  self.graph.unit.names[frame] = tir.trace_name(fn.symbol, literal)
+  const sinks: {tir.Block: boolean} = {}
+  const inner = cloner(callee, self.product, {}, Call(self, site, frame, sinks))
+  for i = 1, #callee.order do
+    const at = callee.order[i]
+    case at.term
+    when propagate() then sinks[at.block], inner.blocks[at.block] = true, self.blocks[site.failure.continuation.target]
+    when unwind() then sinks[at.block], inner.blocks[at.block] = true, self.blocks[site.abandon.target]
+    end
+  end
+  const params = fn.entry:body().parameters
+  for i = 1, #params do inner.defs[params[i]] = self:def(site.arguments[i]) end
+  inner:allocate()
+  inner:publish()
+  return tir.Term.jump(tir.Edge(inner.blocks[fn.entry], {}))
+end
+
+local function cloner(graph: Graph, product: Product, sites: {tir.Term: Site}, call: Call?): Cloner
+  return {graph = graph, blocks = {}, defs = {}, homes = {}, regions = {}, frames = {}, product = product,
+          sites = sites, call = call}
+end
+
+-- A call can have been the last to need its caller's failure blocks.
+local function reachable(entry: tir.Block, blocks: {tir.Block}): const {tir.Block}
+  const seen: {tir.Block: boolean} = {[entry] = true}
+  const queue = {entry}
+  local i = 1
+  const visit = function(edge: tir.Edge, _: tir.ExitEdge?)
+    if not seen[edge.target] then
+      seen[edge.target] = true
+      queue[#queue + 1] = edge.target
+    end
+  end
+  while i <= #queue do
+    queue[i]:body().terminator:each_edge(visit)
+    i = i + 1
+  end
+  const kept: {tir.Block} = {}
+  for j = 1, #blocks do if seen[blocks[j]] then kept[#kept + 1] = blocks[j] end end
+  return kept as const {tir.Block}
+end
+
+local function Graph:materialize(sites: {tir.Term: Site}): tir.Func
+  const fn = self.fn
+  const product = Product({}, {})
+  const copy = cloner(self, product, sites, nil)
+  copy:allocate()
   const regions: {tir.Region} = {}
-  for i = 1, #fn.regions do regions[i] = cloner:region(fn.regions[i]) end
-  for i = 1, #kept do
-    const node = kept[i]
-    const code: {tir.Inst} = {}
-    for j = 1, #node.code do
-      const inst = node.code[j]
-      code[j] = tir.Inst(outputs[inst], cloner:op(inst.op), inst.span)
-    end
-    local scope: tir.Region?
-    if node.body.scope then scope = cloner:region(node.body.scope) end
-    blocks[i]:seal(tir.Body(parameters[i], code as const {tir.Inst}, cloner:term(node.term), scope,
-                            cloner:frame(node.body.inline_frame), cloner:frame(node.body.root_frame)))
-  end
-  return tir.Func(fn.symbol, fn.role, fn.signature, cloner.blocks[fn.entry], blocks as const {tir.Block}, homes,
-                  regions as const {tir.Region})
+  for i = 1, #fn.regions do regions[i] = copy:region(fn.regions[i]) end
+  copy:publish()
+  return tir.Func(fn.symbol, fn.role, fn.signature, copy.blocks[fn.entry],
+                  reachable(copy.blocks[fn.entry], product.blocks), product.homes as const {tir.Home}, regions as const {tir.Region})
 end

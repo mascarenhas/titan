@@ -271,7 +271,15 @@ typed equality.
 | `fold.titan` | Constant and branch folding, single-source block parameters, and dead-code removal |
 | `guards.titan` | Tests and checks that a dominating edge already answered |
 | `gvn.titan` | Sharing equal pure scalar results |
-| `clone.titan` | Building the new function with fresh identities |
+| `forward.titan` | Reads of values built in the same function, direct calls instead of known closures, bound methods and Interface wrappers, and `case` on known variants |
+| `scalars.titan` | Removing objects and captured cells that never leave the function |
+| `inline.titan` | Which functions can be copied into their callers, and which calls are worth it |
+| `clone.titan` | Building the new function with fresh identities, and copying inlined bodies into it |
+
+Callees are optimized before their callers, so a call copies a finished body.
+Each round simplifies the function, then inlines the calls that qualify; at most
+three rounds inline. Everything stays inside one module: a function from another
+module is always called.
 
 These rules keep a rewrite safe:
 
@@ -292,13 +300,56 @@ These rules keep a rewrite safe:
   types that do prove presence, and those that box without a check.
 - **Uses of an implicit strict guard are neither added nor removed.** Physical
   lowering decides from those uses whether to defer the check to an erased
-  parameter (`Graph:find_peeled`), and so where a wrong value raises.
+  parameter (`Graph:find_peeled`), and so where a wrong value raises. A call is not
+  inlined if that would need to keep the result of such a guard alive.
+- **Some C operands have one permitted use.** The space of an inline C array
+  belongs to the allocation that follows, so a call that can raise in between is
+  not inlined. The address of a C temporary can only be passed to a call, so that
+  call is not inlined either.
 - **Only scalars are shared by value numbering,** so no object lives longer.
+- **Only a construction in the same function proves what a value is.** A `const`
+  of function type can hold any Lua function, so calls through it stay indirect.
+- **A wrapper is transparent only if its coercion converts nothing.** An Interface
+  field that needs any conversion was converted once, at the coercion. Such a
+  wrapper is kept, and so is one whose identity can be seen.
+- **C values stay boxed.** Capturing or storing one can round or raise, so an
+  object that holds a C value is never removed.
+- **Nothing is collected earlier than without the optimizer.** The parts of a
+  removed object get their own root for as long as the object had one. An inlined
+  call keeps its arguments and the closure it went through alive from their
+  evaluation until every way out of its body, even if the body ignores them. If
+  the body can raise or loop, it also keeps the objects that the caller uses after
+  the call. An object whose read, test, unwrap or comparison goes away stays alive
+  up to that point. Only this function's own parameters need no such care: its
+  caller holds them. Out-of-memory errors and the moment of a collection may
+  change; a loop keeps the poll on its back edge.
+- **Strings count as collectable.** C code can borrow the bytes of a string, and
+  the allocator of an external string sees when it is freed.
+- **A closure that shares a variable holding an object stays.** It can outlive the
+  variable's scope, and is then the only thing that keeps the object alive.
+- **Storing into a type parameter can raise.** A bounded parameter converts the
+  value to its Interface, so an object with such a member is never removed.
+- **`alloc_variant` never leaves its constructor.** The verifier rejects it
+  anywhere else, so `case` is resolved from the constructor call itself.
+
+Optimization comes before exact tracebacks. An inlined body gets an
+`InlineFrame`, and the evidence below names it in the native debug information,
+but LLVM can still merge two such frames. A browser traceback has one frame for
+each Wasm function, so it omits them. `llvm.Policy.inline_functions` also lets
+LLVM inline Titan functions that have no recovery region; the entries for Lua
+callers stay separate. Use `--no-opt` for exact frames.
+
+Not inlined: recursive and generic functions, functions that never return,
+functions with variable arguments, flexible results or a recovery region, and
+functions that use C storage, scopes or pins. A call that passes an implicitly
+checked `value` is not inlined either.
 
 `opt.SemanticEvidence` carries facts that TIR has no place for, keyed by the
-module's own inline frames. `physical.lower_with` returns them as
-`PhysicalEvidence`, keyed by the frames it created. Set `verify_each_pass` in a
-`Policy` to verify after every pass, as `opt_test` does.
+module's own inline frames: today, the name of the function that each inlined
+frame copies. `physical.lower_with` returns them as `PhysicalEvidence`, keyed by
+the frames it created, and `llvm.emit_lowered` writes them to the debug
+information. Set `verify_each_pass` in a `Policy` to verify after every pass, as
+`opt_test` does.
 
 ### Batch planning
 

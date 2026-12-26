@@ -146,5 +146,6 @@ local function removable(op: tir.Op, outputs: const {tir.Def}): boolean
   when case_part(subject) then return is_union(subject.ty) and boxes_freely(outputs[1].ty)
   when c_compare() then return true
   when c_truth() then return true
+  when load() then return boxes_freely(outputs[1].ty)
   else return false end
 end

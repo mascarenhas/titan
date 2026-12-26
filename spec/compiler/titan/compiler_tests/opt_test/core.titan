@@ -99,7 +99,7 @@ function test_policy_selection_and_keys(_: test.Context)
   test.assert(opt.select(validation, true, true):enabled())
   test.assert(not opt.select(production, false, false):enabled())
   test.assert(opt.full():key() ~= opt.disabled():key())
-  test.assert(opt.Policy(true, false, false, false):key() ~= opt.Policy(false, true, false, false):key())
+  test.assert(opt.Policy(true, false, false, false, false, false):key() ~= opt.Policy(false, true, false, false, false, false):key())
 end
 
 function test_cancellation_and_invalid_input(_: test.Context)
