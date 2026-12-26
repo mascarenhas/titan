@@ -50,7 +50,7 @@ Every Array type carries a `types.Qualifier`:
 Converting a mutable `{T}` into `const {T}` (`arr as const {T}` or passing a
 mutable Array into a `const {T}` sink) is analyzed by
 `src/titan-compiler/checker/linear.titan` and lowered in
-`lower/expressions.titan:283` (`tir/effects.titan:170`):
+`lower/expressions.titan:494`:
 
 - **Consumption proof (`array_freeze(in_place)`):** `checker/linear.titan`
   sets `in_place = true` when its narrow consumption proof establishes that
@@ -59,7 +59,8 @@ mutable Array into a `const {T}` sink) is analyzed by
   lowers `array_freeze` through `Image:array_copy` (`llvm/arrays.titan` →
   `titan_vector_copy` in `titan-runtime/abi3_values.c:650`), always preserving
   the `const {T}` immutability invariant safely without promising in-place
-  copy elision in emitted machine code.
+  copy elision in emitted machine code. `tir.effects` therefore treats every
+  freeze as an allocation that can collect.
 
 - **Dynamic boundary checks:** crossing from `value` into `{T}` or `const {T}`
   emits `types.Adjustment.array_check(qualifier)` (`Image:check_array`) so

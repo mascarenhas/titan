@@ -90,6 +90,70 @@ local function wide_cleanup(reason: async.CancellationReason<|value|>?)
   local v62: value = "sixty-two"
   local v63: value = "sixty-three"
   local v64: value = reason
+  local v65: value = "65"
+  local v66: value = "66"
+  local v67: value = "67"
+  local v68: value = "68"
+  local v69: value = "69"
+  local v70: value = "70"
+  local v71: value = "71"
+  local v72: value = "72"
+  local v73: value = "73"
+  local v74: value = "74"
+  local v75: value = "75"
+  local v76: value = "76"
+  local v77: value = "77"
+  local v78: value = "78"
+  local v79: value = "79"
+  local v80: value = "80"
+  local v81: value = "81"
+  local v82: value = "82"
+  local v83: value = "83"
+  local v84: value = "84"
+  local v85: value = "85"
+  local v86: value = "86"
+  local v87: value = "87"
+  local v88: value = "88"
+  local v89: value = "89"
+  local v90: value = "90"
+  local v91: value = "91"
+  local v92: value = "92"
+  local v93: value = "93"
+  local v94: value = "94"
+  local v95: value = "95"
+  local v96: value = "96"
+  local v97: value = "97"
+  local v98: value = "98"
+  local v99: value = "99"
+  local v100: value = "100"
+  local v101: value = "101"
+  local v102: value = "102"
+  local v103: value = "103"
+  local v104: value = "104"
+  local v105: value = "105"
+  local v106: value = "106"
+  local v107: value = "107"
+  local v108: value = "108"
+  local v109: value = "109"
+  local v110: value = "110"
+  local v111: value = "111"
+  local v112: value = "112"
+  local v113: value = "113"
+  local v114: value = "114"
+  local v115: value = "115"
+  local v116: value = "116"
+  local v117: value = "117"
+  local v118: value = "118"
+  local v119: value = "119"
+  local v120: value = "120"
+  local v121: value = "121"
+  local v122: value = "122"
+  local v123: value = "123"
+  local v124: value = "124"
+  local v125: value = "125"
+  local v126: value = "126"
+  local v127: value = "127"
+  local v128: value = "128"
   local retained: {value} = {
     v01, v02, v03, v04, v05, v06, v07, v08,
     v09, v10, v11, v12, v13, v14, v15, v16,
@@ -99,8 +163,16 @@ local function wide_cleanup(reason: async.CancellationReason<|value|>?)
     v41, v42, v43, v44, v45, v46, v47, v48,
     v49, v50, v51, v52, v53, v54, v55, v56,
     v57, v58, v59, v60, v61, v62, v63, v64,
+    v65, v66, v67, v68, v69, v70, v71, v72,
+    v73, v74, v75, v76, v77, v78, v79, v80,
+    v81, v82, v83, v84, v85, v86, v87, v88,
+    v89, v90, v91, v92, v93, v94, v95, v96,
+    v97, v98, v99, v100, v101, v102, v103, v104,
+    v105, v106, v107, v108, v109, v110, v111, v112,
+    v113, v114, v115, v116, v117, v118, v119, v120,
+    v121, v122, v123, v124, v125, v126, v127, v128,
   }
-  test.assert(retained[1] == "one" and retained[63] == "sixty-three")
+  test.assert(retained[1] == "one" and retained[63] == "sixty-three" and retained[128] == "128")
 end
 
 record ForwardingAllocationFault

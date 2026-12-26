@@ -1,5 +1,7 @@
 local lua = import "lua"
 local test = import "test"
+-- The Interface in this module has C fields.
+foreign import "soundness_ffi.h"
 local _m = import "compiler_tests.execution.soundness_mod"
 local _fresh = import "compiler_tests.execution.soundness_fresh_mod"
 
@@ -248,6 +250,10 @@ function test_soundness_methods_views_c_scalars_owned_tvalue_and_floats(_: test.
     assert(m.captured_infinity() == math.huge and m.captured_finite() == 1.5)
     assert(m.captured_option(true) == math.huge and m.captured_option(false) == nil)
     fails(m.long_double_infinity)
+    local a, b, c, d, on, also_on = m.kept_infinity()
+    assert(a == math.huge and b == math.huge and c == math.huge and d == math.huge and on == true and also_on == true)
+    a, b, c, d, on, also_on = m.kept_nan()
+    assert(a ~= a and b ~= b and c ~= c and d ~= d and on == false and also_on == false)
 
     -- L1001: recursive Option dynamic sinks (global variable, record, Array, formal, result)
     assert(m.option_is(nil) and m.option_is(7.0))

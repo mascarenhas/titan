@@ -33,8 +33,26 @@ local function float_rank(kind: cmodel.FloatKind): integer
   case kind when f32() then return 1 when f64() then return 2 when long_double() then return 3 end
 end
 
+-- A C number that no Titan integer or float can hold raises when it is boxed or
+-- converted to a Titan type.
+local function projection(ct: cmodel.CType): abi.Effects
+  case cmodel.normalized(ct)
+  when integer(_, bits, signed) then if bits > 64 or bits == 64 and not signed then return guard end
+  when tag(_, _, _, _, carrier) then if carrier then return projection(carrier:ty()) end
+  when floating(kind) then case kind when long_double() then return guard end
+  end
+  return pure
+end
+
+local function boxes_freely(ty: types.Type): boolean
+  case ty:required()
+  when foreign(ct) then return not projection(ct).raises
+  else return true end
+end
+
 -- In ordinary Titan, explicit native integer casts keep C semantics, but a
 -- narrowing floating conversion must check representability before casting.
+-- Only the 128-bit integers go past the range of a C float.
 local function numeric_conversion(from: cmodel.CType, to: cmodel.CType): abi.Effects
   case cmodel.normalized(from)
   when floating(source_kind) then
@@ -42,7 +60,12 @@ local function numeric_conversion(from: cmodel.CType, to: cmodel.CType): abi.Eff
     when floating(target_kind) then if float_rank(target_kind) >= float_rank(source_kind) then return pure end
     end
     return guard
-  else return pure end
+  when integer(_, bits) then
+    if bits > 64 then
+      case cmodel.normalized(to) when floating(kind) then case kind when f32() then return guard end end
+    end
+  end
+  return pure
 end
 
 function effects(op: Op): abi.Effects
@@ -57,8 +80,14 @@ function effects(op: Op): abi.Effects
     when integer() then case op when idiv() then return guard when mod() then return guard end
     end
     return pure
-  when compare(_, _, _, mode) then
-    case mode when map() then return call else return read end
+  when compare(_, left, right, mode) then
+    case mode
+    when map() then return call
+    when foreign() then return read
+    end
+    case left.ty when nil_type() then return read end
+    case right.ty when nil_type() then return read end
+    return boxes_freely(left.ty) and boxes_freely(right.ty) and read or guard
   when unary() then return pure
   when is_nil() then return pure
   when length(owner) then case owner.ty when map() then return call else return read end
@@ -72,12 +101,15 @@ function effects(op: Op): abi.Effects
     case plan
     when identity() then return pure
     when to_tvalue() then
-      case input.ty when foreign() then return guard else return read end
+      case input.ty:required() when foreign() then return guard else return read end
     when from_tvalue(ty) then case ty when value() then return read else return guard end
     when to_udata() then return read
     when from_udata(ty) then case ty when value() then return read else return guard end
     when int_to_float() then return pure
-    when wrap() then return pure
+    when wrap(target) then
+      -- An Option of a C type keeps the C value.
+      case target when option(base) then case base when foreign() then return pure end end
+      return boxes_freely(input.ty) and pure or guard
     when test() then return pure
     when present() then return guard
     when strict() then return guard
@@ -120,15 +152,8 @@ function effects(op: Op): abi.Effects
   when raw_address() then return read
   when from_foreign(input) then
     case input.ty
-    when foreign(ty) then
-      case cmodel.normalized(ty)
-      when integer(_, bits, signed) then if bits >= 64 and not signed then return guard end
-      when tag(_, _, _, _, carrier) then
-        if carrier and carrier.bits >= 64 and not carrier.signed then return guard end
-      when floating(format) then case format when long_double() then return guard end
-      end
-    end
-    return pure
+    when foreign(ct) then return projection(ct)
+    else return pure end
   when c_constant() then return pure
   when c_cast() then return pure
   when c_binary() then return pure
@@ -167,7 +192,6 @@ function effects(op: Op): abi.Effects
     case plan
     when view() then return pure
     when array_check() then return guard
-    when array_freeze(in_place) then return in_place and write or construction
     when unwrap() then return guard
     else return construction end
   when type_test() then return read
@@ -186,7 +210,7 @@ function effects(op: Op): abi.Effects
   when field_read() then return read
   when field_write() then return write
   when alloc_array() then return construction
-  when array_init() then return write
+  when array_init(_, _, input) then return boxes_freely(input.ty) and write or guard
   when array_get() then return guard
   when array_set() then return poll:effects()
   when alloc_map() then return construction
@@ -194,7 +218,7 @@ function effects(op: Op): abi.Effects
   when map_get() then return lookup:effects()
   when map_set() then return call
   when global_read() then return read
-  when global_write() then return write
+  when global_write(_, _, input) then return boxes_freely(input.ty) and write or guard
   when keep_alive() then return read
   when pin_begin() then return write
   when pin_end() then return write
@@ -270,6 +294,9 @@ function settled(op: Op, outputs: const {Def}): boolean
   when for_init() then return true
   when c_index() then return true
   when from_foreign() then return true
+  when compare(_, _, _, mode) then case mode when map() then return false else return true end
+  when array_init() then return true
+  when global_write() then return true
   when array_set() then return true
   when array_get() then return not wraps(outputs[1].ty)
   when convert(_, plan) then return settled_conversion(plan)
