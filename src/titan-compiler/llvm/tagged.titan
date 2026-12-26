@@ -6,6 +6,7 @@ local const tag_false = 0x01
 local const tag_pointer = 0x02
 local const tag_integer = 0x03
 local const tag_float = 0x13
+local const tag_short_string = 0x44
 local const tag_table = 0x45
 local const tag_userdata = 0x47
 local const tag_closure = 0x66
@@ -15,6 +16,9 @@ local const type_bits = 0x0F
 local const type_nil = 0
 local const type_boolean = 1
 local const type_string = 4
+
+-- Whether to open Map reads and string lengths in line.
+local function Image:inline_paths(): boolean return true end
 
 local function Image:byte(n: integer): integer
   return self:constant(i8, strings.char(n))
@@ -94,6 +98,44 @@ end
 local function Image:string_value(destination: integer, text: integer)
   const variant = self:load(self:offset(text, self:field("TString", "tt")), i8, 1)
   self:set_value(destination, self:binary(55, variant, self:byte(tag_collectable)), text)
+end
+
+-- tsslen: a negative `shrlen` marks a long string, with its length in `u`.
+local function Image:text_length(text: integer): integer
+  const out = self:storage(8, 8)
+  const long, done = self:block(self.active), self:block(self.active)
+  const short = self:load(self:offset(text, self:field("TString", "shrlen")), i8, 1)
+  self:store(out, self:cast(sext, short, i64), 8)
+  self:branch(self:binary(slt, short, self:byte(0)), long, done)
+  self:position(long)
+  local length = self:load(self:offset(text, self:field("TString", "u")), self.size_type, self.pointer_bytes)
+  if self.size_type == i32 then length = self:cast(zext, length, i64) end
+  self:store(out, length, 8)
+  self:jump(done)
+  self:position(done)
+  return self:load(out, i64, 8)
+end
+
+-- The offsets of a Node's key tag and key. The target pack does not describe
+-- NodeKey, whose fields follow those of a TValue: a tag, an int and a Value.
+local function Image:node_key(): (integer, integer)
+  const layout, node = self.spec.runtime_layout, self:field("Node", "u")
+  const int, align = layout:scalar("int"), layout:structure("Value").alignment
+  const tag = self:field("TValue", "tt_") + 1
+  const next = (tag + int.alignment) // int.alignment * int.alignment
+  return node + tag, node + (next + int.bits // 8 + align - 1) // align * align
+end
+
+-- The main position of a short string (hashpow2 in ltable.c).
+local function Image:string_node(table: integer, text: integer): integer
+  const align = self.spec.runtime_layout:scalar("unsigned int").alignment
+  const hash = self:load(self:offset(text, self:field("TString", "hash")), i32, align)
+  const log = self:cast(zext, self:load(self:offset(table, self:field("Table", "lsizenode")), i8, 1), i32)
+  -- Lua keeps the exponent below 32. The mask tells LLVM that the shift is valid.
+  const count = self:binary(67, self:int(1), self:binary(54, log, self:int(31)))
+  const slot = self:binary(54, hash, self:binary(sub, count, self:int(1)))
+  return self:index(self:pointer(table, self:field("Table", "node")), self:cast(zext, slot, i64),
+                    self.spec.runtime_layout:structure("Node").size)
 end
 
 -- Slot 0 of an Array's backing Table permanently holds its proxy.

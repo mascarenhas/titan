@@ -361,7 +361,9 @@ local function Flow:managed(inst: tir.Inst): integer
       end
       return 0
     else image:nil_value(self:slot(self.slots[home])); return 0 end
-  when string_length(input) then return image:external("titan_string_length", i64, {ptr}, {values[input]})
+  when string_length(input) then
+    if image:inline_paths() then return image:text_length(values[input]) end
+    return image:external("titan_string_length", i64, {ptr}, {values[input]})
   when number_text(input) then
     case input.ty
     when integer() then return self:fresh_text(image:helper(abi.Helper.integer_text(), {state, values[input]}))
@@ -381,11 +383,7 @@ local function Flow:managed(inst: tir.Inst): integer
   when map_init(owner, key, input) then return self:map_store(owner, key, input, true)
   when map_set(owner, key, input) then return self:map_store(owner, key, input, false)
   when map_get(owner, key) then
-    image:box_carrier(state, self:slot(0), key.ty, values[key])
-    image:helper(abi.Helper.map_lookup(), {state, values[owner], self.base})
-    const snapshot = image:copy(state, self:slot(0))
-    image:nil_value(self:slot(0))
-    return image:checked(self.fn, state, module, inst.outputs[1].ty, snapshot, inst.span, self.body_scope)
+    return image:checked(self.fn, state, module, inst.outputs[1].ty, self:map_value(owner, key), inst.span, self.body_scope)
   when convert(input, plan) then
     case plan
     when wrap(to) then return image:wrap(state,input.ty,to,values[input])
@@ -428,6 +426,68 @@ local function Flow:managed(inst: tir.Inst): integer
                           {state, values[owner], image:boxed(state, input.ty, values[input])})
   end
   raise located(inst.span, "unsupported physical instruction")
+end
+
+-- A probe copies a hit to `out` and jumps to the block that it returns. A miss
+-- continues after the probe.
+--
+-- A hit in the array part, as in luaH_getint. Lua's slots start at 0, so the
+-- subtraction wraps for a key below 1.
+local function Flow:array_probe(table: integer, key: integer, out: integer): integer
+  const image = self.image
+  const miss, done = image:block(self.fn), image:block(self.fn)
+  const slot = image:binary(sub, key, image:integer(1))
+  self:guard(image:binary(57, slot, image:array_capacity(table)), miss)
+  const elements = image:array_part(table)
+  const tag = image:load(image:element_tag(elements, slot), i8, 1)
+  self:guard(image:no(image:has_type(tag, type_nil)), miss)
+  image:copy_bytes(image:offset(out, image:field("TValue", "value_")), image:element_value(elements, slot),
+                   image.spec.runtime_layout:structure("Value").size)
+  image:set_tag(out, tag)
+  image:jump(done)
+  image:position(miss)
+  return done
+end
+
+-- A short string in its main position. Short strings are unique, so equal keys
+-- have equal addresses. A removed key can stay in its node with a nil value.
+local function Flow:string_probe(table: integer, key: integer, out: integer): integer
+  const image = self.image
+  const miss, done = image:block(self.fn), image:block(self.fn)
+  const length = image:load(image:offset(key, image:field("TString", "shrlen")), i8, 1)
+  self:guard(image:no(image:binary(slt, length, image:byte(0))), miss)
+  const node, tag, data = image:string_node(table, key), image:node_key()
+  self:guard(image:binary(eq, image:load(image:offset(node, tag), i8, 1), image:byte(tag_short_string)), miss)
+  self:guard(image:binary(eq, image:pointer(node, data), key), miss)
+  const found = image:offset(node, image:field("Node", "i_val"))
+  self:guard(image:value_present(found), miss)
+  image:copy_value(out, found)
+  image:jump(done)
+  image:position(miss)
+  return done
+end
+
+-- A snapshot of a Map's value for this key. Probe the likely place of the key
+-- first. The runtime searches the rest of the Table and calls `__index`.
+local function Flow:map_value(owner: tir.Def, key: tir.Def): integer
+  const image, state, table = self.image, self.state, self.values[owner]
+  const out = image:snapshot()
+  local done = 0
+  if image:inline_paths() then
+    case key.ty
+    when integer() then done = self:array_probe(table, self.values[key], out)
+    when string() then done = self:string_probe(table, self.values[key], out)
+    end
+  end
+  image:box_carrier(state, self:slot(0), key.ty, self.values[key])
+  image:helper(abi.Helper.map_lookup(), {state, table, self.base})
+  image:copy_value(out, self:slot(0))
+  image:nil_value(self:slot(0))
+  if done ~= 0 then
+    image:jump(done)
+    image:position(done)
+  end
+  return out
 end
 
 local function Flow:map_store(owner: tir.Def, key: tir.Def, input: tir.Def, raw: boolean): integer

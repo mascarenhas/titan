@@ -85,14 +85,36 @@ in rooted stack slots across any allocating evaluation
   `llvm/run_sinks.titan`.
 - **Maps (`llvm/operators.titan`, `llvm/values.titan`):** allocate Lua `Table`
   instances via `lua_createtable`, perform writes through `titan_map_store`
-  (which runs `luaC_barrierback` when storing collectable values), and use
-  `titan_map_lookup` for metamethod-aware lookups where needed.
+  (which runs `luaC_barrierback` when storing collectable values), and read as
+  described below.
+
+### Map reads
+
+`Flow:map_value` first looks where the key most likely is, without boxing it:
+
+- **`integer` key (`Flow:array_probe`):** the slot is the key minus 1, unsigned.
+  A slot below `Table.asize` whose tag is not nil is a hit. The comparison comes
+  before any read of `Table.array`, which is null if the Table has no array part.
+- **`string` key (`Flow:string_probe`):** a short string is a hit if it is the key
+  of the node in its main position and the value there is not nil. Short strings
+  are unique, so comparing addresses is enough.
+
+Everything else calls `titan_map_lookup`: other key types, long strings, keys in
+the hash part that are integers or not in their main position, and absent keys,
+which may have an `__index` metamethod. A hit and a call leave the same snapshot,
+and the same `Image:checked` converts it to the Map's value type.
+
+The target pack does not describe the fields of Lua's `NodeKey`.
+`Image:node_key` computes the offsets of the key and its tag from the layouts of
+`Node`, `TValue`, `int` and `Value`. Assertions in `titan-runtime/abi3_values.c`
+compare the result with the C layout on every target.
 
 ### Length
 
 
-- On `string`, `#s` reads the `TString` length field directly using the
-  `target.tpk`-probed offset.
+- On `string`, `#s` reads the `TString` in line (`Image:text_length`). The byte
+  `shrlen` is the length of a short string and is negative for a long one, whose
+  length is in `u.lnglen`.
 - On `{T}` (dense Array), `#a` reads the dense Array length directly.
 - On `{K:V}` (Map), `#m` invokes the Lua table length helper (`luaH_getn` /
   `__len` metamethod when present), ensuring exact Lua 5.5 parity even on
