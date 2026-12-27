@@ -221,9 +221,9 @@ local function Image:runtime_type(ty: types.Type): integer
     arguments[1] = self:runtime_type(item)
   when map(key, item) then arguments[1], arguments[2] = self:runtime_type(key), self:runtime_type(item)
   end
-  const args = self:array(arguments as const {integer}, ".titan.args." .. self.values)
+  const args = self:array(arguments as const {integer}, ".titan.args." .. self:ordinal())
   const row = self:structure({self:int(type_id(ty)), self:int(qualifier), name, self:size(#arguments), args, self:none()})
-  return self:global(row, ".titan.type." .. row, self.pointer_bytes)
+  return self:global(row, ".titan.type." .. self:ordinal(), self.pointer_bytes)
 end
 
 local function Image:read_access(state: integer, object: integer, out: integer, storage: types.Storage, field: types.Field)

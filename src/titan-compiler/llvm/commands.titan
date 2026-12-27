@@ -166,6 +166,9 @@ local record Image
   commands: integer
   length: integer
   null: integer
+  -- Scalar constants by carrier and exact bits, and how many requests found one.
+  const constants: {{integer: integer}}
+  shared: integer
 end
 
 local function Image.new(name: string, spec: targets.TargetSpec, policy: Policy,
@@ -183,7 +186,8 @@ local function Image.new(name: string, spec: targets.TargetSpec, policy: Policy,
            coverage_counters = 0, adopters = {}, scope_identity = 0,
            owned_start = 0, owned_types = {}, owned_order = {},
            public_entries = {}, raw_cells = {}, accesses = {}, access_functions = {},
-           functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }
+           functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0,
+           constants = {{}, {}, {}, {}, {}, {}, {}}, shared = 0 }
 end
 
 -- Start a command whose operands take `size` bytes. The caller writes exactly
@@ -259,6 +263,12 @@ end
 local function Image:new_value(): integer
   self.values = self.values + 1
   return self.values
+end
+
+-- The number of the newest value for use in a symbol name. It also counts the
+-- shared constants, so sharing does not rename anything.
+local function Image:ordinal(): integer
+  return self.values + self.shared
 end
 
 local function Image:carrier(rep: abi.Rep?): integer
@@ -348,9 +358,14 @@ local function Image:start(fn: Function)
   self:position(self:block(fn))
 end
 
+-- A constant belongs to no function, so one definition serves the module.
 local function Image:constant(ty: integer, bits: integer): integer
+  const known = self.constants[ty] as {integer: integer}
+  const found? = known[bits]
+  if found then self.shared = self.shared + 1; return found end
   const result = self:new_value()
   self:define(result, ty, bits)
+  known[bits] = result
   return result
 end
 
@@ -541,7 +556,7 @@ local function Image:literal(bytes: string): integer
   const known? = self.literals[bytes]
   if known then return known end
   const data = self:bytes(bytes)
-  const result = self:global(data, ".titan.str." .. data, 1)
+  const result = self:global(data, ".titan.str." .. self:ordinal(), 1)
   self.literals[bytes] = result
   return result
 end

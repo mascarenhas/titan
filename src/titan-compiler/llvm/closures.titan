@@ -10,7 +10,7 @@ local function Image:call_type(sig: types.Signature): CallType
   const bytes = abi.function_key(sig)
   const previous? = self.call_types[bytes]
   if previous then return previous end
-  const key = self:global(self:counted(bytes), ".titan.call.key." .. self.values, self.pointer_bytes)
+  const key = self:global(self:counted(bytes), ".titan.call.key." .. self:ordinal(), self.pointer_bytes)
   const witness = self:native(".titan.indirect." .. self.functions, abi.callable_signature(sig, nil, self.spec), imported)
   const shape = CallType(key, witness)
   self.call_types[bytes] = shape
