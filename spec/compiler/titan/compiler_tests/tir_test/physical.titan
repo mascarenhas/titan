@@ -435,6 +435,21 @@ function test_every_home_is_tracked_past_one_word(_: test.Context)
   end
 end
 
+-- No other check looks at the home that unused tail results inherit.
+function test_unused_tail_results_inherit_only_own_homes(_: test.Context)
+  const span = location()
+  const entry = tir.Block(span)
+  const output = tir.Home(int, tir.HomeKind.tail_backing(nil), span)
+  const foreign_home = tir.Home(int, tir.HomeKind.tail_backing(nil), span)
+  const params = hidden(span)
+  const first = tir.Def(params[1].ty, abi.Rep.pointer(), span)
+  const count = tir.Def(int, abi.Rep.i32(), span)
+  entry:seal(tir.Body(params as const {tir.Def}, {
+    tir.Inst({first, count}, tir.Op.tail_results(tir.Flex(output, -1, foreign_home, 0)), span),
+  }, tir.Term.ret({})))
+  rejected(physical(scalar_symbol({}, {}), {entry}, {output}), "UninitializedTail")
+end
+
 -- The safepoint is one block past the loop header, so the loss at the header
 -- has to travel before anything notices it.
 local function loop_roots(swap: boolean): diagnostic.Result<|verifier.VerifiedModule|>
