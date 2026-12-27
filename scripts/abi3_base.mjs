@@ -10,7 +10,7 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {step} from './bootstrap_progress.mjs';
-import {resolveWasiSdk} from './compiler_link.mjs';
+import {findToolchain} from './browser_toolchain.mjs';
 import {buildLayoutProbe} from './llvm_worker.mjs';
 import {providerSupport} from './provider_support.mjs';
 import {createTargetPack} from './target_pack.mjs';
@@ -337,7 +337,9 @@ function supportInputs(ctx, dirs, headers) {
   return groups;
 }
 
-export function createAbi3Base(root, label, profile, distfiles, probe) {
+// `toolchain` is what findToolchain returns, for the browser.
+export function createAbi3Base(root, label, profile, distfiles, probe,
+  toolchain = label === 'browser' ? findToolchain() : undefined) {
   const okHost = label === 'browser' ||
     (label === 'linux' && process.platform === 'linux' && process.arch === 'x64') ||
     (label === 'darwin' && process.platform === 'darwin' && process.arch === 'arm64') ||
@@ -346,8 +348,7 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
   assert(profile === 'validation' || profile === 'production', 'invalid base profile');
   const jobs = process.env.TITAN_JOBS || '4';
   assert.match(jobs, /^[1-9]\d*$/);
-  const wasi = label === 'browser' ? resolveWasiSdk() : null;
-  if (label === 'browser') assert(wasi, 'browser base requires WASI_SDK_PATH or wasi-sdk 34 on PATH');
+  const wasi = toolchain?.wasi;
   const darwin = label === 'darwin';
   const windows = label === 'windows';
   const exe = process.platform === 'win32' ? '.exe' : '';
@@ -409,7 +410,7 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
     const groups = supportInputs(ctx, dirs, headers);
     step('Titan runtime');
     const layout = probe ? resolve(probe) : buildLayoutProbe(join(work, 'probe'));
-    const {abiKey, buildKey} = createTargetPack(pack, label, profile, layout, resolve('titan-runtime'), base);
+    const {abiKey, buildKey} = createTargetPack(pack, label, profile, layout, resolve('titan-runtime'), base, toolchain);
     const members = providerSupport(pack, groups, join(bin, `llvm-ar${exe}`));
     mkdir(support);
     for (const [name, bytes] of members) writeFileSync(join(support, name), bytes, {flag: 'wx'});

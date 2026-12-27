@@ -12,7 +12,7 @@ local target = import "titan-compiler.target"
 
 local const settings: const {string} = {
   "TITAN_CLANG", "TITAN_LLD", "TITAN_AR", "TITAN_CLANG_RESOURCES", "TITAN_CLANG_WORKER", "TITAN_SYSTEM_INCLUDES",
-  "WASI_SDK_PATH", "CPATH", "C_INCLUDE_PATH", "PATH",
+  "WASI_SDK_PATH", "WASM_OPT", "BINARYEN_ROOT", "TITAN_BROWSER_SDK", "CPATH", "C_INCLUDE_PATH", "PATH",
 }
 
 -- Run `body` with exactly these settings, whatever the test runner inherited.
@@ -51,8 +51,15 @@ local function script(file: string, body: string): string
   return file
 end
 
-local function select(item: target.TargetPack): target.Toolchain
-  const chain?, problem? = build.discover_toolchain(item, "/titan", resolver.filesystem())
+-- A WASI SDK whose Clang must not see the settings of the host.
+local function wasi(root: string, version: string): string
+  script(path.join(root, "bin", "clang"), "[ -z \"$CPATH\" ] && echo " .. root .. "/lib")
+  fs.write_file(path.join(root, "VERSION"), version)
+  return root
+end
+
+local function select(item: target.TargetPack, root: string?): target.Toolchain
+  const chain?, problem? = build.discover_toolchain(item, root or "/titan", resolver.filesystem())
   if not chain then raise problem or "no toolchain" end
   return chain
 end
@@ -105,12 +112,7 @@ end
 function test_wasi_sdk_selection(_: test.Context)
   const dir = proc.temp_dir()
   defer proc.remove_tree(dir)
-  const sdk = function(name: string, version: string): string
-    const root = path.join(dir, name)
-    script(path.join(root, "bin", "clang"), "[ -z \"$CPATH\" ] && echo " .. root .. "/lib")
-    fs.write_file(path.join(root, "VERSION"), version)
-    return root
-  end
+  const sdk = function(name: string, version: string): string return wasi(path.join(dir, name), version) end
   const old, near, new, other = sdk("old", "33.0\n"), sdk("near", "340.1\n"), sdk("new", "34.0\nwasi-libc: x\n"), sdk("other", "34\n")
   const search = old .. "/bin:" .. near .. "/bin:" .. new .. "/bin:" .. other .. "/bin:" .. (os.getenv("PATH") or "")
   with_settings({["PATH"] = search, ["CPATH"] = "/host"}, function()
@@ -131,6 +133,42 @@ function test_wasi_sdk_selection(_: test.Context)
   with_settings({["PATH"] = search, ["WASI_SDK_PATH"] = other, ["TITAN_CLANG"] = "/t/clang", ["TITAN_LLD"] = "/t/ld"}, function()
     const chain = select(pack(true, ""))
     test.assert(chain.clang == other .. "/bin/clang" and chain.linker == other .. "/bin/wasm-ld")
+  end)
+end
+
+function test_downloaded_browser_tools(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const root, browser = path.join(dir, "titan"), path.join(dir, "browser")
+  const own = path.join(root, "lib", "titan-browser", "0.7")
+  const near = wasi(path.join(own, "toolchain", "wasi-sdk"), "34.0\n")
+  const optimizer = script(path.join(own, "toolchain", "binaryen", "bin", "wasm-opt"), ":")
+  const other = wasi(path.join(dir, "other"), "34.0\n")
+  const search = other .. "/bin:" .. (os.getenv("PATH") or "")
+  -- They come before PATH, but after what the environment names.
+  with_settings({["PATH"] = search}, function()
+    test.assert(select(pack(true, ""), root).clang == near .. "/bin/clang")
+    test.assert(select(pack(true, "")).clang == other .. "/bin/clang")
+    test.assert(select(pack(false, ""), root).clang == "clang")
+    test.assert(build.discover_optimizer(root) == optimizer and build.discover_optimizer("/titan") == "wasm-opt")
+  end)
+  with_settings({["PATH"] = search, ["WASI_SDK_PATH"] = other, ["BINARYEN_ROOT"] = "/b"}, function()
+    test.assert(select(pack(true, ""), root).clang == other .. "/bin/clang")
+    test.assert(build.discover_optimizer(root) == "/b/bin/wasm-opt")
+  end)
+  with_settings({["PATH"] = search, ["TITAN_CLANG"] = "/t/clang", ["WASM_OPT"] = "/o", ["BINARYEN_ROOT"] = "/b"}, function()
+    test.assert(select(pack(true, ""), root).clang == "/t/clang" and build.discover_optimizer(root) == "/o")
+  end)
+  -- Those of the browser SDK in use come first, if they are of the right release.
+  const theirs = wasi(path.join(browser, "toolchain", "wasi-sdk"), "34\n")
+  const settings: {string: string} = {["PATH"] = search, ["TITAN_BROWSER_SDK"] = browser}
+  with_settings(settings, function()
+    test.assert(select(pack(true, ""), root).clang == theirs .. "/bin/clang")
+    test.assert(build.discover_optimizer(root) == optimizer)
+  end)
+  fs.write_file(path.join(theirs, "VERSION"), "33.0\n")
+  with_settings(settings, function()
+    test.assert(select(pack(true, ""), root).clang == near .. "/bin/clang")
   end)
 end
 

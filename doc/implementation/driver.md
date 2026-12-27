@@ -169,14 +169,17 @@ function build.system_includes(pack: target.TargetPack, files: resolver.Files, c
 function build.clang_resources(clang: string, browser: boolean?): string
 function build.library_dirs(spec: target.TargetSpec, files: resolver.Files): const {string}
 function build.wasi_sdk(files: resolver.Files): string?
+function build.discover_optimizer(root: string): string
 ```
 
 - `discover_toolchain` applies the `TITAN_CLANG`, `TITAN_LLD`, `TITAN_AR`,
   `TITAN_CLANG_RESOURCES`, `TITAN_CLANG_WORKER` and `WASI_SDK_PATH` settings
   [listed below](#reference-environment-variables-paths-and-flags). `root` is
   the Titan installation that holds `libexec/titan/0.7/query`. For a browser
-  pack with neither `WASI_SDK_PATH` nor `TITAN_CLANG`, it uses the first
-  `wasi-sdk` 34 on `PATH`.
+  pack with neither `WASI_SDK_PATH` nor `TITAN_CLANG`, it uses
+  the `wasi-sdk` 34 that installing the browser SDK downloaded, then the first on
+  `PATH` (`wasi_sdk`), then `/opt/wasi-sdk`. `discover_optimizer` finds
+  `wasm-opt` in the [same way](browser-target.md#toolchain-pins-and-tool-location).
 - An invalid setting returns `nil` and a message. A missing tool does not: the
   first job that needs the tool reports it.
 - `system_includes` returns `nil` for a browser pack or one with its own
@@ -478,7 +481,7 @@ When `build.Product` is `Product.program(path, static_link)` (or
    (`clang -fuse-ld=lld` / `wasm-ld`). On Windows the only startup object is the
    [default manifest](windows-build.md#relocation-and-native-library-loading), which has to
    follow the caller's inputs.
-3. On `--target browser`, `wasm-opt` (Binaryen 133) optimizes the linked Wasm
+3. On `--target browser`, `wasm-opt` (Binaryen 134) optimizes the linked Wasm
    image, `browsertrace.build` derives `<stem>.wasm`, `<stem>.wasm.map`, and
    deterministically gzip-compressed `<stem>.wasm.trace.gz` in pure Titan, and
    `build/browser.titan` emits the self-contained `<stem>.mjs` loader plus
@@ -689,8 +692,9 @@ requires regenerating `target.tpk` and rebuilding all providers.
 | `TITAN_CLANG`, `TITAN_LLD`, `TITAN_AR` | `build/discovery.titan` | Override Clang, LLD, and `llvm-ar`. On `--target browser` with `WASI_SDK_PATH` set, `$WASI_SDK_PATH/bin/{clang,wasm-ld}` win over `TITAN_CLANG`/`TITAN_LLD`. |
 | `TITAN_CLANG_RESOURCES` | `build/discovery.titan` | Override Clang resource directory (`clang -print-resource-dir`). |
 | `TITAN_LLVM_WORKER`, `TITAN_CLANG_WORKER` | `titanc.titan`, `build/discovery.titan` | Override `libexec/titan/0.7/llvm-worker` and `libexec/titan/0.7/query`. |
-| `WASI_SDK_PATH` | `build/discovery.titan`, `target_pack.mjs` | Active `wasi-sdk` 34 root (`$WASI_SDK_PATH/bin/{clang,wasm-ld,llvm-ar}`). |
-| `BINARYEN_ROOT`, `WASM_OPT` | `titanc.titan` | Active Binaryen `version_133` `wasm-opt` executable for `--target browser`. |
+| `WASI_SDK_PATH` | `build/discovery.titan`, `browser_toolchain.mjs` | Active `wasi-sdk` 34 root (`$WASI_SDK_PATH/bin/{clang,wasm-ld,llvm-ar}`). |
+| `BINARYEN_ROOT`, `WASM_OPT` | `build/discovery.titan`, `browser_toolchain.mjs` | Active Binaryen `version_134.a` `wasm-opt` executable for `--target browser`. |
+| `TITAN_OFFLINE` | `browser_toolchain.mjs` | `1` forbids an SDK build to download a missing `wasi-sdk` or Binaryen. |
 | `TITAN_NODE` | Bootstrap, `titan-browser-run` | Node 26+ JSPI executable (never invoked by `titanc`). |
 
 ### Windows process transports

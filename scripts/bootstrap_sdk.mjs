@@ -9,7 +9,7 @@ import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createAbi3Base} from './abi3_base.mjs';
 import {compilerOutput, finishProgress, startProgress, step} from './bootstrap_progress.mjs';
-import {resolveWasmOpt} from './compiler_link.mjs';
+import {obtainToolchain, ToolchainError} from './browser_toolchain.mjs';
 import {openCompiler, openSeed, providerManifest, toGuestPath} from './compiler_seed.mjs';
 import {buildLayoutProbe, buildQuery, buildWorker} from './llvm_worker.mjs';
 import {createSeedManifest, verifySeed} from './seed_integrity.mjs';
@@ -61,6 +61,7 @@ export function snapshot(root) {
 // and copied into a source distribution. Do not traverse an SDK or a cache.
 export function sourceFiles() {
   const result = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'titan-0.7.3-1.rockspec', 'titan-browser-0.7.3-1.rockspec',
+    'vendor/browser-toolchain/dependencies.tsv',
     'vendor/libuv/libuv-1.53.0-spawn-close.patch', 'vendor/libuv/libuv-1.53.0-windows-write-reentry.patch',
     'vendor/libbacktrace/dependencies.tsv', 'vendor/libbacktrace/libbacktrace-0b9b49c-alloc-growth.patch',
     'vendor/libbacktrace/libbacktrace-0b9b49c-windows-images.patch',
@@ -72,8 +73,8 @@ export function sourceFiles() {
     'lua-5.5.1/tools/install-browser.sh', 'lua-5.5.1/tools/wasm-target-features.awk'];
   for (const script of ['abi3.mk', 'abi3_base.mjs', 'bootstrap_stage.mjs', 'bootstrap_sdk.mjs', 'bootstrap_progress.mjs', 'pack_source_rocks.mjs',
     'bootstrap_inputs.tsv', 'bootstrap_mirror.lua', 'browser_imports.lua', 'lua_browser.sh', 'compiler_seed.mjs',
-    'compiler_link.mjs', 'llvm_worker.mjs', 'provider_support.mjs', 'target_pack.mjs', 'seed_integrity.mjs',
-    'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'dts_gen.mjs', 'windows_launcher.mjs',
+    'compiler_link.mjs', 'browser_toolchain.mjs', 'llvm_worker.mjs', 'provider_support.mjs', 'target_pack.mjs',
+    'seed_integrity.mjs', 'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'dts_gen.mjs', 'windows_launcher.mjs',
     'titan_support_exports.map', 'WindowsLibbacktraceAllocator.pm', 'prepare_windows_native.pl',
     'windows_build_profile.sh', 'build_windows_native.sh', 'build_windows_libbacktrace.sh', 'windows_openssl.sh']) {
     result.push('scripts/' + script);
@@ -272,13 +273,16 @@ export class Destination {
     assert(['linux', 'darwin', 'windows', 'browser'].includes(this.target));
     assert.equal([producer.image, producer.seed, producer.native].filter(Boolean).length, 1, 'select exactly one producer');
     const host = dir(join(root, 'host'));
-    step('compiler services');
     if (producer.seed) verifySeed(join(producer.seed, 'bundle'), join(producer.seed, 'manifest.json'), producer.lock);
+    // Ask for these before the first slow step. An installation keeps what it downloads.
+    const tree = process.env.ROCKS_TREE || process.env.PREFIX || root;
+    const toolchain = browser ? await obtainToolchain(join(tree, 'lib/titan-browser/0.7')) : undefined;
+    step('compiler services');
     const objects = new Map();
     this.worker = buildWorker(join(host, 'llvm'), objects);
     const query = buildQuery(join(host, 'clang'), objects);
     const layout = buildLayoutProbe(join(host, 'layout'), objects);
-    this.base = createAbi3Base(join(root, 'inputs'), this.target, this.profile, distfiles, layout);
+    this.base = createAbi3Base(join(root, 'inputs'), this.target, this.profile, distfiles, layout, toolchain);
     const {base, pack} = this.base;
     this.baseInventory = snapshot(pack);
     this.pack = pack;
@@ -299,10 +303,9 @@ export class Destination {
       : darwin ? (sdkRoot ? [join(sdkRoot, 'usr/include')].filter(existsSync) : [])
       : (winInclude ? [winInclude] : []);
     const opensslMeta = !browser ? JSON.parse(readFileSync(join(root, 'inputs/openssl.json'), 'utf8')) : null;
-    this.tools = {query, clang, ar, resources: text(clang, ['-print-resource-dir']), systemIncludes,
+    this.tools = {query, clang, ar, resources: text(clang, ['-print-resource-dir']), systemIncludes, ...toolchain,
       ...(darwin && opensslMeta?.libDirs?.length ? {extraLinkFlags: opensslMeta.libDirs} : {})};
     if (browser) {
-      assert.match(text(resolveWasmOpt(), ['--version']), /\bversion 133\b/);
       for (const name of browserAssets) copy(join('titan-runtime/browser', name), join(this.sdk, name));
       copy(join(base, 'lib/titan-browser/0.7/titan-sqlite3-service.wasm'), join(this.sdk, 'titan-sqlite3-service.wasm'));
       if (process.platform === 'win32') {
@@ -356,6 +359,7 @@ export class Destination {
       this.native = (args, cwd) => runNative(driver, ['--target-pack', pack, ...args], {cwd, env: {
         ...process.env, TITAN_ROOT: empty, TITAN_PATH_0_7: empty, TITAN_BROWSER_SDK: this.sdk,
         TITAN_CLANG: clang, TITAN_AR: ar, TITAN_LLD: lld,
+        ...(browser && {WASI_SDK_PATH: toolchain.wasi, WASM_OPT: toolchain.optimizer}),
         TITAN_CLANG_RESOURCES: this.tools.resources, TITAN_SYSTEM_INCLUDES: this.tools.systemIncludes.join(';'),
         TITAN_LLVM_WORKER: this.worker, TITAN_CLANG_WORKER: query,
         LUA_CPATH_5_5: join(producer.native, `lib/lua/5.5/?.${windows ? 'dll' : 'so'}`),
@@ -755,7 +759,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     put(join(root, 'receipt.json'), JSON.stringify({...receipt, source: job.source, producer}, null, 2) + '\n');
   } catch (error) {
     finishProgress(false); // Node prints the error after this.
-    throw error;
+    if (!(error instanceof ToolchainError)) throw error;
+    console.error(error.message);
+    process.exit(1);
   }
   finishProgress(true);
 }

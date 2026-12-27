@@ -30,7 +30,7 @@ let lld = join(bindir, 'ld.lld');
 try { statSync(lld); } catch {
   lld = execFileSync('/bin/sh', ['-c', 'command -v ld.lld'], { encoding: 'utf8' }).trim();
 }
-const wasmOpt = execFileSync('/bin/sh', ['-c', 'command -v wasm-opt'], { encoding: 'utf8' }).trim();
+const wasmOpt = process.env.WASM_OPT || execFileSync('/bin/sh', ['-c', 'command -v wasm-opt'], { encoding: 'utf8' }).trim();
 const resources = execFileSync(clang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
 const wasiClang = process.env.WASI_SDK_PATH ? join(process.env.WASI_SDK_PATH, 'bin', 'clang') : clang;
 const wasiResources = execFileSync(wasiClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();

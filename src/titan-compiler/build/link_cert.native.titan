@@ -284,7 +284,7 @@ local function Transaction:resolve_link_tools(files: resolver.Files, product: Pr
     when wasm() then
       if not self:record_link_tool(files, hash, "opt", host.optimizer, cancel) then return nil end
       -- wasi-sdk's clang invokes its sibling wasm-ld directly (never --ld-path).
-      const sibling = path.join(path.dirname(cc_tool.canonical), "wasm-ld")
+      const sibling = path.join(path.dirname(cc_tool.canonical), path.separator == "\\" and "wasm-ld.exe" or "wasm-ld")
       const sibling_stat? = fs.stat(sibling)
       if sibling_stat and sibling_stat.kind == "file" then
         if not self:record_link_tool(files, hash, "wasm-ld", sibling, cancel) then return nil end

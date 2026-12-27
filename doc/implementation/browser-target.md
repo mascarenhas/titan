@@ -4,7 +4,7 @@
 (and C-ABI adapters / `--c-source` helpers through `wasi-sdk` 34 Clang) to
 relocatable WebAssembly objects, publishes library-mode providers as
 self-describing Wasm archives carrying `TTMD` `.titan.meta` sections, and links
-programs and tests through `wasm-ld`, **Binaryen 133** (`wasm-opt`), and
+programs and tests through `wasm-ld`, **Binaryen 134** (`wasm-opt`), and
 pure-Titan `src/titan-compiler/browsertrace/` into a self-contained ES module
 (`.mjs`), its WebAssembly binary (`.wasm`), its deterministic gzip trace table
 (`.wasm.trace.gz`), and its extended source map (`.wasm.map`). The module
@@ -758,7 +758,7 @@ separate image-size budget or partition policy.
 
 `make titan-stdlib-browser-test` (a test goal, so it defaults to the
 `validation` profile) needs the installed native provider, the browser SDK,
-`wasi-sdk` 34, Binaryen `version_133`, Node 26+, and a JSPI-capable headless
+`wasi-sdk` 34, Binaryen `version_134.a`, Node 26+, and a JSPI-capable headless
 Chromium. It:
 
 1. writes `roots.txt` in `$(TITAN_BROWSER_TEST_BUILD_DIR)` (default
@@ -1029,7 +1029,7 @@ seals its verified facts into `lib/titan-browser/0.7/target.tpk` (`TPK\1`):
 
 1. `TITAN_BUILD_PROFILE` is `production` or `validation`.
 2. `wasi-sdk` major version is `34` (`<sdk>/VERSION`, LLVM 23.1) and Binaryen
-   `wasm-opt --version` reports `133`.
+   `wasm-opt --version` reports `134`.
 3. The Lua build record (`liblua-config.txt`, banner `v2`) is valid: `sjlj` is
    `wasm-exnref`, `target` is `wasm32-wasip1`, `lua_defines` contains
    `-DLUA_USE_BROWSER` and omits POSIX/dlopen defines, `cflags` enables
@@ -1045,22 +1045,36 @@ seals its verified facts into `lib/titan-browser/0.7/target.tpk` (`TPK\1`):
 At link time, `titanc` checks each referenced pack archive's SHA-256 digest
 (`PackChanged` on mismatch); in the native host's `optimize` step (program
 and `--test` image links only—never compile-only or library builds),
-`build/host.native.titan` verifies `wasm-opt --version` reports `133`
-(`is_binaryen_133`).
+`build/host.native.titan` verifies `wasm-opt --version` reports `134`
+(`is_binaryen_134`).
 
 ## Toolchain pins and tool location
 
-- **`wasi-sdk` 34 (`scripts/target_pack.mjs`, `tools/titanc.titan`):**
-  `scripts/target_pack.mjs` verifies major version `34` at pack build time.
-  When `WASI_SDK_PATH` is set, `tools/titanc.titan` resolves browser `clang`,
+- **Selection and download (`scripts/browser_toolchain.mjs`):** the build
+  resolves both tools once, at the start of `Destination.open`, and passes them
+  to every step that needs them; no step looks for itself. `findToolchain` only
+  looks, and is the default of the component tests; `obtainToolchain` also
+  downloads what is missing into `<tree>/lib/titan-browser/0.7/toolchain`, unless
+  `TITAN_OFFLINE=1`, which the bootstrap proof and the rock packer set.
+  `vendor/browser-toolchain/dependencies.tsv` has the releases, URLs, and digests
+  (tool, release, Node's platform and architecture, SHA-256, URL). CI runs the
+  same script. A download is unpacked beside its destination, tried, and renamed
+  into place. The `.titan-managed` file in a directory allows a later build to
+  replace it and an uninstall to remove it; nothing else there is touched.
+  The directory is outside `sdk-files`, so it changes no pack and no rock.
+- **`wasi-sdk` 34 (`build/discovery.titan`):**
+  When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`,
   `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still
   overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and
   `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and
-  `TITAN_LLD` on `--target browser`). Host `CC`, `AR`, and `RANLIB` are never
-  consulted.
-- **Binaryen `version_133` (`tools/titanc.titan`, `build/host.native.titan`):**
-  `titanc` checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then `PATH`,
-  and verifies `wasm-opt --version` reports `133`.
+  `TITAN_LLD` on `--target browser`). Without it and
+  `TITAN_CLANG`, `discover_toolchain` tries `toolchain/wasi-sdk` in
+  `TITAN_BROWSER_SDK` and in `<root>/lib/titan-browser/0.7`, then `PATH`, then
+  `/opt/wasi-sdk`. Host `CC`, `AR`, and `RANLIB` are never consulted.
+- **Binaryen `version_134.a` (`build/discovery.titan`, `build/host.native.titan`):**
+  `discover_optimizer` checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`,
+  then `toolchain/binaryen` in the same two directories, then `PATH`,
+  and the first link verifies `wasm-opt --version` reports `134`.
 
 ## The descriptor
 
@@ -1257,7 +1271,7 @@ current JSPI production measurements live under [Records](#records).
    links the pack's startup/runtime archives, launcher object, module objects,
    `--c-source` / `-X` objects, and external browser provider archives with
    `wasm-ld` (via `clang --target=wasm32-wasip1 -mexec-model=reactor`), then
-   runs Binaryen 133 `wasm-opt` with `--debuginfo --stack-check` and the
+   runs Binaryen 134 `wasm-opt` with `--debuginfo --stack-check` and the
    [profile's passes](#link-flags-per-purpose).
 4. **Trace and capability extraction (`browsertrace.build`):** parses DWARF
    `.debug_line` in pure Titan (`src/titan-compiler/browsertrace/`), strips
@@ -3147,7 +3161,7 @@ no OS label still receives `browser builds are supported from Linux, macOS
 and Windows hosts (host is native)`. Browser compilation on Windows uses MSYS2
 CLANG64 and the fork's browser Lua; `make install-browser` in the Lua
 submodule works there with the pinned `wasi-sdk` 34 and Binaryen
-`version_133`. The compiler does not enable native cross-compilation.
+`version_134.a`. The compiler does not enable native cross-compilation.
 
 `Makefile.win` shares browser Lua/SDK staging, validation, and manifest
 publication with `Makefile`. Its native runner helper and provider use the
@@ -3513,7 +3527,7 @@ and Playwright browser runs:
   production program row, which follows the [ordered-subsequence
   contract](#test-images).
 
-The browser gate suites need `wasi-sdk` 34, Binaryen `version_133`, and the
+The browser gate suites need `wasi-sdk` 34, Binaryen `version_134.a`, and the
 installed browser Lua; the image,
 protocol, SDK, stdlib closure, entry and stdlib gate, bridge, fixture, budget,
 and minicoro files also need Node 26+ and an installed browser SDK, and all of

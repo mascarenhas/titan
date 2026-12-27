@@ -769,9 +769,7 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
   const emitter = llvm.open_configured(pack, llvm.worker(pack, worker, job.chain), config.emit_ir,
                                        llvm.Policy(policy:enabled(), policy.inline))
   const queries = clang.open(pack, job.chain)
-  const binaryen? = variable("BINARYEN_ROOT")
-  const optimizer = variable("WASM_OPT") or (binaryen and path.join(binaryen, "bin", "wasm-opt" .. exe_ext)) or "wasm-opt"
-  const tools = build.tools(pack, job.chain, optimizer, job.browser_root, build.library_dirs(pack.spec, files))
+  const tools = build.tools(pack, job.chain, build.discover_optimizer(root), job.browser_root, build.library_dirs(pack.spec, files))
   local transferred = false
   defer do if not transferred then queries:close(); emitter:close(); tools:close() end end
   const services = build.Services(pack, emitter, tools)

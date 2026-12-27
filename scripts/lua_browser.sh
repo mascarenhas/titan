@@ -42,10 +42,10 @@ myldflags=${LUA_BROWSER_MYLDFLAGS-${MYLDFLAGS-}}
 	exit 1
 }
 
-# Select the wasi-sdk's sibling tools: LUA_BROWSER_CC when set, else clang in
-# WASI_SDK_PATH, else the first clang on PATH that sits in a wasi-sdk bin
-# directory, as the compiler's discovery selects it. The fork's Make goals
-# check the pinned release named by the sdk's VERSION file.
+# Select the wasi-sdk's sibling tools as the compiler's discovery does:
+# LUA_BROWSER_CC when set, else clang in WASI_SDK_PATH, else the first wasi-sdk 34
+# among the one that installing TITAN_BROWSER_SDK downloaded, those on PATH, and
+# /opt/wasi-sdk. The fork's Make goals check an explicit one's VERSION file.
 browser_cc=${LUA_BROWSER_CC-}
 browser_ar=${LUA_BROWSER_AR-}
 browser_ranlib=${LUA_BROWSER_RANLIB-}
@@ -76,18 +76,20 @@ elif [ -n "$wasi_sdk" ]; then
 		fail "browser target requires wasi-sdk 34: clang not found at \"$candidate\" (WASI_SDK_PATH=\"$WASI_SDK_PATH\"); $remedy"
 	fi
 else
-	# A wasi-sdk clang has a sibling ../VERSION; a host clang earlier on PATH
-	# does not, and is passed over.
+	# A wasi-sdk clang has a sibling ../VERSION; a host clang does not.
+	select_wasi() {
+		[ -z "$resolved_cc" ] && [ -x "$1/$clang" ] && [ -f "$1/../VERSION" ] || return 0
+		case $(tr -d ' \t\r' < "$1/../VERSION" | sed '/^$/d;q') in
+		34 | 34.*) resolved_cc=$1/$clang ;;
+		esac
+	}
+	if [ -n "${TITAN_BROWSER_SDK:-}" ]; then select_wasi "$TITAN_BROWSER_SDK/toolchain/wasi-sdk/bin"; fi
 	saved_ifs=$IFS
 	IFS=:
-	for entry in $PATH; do
-		if [ -x "${entry:-.}/$clang" ] && [ -f "${entry:-.}/../VERSION" ]; then
-			resolved_cc=${entry:-.}/$clang
-			break
-		fi
-	done
+	for entry in $PATH; do select_wasi "${entry:-.}"; done
 	IFS=$saved_ifs
-	[ -n "$resolved_cc" ] || fail "browser target requires wasi-sdk 34: no wasi-sdk clang on PATH (WASI_SDK_PATH is unset, and a wasi-sdk clang has a sibling ../VERSION); $remedy"
+	if [ -z "$tool_suffix" ]; then select_wasi /opt/wasi-sdk/bin; fi
+	[ -n "$resolved_cc" ] || fail "browser target requires wasi-sdk 34: none is on PATH or in /opt/wasi-sdk (WASI_SDK_PATH is unset, and a wasi-sdk clang has a sibling ../VERSION); $remedy"
 fi
 
 if [ -n "$resolved_cc" ]; then

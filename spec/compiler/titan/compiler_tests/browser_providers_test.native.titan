@@ -66,7 +66,7 @@ end
 local function wasm_opt(): string
   const w? = os.getenv("WASM_OPT")
   if w and #w > 0 then return w end
-  raise "set WASM_OPT to pinned Binaryen 133 wasm-opt"
+  raise "set WASM_OPT to pinned Binaryen 134 wasm-opt"
 end
 
 local function ld_lld(): string

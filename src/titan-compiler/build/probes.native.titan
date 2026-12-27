@@ -111,6 +111,12 @@ end
 -- "34" or "34.x" on the first line that is not blank.
 local const wasi_version = strings.compile_regex("^\\s*34[.\r\n]")
 
+local function is_wasi_sdk(files: resolver.Files, root: string): boolean
+  if not is_program(path.join(root, "bin", path.separator == "\\" and "clang.exe" or "clang")) then return false end
+  case files:read(path.join(root, "VERSION"), 4096) when ok(text) then return wasi_version:match(text .. "\n") ~= nil end
+  return false
+end
+
 --- The root of the first WASI SDK 34 whose Clang is on PATH, or nil.
 function wasi_sdk(files: resolver.Files): string?
   const search? = setting("PATH")

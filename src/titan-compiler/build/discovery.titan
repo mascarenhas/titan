@@ -59,10 +59,46 @@ function system_includes(pack: target.TargetPack, files: resolver.Files, clang: 
   return roots as const {string}, nil
 end
 
+-- Where installing the browser SDK puts a tool that it had to download, for the
+-- browser SDK in use and for the one of the Titan installation at `root`.
+local function downloaded(root: string, name: string): const {string}
+  const own = path.join(root, "lib", "titan-browser", "0.7", "toolchain", name)
+  const sdk? = setting("TITAN_BROWSER_SDK")
+  if sdk then return {path.join(sdk, "toolchain", name), own} end
+  return {own}
+end
+
+local function installed_wasi_sdk(root: string, files: resolver.Files): string?
+  const managed = downloaded(root, "wasi-sdk")
+  for i = 1, #managed do if is_wasi_sdk(files, managed[i]) then return managed[i] end end
+  const found? = wasi_sdk(files)
+  if found then return found end
+  -- Some Linux packages install it here and leave PATH alone.
+  if path.separator == "/" and is_wasi_sdk(files, "/opt/wasi-sdk") then return "/opt/wasi-sdk" end
+  return nil
+end
+
+--- The `wasm-opt` that links a browser program for the Titan installation at
+-- `root`: WASM_OPT, then BINARYEN_ROOT, then the one that installing the browser
+-- SDK downloaded, then its plain name. The first link checks its version.
+function discover_optimizer(root: string): string
+  const chosen? = setting("WASM_OPT")
+  if chosen then return chosen end
+  const name = path.separator == "\\" and "wasm-opt.exe" or "wasm-opt"
+  const binaryen? = setting("BINARYEN_ROOT")
+  if binaryen then return path.join(binaryen, "bin", name) end
+  const managed = downloaded(root, "binaryen")
+  for i = 1, #managed do
+    const file = path.join(managed[i], "bin", name)
+    if is_program(file) then return file end
+  end
+  return "wasm-opt"
+end
+
 --- Select the C tools for `pack` from the Titan installation at `root`, as
 -- `titanc` does: WASI_SDK_PATH for a browser pack, then TITAN_CLANG,
--- TITAN_LLD and TITAN_AR, then a WASI SDK 34 found on PATH, then the tools'
--- plain names. TITAN_CLANG_RESOURCES and TITAN_CLANG_WORKER override the Clang
+-- TITAN_LLD and TITAN_AR, then a WASI SDK 34 that installing the browser SDK
+-- downloaded, or on PATH, or in /opt/wasi-sdk, then the tools' plain names. TITAN_CLANG_RESOURCES and TITAN_CLANG_WORKER override the Clang
 -- resource directory and the installed query worker. Nothing is compiled, and
 -- a missing tool is reported by the first job that needs it. An invalid
 -- setting returns nil and a message.
@@ -78,7 +114,7 @@ function discover_toolchain(pack: target.TargetPack, root: string,
   if browser then
     const sdk? = setting("WASI_SDK_PATH")
     local found? = sdk
-    if not sdk and not clang then found = wasi_sdk(files) end
+    if not sdk and not clang then found = installed_wasi_sdk(root, files) end
     if found then
       const bin = path.join(found, "bin")
       cc = path.join(bin, "clang" .. suffix)

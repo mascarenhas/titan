@@ -32,10 +32,10 @@ browser-sdk: label := browser
 all browser-sdk:
 	@test -n "$(SEED_SHA256)" || { echo 'Missing seed lock: use a verified source rock or make bootstrap-full' >&2; exit 1; }
 	rm -rf "$(ABI3_OUTPUT)/$(label)"
+	ROCKS_TREE="$(ROCKS_TREE)" PREFIX="$(PREFIX)" LUA="$(ROCK_LUA)" TITAN_DISTFILES="$(DISTFILES)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
 	@if test "$(label)" = browser; then \
 	  ROCKS_TREE="$(ROCKS_TREE)" PREFIX="$(PREFIX)" "$(TITAN_NODE)" scripts/dts_gen.mjs "$(ABI3_OUTPUT)/dts-gen"; \
 	fi
-	PREFIX="$(PREFIX)" LUA="$(ROCK_LUA)" TITAN_DISTFILES="$(DISTFILES)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
 
 install: label := $(ABI3_NATIVE_LABEL)
 install-browser-sdk: label := browser

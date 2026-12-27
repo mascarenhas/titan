@@ -40,6 +40,8 @@ scripts and tests.
   - `install-browser-sdk` stages the browser `titan-sdk/` plus
     `bin/titan-dts-gen`. On Windows that is a launcher, and the program is
     `titan-dts-gen-driver.exe` in `titan-sdk/bin`.
+  - `browser-sdk` finds or downloads `wasi-sdk` and Binaryen first
+    ([`scripts/browser_toolchain.mjs`](browser-target.md#toolchain-pins-and-tool-location)).
   - `bootstrap-full`, `bootstrap-check`, and `bootstrap-update` delegate to
     `scripts/bootstrap_stage.mjs` (never invoked by release installation).
 * **`UV_EXTERN` exports (`scripts/abi3_base.mjs`):** `libuv` is built with
@@ -49,7 +51,9 @@ scripts and tests.
   verifies `uv_random`/`uv_version` exports).
 * **7-stage offline self-hosting bootstrap (`scripts/bootstrap_stage.mjs`):**
   1. `S0`: installs pinned `titan-0.6.7-1.src.rock` + `luafilesystem` +
-     `luarocks` in a clean external workspace.
+     `luarocks` in a clean external workspace. Titan 0.6.7 accepts only Binaryen
+     133, which `S0` and `S1` take from `BOOTSTRAP_WASM_OPT`. No later stage and
+     no installation uses it.
   2. `S1`: compiles the isolated bootstrap portable compiler using
      `bootstrap/s1/titan-compiler/metaread.titan` ahead of `src/`.
   3. `W2`: compiles the 0.7.3 browser compiler & SDK using `S1`.
@@ -317,7 +321,7 @@ the three aggregate `--c-source` helpers, and `-X $(STDLIB_EXTRA_OBJECTS)`
 
 `titan-stdlib-browser-test` is a phony test goal (so it defaults to the
 `validation` profile) needing the installed compiler, native standard provider,
-browser SDK, `wasi-sdk` 34, Binaryen `version_133`, Node 26+ with JSPI, and
+browser SDK, `wasi-sdk` 34, Binaryen `version_134.a`, Node 26+ with JSPI, and
 a JSPI-capable headless Chromium. Its root check rejects an empty or duplicate
 `TITAN_STDLIB_BROWSER_TEST_ROOTS` inventory before build setup. Under
 `BROWSER_SDK_ENV`, with `TITAN_PATH_0_7` pointing at the installed browser SDK,
@@ -535,7 +539,10 @@ because it belongs to Lua.
 legacy `installer.browser_sdk_owned` path first and refuses, removing nothing, when
 one is neither a file nor a link (`browser SDK file is not a file: <path>`);
 it then removes those files and prunes `lib/titan-browser/<ver>/` and
-`lib/titan-browser/` only when they are empty. It is the only target that
+`lib/titan-browser/` only when they are empty. For the current release it, like
+a bare `titan-uninstall`, also removes the [browser tools that Titan
+downloaded](browser-target.md#toolchain-pins-and-tool-location) and marked. A
+module rock cannot publish into their directory. It is the only target that
 edits an installation tree without installing; clean targets still never
 touch one.
 

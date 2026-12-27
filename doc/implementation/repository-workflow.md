@@ -26,7 +26,7 @@ For Titan 0.7.3 (ABI 3), release installations come from the two offline
 source rocks packed by `scripts/pack_source_rocks.mjs` (`titan-0.7.3-1.src.rock`
 and `titan-browser-0.7.3-1.src.rock`, built via `scripts/abi3.mk` against
 LLVM/Clang 23.1, LLD, Node 26 with JSPI, CMake, `pkg-config`, and OpenSSL 3+,
-plus `wasi-sdk` 34 and Binaryen 133 for `titan-browser`). Full 7-stage offline
+plus `wasi-sdk` 34 and Binaryen 134 for `titan-browser`). Full 7-stage offline
 self-hosting verification runs out-of-tree via:
 
 ```sh
@@ -161,7 +161,7 @@ runtime code that writes the stack through Lua internals is not checked.
 | `make bootstrap-full` / `make bootstrap-check` / `make pack-source-rocks` | Run or verify the offline 7-stage ABI 3 fixed-point bootstrap proof and pack/audit `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock`. |
 | `make playground-sdk` / `make playground-provider` | Build the offline ABI 3 browser playground bundle (requires a **validation** browser SDK, `WASI_SDK_PATH`, and `TITAN_WASM_LLVM_WORKER` or `TITAN_WASM_LLVM_BUILD` unless staged in the SDK) or an extra lock-authenticated provider package. |
 | `lua -E spec/browser/build-delivery.lua OUT`, then `"$TITAN_NODE" spec/fixtures/browser_delivery/hosted.mjs --engine chromium --root OUT` | Build the browser chapter's complete application by its documented commands, then load it with `http-dev-server` in Playwright or under Node (`titan-browser-run --engine node --root OUT --js-test OUT/dod.test.mjs`). |
-| `lua scripts/doc_check.lua --clean-checkout --workspace WS --checkout "$PWD" --vite-root DIR doc/language/installation.md doc/language/browser-target.md` | Clean-checkout documentation gate: clone committed `HEAD`, install into `WS/prefix`, then run both chapters' marked commands. Needs `wasi-sdk` 34, Binaryen `version_133`, Node 26, Lua 5.4+, and absolute paths (`WS` must not exist). |
+| `lua scripts/doc_check.lua --clean-checkout --workspace WS --checkout "$PWD" --vite-root DIR doc/language/installation.md doc/language/browser-target.md` | Clean-checkout documentation gate: clone committed `HEAD`, install into `WS/prefix`, then run both chapters' marked commands. Needs `wasi-sdk` 34, Binaryen `version_134.a`, Node 26, Lua 5.4+, and absolute paths (`WS` must not exist). |
 | `lua -E spec/browser/build-records.lua OUT`, then `"$TITAN_NODE" spec/fixtures/browser_records/collect.mjs --sdk "$PREFIX/lib/titan-browser/0.7" --images OUT --app APP --engines node,chromium --out FILE` | Collect the [records](browser-target.md#records) for an installation (`--measure` selects a subset of sizes, startup, memory, and recursion). |
 | `make all` / `make install` / `make install-local` | Build and/or publish the native ABI 3 SDK (`scripts/abi3.mk`). |
 | `make browser-sdk` / `make install-browser-sdk` / `make install-browser-sdk-local` | Build and/or publish the browser ABI 3 SDK (`scripts/browser.mk` + `scripts/abi3.mk`). |

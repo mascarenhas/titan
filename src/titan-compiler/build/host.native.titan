@@ -132,10 +132,10 @@ local function is_word_byte(b: integer): boolean
   return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
 end
 
-local function is_binaryen_133(raw: string): boolean
+local function is_binaryen_134(raw: string): boolean
   local start = 1
   while true do
-    const pos?, stop? = strings.find(raw, "version 133", start)
+    const pos?, stop? = strings.find(raw, "version 134", start)
     if not pos or not stop then return false end
     const left_ok = (pos as integer) == 1 or not is_word_byte(strings.byte(raw, (pos as integer) - 1))
     const right_ok = (stop as integer) == #raw or not is_word_byte(strings.byte(raw, (stop as integer) + 1))
@@ -243,7 +243,7 @@ local function check_binaryen_version(program: string, cancel: diagnostic.Cancel
       "tool failed (status " .. status.code .. ", signal " .. status.signal_number .. ")")})
   end
   const raw = out:drain()
-  if is_binaryen_133(raw) then return end
+  if is_binaryen_134(raw) then return end
   local last = #raw
   while last > 0 do
     const b = strings.byte(raw, last)
@@ -251,7 +251,7 @@ local function check_binaryen_version(program: string, cancel: diagnostic.Cancel
   end
   const found = last > 0 and strings.sub(raw, 1, last) or "(empty output)"
   raise Stop.failed({issue(diagnostic.Stage.link(), program, "ToolVersion",
-    "browser target requires Binaryen 133 ('wasm-opt version 133'), found '" .. found .. "'")})
+    "browser target requires Binaryen 134 ('wasm-opt version 134'), found '" .. found .. "'")})
 end
 
 local const tool_head_limit = 256 * 1024

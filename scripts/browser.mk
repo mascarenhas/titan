@@ -23,6 +23,7 @@ lua-browser: ## Build and install the fork's WebAssembly Lua library with config
 	+@$(RECURSIVE_WRAPPER_GUARD) \
 	PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	LUA_DIR=$(call make_shell_quote,$(LUA_DIR)) \
+	TITAN_BROWSER_SDK=$(call make_shell_quote,$(TITAN_BROWSER_TEST_SDK)) \
 	MAKE=$(call make_shell_quote,$(MAKE)) \
 	FORK_REVISION=$(call make_shell_quote,$(FORK_REVISION)) \
 	LUA_BROWSER_CC=$(call make_shell_quote,$(LUA_BROWSER_CC)) \

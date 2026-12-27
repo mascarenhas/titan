@@ -14,6 +14,14 @@ function library_dirs(_: target.TargetSpec, _: resolver.Files): const {string}
   return {}
 end
 
+local function is_program(_: string): boolean
+  return false
+end
+
+local function is_wasi_sdk(_: resolver.Files, _: string): boolean
+  return false
+end
+
 --- The root of the first WASI SDK 34 whose Clang is on PATH, or nil.
 function wasi_sdk(_: resolver.Files): string?
   return nil

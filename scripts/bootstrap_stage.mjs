@@ -7,7 +7,7 @@ import {closeSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, open
   realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, relative, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {resolveWasiSdk} from './compiler_link.mjs';
+import {findTools, ToolchainError} from './browser_toolchain.mjs';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const dir = path => { mkdirSync(path, {recursive: true}); return path; };
@@ -32,21 +32,19 @@ function inventory(root, paths) {
 
 // Deliberately enumerate, not filter, the host settings. No path to an
 // installed compiler, Lua module search overrides or jobserver can leak in.
-function environment(root, browser) {
+// Titan 0.6.7 accepts only Binaryen 133, and Titan itself only 134: a stage that
+// links for the browser names its `optimizer`, 'bootstrap-binaryen' or 'binaryen'.
+function environment(root, optimizer) {
   const home = dir(join(root, 'home'));
   const env = {PATH: basePath, HOME: home, TMPDIR: dir(join(root, 'tmp')), XDG_CACHE_HOME: dir(join(home, 'cache')),
     LC_ALL: 'C', TZ: 'UTC', SOURCE_DATE_EPOCH: process.env.SOURCE_DATE_EPOCH || '0', TITAN_JOBS: jobs,
     CCACHE_DISABLE: '1', TITAN_PROBE_CACHE_DISABLE: '1', TITAN_NODE: process.execPath,
-    GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0'};
-  for (const key of ['OPENSSL_PKG_CONFIG', 'LD_LLD', ...(browser ? ['WASI_SDK_PATH', 'BINARYEN_ROOT', 'WASM_OPT'] : [])]) {
-    if (process.env[key]) env[key] = resolve(process.env[key]);
-  }
-  if (browser) {
-    if (!env.WASI_SDK_PATH) {
-      const wasi = resolveWasiSdk(process.env);
-      if (wasi) env.WASI_SDK_PATH = wasi;
-    }
-    assert(env.WASI_SDK_PATH && (env.WASM_OPT || env.BINARYEN_ROOT), 'set WASI_SDK_PATH and WASM_OPT or BINARYEN_ROOT');
+    TITAN_OFFLINE: '1', GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0'};
+  for (const key of ['OPENSSL_PKG_CONFIG', 'LD_LLD']) if (process.env[key]) env[key] = resolve(process.env[key]);
+  if (optimizer) {
+    const tools = findTools(['wasi-sdk', optimizer]);
+    env.WASI_SDK_PATH = tools['wasi-sdk'];
+    env.WASM_OPT = tools[optimizer];
   }
   return env;
 }
@@ -69,7 +67,7 @@ function commands(root, env) {
 // rocks of this release need no other rock, so anything else gets an empty server.
 function prepare(root, distfiles, historical) {
   const prefix = dir(join(root, 'prefix'));
-  const env = environment(root, historical);
+  const env = environment(root, historical && 'bootstrap-binaryen');
   env.PATH = `${bin(prefix, '')}:${basePath}`;
   env.TITAN_BUILD_PROFILE = 'validation';
   const run = commands(root, env);
@@ -139,7 +137,7 @@ function prepare(root, distfiles, historical) {
 }
 
 function privateSeed(root, prefix, sourceHash, selected) {
-  const env = environment(root, true);
+  const env = environment(root, 'bootstrap-binaryen');
   env.PATH = `${bin(prefix, '')}:${basePath}`;
   env.TITAN_BUILD_PROFILE = 'validation';
   const run = commands(root, env);
@@ -213,7 +211,7 @@ async function prove(work, distfiles, image, sourceHash) {
     console.log(`Building ${name} (${target}, ${profile})`);
     const root = dir(join(work, name));
     const browser = target === 'browser';
-    const env = environment(root, browser);
+    const env = environment(root, browser && 'binaryen');
     env.LUA = lua;
     const run = commands(root, env);
     const src = dir(join(root, 'source'));
@@ -323,6 +321,15 @@ async function main([command, workspace, inputs, candidate, lock, rocks, ...extr
   assert(basePath.split(':').every(path => path.startsWith('/')), 'BOOTSTRAP_PATH must contain only absolute directories');
   const distfiles = realpathSync(inputs);
   assert(!/[\s;:$]/.test(distfiles + output), 'historical MAKEFLAGS require simple absolute paths');
+  if (command !== 'prepare') {
+    // Say now what is missing, not after the first stages.
+    try { findTools(['wasi-sdk', 'bootstrap-binaryen', ...(command === 'full' || check ? ['binaryen'] : [])]); }
+    catch (error) {
+      if (!(error instanceof ToolchainError)) throw error;
+      console.error(error.message);
+      process.exit(1);
+    }
+  }
   if (check) {
     const verified = await verifyProof(candidate, lock);
     assert.equal(verified.profile, process.env.TITAN_BUILD_PROFILE || 'production', 'bootstrap profile differs from proof');

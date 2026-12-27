@@ -69,7 +69,7 @@ local function browser_opts(profile: string): PackOpts
     "wasm32-unknown-wasip1", "wasm", "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128",
     32, 32, 1,
     profile,
-    "clang-23-wasi-sdk-34;wasm-opt-133",
+    "clang-23-wasi-sdk-34;wasm-opt-134",
     "sysroot",
     {"include/runtime", "include/lua", "sysroot/include/wasm32-wasip1"},
     {"TITAN_BUILD_ABI3", "LUA_USE_BROWSER", "LUAI_MAXCCALLS=100", "TITAN_TARGET_BROWSER=1",
