@@ -763,3 +763,23 @@ function test_command_stream_refuses_operands_outside_32_bits(_: test.Context)
     test.assert(refused, "accepted " .. wide[i])
   end
 end
+
+local function image(): llvm.Image
+  return llvm.Image("demo", make_spec(), llvm.Policy(false, false), {}, active)
+end
+
+function test_constants_are_shared_by_type_and_exact_bits(_: test.Context)
+  const out = image()
+  const zero, minus = out:number(0.0), out:number(-0.0)
+  const quiet, other = out:constant(llvm.f64, 0x7ff8000000000000), out:constant(llvm.f64, 0x7ff8000000000001)
+  const distinct: {integer} = {zero, minus, quiet, other, out:constant(llvm.i64, 0), out:constant(llvm.i1, 0),
+                               out:constant(llvm.i8, 0), out:int(0), out:int(-1), out:none()}
+  for i = 1, #distinct do
+    for j = i + 1, #distinct do test.assert(distinct[i] ~= distinct[j], i .. " shares with " .. j) end
+  end
+  const commands, name = out.commands, out:ordinal()
+  test.assert(out:number(-0.0) == minus and out:constant(llvm.f64, 0x7ff8000000000001) == other)
+  test.assert(out:int(-1) == distinct[9] and out:integer(0) == distinct[5])
+  test.assert(out.commands == commands, "a shared constant was declared again")
+  test.assert(out:ordinal() == name + 4, "names no longer count shared constants")
+end

@@ -68,24 +68,29 @@ end
 -- read or captured. The two facts differ for `local x:T; x = ...`.
 local function cell_write(slots: Slots, op: tir.Op)
   case op
-  when cell_capture(home) then slots.cells[home], slots.initialized[home] = true, true
-  when cell_set(home) then slots.initialized[home] = true
+  when cell_capture(home) then include(slots.cells, slots.ids[home]); include(slots.initialized, slots.ids[home])
+  when cell_set(home) then include(slots.initialized, slots.ids[home])
   end
+end
+
+local function Slots:assigned_cell(home: tir.Home): boolean
+  const id = self.ids[home]
+  return holds(self.cells, id) and holds(self.initialized, id)
 end
 
 local function cell_use(slots: Slots, op: tir.Op, span: source.Span)
   case op
   when cell_get(home) then
-    if not slots.cells[home] or not slots.initialized[home] then
+    if not slots:assigned_cell(home) then
       raise problem(span, "UninitializedCell", "capture read before assignment")
     end
   when cell_set(home) then
-    if not slots.cells[home] then raise problem(span, "UninitializedCell", "mutation before cell creation") end
+    if not holds(slots.cells, slots.ids[home]) then raise problem(span, "UninitializedCell", "mutation before cell creation") end
   when closure(_, values) then
     for i = 1, #values do
       case values[i]
       when cell(home) then
-        if not slots.cells[home] or not slots.initialized[home] then
+        if not slots:assigned_cell(home) then
           raise problem(span, "UninitializedCell", "captured cell has no assigned value")
         end
       end

@@ -114,6 +114,35 @@ function test_root_witnesses_survive_parallel_arguments(_: test.Context)
   test.assert(returned(fn.blocks[3])[1] == fn.entry:body().instructions[1].outputs[1])
 end
 
+-- One home, two arms. Both values are live after the join, but the home holds
+-- only one of them there.
+local function joined_root(same: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span = location()
+  const entry, yes, no, join = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const done, failure = tir.Block(span), tir.Block(span)
+  const params, flag = hidden(span), tir.Def(bool, abi.Rep.i32(), span)
+  params[4] = flag
+  const home = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+  const kept = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+  const a, b = tir.Def(string_type, abi.Rep.collectable(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  entry:seal(tir.Body(params as const {tir.Def}, {
+    tir.Inst({a}, tir.Op.constant(types.Constant.string("a")), span),
+    tir.Inst({b}, tir.Op.constant(types.Constant.string("b")), span),
+    tir.Inst({}, tir.Op.root_publish(kept, a), span),
+  }, tir.Term.branch(flag, tir.Edge(yes, {}), tir.Edge(no, {}))))
+  const out = tir.Term.jump(tir.Edge(join, {}))
+  yes:seal(tir.Body({}, {tir.Inst({}, tir.Op.root_publish(home, same and b or a), span)}, out))
+  no:seal(tir.Body({}, {tir.Inst({}, tir.Op.root_publish(home, b), span)}, out))
+  join:seal(tir.Body({}, {}, poll(span, done, failure)))
+  done:seal(tir.Body({}, {tir.Inst({}, tir.Op.keep_alive(a), span)}, tir.Term.ret({b})))
+  return physical(scalar_symbol({bool}, {string_type}), {entry, yes, no, join, done, failure}, {home, kept})
+end
+
+function test_a_join_keeps_only_common_roots(_: test.Context)
+  rejected(joined_root(false), "MissingRoot")
+  const _ = ok(joined_root(true))
+end
+
 function test_loop_parameter_loses_previous_root(_: test.Context)
   const span = location()
   const entry, header, body, failure = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
@@ -368,6 +397,73 @@ function test_definite_home_initialization_at_join(_: test.Context)
   rejected(conditional_store(false), "UninitializedHome")
   const join = ok(conditional_store(true)).ir.functions[1].blocks[2]
   test.assert(returned(join)[1] == join:body().instructions[1].outputs[1])
+end
+
+-- Two arms store to every home, except that one arm leaves out `missing`. The
+-- last home stays pinned when `pinned` is set.
+local function many_homes(count: integer, missing: integer, pinned: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span = location()
+  const entry, yes, no, join = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const params, flag = hidden(span), tir.Def(bool, abi.Rep.i32(), span)
+  const text = tir.Def(string_type, abi.Rep.collectable(), span)
+  params[4], params[5] = flag, text
+  entry:seal(tir.Body(params as const {tir.Def}, {}, tir.Term.branch(flag, tir.Edge(yes, {}), tir.Edge(no, {}))))
+  const homes: {tir.Home}, left: {tir.Inst}, right: {tir.Inst}, loads: {tir.Inst} = {}, {}, {}, {}
+  for i = 1, count do
+    homes[i] = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+    left[i] = tir.Inst({}, tir.Op.root_publish(homes[i], text), span)
+    if i ~= missing then right[#right + 1] = left[i] end
+    loads[i] = tir.Inst({tir.Def(string_type, abi.Rep.collectable(), span)}, tir.Op.load(homes[i]), span)
+  end
+  loads[#loads + 1] = tir.Inst({}, tir.Op.pin_begin(homes[count], text), span)
+  if not pinned then loads[#loads + 1] = tir.Inst({}, tir.Op.pin_end(homes[count]), span) end
+  const done = tir.Term.jump(tir.Edge(join, {}))
+  yes:seal(tir.Body({}, left as const {tir.Inst}, done))
+  no:seal(tir.Body({}, right as const {tir.Inst}, done))
+  join:seal(tir.Body({}, loads as const {tir.Inst}, tir.Term.ret({text})))
+  return physical(scalar_symbol({bool, string_type}, {string_type}), {entry, join, yes, no}, homes as const {tir.Home})
+end
+
+function test_every_home_is_tracked_past_one_word(_: test.Context)
+  const counts: {integer} = {1, 63, 64, 65, 128, 129}
+  for i = 1, #counts do
+    const count = counts[i]
+    const _ = ok(many_homes(count, 0, false))
+    rejected(many_homes(count, 1, false), "UninitializedHome")
+    rejected(many_homes(count, count, false), "UninitializedHome")
+    rejected(many_homes(count, 0, true), "PinScope")
+  end
+end
+
+-- The safepoint is one block past the loop header, so the loss at the header
+-- has to travel before anything notices it.
+local function loop_roots(swap: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span = location()
+  const entry, header, body, failure = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const middle = tir.Block(span)
+  const homes: {tir.Home}, start: {tir.Def}, current: {tir.Def} = {}, {}, {}
+  for i = 1, 2 do
+    homes[i] = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+    start[i] = tir.Def(string_type, abi.Rep.collectable(), span)
+    current[i] = tir.Def(string_type, abi.Rep.collectable(), span)
+  end
+  entry:seal(tir.Body(hidden(span) as const {tir.Def}, {
+    tir.Inst({start[1]}, tir.Op.constant(types.Constant.string("first")), span),
+    tir.Inst({}, tir.Op.root_publish(homes[1], start[1]), span),
+    tir.Inst({start[2]}, tir.Op.constant(types.Constant.string("second")), span),
+    tir.Inst({}, tir.Op.root_publish(homes[2], start[2]), span),
+  }, tir.Term.jump(tir.Edge(header, start as const {tir.Def}))))
+  header:seal(tir.Body(current as const {tir.Def}, {}, tir.Term.jump(tir.Edge(middle, {}))))
+  middle:seal(tir.Body({}, {}, poll(span, body, failure)))
+  const back = swap and tir.Edge(header, {current[2], current[1]}) or tir.Edge(header, {current[1], current[2]})
+  body:seal(tir.Body({}, {tir.Inst({}, tir.Op.keep_alive(current[1]), span),
+                          tir.Inst({}, tir.Op.keep_alive(current[2]), span)}, tir.Term.jump(back)))
+  return physical(scalar_symbol({}, {}), {entry, header, middle, body, failure}, homes as const {tir.Home})
+end
+
+function test_a_loop_that_swaps_its_values_loses_their_roots(_: test.Context)
+  const _ = ok(loop_roots(false))
+  rejected(loop_roots(true), "MissingRoot")
 end
 
 local function native_call(wrong_owner: boolean, wrong_closure: boolean, leaks: boolean): diagnostic.Result<|verifier.VerifiedModule|>
