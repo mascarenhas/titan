@@ -55,7 +55,28 @@ local function dts_env(work: string, sdk: string): {string: string}
   return proc.clean_env(extra)
 end
 
-local function run_dts_suite(suite_file: string, filter: string, expected_ran: integer)
+-- Compile titan-dts-gen from this checkout with the SDK under test.
+local function build_dts_gen(work: string): string
+  const env = dts_env(work, proc.abi3_prefix())
+  env["TITAN_NATIVE_PREFIX"] = proc.abi3_prefix()
+  env["LLVM_CONFIG"] = path.join(path.dirname(proc.clang_bin()), "llvm-config")
+  const built = proc.spawn_capture(proc.node_bin(), {"scripts/dts_gen.mjs", path.join(work, "out")}, env, repo_root())
+  test.assert(built.code == 0, built.stdout .. built.stderr)
+  return path.join(work, "out", "titan-dts-gen")
+end
+
+-- The generator's Lua modules require LPegLabel. Give the suites the vendored one.
+local function build_lpeglabel(work: string)
+  const include = path.join(proc.abi3_prefix(), "lib", "titan", "0.7", "include", "lua")
+  const source = path.join(repo_root(), "vendor", "lpeglabel")
+  const args: {string} = {"-O1", "-shared", "-fPIC", "-I" .. include, "-o", path.join(work, "lpeglabel.so")}
+  const units: const {string} = {"lplcap.c", "lplcode.c", "lplprint.c", "lpltree.c", "lplvm.c"}
+  for i = 1, #units do args[#args + 1] = path.join(source, units[i]) end
+  const built = proc.spawn_capture(proc.clang_bin(), args, proc.clean_env({}), work)
+  test.assert(built.code == 0, built.stderr)
+end
+
+local function run_dts_suite(suite_file: string, filter: string, expected_ran: integer, command: string?)
   const sdk = proc.abi3_prefix()
   const luap = proc.lua_prefix()
   const repo = repo_root()
@@ -65,16 +86,21 @@ local function run_dts_suite(suite_file: string, filter: string, expected_ran: i
   const lua_bin = path.join(luap, "bin", "lua")
   const lua_path = repo .. "/?.lua;" .. repo .. "/?/init.lua;" ..
     luap .. "/share/lua/5.5/?.lua;" .. luap .. "/share/lua/5.5/?/init.lua"
+  build_lpeglabel(work)
   const lua_cpath = luap .. "/lib/lua/5.5/?.so"
   const runner = path.join(work, "run_dts.lua")
   fs.write_file(runner,
     "package.path = " .. strings.format("%q", lua_path) .. "\n" ..
     "package.cpath = " .. strings.format("%q", lua_cpath) .. "\n" ..
+    "package.preload.lpeglabel = assert(package.loadlib(" ..
+      strings.format("%q", path.join(work, "lpeglabel.so")) .. ", 'titan_lpeglabel_open'))\n" ..
     "local H = dofile(" .. strings.format("%q", path.join(repo, "spec", "compiler", "dts", "harness.lua")) .. ")\n" ..
     "local suite = dofile(" .. strings.format("%q", path.join(repo, "spec", "compiler", "dts", suite_file)) .. ")\n" ..
     "H.run_suite(function(env) suite(H, env) end, " .. strings.format("%q", filter) .. ")\n")
 
-  const res = proc.spawn_capture(lua_bin, {"-E", runner}, dts_env(work, sdk), repo)
+  const env = dts_env(work, sdk)
+  if command then env["TITAN_DTS_GEN"] = command end
+  const res = proc.spawn_capture(lua_bin, {"-E", runner}, env, repo)
   test.assert(res.code == 0 and res.signal_number == 0,
     suite_file .. " (" .. filter .. ") failed (code=" .. res.code .. ", sig=" .. res.signal_number ..
     "):\nstdout:\n" .. res.stdout .. "\nstderr:\n" .. res.stderr)
@@ -100,7 +126,9 @@ end
 function test_dts_bindgen_node_invariants_abi3_lint_cli_and_import_map(_: test.Context)
   run_dts_suite("bindgen_suite.lua", "dts generated .bindings.mjs Node JS runtime", 1)
   run_dts_suite("bindgen_suite.lua", "dts generated Titan lint gate", 1)
-  run_dts_suite("bindgen_suite.lua", "titan-dts-gen CLI publication,", 2)
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  run_dts_suite("bindgen_suite.lua", "titan-dts-gen CLI publication,", 2, build_dts_gen(work))
 end
 
 -- Ports spec/dts_bindgen_spec.lua groups 8-9 (7 rows: live Node + Chromium WF1..WF4 + DOM_LIVE, provenance, matrices)

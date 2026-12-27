@@ -97,7 +97,7 @@ titanc --print-root    # prints $PREFIX
 Keep `$PREFIX/bin` first on `PATH` so `lua`, `luarocks`, and `titanc` come from
 the same installation. The `titan` source rock bundles the verified portable
 bootstrap compiler and pinned C dependencies (libuv, llhttp, SQLite, and
-libbacktrace) and installs two Lua rocks (`luafilesystem` and `luv`). For
+libbacktrace), and needs no other Lua rock. For
 `--target browser` and the `titan-dts-gen` TypeScript binding generator, also
 install `wasi-sdk` 34, Binaryen `version_133`, and `luarocks install titan-browser`.
 

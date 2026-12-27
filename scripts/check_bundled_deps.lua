@@ -1,9 +1,9 @@
 #!/usr/bin/env lua
--- Check Titan's bundled stdlib dependencies and LuaRocks rockspec dependencies.
+-- Check Titan's bundled stdlib dependencies and the rocks of its development scripts.
 --
 -- Parses authoritative pins directly from the repository (Makefile,
 -- vendor/*/dependencies.tsv, vendor/*/UPSTREAM.md, scripts/build_uwasi_bundle.mjs,
--- titan-<ver>-<rev>.rockspec, and luarocks.lock), verifies cross-file pin parity,
+-- and Makefile.win), verifies cross-file pin parity and that the rockspecs need no rock,
 -- and compares them against upstream GitHub releases/tags/commits and the LuaRocks
 -- 5.5 manifest. Compatible with Lua 5.4 and Lua 5.5 (no Python required).
 
@@ -352,16 +352,11 @@ function M.read_rockspec(root, preferred_version)
     return full_path, filename, deps, test_deps
 end
 
-function M.read_luarocks_lock(path)
-    local env = eval_lua_data(read_file(path), path)
-    if type(env.dependencies) ~= "table" then
-        error(path .. ": missing dependencies table", 0)
-    end
-    local locked = {}
-    for k, v in pairs(env.dependencies) do
-        locked[tostring(k):lower()] = trim(tostring(v))
-    end
-    return locked
+-- The rocks that a Makefile installs for development scripts and tests.
+function M.read_development_rocks(path)
+    local rocks = {}
+    for name, version in read_file(path):gmatch(" install ([%w_-]+) (%d[%w.]*%-%d+)") do rocks[name] = version end
+    return rocks
 end
 
 local function is_sha40(s)
@@ -383,7 +378,8 @@ function M.load_repo_pins(root)
         preferred_version = mk.TITAN_VERSION .. "-1"
     end
     local _, rockspec_name, rock_deps, rock_test_deps = M.read_rockspec(root, preferred_version)
-    local lock_deps = M.read_luarocks_lock(join_path(root, "luarocks.lock"))
+    local rocks = M.read_development_rocks(join_path(root, "Makefile"))
+    local windows_rocks = M.read_development_rocks(join_path(root, "Makefile.win"))
 
     local expected_win = {
         { "libuv", "libuv-v" .. mk.LIBUV_VERSION, mk.LIBUV_SHA256 },
@@ -465,36 +461,16 @@ function M.load_repo_pins(root)
             uwasi_sha:sub(1, 12), uwasi_builder_sha:sub(1, 12))
     end
 
-    local rock_runtime, rock_runtime_set = {}, {}
+    -- The rocks must install with nothing but Lua.
     for _, dep in ipairs(rock_deps) do
         if dep[1] ~= "lua" then
-            rock_runtime[#rock_runtime + 1] = dep
-            rock_runtime_set[dep[1]] = true
+            parity_errors[#parity_errors + 1] = string.format("%s or its browser rock depends on %q", rockspec_name, dep[1])
         end
     end
-    local missing, extra = {}, {}
-    for name in pairs(rock_runtime_set) do
-        if not lock_deps[name] then missing[#missing + 1] = name end
-    end
-    for name in pairs(lock_deps) do
-        if not rock_runtime_set[name] then extra[#extra + 1] = name end
-    end
-    table.sort(missing)
-    table.sort(extra)
-    for _, name in ipairs(missing) do
-        parity_errors[#parity_errors + 1] = string.format("luarocks.lock missing rockspec dependency %q", name)
-    end
-    for _, name in ipairs(extra) do
-        parity_errors[#parity_errors + 1] = string.format(
-            "luarocks.lock pins %q which is not in %s dependencies", name, rockspec_name)
-    end
-    for _, dep in ipairs(rock_runtime) do
-        local name, constraint = dep[1], dep[2]
-        local locked = lock_deps[name]
-        if locked and constraint ~= "" and not M.satisfies_constraint(locked, constraint) then
-            parity_errors[#parity_errors + 1] = string.format(
-                "%s: luarocks.lock version %s does not satisfy %s constraint %q",
-                name, locked, rockspec_name, constraint)
+    for name, version in pairs(rocks) do
+        if windows_rocks[name] ~= version then
+            parity_errors[#parity_errors + 1] = string.format("%s: Makefile installs %s but Makefile.win %s",
+                name, version, windows_rocks[name] or "nothing")
         end
     end
 
@@ -513,10 +489,8 @@ function M.load_repo_pins(root)
             uwasi = { version = uwasi_ver, commit = uwasi_sha },
             openssl = { version = mk.OPENSSL_VERSION, mode = mk.OPENSSL_MODE or "system" },
         },
-        rockspec_file = rockspec_name,
-        rockspec_deps = rock_runtime,
         rockspec_test_deps = filtered_test_deps,
-        luarocks_lock = lock_deps,
+        development_rocks = rocks,
     }
     return pins, parity_errors
 end
@@ -897,13 +871,12 @@ end
 
 function M.check_rockspec_dependencies(pins, fetcher, manifest_text)
     local all_entries = {}
-    for _, dep in ipairs(pins.rockspec_deps) do
-        all_entries[#all_entries + 1] = { dep[1], dep[2], "rockspec (locked)" }
-    end
+    local locked = pins.development_rocks
+    for name in pairs(locked) do all_entries[#all_entries + 1] = { name, "", "development" } end
+    table.sort(all_entries, function(a, b) return a[1] < b[1] end)
     for _, dep in ipairs(pins.rockspec_test_deps) do
         all_entries[#all_entries + 1] = { dep[1], dep[2], "test_dependencies" }
     end
-    local locked = pins.luarocks_lock
     local target_names = {}
     for i = 1, #all_entries do target_names[i] = all_entries[i][1] end
 
@@ -999,8 +972,7 @@ function M.render_markdown(pins, bundled, rockspec, parity_errors, for_issue)
             item.name, item.policy, item.pinned, latest_cell, item.status, detail)
     end
     lines[#lines + 1] = ""
-    lines[#lines + 1] = string.format(
-        "## Rockspec dependencies (`%s` + `luarocks.lock`, LuaRocks 5.5)", pins.rockspec_file)
+    lines[#lines + 1] = "## Development rocks (`Makefile`, LuaRocks 5.5)"
     lines[#lines + 1] = ""
     lines[#lines + 1] = "| Rock | Kind | Constraint | Pinned | Latest | Status | Details |"
     lines[#lines + 1] = "| --- | --- | --- | --- | --- | --- | --- |"
@@ -1051,7 +1023,7 @@ function M.render_text(pins, bundled, rockspec, parity_errors)
         lines[#lines + 1] = string.format("  %-14s pinned=%-14s latest=%-25s [%s]%s",
             item.name, item.pinned, latest, item.status, extra)
     end
-    lines[#lines + 1] = string.format("Rockspec dependencies (%s + luarocks.lock):", pins.rockspec_file)
+    lines[#lines + 1] = "Development rocks (Makefile):"
     for _, item in ipairs(rockspec) do
         local latest = is_non_null(item.latest) and item.latest or "-"
         local extra_text = item.error ~= "" and item.error or item.notes

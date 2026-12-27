@@ -13,7 +13,7 @@ code into the compiling process. The subsystem spans:
   `coff.titan`, `wasm.titan`, `archive.titan`, `lookup.titan`, `seal.titan`,
   `provider.titan`),
 - `src/titan-compiler/build/{exports,support,link,stage}.titan`, and
-- `scripts/titan_install.lua` (`titanc --check-provider`).
+- `tools/installer.titan` (`titanc --check-provider`).
 
 ---
 
@@ -158,7 +158,7 @@ At link time and load time, ABI 3 enforces consistency across three points:
 
 `build/stage.titan` publishes providers via rollback-capable per-file renames
 from `.titan-stage-*` under `.titan-build.lock`. Third-party module rocks
-installed with `titan-install` (`scripts/titan_install.lua`) validate staged
+installed with `titan-install` (`tools/installer.titan`) validate staged
 native and browser providers via `titanc --check-provider -T <target>
 --target-pack <dir>` before writing into `lib/titan/0.7/` or
 `lib/titan-browser/0.7/` and record every installed path in `sdk-files` for

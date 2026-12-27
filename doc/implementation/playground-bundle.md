@@ -204,7 +204,7 @@ the `tlb.sha256` of the matching view is the hash of the emitted unit.
 
 ## Offline `.d.ts` bindings
 
-`scripts/playground_sdk.mjs` bundles the pure-Lua offline `.d.ts` bindgen
+`scripts/playground_sdk.mjs` (with `scripts/dts_gen.mjs`) bundles the pure-Lua offline `.d.ts` bindgen
 modules (`titan-compiler/dts.lua` + `titan-compiler/dts/*.lua`) into
 `dts-bundle.lua`, loaded inside `titanc.wasm` over the private LPegLabel engine
 so virtual `.d.ts` files in a playground project expand in memory into

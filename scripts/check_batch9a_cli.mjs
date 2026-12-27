@@ -931,9 +931,11 @@ await runCases(logFile, [
     write(join(rockPriv, 'titan-sdk/include/titan.h'), 'hdr\n');
     write(join(rockPriv, 'titan-sdk/lib/titan/0.7/target.tpk'), 'tpk\n');
     write(join(rockPriv, 'titan-sdk/share/titan/LICENSE'), 'MIT\n');
+    mkdirSync(join(rockPriv, 'titan-sdk/bin'), {recursive: true});
+    copyFileSync(join(sdk, 'bin/titan-installer'), join(rockPriv, 'titan-sdk/bin/titan-installer'));
     write(join(treePref, 'include/unrelated.h'), 'keep\n');
     const pubRes = spawnSync(luaBin, [
-      '-E', join(repo, 'scripts/titan_install.lua'), 'publish',
+      join(repo, 'scripts/titan_install.lua'), 'publish',
       rockPriv, treePref, treePref, 'unused-luarocks',
     ], { cwd: repo, env: runtimeEnv(), encoding: 'utf8' });
     assert.equal(pubRes.status, 0, pubRes.stdout + pubRes.stderr);

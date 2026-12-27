@@ -97,9 +97,8 @@ WebAssembly bootstrap compiler (`bootstrap/verified/bundle/`) together with
 its pinned C dependency tarballs (libuv 1.53.0, llhttp 9.4.4, SQLite 3.54.1,
 and libbacktrace) and builds the self-hosted native compiler, runtime, and
 standard library offline without requiring a prior Titan installation.
-`titan-0.7.3-1.rockspec` depends only on `lua ~> 5.5`,
-`luafilesystem >= 1.9.0`, and `luv >= 1.52.1`—it requires **no** legacy Lua
-compiler rocks (`lpeglabel`, `inspect`, or `argparse`).
+`titan-0.7.3-1.rockspec` depends only on `lua ~> 5.5`; no other rock is
+installed.
 
 ## Choosing the prefix
 
@@ -159,7 +158,7 @@ export WASI_SDK_PATH="${WASI_SDK_PATH:?set WASI_SDK_PATH to wasi-sdk 34}"
 export WASM_OPT="${WASM_OPT:-${BINARYEN_ROOT:?set BINARYEN_ROOT or WASM_OPT to Binaryen 133}/bin/wasm-opt}"
 make lua PREFIX="$PREFIX"
 export PATH="$PREFIX/bin:$PATH"
-make luarocks luarocks-deps luarocks-browser-deps PREFIX="$PREFIX"
+make luarocks PREFIX="$PREFIX"
 make bootstrap-distfiles PREFIX="$PREFIX"
 work="$(mktemp -d)"
 make bootstrap-full BOOTSTRAP_PATH="$PATH" BOOTSTRAP_WORK="$work/proof" BOOTSTRAP_DISTFILES="$PWD/distfiles"
@@ -282,8 +281,8 @@ luarocks install titan-browser
 ```
 
 From a seeded Git checkout (with `bootstrap/verified/`, `SEED_SHA256`,
-`luarocks-browser-deps`, `WASI_SDK_PATH`, `BINARYEN_ROOT`, and Node 26+
-configured), build and publish the ABI 3 browser SDK into `$PREFIX`
+`WASI_SDK_PATH`, `BINARYEN_ROOT`, and Node 26+ configured, and the native SDK
+installed), build and publish the ABI 3 browser SDK into `$PREFIX`
 (`bootstrap_sdk.mjs` builds the browser Lua archive via `scripts/lua_browser.sh`
 inside its own isolated base; `make lua-browser` is also available as an
 optional standalone target):
@@ -294,10 +293,9 @@ make browser-sdk PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"
 make install-browser-sdk PREFIX="$PREFIX"
 ```
 
-`titan-browser` (`titan-browser-0.7.3-1.src.rock`) depends on the matching
-`titan` release (`titan == 0.7.3-1`) plus `lpeglabel >= 1.6.2` and
-`argparse >= 0.7.0` for the bundled `titan-dts-gen` `.d.ts` binding generator.
-It inherits `TITAN_BUILD_PROFILE` (`production` by default; set
+`titan-browser` (`titan-browser-0.7.3-1.src.rock`) depends only on the matching
+`titan` release (`titan == 0.7.3-1`), whose `titanc` compiles the bundled
+`titan-dts-gen` `.d.ts` binding generator. It inherits `TITAN_BUILD_PROFILE` (`production` by default; set
 `TITAN_BUILD_PROFILE=validation` for a validation prefix) and installs into
 the active rocks tree (pass `--tree "$ROCKS_TREE"` for a
 [separate rocks tree](#a-separate-rocks-tree)).
@@ -313,7 +311,7 @@ the active rocks tree (pass `--tree "$ROCKS_TREE"` for a
   runtime, `target.tpk` pack, loader, storage worker, SQLite service, runner,
   24-module browser standard library (`titan.a`), and 28-module browser
   compiler library (`titan-compiler.a`) into `lib/titan-browser/0.7/`, and
-  installs `bin/titan-dts-gen` (and its `titan-compiler/dts*.lua` modules).
+  installs `bin/titan-dts-gen`.
 - Reinstall with `luarocks install --force titan-browser` after updating
   `wasi-sdk`, Binaryen, or Titan. Use `luarocks remove titan-browser` to
   unregister the browser rock; removing the installed pack files in
@@ -326,7 +324,7 @@ All paths live under `ROCKS_TREE` (`PREFIX` in the default layout):
 | Path | Contents |
 | --- | --- |
 | `bin/titanc`, `bin/titanc-driver` | Lightweight native launcher (answers `--print-root` directly without loading providers) and the self-hosted `titanc` compiler driver. |
-| `bin/titan-install`, `bin/titan-uninstall` | Module rock publisher and uninstaller. |
+| `bin/titan-install`, `bin/titan-uninstall`, `bin/titan-installer` | Module rock publisher and uninstaller, and the program that both of them start. |
 | `libexec/titan/0.7/llvm-worker`, `libexec/titan/0.7/query` | Native LLVM 23.1 object/IR worker and Clang 23.1 C-FFI query worker. |
 | `lib/titan/0.7/target.tpk` | Sealed target-pack manifest (`TPK\1`) carrying target ABI facts, build profile, runtime archives, startup objects, headers, and SHA-256 asset digests. |
 | `lib/titan/0.7/sdk-files` | Plain-text ownership receipt recording every path published for the native SDK pack (used for atomic upgrades and clean removal). |
@@ -337,8 +335,8 @@ All paths live under `ROCKS_TREE` (`PREFIX` in the default layout):
 | `src/lua-5.5.1/`, `lib/liblua.a`, `include/` | Matching Lua 5.5.1 sources, static archive, and public headers from the Lua prefix. |
 | `share/titan/LICENSE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/` | Titan and third-party license notices. |
 
-Optional `titan-browser` installs add `bin/titan-dts-gen` (plus its Lua
-modules under `share/lua/5.5/titan-compiler/`) and `lib/titan-browser/0.7/`
+Optional `titan-browser` installs add `bin/titan-dts-gen` and
+`lib/titan-browser/0.7/`
 (`target.tpk`, `sdk-files`, `build-profile`, `titan.a`, `titan-compiler.a`,
 embedded loader and bridge `.mjs` assets, storage worker, SQLite Wasm service,
 `titan-protobuf.mjs`, and `titan-browser-run`), kept separate from

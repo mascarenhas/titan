@@ -53,6 +53,7 @@ if (action === 'build') {
     mkdirSync('build/bin', {recursive: true});
     copyFileSync(process.env.M19_CHECKER, 'build/bin/titanc');
     copyFileSync(process.env.M19_DRIVER, 'build/bin/titanc-driver');
+    copyFileSync(process.env.M19_INSTALLER, 'build/bin/titan-installer');
     const tools = join('build', 'libexec/titan/0.7');
     mkdirSync(tools, {recursive: true});
     copyFileSync(process.env.M19_WORKER, join(tools, 'llvm-worker'));

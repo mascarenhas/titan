@@ -1,7 +1,7 @@
 # Lexical filesystem paths
 
 `titan/path.titan` and `titan-compiler/path.lua` implement the same lexical
-filesystem API. The language contract is in
+filesystem API. Only test harnesses in Lua use the second. The language contract is in
 [Filesystem paths](../language/standard-library-path.md). Neither implementation
 performs I/O or canonicalizes physical identity. The compiler's filesystem
 identity and Windows absolute-path helpers keep their separate contracts.

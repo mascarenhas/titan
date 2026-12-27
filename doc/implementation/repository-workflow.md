@@ -65,7 +65,7 @@ of this installation in place.
 Lua and LuaRocks preparation, `LUA_PLATFORM` and the Readline requirement are
 described in [build and installation
 responsibilities](build-script-audit.md#lua-and-native-dependencies). Native
-dependency preparation and the `luv` compiler rock dependency need CMake, Perl,
+dependency preparation and the `luv` rock that development scripts use need CMake, Perl,
 tar, curl or wget, and sha256sum or shasum. `CC`, `AR`, and `RANLIB` may be
 command strings; pass the same selected tools through Make, LuaRocks,
 installation checks, and consumer builds.
@@ -263,23 +263,24 @@ fallbacks and assert dynamic selection; preprocessor recursion regressions keep
 their instruction-count bound. Regression placement is indexed in
 [test layers](test-runner.md#regression-placement).
 
-## Check bundled and rockspec dependencies
+## Check bundled dependencies and development rocks
 
 Before cutting a release or during routine maintenance, check bundled/vendored
-standard-library dependencies and LuaRocks rockspec pins against upstream:
+standard-library dependencies and the rocks of development scripts against upstream:
 
 ```sh
 lua scripts/check_bundled_deps.lua
 lua scripts/check_bundled_deps.lua --offline   # local cross-file pin parity only
 ```
 
-The script reads pins directly from `Makefile`,
+The script reads pins directly from `Makefile`, `Makefile.win`,
 `vendor/windows-native/dependencies.tsv`, `vendor/libbacktrace/dependencies.tsv`,
 `vendor/lpeglabel/UPSTREAM.md`, `vendor/uwasi/UPSTREAM.md`,
-`scripts/build_uwasi_bundle.mjs`, `titan-<ver>-<rev>.rockspec`, and `luarocks.lock`.
+`scripts/build_uwasi_bundle.mjs`, and `titan-<ver>-<rev>.rockspec`.
 It checks `libuv`, `llhttp`, `sqlite3`, `libbacktrace`, `lpeglabel`, `uwasi`,
 the optional bundled `openssl` pin (tracking the latest stable `4.*` release),
-and all rockspec dependencies against the LuaRocks 5.5 manifest. `minicoro` is
+and `luafilesystem` and `luv` against the LuaRocks 5.5 manifest. A rockspec that
+depends on a rock other than Titan's own is an error. `minicoro` is
 intentionally excluded because it is substantially modified in-tree rather than
 tracked as an upstream bundle. A weekly scheduled workflow
 (`.github/workflows/bundled-deps.yml`) runs the same check and maintains one

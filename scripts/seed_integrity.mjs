@@ -1,7 +1,7 @@
 // Trusted runner code, outside the seed. No imports from the bundle are
 // allowed until the full external manifest and every file have been checked.
 import {createHash} from 'node:crypto';
-import {closeSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync} from 'node:fs';
+import {closeSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, writeFileSync} from 'node:fs';
 import {isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
@@ -33,6 +33,22 @@ function inventory(root) {
   return files.sort(); // Portable names above are ASCII and sort by byte.
 }
 
+const header = {format: 1, compiler: '0.7.3', abi: 3, protocols: ['TPK1', 'TCQ6', 'TLE2', 'TLK2']};
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+/** Write the manifest of a new bundle, check it, and return its digest. */
+export function createSeedManifest(bundleDir, manifestPath) {
+  const files = inventory(resolve(bundleDir)).map(name => {
+    const bytes = readFileSync(join(bundleDir, name));
+    return {name, bytes: bytes.length, sha256: digest(bytes)};
+  });
+  const manifest = JSON.stringify({...header, files}) + '\n';
+  writeFileSync(manifestPath, manifest);
+  const lock = digest(manifest);
+  verifySeed(bundleDir, manifestPath, lock);
+  return lock;
+}
+
 // The lock comes from the reviewed release, never from inside bundleDir.
 export function verifySeed(bundleDir, manifestPath, expectedDigest) {
   const root = resolve(bundleDir);
@@ -42,9 +58,8 @@ export function verifySeed(bundleDir, manifestPath, expectedDigest) {
   const rel = relative(realpathSync(root), realpathSync(manifestPath));
   requireSeed(isAbsolute(rel) || rel.startsWith('..' + sep), 'manifest inside bundle');
   const bytes = readFileSync(manifestPath);
-  requireSeed(createHash('sha256').update(bytes).digest('hex') === expectedDigest, 'manifest digest mismatch');
+  requireSeed(digest(bytes) === expectedDigest, 'manifest digest mismatch');
   const manifest = JSON.parse(bytes.toString('utf8'));
-  const header = {format: 1, compiler: '0.7.3', abi: 3, protocols: ['TPK1', 'TCQ6', 'TLE2', 'TLK2']};
   requireSeed(Array.isArray(manifest?.files) && manifest.files.length <= 65535 &&
     bytes.equals(Buffer.from(JSON.stringify({...header, files: manifest.files}) + '\n')), 'format, compiler or protocol mismatch');
   const names = inventory(root);

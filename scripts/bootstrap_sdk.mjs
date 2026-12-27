@@ -12,7 +12,8 @@ import {compilerOutput, finishProgress, startProgress, step} from './bootstrap_p
 import {resolveWasmOpt} from './compiler_link.mjs';
 import {openCompiler, openSeed, providerManifest, toGuestPath} from './compiler_seed.mjs';
 import {buildLayoutProbe, buildQuery, buildWorker} from './llvm_worker.mjs';
-import {verifySeed} from './seed_integrity.mjs';
+import {createSeedManifest, verifySeed} from './seed_integrity.mjs';
+import {windowsLauncher} from './windows_launcher.mjs';
 import {sealProviders} from './target_pack.mjs';
 
 const nativeStdlib = 'coroutine uv async timer io fs net ssl url http websocket os path peg string math lua iteration gc test reflect sqlite3 json protobuf transfer thread';
@@ -72,18 +73,18 @@ export function sourceFiles() {
   for (const script of ['abi3.mk', 'abi3_base.mjs', 'bootstrap_stage.mjs', 'bootstrap_sdk.mjs', 'bootstrap_progress.mjs', 'pack_source_rocks.mjs',
     'bootstrap_inputs.tsv', 'bootstrap_mirror.lua', 'browser_imports.lua', 'lua_browser.sh', 'compiler_seed.mjs',
     'compiler_link.mjs', 'llvm_worker.mjs', 'provider_support.mjs', 'target_pack.mjs', 'seed_integrity.mjs',
-    'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'titan-dts-gen',
+    'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'dts_gen.mjs', 'windows_launcher.mjs',
     'titan_support_exports.map', 'WindowsLibbacktraceAllocator.pm', 'prepare_windows_native.pl',
     'windows_build_profile.sh', 'build_windows_native.sh', 'build_windows_libbacktrace.sh', 'windows_openssl.sh']) {
     result.push('scripts/' + script);
   }
-  result.push('titan-compiler/dts.lua', 'titan-compiler/path.lua');
+  result.push('titan-compiler/dts.lua');
   const select = (root, pattern) => {
     for (const name of files(root)) if (pattern.test(name)) result.push(`${root}/${name}`);
   };
   for (const name of ['bootstrap/s1', 'titan', 'src/titan-compiler']) select(name, /\.(?:titan|h)$/);
   select('src/bridge', /\.(?:cpp|hpp|c|h)$/);
-  select('tools', /^(?:titanc[^/]*\.titan|titanc_start\.c)$/);
+  select('tools', /^(?:(?:titanc[^/]*|installer|titan_installer|dts_gen|dts_bundle)\.titan|titanc_start\.c)$/);
   select('titan-runtime', /(?:\.(?:c|h|mjs|titan)|\/titan-browser-run)$/);
   select('lua-5.5.1/src', /(?:^Makefile$|\.(?:c|h|hpp)$)/);
   select('titan-compiler/dts', /\.lua$/);
@@ -517,14 +518,8 @@ function inventoryTools(paths) {
 function launcher(stage) {
   const start = join(dir(join(stage.prefix, 'bin')), stage.windows ? 'titanc.exe' : 'titanc');
   if (stage.windows) {
-    const res = join(dir(join(stage.root, 'launcher')), 'titanc.res');
-    execFileSync(join(dirname(stage.tools.clang), 'llvm-rc.exe'),
-      ['/FO', res, resolve('vendor/windows-compiler/titanc.rc')], {cwd: resolve('vendor/windows-compiler')});
-    execFileSync(stage.tools.clang, ['-std=c11', '-municode', '-DLUA_BUILD_AS_DLL',
-      '-DLUAI_FUNC=__declspec(dllimport) extern', '-DLUAI_DDEC(dec)=__declspec(dllimport) extern dec',
-      '-DLUAI_DDEF=', '-DTITAN_BUILD_ABI3', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections', '-O2',
-      `-I${stage.pack}/include/runtime`, `-I${stage.pack}/include/lua`, 'tools/titanc_start.c', res,
-      join(stage.pack, 'lib/titan-runtime.a'), join(stage.pack, 'lib/liblua55.a'), '-static-libgcc', '-lm', '-o', start]);
+    windowsLauncher({clang: stage.tools.clang, pack: stage.pack, work: join(stage.root, 'launcher'), name: 'titanc',
+      out: start, query: true, resources: 'titanc.rc'});
     const env = {PATH: join(stage.base.base, 'bin'), SystemRoot: process.env.SystemRoot || 'C:\\Windows',
       ...(process.env.WINDIR ? {WINDIR: process.env.WINDIR} : {})};
     assert.equal(resolve(text(start, ['--print-root'], {env})).toLowerCase(), resolve(stage.prefix).toLowerCase());
@@ -715,11 +710,12 @@ export async function buildSdk(root, target, profile, distfiles, producer) {
       copy(join(dirname(program), name), join(bundle, name));
     }
     const manifest = join(root, 'manifest.json');
-    locked = text(process.env.LUA || 'lua', ['-E', 'scripts/seed_manifest.lua', 'create', bundle, manifest]);
-    verifySeed(bundle, manifest, locked);
+    locked = createSeedManifest(bundle, manifest);
   } else {
     launcher(stage);
     copy(program, join(stage.prefix, 'bin', tool));
+    const installer = stage.windows ? 'titan-installer.exe' : 'titan-installer';
+    copy(await stage.program('installer', sources, 'titan_installer', installer), join(stage.prefix, 'bin', installer));
   }
   const result = stage.finish();
   step('testing the SDK');

@@ -46,6 +46,7 @@ BROWSER_SDK_ENV = PREFIX=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PR
 browser-sdk: ## Build the ABI 3 browser SDK (runtime, SQLite service, 24 stdlib modules, loader/runner) via scripts/abi3.mk
 	+$(MAKE) -f scripts/abi3.mk browser-sdk \
 	  PREFIX=$(call make_shell_quote,$(PREFIX)) \
+	  ROCKS_TREE=$(call make_shell_quote,$(TITAN_INSTALL_TREE)) \
 	  ROCK_LUA=$(call make_shell_quote,$(ROCK_LUA)) \
 	  TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
 	  TITAN_BUILD_PROFILE=$(call make_shell_quote,$(TITAN_BUILD_PROFILE)) \
@@ -61,8 +62,7 @@ install-browser-sdk: ## Stage the built ABI 3 browser SDK for LuaRocks
 	  PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	  ABI3_OUTPUT=$(call make_shell_quote,$(ABI3_OUTPUT)) \
 	  INST_PREFIX=$(call make_shell_quote,$(INST_PREFIX)) \
-	  INST_BINDIR=$(call make_shell_quote,$(INST_BINDIR)) \
-	  INST_LUADIR=$(call make_shell_quote,$(INST_LUADIR))
+	  INST_BINDIR=$(call make_shell_quote,$(INST_BINDIR))
 else
 install-browser-sdk: ## Publish the built ABI 3 browser SDK into PREFIX
 	rm -rf $(call make_shell_quote,$(ABI3_OUTPUT)/browser/pkg)
@@ -70,8 +70,7 @@ install-browser-sdk: ## Publish the built ABI 3 browser SDK into PREFIX
 	  PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	  ABI3_OUTPUT=$(call make_shell_quote,$(ABI3_OUTPUT)) \
 	  INST_PREFIX=$(call make_shell_quote,$(ABI3_OUTPUT)/browser/pkg) \
-	  INST_BINDIR=$(call make_shell_quote,$(BROWSER_INSTALL_TREE)/bin) \
-	  INST_LUADIR=$(call make_shell_quote,$(BROWSER_INSTALL_TREE)/share/lua/5.5)
+	  INST_BINDIR=$(call make_shell_quote,$(BROWSER_INSTALL_TREE)/bin)
 	$(call make_shell_quote,$(ROCK_LUA)) -E $(call make_shell_quote,$(ABI3_OUTPUT)/browser/pkg/installer/titan_install.lua) publish \
 	  $(call make_shell_quote,$(ABI3_OUTPUT)/browser/pkg) $(call make_shell_quote,$(BROWSER_INSTALL_TREE)) \
 	  $(call make_shell_quote,$(PREFIX)) \
@@ -119,7 +118,7 @@ playground-provider: ## Package one extra playground provider (PROVIDER_NAME, PR
 	  $(PROVIDER_ROOTS)
 
 uninstall-browser-sdk: ## Remove the files browser-sdk installed, keeping other files in their directory
-	$(call make_shell_quote,$(TITAN_LUA)) -E scripts/titan_install.lua uninstall-browser-sdk \
+	$(call make_shell_quote,$(TITAN_INSTALL_TREE)/bin/titan-installer$(BROWSER_EXE_SUFFIX)) uninstall-browser-sdk \
 	  $(call make_shell_quote,$(BROWSER_INSTALL_TREE)) $(TITAN_LIBRARY_VERSION)
 
 # The engines that run the image, and the command that invokes the installed runner.

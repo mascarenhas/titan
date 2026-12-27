@@ -3,7 +3,9 @@
 In Titan 0.7.3 (ABI 3), release source-rock builds and offline self-hosting
 bootstrap are owned by `scripts/abi3.mk`, `scripts/bootstrap_sdk.mjs`,
 `scripts/bootstrap_stage.mjs`, `scripts/pack_source_rocks.mjs`, and
-`scripts/titan_install.lua`:
+`tools/installer.titan`. The `titan` rock depends on Lua only, and
+`titan-browser` on Lua and `titan` only; other Lua rocks serve development
+scripts and tests.
 
 * **Two-rock offline staging (`titan-0.7.3-1.src.rock` and
   `titan-browser-0.7.3-1.src.rock`):** `scripts/pack_source_rocks.mjs` packs
@@ -26,13 +28,18 @@ bootstrap are owned by `scripts/abi3.mk`, `scripts/bootstrap_sdk.mjs`,
     step. A log gets one line per step and per compiled module. The seed prints
     plain `titanc` progress to stderr, which `compilerOutput` reads; a line it
     does not know passes through unchanged, so any seed works.
-  - `install` stages `scripts/titan_install.lua`, `titan-sdk/`,
+  - `install` stages `scripts/titan_install.lua`, `titan-sdk/` (with
+    `bin/titan-installer`),
     `bin/titan-install`, `bin/titan-uninstall`, and `lib/lua/5.5/titan.so`
     (linked with `scripts/titan_support_exports.map` exporting only
     `luaopen_titan`).
-  - `install-browser-sdk` stages the browser `titan-sdk/` plus the decoupled
-    offline `.d.ts` generator (`bin/titan-dts-gen` and
-    `titan-compiler/{dts.lua,path.lua,dts/*.lua}`).
+  - `browser-sdk` also runs `scripts/dts_gen.mjs`, which compiles
+    `titan-dts-gen` with the native `titanc` that is already installed in
+    `TITAN_NATIVE_PREFIX`, `ROCKS_TREE` or `PREFIX`: the portable compiler
+    cannot compile the C sources of LPegLabel for the host.
+  - `install-browser-sdk` stages the browser `titan-sdk/` plus
+    `bin/titan-dts-gen`. On Windows that is a launcher, and the program is
+    `titan-dts-gen-driver.exe` in `titan-sdk/bin`.
   - `bootstrap-full`, `bootstrap-check`, and `bootstrap-update` delegate to
     `scripts/bootstrap_stage.mjs` (never invoked by release installation).
 * **`UV_EXTERN` exports (`scripts/abi3_base.mjs`):** `libuv` is built with
@@ -66,9 +73,9 @@ preserved below for repository development workflows:)*
 
 `Makefile` is the Linux/macOS entry point. `Makefile.win` is the Windows entry
 point for direct builds and for LuaRocks' make backend, which the rockspec
-selects on Windows. LuaRocks owns the compiler's Lua dependencies and
-source-rock deployment on all three platforms. `scripts/abi3.mk`,
-`scripts/browser.mk`, and `scripts/titan_install.lua` hold the ABI 3 build,
+selects on Windows. LuaRocks owns source-rock deployment on all three
+platforms. `scripts/abi3.mk`, `scripts/browser.mk`, and
+`tools/installer.titan` hold the ABI 3 build,
 installation, and rock-tool rules shared across platforms.
 
 This chapter is the canonical home for Lua preparation, the standard-library
@@ -130,9 +137,9 @@ CMake owns libuv incrementality; upstream configure/make owns libbacktrace and
 bundled OpenSSL. Both Makefiles default to `OPENSSL_MODE=system`, which uses an
 installed OpenSSL SDK. The Windows runtime build compiles its nine inputs
 directly. Versioned source acquisition retains checksums and the required
-upstream corrections. On all three platforms, LuaRocks installs `luv` for the
-compiler's worker and subprocess transport; its LuaRocks build uses CMake and
-its own bundled libuv independently of Titan's standard-library libuv archive.
+upstream corrections. `make luarocks-deps` installs `luafilesystem` and
+`luv` for development scripts and tests; the `luv` build uses CMake and its own
+bundled libuv independently of Titan's standard-library libuv archive.
 
 ### Native dependency configuration stamps
 
@@ -479,22 +486,24 @@ minicoro.o titan_path.o ltitanlib.o`); the standard provider does not carry
 
 LuaRocks runs the install pass (`install` with `INST_PREFIX` set, and the
 matching `Makefile.win` target) in the same source directory as the build
-pass; it copies without compiling. Compiler Lua modules go to `INST_LUADIR`,
-the support module to `INST_LIBDIR`, and `titanc`, `titan-install`, and
+pass; it copies without compiling. The support module goes to `INST_LIBDIR`, and `titanc`, `titan-install`, and
 `titan-uninstall` to `INST_BINDIR` (`install-rock-tools`); on Windows the
 compiler entry there is `bin/titanc.exe` → `bin/titanc-driver.exe`, and LuaRocks generates `.bat`
 wrappers for `titan-install` and `titan-uninstall`. The rockspec passes
 `INST_LIBDIR = "$(LIBDIR)"`, so LuaRocks stages the support module in the rock's
 `lib` directory, deploys it to `<tree>/lib/lua/5.5/titan.so`, records it in
 `rock_manifest`, and removes it with the rock like any other native Lua module.
-`scripts/abi3.mk` and `scripts/titan_install.lua` stage the built SDK,
-`target.tpk` packs, and provider pair under `<rock-prefix>/titan-sdk`. The rockspec's
+`scripts/abi3.mk` stages the built SDK, `target.tpk` packs, and provider pair
+under `<rock-prefix>/titan-sdk`. The rockspec's
 `post_install` hook runs `<rock-prefix>/installer/titan_install.lua` by
-absolute path to copy that payload into the canonical SDK locations; it needs no
-source directory, Makefile or compiler. The 0.6 SDK digest bootstrap
-(`publish_sdk_digests`) loads the support module with `package.cpath` set to
-exactly `<tree>/lib/lua/5.5/?.so` (`?.dll` on Windows), which LuaRocks has
-already deployed. On Windows, the copier also deletes the unrecorded
+absolute path. That script uses nothing but Lua and only starts the program that
+does the work, `titan-installer` (`tools/titan_installer.titan` and
+`tools/installer.titan`), from the `titan-sdk` of the rock. The browser rock has
+no program of its own, so its hook starts the one in the tree or in the Lua
+prefix. The program copies the payload into the canonical SDK locations; it needs
+no source directory, Makefile or compiler. On Unix it is static. On Windows it
+loads `titan.dll` from `lib/titan/0.7` beside its own `bin`; the script sets
+`TITAN_PATH_0_7` for that. There, the program also deletes the unrecorded
 `bin/titanc.lua` package-path helper that LuaRocks writes beside a deployed
 `.exe` (only that generated two-line form; see the [Windows compiler
 bootstrap](windows-build.md#runtime-sdk-and-compiler-bootstrap)). Binary rocks
@@ -502,23 +511,24 @@ carry the same payload and copier. The canonical SDK and providers therefore
 stay outside LuaRocks' manifest. The rockspec uses `build.type = "make"` and
 declares no `modules`.
 
-`titan-uninstall` (`scripts/titan_install.lua`) removes `titan-browser` first
+`titan-uninstall` (`installer.uninstall`) removes `titan-browser` first
 when installed in the same tree and then removes all installed `titan` rock
 versions through LuaRocks. Only when that succeeds does it remove the exact
 external Titan files, including the `make browser-sdk`-owned files under
-`lib/titan-browser/<ver>/` for each matching release. In ABI 3, `scripts/titan_install.lua` tracks owned files per pack via
+`lib/titan-browser/<ver>/` for each matching release. In ABI 3, the installer tracks owned files per pack via
 `sdk-files` receipts (tested by
-`spec/compiler/titan/compiler_tests/browser_sdk_test.native.titan` and
-`installer_test.native.titan`); Lua,
+`spec/compiler/titan/compiler_tests/installer_test.native.titan`); Lua,
 LuaRocks, dependency modules, the fork's `lib/browser/`, user archives under
 `lib/titan-browser/<ver>/`, and shared native dependencies remain. Windows
 callers must close processes that use a
-destination DLL before replacing or removing it.
+destination DLL before replacing or removing it. A running program cannot be
+deleted there either, so `titan_install.lua` runs a full uninstall from a copy of
+the installer and its DLLs in a temporary directory. It deletes that directory
+whether the uninstall succeeds or not, and exits with the installer's status.
 
 `make uninstall-browser-sdk PREFIX=<prefix> [ROCKS_TREE=<tree>]` runs
-`scripts/titan_install.lua uninstall-browser-sdk <TITAN_INSTALL_TREE>
-<TITAN_LIBRARY_VERSION>` (with the tree's Lua modules on its paths, as
-`publish` does). `installer.uninstall_browser_sdk` checks every
+`bin/titan-installer uninstall-browser-sdk <TITAN_INSTALL_TREE>
+<TITAN_LIBRARY_VERSION>` from the tree. `installer.uninstall_browser_sdk` checks every
 legacy `installer.browser_sdk_owned` path first and refuses, removing nothing, when
 one is neither a file nor a link (`browser SDK file is not a file: <path>`);
 it then removes those files and prunes `lib/titan-browser/<ver>/` and
@@ -534,8 +544,8 @@ Two path-only receipts, `lib/titan/0.7/sdk-files` and
 `lib/titan-browser/0.7/sdk-files`, list the exact installed SDK files in
 sorted order, relative to the installation root. The receipts name neither
 themselves nor files owned by Lua. The native receipt also covers
-`bin/titanc`, `bin/titanc-driver`, and `libexec/titan/0.7/{llvm-worker,query}`
-(with `.exe` on Windows) when supplied by the retained SDK. The publisher
+`bin/titanc`, `bin/titanc-driver`, `bin/titan-installer`, and
+`libexec/titan/0.7/{llvm-worker,query}` (with `.exe` on Windows) when supplied by the retained SDK. The publisher
 makes those tools executable, but not headers or dSYM contents.
 
 Each pack reserves its nested headers, libraries, sysroot, target manifest,
@@ -581,7 +591,7 @@ The author-facing packaging guide and complete rockspec example live in
   Windows) with `--check-provider`, an explicit `-T native` or `-T browser`,
   and `--target-pack` naming `lib/titan/0.7` or `lib/titan-browser/0.7`
   beneath the recorded tree. These directories supply `target.tpk`.
-  `luv.spawn` receives literal arguments, not a shell command. The installer
+  The compiler receives literal arguments, not a shell command. The installer
   uses the exit status and signal, never the compiler's output as data.
   A single `--provider-root` invocation per target checks the [complete
   provider set](static-compiled-modules.md#checking-complete-providers) in the
@@ -662,7 +672,10 @@ The author-facing packaging guide and complete rockspec example live in
 The W3 bundle is an external release input, not a compiler selected from
 `PATH`. Place `manifest.json` outside the bundle directory. Generate it in
 a trusted staging job, retain the printed SHA-256 in the release lock, and
-use that independent digest to verify the staged copy:
+use that independent digest to verify the staged copy.
+`scripts/bootstrap_sdk.mjs` calls `createSeedManifest` of
+`scripts/seed_integrity.mjs` to write it. An independent implementation in Lua
+writes and checks the same bytes:
 
 ```sh
 lua scripts/seed_manifest.lua create "$bundle" "$manifest"
@@ -755,7 +768,7 @@ selection.
   vendored LPegLabel, llhttp, and SQLite sources and patches; the verified
   `bootstrap/verified/` seed bundle with pinned `SEED_SHA256`; and the
   `scripts/` files referenced by `Makefile`, `Makefile.win`,
-  `scripts/abi3.mk`, `scripts/browser.mk`, and `scripts/titan_install.lua`.
+  `scripts/abi3.mk` and `scripts/browser.mk`.
   There is one standard-library tree: outside `titan/`, `spec/`, and `doc/`,
   no file may be Titan source or share a basename with a file under `titan/`.
 * **Binary rock.** `luarocks pack` copies the retained rock directory and the

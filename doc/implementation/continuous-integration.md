@@ -25,7 +25,7 @@ GitHub-hosted `ubuntu-24.04` runners:
 | Job | Needs | Timeout | Purpose |
 | --- | --- | ---: | --- |
 | `bootstrap-seed` | — | 90 min | Restores or runs the offline 7-stage ABI 3 fixed-point bootstrap (`scripts/bootstrap_stage.mjs full`), verifies `bootstrap/verified/` against `SEED_SHA256`, and uploads `bootstrap-verified` (seed + `distfiles`). |
-| `build-sdk` | `bootstrap-seed` | 45 min | Builds Lua 5.5.1, LuaRocks 3.13.0, pinned external rocks (`luafilesystem`, `luv`, `lpeglabel`, `argparse`), and sequentially builds/publishes the native and browser ABI 3 SDKs (`make all install browser-sdk install-browser-sdk`), uploading `linux-abi3-sdk.tar.gz`. |
+| `build-sdk` | `bootstrap-seed` | 45 min | Builds Lua 5.5.1, LuaRocks 3.13.0, the Lua rocks that scripts and tests use (`luafilesystem`, `luv`), and sequentially builds/publishes the native and browser ABI 3 SDKs (`make all install browser-sdk install-browser-sdk`), uploading `linux-abi3-sdk.tar.gz`. |
 | `build-wasm-llvm` | — | 90 min | Restores or cross-compiles the minimal `wasm32-wasip1` LLVM 23.1.7 + `lldWasm` archive tree, links and audits `llvm-worker.wasm` (`scripts/playground_llvm_worker.mjs`), and uploads `playground-llvm-worker`. |
 | `test-linux-compiler` | `bootstrap-seed`, `build-sdk` | 60 min | Dual-host strict compiler lint (`compiler-lint`, `compiler-browser-lint`), `compiler-test-inventory` (0 dropped), `compiler-test`, and `compiler-browser-test` (Node 26 JSPI with exact-ID parity against `native.ids`). |
 | `test-linux-compiler-host` | `bootstrap-seed`, `build-sdk` | 90 min | Runs `compiler-posix-test`, `compiler-host-test` (with `DISTFILES`), `compiler-ffi-test` (`check_frontend_ffi.mjs` + `check_clang_bridge.mjs`), and `runtime-check`. |
@@ -141,7 +141,7 @@ publishes `bootstrap-verified` and `seed_sha256` (and also support manual
 - Installs Homebrew `llvm` (23.1), `cmake`, `openssl@3`, Node `26.15.0` (JSPI),
   `wasi-sdk` 34 (`arm64-macos`), and Binaryen `version_133` (`arm64-macos`).
 - Prepares Lua 5.5.1, LuaRocks 3.13.0, pinned external rocks, and verified
-  distfiles (`make lua luarocks luarocks-deps luarocks-browser-deps distfiles`).
+  distfiles (`make lua luarocks luarocks-deps distfiles`).
 - Verifies `bootstrap/verified` against `SEED_SHA256`, sequentially builds and
   installs native and browser ABI 3 SDKs (`make all install browser-sdk
   install-browser-sdk`), and runs `compiler-lint`, `compiler-browser-lint`,
@@ -159,7 +159,7 @@ publishes `bootstrap-verified` and `seed_sha256` (and also support manual
   (`x86_64-windows`) and Binaryen `version_133` (`x86_64-windows`) while
   keeping host CLANG64 `clang` first.
 - Prepares Lua 5.5.1, LuaRocks, external rocks, and distfiles via
-  `mingw32-make -f Makefile.win lua luarocks compiler-deps browser-deps distfiles`.
+  `mingw32-make -f Makefile.win lua luarocks compiler-deps distfiles`.
 - Verifies `SEED_SHA256`, sequentially builds and publishes the Windows 5-DLL
   native and browser ABI 3 SDKs (`mingw32-make -f Makefile.win all install
   browser-sdk install-browser-sdk`), checks `titanc.exe --print-root`, and runs
@@ -173,10 +173,10 @@ publishes `bootstrap-verified` and `seed_sha256` (and also support manual
 ## Bundled dependency audit
 
 `.github/workflows/bundled-deps.yml` runs on pull requests touching dependency
-manifests (`Makefile`, `Makefile.win`, `luarocks.lock`, `titan-*.rockspec`,
+manifests (`Makefile`, `Makefile.win`, `titan-*.rockspec`,
 `vendor/**`, `scripts/check_bundled_deps.lua`, `scripts/bootstrap_inputs.tsv`,
 `scripts/build_uwasi_bundle.mjs`) and on a weekly Monday schedule using only
 `lua5.4` and `curl` (zero Python, zero LuaRocks/Busted). Offline runs execute
 `lua5.4 scripts/check_bundled_deps.lua --offline --format json`, verifying
-pin consistency and rockspec union parity; scheduled runs also check upstream
+pin consistency and that the rockspecs need no rock but Titan's own; scheduled runs also check upstream
 releases and sync the rolling tracking issue.

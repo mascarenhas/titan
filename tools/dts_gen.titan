@@ -1,0 +1,749 @@
+--- The command line of titan-dts-gen, which writes Titan browser bindings for
+-- TypeScript declarations. The generator is Lua; see dts_bundle.titan.
+local async = import "async"
+local fs = import "fs"
+local iteration = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local uv = import "uv"
+local dts_bundle = import "dts_bundle"
+
+local const version = "0.7.3"
+
+local const usage = [[
+Usage: titan-dts-gen [-h] [-o <out_dir>] [-m <module>]
+       [--combined-bindings <combined_bindings>] [--no-js] [--check]
+       [-q] [--version] [<input>] ...
+]]
+
+local const help = [[
+
+Generate Titan browser bindings and reflection manifests from TypeScript .d.ts files.
+
+Arguments:
+   input                 Input TypeScript declaration (.d.ts) files.
+
+Options:
+   -h, --help            Show this help message and exit.
+   -o, --out-dir <out_dir>
+                         Output directory. (default: .)
+   -m, --module <module>
+                         Explicit Titan logical module name (single input only).
+   --combined-bindings <combined_bindings>
+                         Write one combined .bindings.mjs merging all input .d.ts files.
+   --no-js               Emit only .browser.titan files (omit .bindings.mjs).
+   --check               Verify files on disk match byte-for-byte without modifying disk.
+   -q, --quiet           Suppress informational lines on stdout.
+   --version             Print Titan version and exit.
+]]
+
+-- Ends the program with an exit status, after it said why.
+local record Exit
+  const code: integer
+end
+
+local function complain(text: string)
+  os.stderr:write(text .. "\n")
+end
+
+-- 1: the input or the output is wrong; 2: usage, or a file cannot be used.
+local function fail(code: integer, message: string)
+  complain("titan-dts-gen: " .. message)
+  raise Exit(code)
+end
+
+local function misuse(message: string)
+  complain("titan-dts-gen: " .. message)
+  os.stderr:write(usage)
+  raise Exit(2)
+end
+
+local function reason(raised: value): string
+  if raised is async.OperationError then return (raised as async.OperationError).message end
+  if raised is string then return raised as string end
+  return "unexpected error"
+end
+
+-- Arguments
+
+local record Options
+  const inputs: {string}
+  out_dir: string
+  module_name: string?
+  combined: string?
+  no_js: boolean
+  check: boolean
+  quiet: boolean
+  version: boolean
+end
+
+local function parse(args: {string}): Options
+  const options = Options({}, ".", nil, nil, false, false, false, false)
+  local at = 1
+  -- `attached` is the argument that came with the option, as in `-oDIR`.
+  const argument = function(name: string, attached: string?): string
+    if attached then return attached end
+    const following? = args[at]
+    if at > #args or not following or (#following > 1 and strings.sub(following, 1, 1) == "-") then
+      misuse("option '" .. name .. "' requires an argument")
+    end
+    at = at + 1
+    return following or ""
+  end
+  -- Returns whether the option took what was attached to it.
+  const accept = function(name: string, attached: string?): boolean
+    if name == "-o" or name == "--out-dir" then options.out_dir = argument(name, attached); return true end
+    if name == "-m" or name == "--module" then options.module_name = argument(name, attached); return true end
+    if name == "--combined-bindings" then options.combined = argument(name, attached); return true end
+    if name == "-h" or name == "--help" then
+      os.stdout:write(usage .. help)
+      raise Exit(0)
+    elseif name == "-q" or name == "--quiet" then options.quiet = true
+    elseif name == "--no-js" then options.no_js = true
+    elseif name == "--check" then options.check = true
+    elseif name == "--version" then options.version = true
+    else misuse("unknown option '" .. name .. "'") end
+    return false
+  end
+  local positional = false
+  while at <= #args do
+    const word = args[at]
+    at = at + 1
+    if positional or #word < 2 or strings.sub(word, 1, 1) ~= "-" then
+      options.inputs[#options.inputs + 1] = word
+    elseif word == "--" then positional = true
+    elseif strings.sub(word, 1, 2) == "--" then
+      const parts? = strings.match(word, [[^(--[^=]*)=((?:.|\n)*)$]])
+      if not parts then accept(word, nil)
+      elseif not accept(parts:group(1) or word, parts:group(2) or "") then
+        misuse("option '" .. (parts:group(1) or word) .. "' does not take arguments")
+      end
+    else
+      local letter = 2
+      while letter <= #word do
+        local attached: string? = nil
+        if letter < #word then attached = strings.sub(word, letter + 1) end
+        if accept("-" .. strings.sub(word, letter, letter), attached) then break end
+        letter = letter + 1
+      end
+    end
+  end
+  return options
+end
+
+local function check_options(options: Options)
+  if #options.inputs == 0 then misuse("at least one input .d.ts file is required") end
+  const module_name?, combined? = options.module_name, options.combined
+  if module_name and #options.inputs > 1 then
+    fail(2, "--module may only be used with a single input .d.ts file")
+  end
+  if module_name == "" then fail(2, "--module cannot be empty") end
+  if options.out_dir == "" then fail(2, "--out-dir cannot be empty") end
+  if combined == "" then fail(2, "--combined-bindings cannot be empty") end
+  if options.no_js and combined then fail(2, "--combined-bindings cannot be combined with --no-js") end
+end
+
+-- Files. Names that we compare are absolute, with slashes and without links.
+
+local function windows(): boolean
+  return path.separator == "\\"
+end
+
+local function fold(name: string): string
+  if windows() then return strings.lower(name) end
+  return name
+end
+
+local function stat(name: string): fs.Stat?
+  return fs.stat(name)
+catch
+  return nil
+end
+
+local function lstat(name: string): fs.Stat?
+  return fs.lstat(name)
+catch
+  return nil
+end
+
+local function kind(name: string): string?
+  const found? = lstat(name)
+  if found then return found.kind end
+  return nil
+end
+
+local function list(name: string): {string}
+  return fs.list(name)
+catch
+  return {}
+end
+
+local function trim_slashes(name: string): string
+  local last = #name
+  while last > 1 and strings.byte(name, last) == 47 do last = last - 1 end
+  if windows() and last == 2 and #name > 2 and strings.byte(name, 2) == 58 then last = 3 end
+  return strings.sub(name, 1, last)
+end
+
+local function join_slash(directory: string, name: string): string
+  if strings.sub(directory, -1) == "/" then return directory .. name end
+  return directory .. "/" .. name
+end
+
+-- The name of `candidate` inside `root`, or nil if it is not inside.
+local function relative_under(root: string, candidate: string): string?
+  const outer = join_slash(trim_slashes(root), "")
+  const inner = trim_slashes(candidate)
+  if #inner > #outer and fold(strings.sub(inner, 1, #outer)) == fold(outer) then
+    return strings.sub(inner, #outer + 1)
+  end
+  return nil
+end
+
+local function realpath(name: string): string?
+  return trim_slashes(path.to_slash(fs.realpath(name)))
+catch
+  return nil
+end
+
+local function absolute(cwd: string, name: string): string
+  return path.normalize(path.is_absolute(name) and name or path.join(cwd, name))
+end
+
+-- Resolve links in the part of a path that exists.
+local function canonical(cwd: string, name: string): string
+  const full = absolute(cwd, name)
+  local current = full
+  local missing = ""
+  while true do
+    const real? = realpath(current)
+    if real then
+      if missing == "" then return real end
+      return trim_slashes(join_slash(real, missing))
+    end
+    const directory, leaf = path.split(current)
+    const outer = path.normalize(directory)
+    if outer == current then return trim_slashes(path.to_slash(full)) end
+    if leaf ~= "" then missing = missing == "" and leaf or leaf .. "/" .. missing end
+    current = outer
+  end
+end
+
+local function make_directory(name: string)
+  const directory = path.normalize(name)
+  const found? = stat(directory)
+  if found then
+    if found.kind ~= "directory" then fail(2, "path exists and is not a directory: " .. directory) end
+    return
+  end
+  const outer = path.dirname(directory)
+  if outer ~= directory then make_directory(outer) end
+  do
+    fs.mkdir(directory)
+  catch
+    const other? = stat(directory)
+    if not other or other.kind ~= "directory" then
+      fail(2, "cannot create directory '" .. directory .. "': " .. reason(error))
+    end
+  end
+end
+
+local union Contents
+  bytes(string)
+  too_big()
+end
+
+-- The file may grow while we read it.
+local function read_bounded(name: string, limit: integer): Contents
+  const file = fs.open(name, "r")
+  defer file:close()
+  const out = strings.writer()
+  defer out:close()
+  local size = 0
+  while true do
+    const chunk? = file:read()
+    if not chunk then return Contents.bytes(out:drain()) end
+    size = size + #chunk
+    if size > limit then return Contents.too_big() end
+    out:write(chunk)
+  end
+end
+
+local function first_line(name: string): string?
+  const file = fs.open(name, "r")
+  defer file:close()
+  const text = file:read(256) or ""
+  local last = (strings.find(text, "\n") or #text + 1) - 1
+  if strings.byte(text, last) == 13 then last = last - 1 end
+  return strings.sub(text, 1, last)
+catch
+  return nil
+end
+
+local function attempt(operation: function(uv.fs_t): integer): integer
+  const request = uv.fs_t()
+  const status = operation(request)
+  uv.fs_req_cleanup(request)
+  return status
+end
+
+local function check_write(status: integer, action: string, name: string)
+  if status < 0 then fail(2, "cannot " .. action .. " '" .. name .. "': " .. uv.strerror(status)) end
+end
+
+-- Create a sibling of `name` that did not exist.
+local function create_sibling(name: string, mode: integer): (string, integer)
+  const flags = (uv.FS_O_WRONLY or 0) | (uv.FS_O_CREAT or 0) | (uv.FS_O_EXCL or 0)
+  for number = 1, 32 do
+    const sibling = name .. ".titan-dts-" .. os.pid() .. "-" .. (uv.hrtime() & 0xffffffff) .. "-" .. number
+    const file = attempt(function(request: uv.fs_t): integer
+      return uv.fs_open(nil, request, sibling, flags, mode)
+    end)
+    if file ~= uv.EEXIST then
+      check_write(file, "create temporary file for", name)
+      return sibling, file
+    end
+  end
+  fail(2, "cannot create temporary file for '" .. name .. "'")
+  return "", -1
+end
+
+-- Replace a file at once, or leave it as it was. A new file gets the permissions
+-- that the user's umask allows, and an old one keeps its own.
+local function write_atomic(name: string, data: string)
+  local mode: integer? = nil
+  const existing? = lstat(name)
+  if existing and existing.kind == "file" and not windows() then mode = existing.mode & 511 end
+  const sibling, file = create_sibling(name, mode or 438)
+  local open, renamed = true, false
+  defer do
+    if open then attempt(function(request: uv.fs_t): integer return uv.fs_close(nil, request, file) end) end
+    if not renamed then attempt(function(request: uv.fs_t): integer return uv.fs_unlink(nil, request, sibling) end) end
+  end
+  local offset = 0
+  while offset < #data do
+    const rest = uv.buf_t.from_string(offset == 0 and data or strings.sub(data, offset + 1))
+    const written = attempt(function(request: uv.fs_t): integer
+      return uv.fs_write(nil, request, file, {rest}, offset)
+    end)
+    check_write(written, "write", name)
+    if written == 0 then fail(2, "cannot write '" .. name .. "': short write") end
+    offset = offset + written
+  end
+  if mode then
+    const wanted: integer = mode
+    check_write(attempt(function(request: uv.fs_t): integer
+      return uv.fs_fchmod(nil, request, file, wanted)
+    end), "preserve permissions on", name)
+  end
+  open = false
+  check_write(attempt(function(request: uv.fs_t): integer return uv.fs_close(nil, request, file) end),
+              "close temporary file for", name)
+  check_write(attempt(function(request: uv.fs_t): integer return uv.fs_rename(nil, request, sibling, name) end),
+              "replace", name)
+  renamed = true
+end
+
+-- The generator
+
+-- What Lua returned: tables, and lists as tables with integer keys.
+local type Table = {string: value}
+local type List = {integer: value}
+
+local record Generator
+  local const dts: Table
+end
+
+local function open_generator(source: string): Generator
+  const loaded, problem? = dts_bundle.load(source)
+  if problem then raise problem end
+  return Generator(loaded as Table)
+end
+
+local function text(table: Table, name: string): string
+  return table[name] as string
+end
+
+local function each(table: value, visit: function(Table))
+  if table == nil then return end
+  const items = table as List
+  for i = 1, #items do visit(items[i] as Table) end
+end
+
+local function Generator:format(diagnostic: Table): string
+  return (self.dts["format_diagnostic"] as function(Table): string)(diagnostic)
+end
+
+-- Report what the generator found wrong, if anything.
+local function Generator:check(result: Table)
+  local count = 0
+  each(result["diagnostics"], function(diagnostic: Table)
+    count = count + 1
+    complain(self:format(diagnostic))
+  end)
+  if count > 0 then raise Exit(1) end
+end
+
+local function Generator:reject(name: string, message: string)
+  const diagnostic: Table = {["path"] = name, ["line"] = 1, ["col"] = 1, ["message"] = message}
+  complain(self:format(diagnostic))
+  raise Exit(1)
+end
+
+local function Generator:owns(name: string, javascript: boolean): boolean
+  const line? = first_line(name)
+  if not line then return false end
+  const test = self.dts[javascript and "is_generator_owned_js" or "is_generator_owned_titan"]
+  return (test as function(string): value)(line) == true
+end
+
+-- What the generator calls each input. Clean relative paths stay as given.
+-- Otherwise use the paths below the directory that contains all inputs.
+local function logical_paths(cwd: string, inputs: {string}): {string}
+  const result: {string} = {}
+  local clean = true
+  for i = 1, #inputs do
+    result[i] = path.to_slash(path.normalize(inputs[i]))
+    if path.is_absolute(inputs[i]) or strings.match(result[i], [[^(?:\.{0,2}|\.\./.*)$]]) then clean = false end
+  end
+  if clean then return result end
+  const parts: {{string}} = {}
+  local common = #inputs[1] + #cwd
+  for i = 1, #inputs do
+    const segments: {string} = {}
+    for segment in strings.split(path.to_slash(absolute(cwd, inputs[i])), "/") do
+      if segment ~= "" then segments[#segments + 1] = segment end
+    end
+    parts[i] = segments
+    local shared = 0
+    while shared < common and shared < #segments - 1 and
+          fold(segments[shared + 1]) == fold(parts[1][shared + 1]) do
+      shared = shared + 1
+    end
+    common = shared
+  end
+  for i = 1, #inputs do
+    local name = ""
+    for j = common + 1, #parts[i] do name = name == "" and parts[i][j] or name .. "/" .. parts[i][j] end
+    result[i] = name
+  end
+  return result
+end
+
+-- One run
+
+local record Run
+  local const options: Options
+  local const generator: Generator
+  local const cwd: string
+  local out_dir: string
+  -- Inputs by folded canonical path.
+  local const inputs: {string: string}
+end
+
+local function Run:read_inputs(): List
+  const names = self.options.inputs
+  const logical = logical_paths(self.cwd, names)
+  const file_limit = self.generator.dts["MAX_FILE_BYTES"] as integer
+  const project_limit = self.generator.dts["MAX_PROJECT_BYTES"] as integer
+  const result: List = {}
+  local total = 0
+  for i = 1, #names do
+    const found? = stat(names[i])
+    if not found or found.kind ~= "file" then fail(2, "cannot read input file '" .. names[i] .. "'") end
+    local limit = project_limit - total
+    if file_limit <= limit then limit = file_limit end
+    local source = ""
+    do
+      case read_bounded(names[i], limit)
+      when bytes(contents) then source = contents
+      when too_big() then
+        if limit < file_limit then
+          self.generator:reject(logical[i], "aggregate .d.ts project size exceeds maximum (" .. project_limit .. " bytes)")
+        end
+        self.generator:reject(logical[i], "declaration file exceeds maximum size (" .. file_limit .. " bytes)")
+      end
+    catch
+      if error is Exit then raise end
+      fail(2, "cannot read input file '" .. names[i] .. "': " .. reason(error))
+    end
+    total = total + #source
+    self.inputs[fold(canonical(self.cwd, names[i]))] = names[i]
+    const input: Table = {["path"] = logical[i], ["source"] = source, ["module_override"] = self.options.module_name}
+    result[i] = input
+  end
+  return result
+end
+
+-- Where `--combined-bindings` goes, relative to the output directory.
+local function Run:combined_path(): string?
+  const name? = self.options.combined
+  if not name then return nil end
+  const real = canonical(self.cwd, path.is_absolute(name) and name or join_slash(self.out_dir, name))
+  const relative? = relative_under(self.out_dir, real)
+  if not relative then
+    fail(1, "--combined-bindings '" .. name .. "' escapes --out-dir '" .. self.options.out_dir .. "'")
+    return nil
+  end
+  const input? = self.inputs[fold(real)]
+  if input then fail(1, "--combined-bindings '" .. relative .. "' collides with input file '" .. input .. "'") end
+  return relative
+end
+
+-- The file behind an output path. Links must not lead out of the output
+-- directory, or make two outputs one file. `seen` has the outputs so far.
+local function Run:destination(relative: string, seen: {string: string}): string
+  const full = path.from_slash(join_slash(self.out_dir, relative))
+  const directory, leaf = path.split(full)
+  const link = kind(full) == "symlink"
+  local target = join_slash(canonical(self.cwd, directory), leaf)
+  if link then target = realpath(full) or target end
+  if not relative_under(self.out_dir, target) then
+    fail(1, "output path '" .. relative .. "' escapes --out-dir '" .. self.options.out_dir .. "'")
+  end
+  if link then fail(1, "refusing to use symlinked output path '" .. relative .. "'") end
+  const key = fold(target)
+  const input? = self.inputs[key]
+  if input then fail(1, "output path '" .. relative .. "' collides with input file '" .. input .. "'") end
+  const other? = seen[key]
+  if other and other ~= relative then
+    fail(1, "output path '" .. relative .. "' aliases physical destination of '" .. other .. "'")
+  end
+  seen[key] = relative
+  return target
+end
+
+-- Identifies a directory, however it was reached.
+local function identity(name: string, found: fs.Stat): string
+  if found.device ~= 0 or found.inode ~= 0 then return found.device .. ":" .. found.inode end
+  return "path:" .. fold(realpath(name) or trim_slashes(path.to_slash(name)))
+end
+
+-- Files that matter to the plan and exist: "generated" for a planned output that
+-- we wrote before, "user" for any other. The generator refuses to touch those.
+local record Survey
+  local const run: Run
+  -- Whether each planned output is JavaScript.
+  local const planned: {string: boolean}
+  local const found: {string: string}
+end
+
+local function Survey:native(relative: string): string
+  return path.from_slash(join_slash(self.run.out_dir, relative))
+end
+
+local function Survey:inspect(relative: string, javascript: boolean)
+  const name = self:native(relative)
+  const existing? = kind(name)
+  if not existing then return end
+  const ours = existing == "file" and self.run.generator:owns(name, javascript)
+  self.found[relative] = ours and "generated" or "user"
+end
+
+-- Modules and bindings beside a planned output.
+local function Survey:siblings(directory: string)
+  const names = list(directory == "" and path.from_slash(self.run.out_dir) or self:native(directory))
+  for i = 1, #names do
+    const child = directory == "" and names[i] or directory .. "/" .. names[i]
+    if self.planned[child] == nil and
+       strings.match(names[i], self.run.options.no_js and "[.]titan$" or "[.](?:titan|bindings[.]mjs)$") then
+      self.found[child] = "user"
+    end
+  end
+end
+
+-- Whatever is in a directory with the name of a planned module.
+local function Survey:tree(stem: string)
+  const top = self:native(stem)
+  const outside = function(name: string): boolean
+    const real? = realpath(name)
+    return not real or not relative_under(self.run.out_dir, real)
+  end
+  const top_kind? = kind(top)
+  if top_kind ~= "directory" and top_kind ~= "symlink" then return end
+  const target? = stat(top)
+  const root? = stat(path.from_slash(self.run.out_dir))
+  const visited: {string: boolean} = {}
+  if root then visited[identity(path.from_slash(self.run.out_dir), root)] = true end
+  if not target or target.kind ~= "directory" or outside(top) or visited[identity(top, target)] then
+    self.found[stem .. "/."] = "user"
+    return
+  end
+  visited[identity(top, target)] = true
+  const pending: {string} = {stem}
+  while #pending > 0 do
+    const directory = pending[#pending]
+    pending[#pending] = nil
+    const names = list(self:native(directory))
+    for i = 1, #names do
+      const child = directory .. "/" .. names[i]
+      const name = self:native(child)
+      const link = kind(name) == "symlink"
+      const inside? = stat(name)
+      if inside and inside.kind == "directory" then
+        const id = identity(name, inside)
+        if not visited[id] and not (link and outside(name)) then
+          visited[id] = true
+          pending[#pending + 1] = child
+        elseif link then self.found[child] = "user" end
+      elseif self.planned[child] == nil and not strings.match(names[i], "[.]d[.]ts$") then
+        self.found[child] = "user"
+      end
+    end
+    if #names == 0 and not self.found[directory] then self.found[directory .. "/."] = "user" end
+  end
+end
+
+local function survey(run: Run, entries: value, combined: string?): {string: string}
+  const result = Survey(run, {}, {})
+  const directories: {string: boolean}, stems: {string: boolean} = {[""] = true}, {}
+  const plan = function(relative: string, javascript: boolean)
+    result.planned[relative] = javascript
+    local slash = #relative
+    while slash > 0 do
+      if strings.byte(relative, slash) == 47 then directories[strings.sub(relative, 1, slash - 1)] = true end
+      slash = slash - 1
+    end
+  end
+  each(entries, function(entry: Table)
+    plan(text(entry, "titan_path"), false)
+    const javascript = entry["js_path"]
+    if not run.options.no_js and javascript ~= nil then plan(javascript as string, true) end
+    stems[strings.gsub(text(entry, "modname"), "[.]", function(_: string): string return "/" end)] = true
+  end)
+  if combined then plan(combined, true) end
+  for relative, javascript in iteration.pairs(result.planned) do result:inspect(relative, javascript) end
+  for directory in iteration.pairs(directories) do result:siblings(directory) end
+  for stem in iteration.pairs(stems) do result:tree(stem) end
+  return result.found
+end
+
+local record Output
+  const relative: string
+  const target: string
+  const contents: string
+end
+
+local function sort_outputs(outputs: {Output})
+  for i = 2, #outputs do
+    const output = outputs[i]
+    local j = i - 1
+    while j >= 1 and output.relative < outputs[j].relative do
+      outputs[j + 1] = outputs[j]
+      j = j - 1
+    end
+    outputs[j + 1] = output
+  end
+end
+
+local function Run:outputs(result: Table, combined: string?): {Output}
+  const outputs: {Output} = {}
+  const names: {string: boolean}, seen: {string: string} = {}, {}
+  const add = function(relative: string, contents: string)
+    if names[relative] then fail(1, "duplicate output path '" .. relative .. "'") end
+    names[relative] = true
+    outputs[#outputs + 1] = Output(relative, self:destination(relative, seen), contents)
+  end
+  const add_all = function(files: value)
+    if files == nil then return end
+    for relative, contents in iteration.pairs(files as {string: string}) do add(relative, contents) end
+  end
+  add_all(result["files"])
+  if not self.options.no_js then
+    add_all(result["bindings"])
+    if combined then add(combined, text(result, "combined_bindings")) end
+  end
+  sort_outputs(outputs)
+  return outputs
+end
+
+local function Run:check(outputs: {Output})
+  local drifted = false
+  for i = 1, #outputs do
+    const output = outputs[i]
+    const name = path.from_slash(output.target)
+    local problem: string? = nil
+    if kind(name) ~= "file" then problem = "missing"
+    else
+      case read_bounded(name, #output.contents)
+      when bytes(contents) then if contents ~= output.contents then problem = "out-of-date" end
+      when too_big() then problem = "out-of-date"
+      end
+    catch
+      fail(2, "cannot read '" .. output.relative .. "': " .. reason(error))
+    end
+    if problem then
+      complain("titan-dts-gen: " .. problem .. " generated file: " .. output.relative)
+      drifted = true
+    end
+  end
+  if drifted then raise Exit(1) end
+  if not self.options.quiet then os.stdout:write("titan-dts-gen: " .. #outputs .. " file(s) up to date\n") end
+end
+
+local function Run:write(outputs: {Output})
+  const directory = absolute(self.cwd, self.options.out_dir)
+  make_directory(directory)
+  self.out_dir = canonical(self.cwd, directory)
+  const seen: {string: string} = {}
+  for i = 1, #outputs do
+    const output = outputs[i]
+    make_directory(path.dirname(path.from_slash(output.target)))
+    -- Look again now that the directories exist.
+    const name = path.from_slash(self:destination(output.relative, seen))
+    const existing? = kind(name)
+    if existing and existing ~= "file" then
+      fail(1, "refusing to overwrite non-regular file '" .. output.relative .. "'")
+    end
+    write_atomic(name, output.contents)
+    if not self.options.quiet then os.stdout:write("wrote " .. output.relative .. "\n") end
+  end
+end
+
+local function generate(options: Options, source: string)
+  const cwd = fs.pwd()
+  const directory = absolute(cwd, options.out_dir)
+  const existing? = stat(directory)
+  if existing and existing.kind ~= "directory" then
+    fail(2, "--out-dir '" .. options.out_dir .. "' exists and is not a directory")
+  end
+  const generator = open_generator(source)
+  const run = Run(options, generator, cwd, canonical(cwd, directory), {})
+  const inputs = run:read_inputs()
+  const combined? = run:combined_path()
+  const settings: Table = {["no_js"] = options.no_js, ["combined_bindings"] = combined}
+  -- Plan first: it says which files we have to look at.
+  const plan = (generator.dts["plan_project"] as function(List, value, Table): Table)(inputs, nil, settings)
+  generator:check(plan)
+  const seen: {string: string} = {}
+  each(plan["entries"], function(entry: Table)
+    run:destination(text(entry, "titan_path"), seen)
+    const javascript = entry["js_path"]
+    if not options.no_js and javascript ~= nil then run:destination(javascript as string, seen) end
+  end)
+  if combined then run:destination(combined, seen) end
+  local found: {string: string} = {}
+  if existing then found = survey(run, plan["entries"], combined) end
+  const compile = generator.dts["compile_project"] as function(List, {string: string}, Table): Table
+  const result = compile(inputs, found, settings)
+  generator:check(result)
+  const outputs = run:outputs(result, combined)
+  if options.check then run:check(outputs) else run:write(outputs) end
+end
+
+--- Run the command. `source` is the text of the generator.
+function run(args: {string}, source: string): integer
+  const options = parse(args)
+  if options.version then
+    os.stdout:write("titan-dts-gen " .. version .. "\n")
+    return 0
+  end
+  check_options(options)
+  generate(options, source)
+  return 0
+catch
+  if error is Exit then return (error as Exit).code end
+  complain("titan-dts-gen: " .. reason(error))
+  return 1
+end

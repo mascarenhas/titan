@@ -23,6 +23,7 @@ import {
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { dtsBundle } from './dts_gen.mjs';
 import { auditWorkerWasm, buildPlaygroundLlvmWorker } from './playground_llvm_worker.mjs';
 import { providerSupport } from './provider_support.mjs';
 import { parseBrowserTargetPack } from '../titan-runtime/playground/llvm_worker.mjs';
@@ -32,17 +33,6 @@ const BUILD_MARKER = '.playground-build';
 const OUT_MARKER = '.playground-bundle';
 const PROVIDER_MARKER = '.playground-provider';
 const PROVIDER_STAGE = '.titan.a.gz.stage';
-
-const DTS_MODULES = [
-  ['titan-compiler.dts.naming', 'titan-compiler/dts/naming.lua'],
-  ['titan-compiler.dts.jsdoc', 'titan-compiler/dts/jsdoc.lua'],
-  ['titan-compiler.dts.lexer', 'titan-compiler/dts/lexer.lua'],
-  ['titan-compiler.dts.parser', 'titan-compiler/dts/parser.lua'],
-  ['titan-compiler.dts.lower', 'titan-compiler/dts/lower.lua'],
-  ['titan-compiler.dts.emit_titan', 'titan-compiler/dts/emit_titan.lua'],
-  ['titan-compiler.dts.emit_js', 'titan-compiler/dts/emit_js.lua'],
-  ['titan-compiler.dts', 'titan-compiler/dts.lua'],
-];
 
 const BROWSER_JS_COMPANIONS = [
   'titan-browser.mjs',
@@ -349,28 +339,7 @@ export function publishGzipAtomic(rawBytes, stagePath, destPath, expectedSha256)
 }
 
 export function buildDtsBundle(repoDir) {
-  const parts = [];
-  parts.push('-- Bundled trusted pure-Lua Titan offline .d.ts bindgen (loaded inside playground_runner.wasm).');
-  parts.push('local __preload = {}');
-  parts.push('local __loaded = {}');
-  parts.push('__preload["lpeglabel"] = function() return __titan_lpeglabel end');
-  parts.push('function require(name)');
-  parts.push('  local hit = __loaded[name]');
-  parts.push('  if hit ~= nil then return hit end');
-  parts.push('  local loader = __preload[name]');
-  parts.push('  if not loader then error("dts bundle cannot require: " .. tostring(name), 2) end');
-  parts.push('  local res = loader(name)');
-  parts.push('  if res == nil then res = true end');
-  parts.push('  __loaded[name] = res');
-  parts.push('  return res');
-  parts.push('end');
-  for (const [modName, relPath] of DTS_MODULES) {
-    const src = readFileSync(join(repoDir, relPath), 'utf8');
-    parts.push(`__preload[${JSON.stringify(modName)}] = function()`);
-    parts.push(src);
-    parts.push('end');
-  }
-  parts.push(`
+  return dtsBundle(repoDir, `
 local dts = require("titan-compiler.dts")
 local function pack_frame(list)
   local chunks = { string.pack("<I4", #list) }
@@ -461,7 +430,6 @@ return function(req_bytes)
   return pack_frame(out)
 end
 `);
-  return parts.join('\n') + '\n';
 }
 
 function tryLstat(p) {

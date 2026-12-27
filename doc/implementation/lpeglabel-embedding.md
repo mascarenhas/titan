@@ -427,9 +427,9 @@ image](multi-module-libraries.md#reserved-titan-and-the-standard-library-image).
 No `lpeglabel.so`, `relabel.lua`, child DSO, or extra Lua file is installed for
 `titan.peg`.
 
-The rockspec's `lpeglabel >= 1.6.2` dependency serves only the compiler's own
-parser. It is independent of the vendored engine: a deployed `titan.peg`
-pattern never dynamically links to or requires the external module.
+`titan-dts-gen` compiles the same sources into its own executable for the Lua
+code of the `.d.ts` generator (`tools/dts_bundle.titan`). No Titan program or rock
+uses the external `lpeglabel` module; only tests of that Lua code do.
 
 Validation:
 

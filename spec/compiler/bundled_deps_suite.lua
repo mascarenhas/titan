@@ -169,10 +169,7 @@ test("passes offline parity against the live 0.7.3 repository pins", function()
     table.sort(names)
     check.same({ "libbacktrace", "libuv", "llhttp", "lpeglabel", "openssl", "sqlite3", "uwasi" }, names)
     check.is_nil(pins.bundled.minicoro)
-    check.is_nil(pins.luarocks_lock.inspect)
-    check.truthy(pins.luarocks_lock.luv)
-    check.truthy(pins.luarocks_lock.lpeglabel)
-    check.truthy(pins.luarocks_lock.argparse)
+    check.same({ luafilesystem = "1.9.0-1", luv = "1.53.0-1" }, pins.development_rocks)
 end)
 
 test("merges matching titan-browser rockspec and ignores unrelated titan-* rockspecs", function()
@@ -208,12 +205,12 @@ test("merges matching titan-browser rockspec and ignores unrelated titan-* rocks
     raw_assert(ok, err)
 end)
 
-test("detects mismatched Windows TSV and uwasi commit pins", function()
+test("detects mismatched pins and a rockspec that needs a rock", function()
     local root = new_tempdir()
     local ok, err = pcall(function()
         local files_to_copy = {
             "Makefile",
-            "luarocks.lock",
+            "Makefile.win",
             "vendor/windows-native/dependencies.tsv",
             "vendor/libbacktrace/dependencies.tsv",
             "vendor/lpeglabel/UPSTREAM.md",
@@ -239,14 +236,21 @@ test("detects mismatched Windows TSV and uwasi commit pins", function()
             "const UPSTREAM = '[0-9a-f]+';",
             "const UPSTREAM = '" .. string.rep("0", 40) .. "';", 1))
 
+        write_text(root .. "/Makefile.win", (read_text("Makefile.win"):gsub("luv 1%.53%.0%-1", "luv 1.52.0-1")))
+        write_text(root .. "/" .. br_name, (read_text(br_name):gsub('"lua ~> 5%.5"', '%0, "argparse == 0.7.2-1"')))
+
         local _, errors = mod.load_repo_pins(root)
-        local saw_libuv, saw_uwasi = false, false
+        local saw_libuv, saw_uwasi, saw_luv, saw_argparse = false, false, false, false
         for _, e in ipairs(errors) do
             if e:find("libuv:", 1, true) then saw_libuv = true end
             if e:find("uwasi:", 1, true) then saw_uwasi = true end
+            if e:find("luv: Makefile installs 1.53.0-1 but Makefile.win 1.52.0-1", 1, true) then saw_luv = true end
+            if e:find('depends on "argparse"', 1, true) then saw_argparse = true end
         end
         check.is_true(saw_libuv)
         check.is_true(saw_uwasi)
+        check.is_true(saw_luv)
+        check.is_true(saw_argparse)
     end)
     rm_rf(root)
     raw_assert(ok, err)
@@ -309,8 +313,7 @@ test("classifies end-to-end statuses and OpenSSL 4.* track", function()
 
     check.equal("outdated", rockspec.luv.status)
     check.equal("1.53.1-0", rockspec.luv.latest)
-    check.equal("up-to-date", rockspec.argparse.status)
-    check.equal("up-to-date", rockspec.lpeglabel.status)
+    check.equal("up-to-date", rockspec.luafilesystem.status)
     check.equal("tracked", rockspec.example.status)
     check.equal("2.3.0-1", rockspec.example.latest)
 

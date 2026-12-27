@@ -18,9 +18,7 @@ description = {
 }
 supported_platforms = { "linux", "macosx", "windows" }
 dependencies = {
-   "lua ~> 5.5",
-   "luafilesystem >= 1.9.0",
-   "luv >= 1.52.1"
+   "lua ~> 5.5"
 }
 hooks = {
    post_install = '"$(LUA)" "$(PREFIX)/installer/titan_install.lua" publish "$(PREFIX)" "$(SCRIPTS_DIR)/.." "$(LUA_DIR)" "$(LUA_BINDIR)/luarocks"',

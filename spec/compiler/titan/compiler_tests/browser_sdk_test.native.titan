@@ -293,53 +293,6 @@ function test_browser_sdk_abi3_targets_layout_uninstall_and_portable_peer(_: tes
     end
   end
 
-  -- L435: scripts/titan_install.lua uninstall-browser-sdk removes only owned browser SDK files
-  -- (both 0.7 sdk-files pack receipt and legacy 0.6 browser_sdk_owned), preserves user app.a,
-  -- cleans empty dirs on second run, and refuses directory-at-owned-file before deleting anything.
-  run_clean_lua([[
-local installer = dofile(REPO .. "/scripts/titan_install.lua")
--- 0.7 pack-receipt path (lib/titan-browser/0.7/sdk-files):
-local root7 = WORK .. "/uninst7"
-local bdir7 = root7 .. "/lib/titan-browser/0.7"
-write_bytes(bdir7 .. "/target.tpk", "tpk")
-write_bytes(bdir7 .. "/titan.a", "arch")
-write_bytes(bdir7 .. "/sdk-files", "lib/titan-browser/0.7/target.tpk\nlib/titan-browser/0.7/titan.a\n")
-write_bytes(bdir7 .. "/app.a", "user archive")
-assert(installer.uninstall_browser_sdk(root7, "0.7") == true)
-assert(lfs.symlinkattributes(bdir7 .. "/target.tpk") == nil)
-assert(lfs.symlinkattributes(bdir7 .. "/titan.a") == nil)
-assert(lfs.symlinkattributes(bdir7 .. "/sdk-files") == nil)
-assert(read_bytes(bdir7 .. "/app.a") == "user archive")
--- 0.7 refusal: directory at an owned inventory path fails before deleting anything.
-write_bytes(bdir7 .. "/target.tpk", "tpk-keep")
-mkdir_p(bdir7 .. "/titan.a")
-write_bytes(bdir7 .. "/sdk-files", "lib/titan-browser/0.7/target.tpk\nlib/titan-browser/0.7/titan.a\n")
-local ok7, err7 = pcall(installer.uninstall_browser_sdk, root7, "0.7")
-assert(not ok7 and tostring(err7):find("not an ordinary file", 1, true), tostring(err7))
-assert(read_bytes(bdir7 .. "/target.tpk") == "tpk-keep")
--- Legacy 0.6 browser_sdk_owned path:
-local root = WORK .. "/uninst6"
-local bdir = root .. "/lib/titan-browser/0.6"
-for _, name in ipairs(installer.browser_sdk_owned) do
-  write_bytes(bdir .. "/" .. name, name)
-end
-write_bytes(bdir .. "/app.a", "user archive")
-assert(installer.uninstall_browser_sdk(root, "0.6") == true)
-for _, name in ipairs(installer.browser_sdk_owned) do
-  assert(lfs.symlinkattributes(bdir .. "/" .. name) == nil, "left behind: " .. name)
-end
-assert(read_bytes(bdir .. "/app.a") == "user archive")
-assert(os.remove(bdir .. "/app.a"))
-assert(installer.uninstall_browser_sdk(root, "0.6") == true)
-assert(lfs.attributes(root .. "/lib/titan-browser") == nil)
-assert(lfs.attributes(root .. "/lib", "mode") == "directory")
-mkdir_p(bdir .. "/titan.a")
-write_bytes(bdir .. "/libtitan.a", "runtime")
-local ok, err = installer.uninstall_browser_sdk(root, "0.6")
-assert(not ok and tostring(err):find("browser SDK file is not a file", 1, true), tostring(err))
-assert(read_bytes(bdir .. "/libtitan.a") == "runtime")
-]])
-
   -- L495: Run spec/fixtures/browser_bridge/portable-peer.mjs against installed titan-protobuf.mjs under Node 26.
   const peer_file = path.join(bsdk, "titan-protobuf.mjs")
   const peer_res = run_checked(proc.node_bin(), {

@@ -9,6 +9,8 @@ local path = import "path"
 local strings = import "string"
 local test = import "test"
 
+local temp_count = 0
+
 record RunResult
   const code: integer
   const signal_number: integer
@@ -92,6 +94,14 @@ function temp_dir(): string
   fs.unlink(dir)
   fs.mkdir(dir)
   return fs.realpath(dir)
+end
+
+--- A new directory inside `work`, which the caller removes.
+function temp_dir_in(work: string): string
+  temp_count = temp_count + 1
+  const dir = work .. "/t" .. temp_count
+  fs.mkdir(dir)
+  return dir
 end
 
 function copy_exec(src: string, dst: string)
