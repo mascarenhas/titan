@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { runCases } from './compiler_cases.mjs';
 
 const [, , outRoot, driverPath, sdkRoot, workerPath, queryPath] = process.argv;
@@ -154,6 +155,14 @@ writeFiles(root, {
   'missing_header.c': '#include "no_such_header_322.h"\nint missing(void) { return 0; }\n',
   'broken.c': 'int broken(void) { return }\n',
 });
+
+function busyModule(functions) {
+  return Array.from({ length: functions }, (_, i) => `function f${i}(a: {integer}, b: {string: integer}): integer
+  local s = ${i}
+  for i = 1, #a do const v? = b["k" .. a[i]]; if v then s = s + v * a[i] else s = s - i end end
+  return s
+end\n`).join('');
+}
 
 const cases = [
   ['cli.progress.test_plain_phases_incremental_hits_quiet_and_conflicts', () => {
@@ -541,14 +550,65 @@ function least(x: integer, y: integer): integer return lowest.low(x + ${i}, lowe
     const alone = compile(1);
     compile(4).forEach((object, i) => assert(object.equals(alone[i]), `${names[i]}.o depends on -j`));
   }],
+  ['cli.progress.test_bootstrap_output_forwards_what_it_does_not_know', () => {
+    // The seed's stderr arrives in arbitrary pieces. Only titanc's own progress
+    // may be condensed; every other byte is a diagnostic.
+    const script = join(root, 'feed.mjs');
+    const module = JSON.stringify(pathToFileURL(resolve('scripts/bootstrap_progress.mjs')).href);
+    writeFileSync(script, `import {compilerOutput, note, startProgress, step} from ${module};
+startProgress('host');
+step('compiling app', 2);
+for (const byte of Buffer.from(process.argv[2], 'base64')) compilerOutput([byte]);
+compilerOutput();
+note('between');
+compilerOutput(Buffer.from('app.two ..... done 1m02s\\nlast words'));
+compilerOutput();
+process.exit(Number(process.argv[3]));
+`);
+    const unknown = Buffer.concat([Buffer.from('clang ..... warning: unknown target option\napp.one ..... done with errors\nna\u00efve \u2713\n'),
+      Buffer.from([0xff, 0xfe, 10]), Buffer.from('app.one ..... failed\nunfinished')]);
+    const fed = Buffer.concat([Buffer.from('app.one ..... checking\napp.one ..... done 0.5s\n'), unknown]).toString('base64');
+    const log = spawnSync(process.execPath, [script, fed, '0'], { env: cleanEnv() });
+    assert.equal(log.status, 0, log.stderr.toString());
+    assert.equal(log.stdout.toString(), 'between\n');
+    const text = log.stderr.toString('latin1').replace(/^\[\d+:\d\d\] /gm, '');
+    assert.equal(text, Buffer.concat([Buffer.from('host: compiling app (2 modules)\n        app.one 0.5s\n'), unknown,
+      Buffer.from('\n        app.two 1m02s\nlast words\nhost: done\n')]).toString('latin1'));
+    // On a terminal, too, a diagnostic stays on the screen, and a failure ends the step.
+    const args = [process.execPath, script, fed, '3'].map(shQuote).join(' ');
+    const live = spawnSync('script', ['-qec', args, '/dev/null'], { env: cleanEnv({ TERM: 'xterm-256color', LC_ALL: 'C.UTF-8' }), encoding: 'latin1' });
+    assert.equal(live.status, 3, live.stdout);
+    for (const line of [...unknown.toString('latin1').split('\n'), 'between', 'last words']) {
+      assert(live.stdout.includes(`\r\x1b[K${line}\r\n`), `missing ${JSON.stringify(line)} in ${JSON.stringify(live.stdout)}`);
+    }
+    assert(Buffer.from(live.stdout, 'latin1').toString().includes('\u2717 host: compiling app (2 modules)'), live.stdout);
+  }],
+  ['cli.progress.test_a_stopped_terminal_does_not_stop_the_build', async () => {
+    // Nobody reads the terminal, as after Ctrl-S. Its buffer fills with frames
+    // long before these modules are done.
+    const names = Array.from({ length: 4 }, (_, i) => `a_module_with_quite_a_long_name_${i}`);
+    writeFiles(root, Object.fromEntries(names.map((name) => [`stopped/${name}.titan`, busyModule(200)])));
+    const out = join(root, 'stopped-out');
+    const args = [driver, '--target-pack', sdkPack, '-j', '4', '-t', join(root, 'stopped'), '-c', '-o', out, ...names];
+    const child = spawn('script', ['-qefc', args.map(shQuote).join(' '), '/dev/null'],
+      { cwd: root, env: cleanEnv({ TERM: 'xterm-256color', COLUMNS: '200' }), stdio: ['ignore', 'pipe', 'inherit'] });
+    let shown = '';
+    const status = new Promise((done) => child.on('close', done));
+    await new Promise((begun) => child.stdout.setEncoding('utf8').on('data', (text) => { shown += text; begun(); }));
+    child.kill('SIGSTOP');
+    try {
+      const last = join(out, `${names.at(-1)}.o`);
+      for (let i = 0; i < 600 && !existsSync(last); ++i) await new Promise((next) => setTimeout(next, 100));
+      assert(existsSync(last), 'the build waited for the terminal');
+    } finally { child.kill('SIGCONT'); }
+    assert.equal(await status, 0, shown);
+    // The terminal gets everything after all.
+    for (const name of names) assert(stripAnsi(shown).includes(`ok ${name}`), name);
+    assert(stripAnsi(shown).includes('Finished in'), shown);
+  }],
   ['cli.progress.test_a_signal_stops_a_long_compilation', async () => {
     // One module keeps the compiler busy for seconds, away from the event loop.
-    const body = Array.from({ length: 1500 }, (_, i) => `function f${i}(a: {integer}, b: {string: integer}): integer
-  local s = ${i}
-  for i = 1, #a do const v? = b["k" .. a[i]]; if v then s = s + v * a[i] else s = s - i end end
-  return s
-end\n`).join('');
-    writeFiles(root, { 'busy/busy.titan': body });
+    writeFiles(root, { 'busy/busy.titan': busyModule(1500) });
     const child = spawn(driver, ['--target-pack', sdkPack, '-t', join(root, 'busy'), '-c', '-o', join(root, 'busy-out'), 'busy'],
       { cwd: root, env: cleanEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '', sent;

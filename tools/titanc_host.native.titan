@@ -4,6 +4,7 @@ local os = import "os"
 local path = import "path"
 local strings = import "string"
 local thread = import "thread"
+local timer = import "timer"
 local uv = import "uv"
 local host_os = import "titanc_host_os"
 
@@ -27,10 +28,18 @@ local function signal_exit_code(name: string): integer
   return 130
 end
 
--- Send the names of the signals that arrive, until `stop` closes. Plain watchers
--- let the thread end without cancelling Tasks: the first error in a process costs
--- 30 ms, for its traceback, and every run of `titanc` would pay it.
+local function check(status: integer, operation: string)
+  if status < 0 then
+    raise async.OperationError(status, uv.err_name(status), uv.strerror(status), operation)
+  end
+end
+
+-- Send "ready" once every handler is in place, then the names of the signals that
+-- arrive, until `stop` closes. Plain watchers let the thread end without
+-- cancelling Tasks: the first error in a process costs 30 ms, for its traceback,
+-- and every run of `titanc` would pay it.
 local function watch_signals(caught: thread.Sender<|string|>, stop: thread.Receiver<|boolean|>, windows: boolean): nil
+  defer caught:close()
   local names: const {string} = {"int", "term", "hup"}
   const numbers: const {integer} = {uv.SIGINT, uv.SIGTERM, uv.SIGHUP}
   if windows then names = {"int"} end
@@ -39,11 +48,12 @@ local function watch_signals(caught: thread.Sender<|string|>, stop: thread.Recei
   for i = 1, #names do
     const name = names[i]
     const watcher = uv.signal_t.new()
-    if uv.signal_init(async.current_loop(), watcher) == 0 then
-      watchers[#watchers + 1] = watcher
-      uv.signal_start(watcher, function(_: uv.signal_t, _: integer) caught:try_send(name) end, numbers[i])
-    end
+    check(uv.signal_init(async.current_loop(), watcher), "titanc.signals")
+    watchers[#watchers + 1] = watcher
+    check(uv.signal_start(watcher, function(_: uv.signal_t, _: integer) caught:try_send(name) end, numbers[i]),
+          "titanc.signals")
   end
+  caught:try_send("ready")
   stop:receive_result()
   return nil
 end
@@ -51,18 +61,36 @@ end
 -- Catch the signals that stop a build, so that it can kill its tools, clean its
 -- stage and restore the terminal. The compiler works for seconds without
 -- returning to the event loop, where signals arrive. A thread with a loop of its
--- own takes them instead, and asking for one never suspends. Call finish() on
--- every exit path.
-function open_interrupt_guard(): (function(): boolean, function(): integer?, function())
-  const caught, signals = thread.channel<|string|>(3)
+-- own takes them instead, and asking for one never suspends. Returns how to wait
+-- until the handlers are in place, to ask for a signal, to get its exit code, and
+-- to end the thread, which every exit path must do.
+function open_interrupt_guard(): (function(), function(): boolean, function(): integer?, function())
+  const caught, signals = thread.channel<|string|>(4)
   const stop, stopped = thread.channel<|boolean|>(1)
   const watcher = thread.spawn_three<|thread.Sender<|string|>, thread.Receiver<|boolean|>, boolean, nil|>(
     watch_signals, caught, stopped, is_windows())
   local triggered: integer? = nil
+  -- A thread can fail before it runs `watch_signals`, and then nobody closes the
+  -- channel. So look at the thread as well as the channel.
+  const arm = function()
+    while true do
+      const received, name? = signals:try_receive()
+      if received and name then
+        if name ~= "ready" then triggered = signal_exit_code(name) end
+        return
+      end
+      if watcher:status():has_finished() then
+        const _, failure? = watcher:join():has_failed()
+        if failure then failure:raise() end
+        raise "cannot watch for signals"
+      end
+      timer.sleep(1)
+    end
+  end
   const cancelled = function(): boolean
     if triggered == nil then
       const received, name? = signals:try_receive()
-      if received and name then triggered = signal_exit_code(name) end
+      if received and name and name ~= "ready" then triggered = signal_exit_code(name) end
     end
     return triggered ~= nil
   end
@@ -71,69 +99,71 @@ function open_interrupt_guard(): (function(): boolean, function(): integer?, fun
     stop:close()
     watcher:join()
   end
-  return cancelled, code, finish
+  return arm, cancelled, code, finish
 end
 
--- Write everything before returning. `attempt` returns how many bytes it wrote,
--- or an error. A parent may have made stderr nonblocking, so it can be busy.
-local function write_all(text: string, attempt: function(uv.buf_t): integer)
-  local rest = text
-  while #rest > 0 do
-    const written = attempt(uv.buf_t.from_string(rest))
-    if written == uv.EAGAIN then uv.sleep(1)
-    elseif written < 0 then
-      raise async.OperationError(written, uv.err_name(written), uv.strerror(written), "titanc.progress")
-    else rest = strings.sub(rest, written + 1) end
-  end
+-- What a terminal has not taken yet may grow to this. Progress stops beyond it.
+local const terminal_backlog = 1024 * 1024
+
+local function initialize(tty: uv.tty_t, fd: integer)
+  check(uv.tty_init(async.current_loop(), tty, fd, 0), "titanc.progress")
+  uv.unref(tty:as_handle_t())
 end
 
-local function write_stderr(text: string)
-  const request = uv.fs_t()
-  write_all(text, function(bytes: uv.buf_t): integer
-    const written = uv.fs_write(nil, request, 2, {bytes}, -1)
-    uv.fs_req_cleanup(request)
-    return written
-  end)
-end
-
-local function open_console(filename: string, flags: integer): uv.tty_t?
-  const request = uv.fs_t()
-  const fd = uv.fs_open(nil, request, filename, flags, 0)
-  uv.fs_req_cleanup(request)
-  if fd < 0 then return nil end
+local function open_console(): uv.tty_t
   const tty = uv.tty_t()
-  if uv.tty_init(async.current_loop(), tty, fd, 0) < 0 then
+  -- On Windows, libuv duplicates the console of a standard descriptor.
+  if is_windows() then initialize(tty, 2); return tty end
+  -- On Unix it opens the terminal of this descriptor again, nonblocking. Give it
+  -- another descriptor than 2, because it puts the new terminal in its place.
+  const request = uv.fs_t()
+  const flags = (uv.FS_O_WRONLY or 0) | (uv.FS_O_NOCTTY or 0)
+  const fd = uv.fs_open(nil, request, "/dev/fd/2", flags, 0)
+  uv.fs_req_cleanup(request)
+  check(fd, "titanc.progress")
+  const release = function()
     uv.fs_close(nil, request, fd)
     uv.fs_req_cleanup(request)
-    return nil
   end
-  uv.unref(tty:as_handle_t())
-  return tty
+  do
+    initialize(tty, fd)
+  catch
+    release()
+    raise
+  end
+  const known, adopted? = uv.fileno(tty:as_handle_t())
+  if known == 0 and adopted and adopted:to_integer() ~= uv.get_osfhandle(fd):to_integer() then
+    release()
+    return tty
+  end
+  -- It could not open the terminal again, and would block on this descriptor.
+  uv.close(tty:as_handle_t())
+  raise async.OperationError(uv.ENOTSUP, uv.err_name(uv.ENOTSUP), uv.strerror(uv.ENOTSUP), "titanc.progress")
 end
 
--- How to write progress without suspending the Task, the width of the terminal,
--- and what closes both. `os.stderr:write` waits for the event loop, which the
--- compiler can leave alone for seconds. Unix writes to fd 2 itself, which stays
--- blocking for child processes; a private descriptor tells the width. A Windows
--- console needs libuv to translate the text.
-function open_progress(live: boolean): ((function(string))?, (function(): integer?)?, (function())?)
-  const windows = is_windows()
-  local writer: (function(string))?
-  if not windows then writer = write_stderr end
-  if not live then return writer, nil, nil end
-  local tty: uv.tty_t?
-  do
-    if windows then tty = open_console("CONOUT$", uv.FS_O_RDWR or 0)
-    else tty = open_console("/dev/tty", uv.FS_O_RDONLY or 0) end
-  catch
-  end
-  if tty == nil then return writer, nil, nil end
-  const console: uv.tty_t = tty
-  local closed = false
-  if windows then
-    writer = function(text: string)
-      if closed then os.stderr:write(text)
-      else write_all(text, function(bytes: uv.buf_t): integer return uv.try_write(console:as_stream_t(), {bytes}) end) end
+-- Open the terminal behind stderr a second time, so that the compiler can draw in
+-- the middle of its work: `os.stderr:write` waits for the event loop, and fd 2
+-- stays blocking for child processes. Returns a writer that neither suspends nor
+-- blocks, the width of the terminal, and what closes it; or nothing if that
+-- fails, and then progress must not be live. The writer keeps what a stopped
+-- terminal does not take, and closing leaves the rest to `os.stderr`.
+function open_terminal(): ((function(string))?, (function(): integer?)?, (function())?)
+  const console = open_console()
+  local backlog, closed = "", false
+  const writer = function(text: string)
+    if closed then os.stderr:write(text); return end
+    backlog = backlog .. text
+    while #backlog > 0 do
+      const written = uv.try_write(console:as_stream_t(), {uv.buf_t.from_string(backlog)})
+      if written == uv.EAGAIN or written == 0 then
+        if #backlog > terminal_backlog then
+          backlog = ""
+          check(uv.EAGAIN, "titanc.progress")
+        end
+        return
+      end
+      check(written, "titanc.progress")
+      backlog = strings.sub(backlog, written + 1)
     end
   end
   const width = function(): integer?
@@ -146,8 +176,14 @@ function open_progress(live: boolean): ((function(string))?, (function(): intege
     if closed then return end
     closed = true
     uv.close(console:as_handle_t())
+    if #backlog > 0 then os.stderr:write(backlog) end
+  catch
+    if not (error is async.OperationError) then raise end
   end
   return writer, width, close
+catch
+  if error is async.OperationError then return nil, nil, nil end
+  raise
 end
 
 function exe_dir(): string?

@@ -10,7 +10,7 @@ import {closeSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, open
 import {tmpdir} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {startProgress} from './bootstrap_progress.mjs';
+import {finishProgress, startProgress} from './bootstrap_progress.mjs';
 import {Destination, compareTrees, files, runBrowser, sha, sourceDigest, sourceFiles} from './bootstrap_sdk.mjs';
 import {external, verifyProof} from './bootstrap_stage.mjs';
 import {verifySeed} from './seed_integrity.mjs';
@@ -269,6 +269,7 @@ end\n`);
     assert.equal(spawnSync(dynamic, [], {env: {PATH: '', TITAN_PATH_0_7: stage.providers}, stdio: 'inherit'}).status, 37);
   }
   write(join(root, 'receipt.json'), JSON.stringify(stage.finish()) + '\n');
+  finishProgress(true);
   console.log(`${target}: source-free rehearsal client returned 37`);
 }
 

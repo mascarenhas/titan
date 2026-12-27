@@ -253,6 +253,7 @@ async function runner({ default: create, compile }, worker, legacy) {
       onTransfer?.({ input: input.length, output: size });
       return published;
     } finally {
+      onOutput?.(); // An unfinished line is complete now.
       try { await instance.dispose(); }
       finally { if (stdinDir) rmSync(stdinDir, { recursive: true, force: true }); }
     }

@@ -553,8 +553,10 @@ through the cancellation check that each stage already makes:
 - `LiveCancel` in `tools/titanc.titan` calls `ProgressReporter:pulse()`, which
   draws the next frame if 100 ms have passed. A ticker Task does the same while
   the build waits for its tools.
-- `installation.open_progress` supplies a writer that never suspends: `write(2)`
-  on fd 2 on Unix, `uv_try_write` on a private console handle on Windows.
+- `installation.open_terminal` supplies a writer that neither suspends nor blocks:
+  `uv_try_write` on a private handle for the terminal. It keeps what a stopped
+  terminal does not take. If the terminal cannot be opened again, progress is
+  plain, and plain lines go through `os.stderr` as before.
 - `installation.open_interrupt_guard` catches `SIGINT`, `SIGTERM` and `SIGHUP` in
   a thread with its own loop, and the check asks its channel.
 

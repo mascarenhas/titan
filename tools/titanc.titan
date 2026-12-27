@@ -863,15 +863,20 @@ local function run_body(config: Options, pack: target.TargetPack, files: resolve
     config.quiet, config.verbose, tty, variable("TERM"), variable("MAKEFLAGS"),
     variable("NO_COLOR"), build.locale_from(variable("LC_ALL"), variable("LC_CTYPE"), variable("LANG")),
     installation.is_windows(), build.parse_columns(variable("COLUMNS")))
-  const mode = build.select_progress(policy)
+  local mode = build.select_progress(policy)
+  local writer: (function(string))?
+  local width_fn: (function(): integer?)?
+  local close_tty: (function())?
   local live_mode = false
   local quiet_mode = false
   case mode
-  when live() then live_mode = true
+  when live() then
+    writer, width_fn, close_tty = installation.open_terminal()
+    -- Without a writer for the middle of a computation, print lines instead:
+    -- a Task that suspends there would change the objects.
+    if writer then live_mode = true else mode = build.ProgressMode.plain() end
   when quiet() then quiet_mode = true
   end
-  const writer?, width_fn?, opened_tty? = installation.open_progress(live_mode)
-  local close_tty: (function())? = opened_tty
   local ticker: async.Task<|nil, nil|>? = nil
   const stop_ticker = function()
     const running_ticker? = ticker
@@ -945,6 +950,9 @@ function run(args: {string}, inspected: (function(string))?): integer
     os.stdout:write(root .. "\n")
     return 0
   end
+  -- The guard starts while this thread reads the target pack.
+  const arm_guard, is_cancelled, signal_exit, stop_guard = installation.open_interrupt_guard()
+  defer stop_guard()
   const files = resolver.filesystem()
   const active_root = root or installation.root()
   const sdk = config.destination == "browser" and "titan-browser" or "titan"
@@ -958,9 +966,8 @@ function run(args: {string}, inspected: (function(string))?): integer
     const prefix = destination_prefix(config.destination, config.destination_origin)
     misuse(prefix .. ": native cross-compilation is not supported (host is " .. label(pack.spec) .. ")")
   end
-  const is_cancelled, signal_exit, stop_guard = installation.open_interrupt_guard()
-  defer stop_guard()
   do
+    arm_guard()
     return run_body(config, pack, files, active_root, inspected, GuardCancel(is_cancelled))
   catch
     if error is Usage then complain((error as Usage).message); return 2 end

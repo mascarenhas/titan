@@ -549,11 +549,11 @@ local function Job:finish(): Report
     end
   end
   checkpoint(self.cancel)
+  status(self.request.progress, "publishing")
   self:revalidate()
   if support then support:revalidate(self.files, self.cancel) end
   if extra then extra:revalidate(self.files, self.cancel) end
   checkpoint(self.cancel)
-  status(self.request.progress, "publishing")
   const published = take(self.stage:publish(self.cancel))
   local outputs = published
   if reused_outputs and #reused_outputs > 0 then

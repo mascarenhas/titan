@@ -748,8 +748,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   const {root, target, profile, distfiles, producer} = job;
   startProgress(target);
-  const receipt = await buildSdk(root, target, profile, distfiles, producer);
-  assert.equal(job.source, sourceDigest(), 'source changed during SDK construction');
-  put(join(root, 'receipt.json'), JSON.stringify({...receipt, source: job.source, producer}, null, 2) + '\n');
+  try {
+    const receipt = await buildSdk(root, target, profile, distfiles, producer);
+    assert.equal(job.source, sourceDigest(), 'source changed during SDK construction');
+    put(join(root, 'receipt.json'), JSON.stringify({...receipt, source: job.source, producer}, null, 2) + '\n');
+  } catch (error) {
+    finishProgress(false); // Node prints the error after this.
+    throw error;
+  }
   finishProgress(true);
 }
