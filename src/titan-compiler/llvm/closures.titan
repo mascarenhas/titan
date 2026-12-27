@@ -168,7 +168,7 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   const blocked? = indirect_nonboxable(sig, inputs, input_tail, raw_tail, outputs, output_tail)
   if blocked then
     image:helper(abi.Helper.value_error(), {state, image:c_string(blocked)})
-    image:command(25, "")
+    image:emit0(25)
   else
     const tag = image.spec.runtime_layout:structure("TValue")
     local snapshots = image:none()
@@ -340,7 +340,7 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
       const up = self:offset(fn, self:upvalue(3 + i))
       if is_managed_udata_pointer(ty) then
         self:helper(abi.Helper.value_error(), {state, self:c_string("cannot transfer a captured Lua-managed C pointer")})
-        self:command(25, "")
+        self:emit0(25)
         project_done = true
         break
       elseif is_managed_udata_pointer(ty:required()) then
@@ -353,7 +353,7 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
         self:branch(self:value_present(item), bad, empty)
         self:position(bad)
         self:helper(abi.Helper.value_error(), {state, self:c_string("cannot transfer a captured Lua-managed C pointer")})
-        self:command(25, "")
+        self:emit0(25)
         self:position(empty)
         self:external("titan_value_push", void, {ptr, ptr}, {state, item})
       else
@@ -394,7 +394,7 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
       const index = self:binary(add, first, self:int(i - 1))
       if is_managed_udata_pointer(ty) then
         self:helper(abi.Helper.value_error(), {dest, self:c_string("cannot transfer a captured Lua-managed C pointer")})
-        self:command(25, "")
+        self:emit0(25)
         restore_done = true
         break
       elseif is_managed_udata_pointer(ty:required()) then
@@ -403,7 +403,7 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
         self:branch(self:value_present(item), bad, empty)
         self:position(bad)
         self:helper(abi.Helper.value_error(), {dest, self:c_string("cannot transfer a captured Lua-managed C pointer")})
-        self:command(25, "")
+        self:emit0(25)
         self:position(empty)
         self:external("titan_value_push", void, {ptr, ptr}, {dest, item})
       else

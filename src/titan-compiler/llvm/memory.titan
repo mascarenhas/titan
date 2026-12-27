@@ -204,7 +204,7 @@ local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: 
   when automatic_fam(n) then
     const bytes, align = image:fam_extent(payload, n, span)
     const address = image:storage(bytes, align)
-    image:command(40, strings.pack("<I4I4", address, bytes))
+    image:emit2(40, address, bytes)
     if not self.fam_defs then self.fam_defs = {} end
     self.fam_defs[output] = n
     return address
@@ -216,7 +216,7 @@ local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: 
   if extent > wire_limit // object.size then raise located(span, "automatic C object exceeds frame limit") end
   const bytes = extent * object.size
   const address = image:storage(bytes, object.align)
-  image:command(40, strings.pack("<I4I4", address, bytes))
+  image:emit2(40, address, bytes)
   return address
 end
 
@@ -264,7 +264,7 @@ local function Flow:c_index(owner: tir.Def, key: tir.Def, element: cmodel.CType,
     const line, column = span:line_column()
     image:helper(abi.Helper.c_index_check(), {self.state,base,index,length,
         image:c_string(span.file.display_path),image:int(line),image:int(column)})
-    image:command(25, "")
+    image:emit0(25)
     image:position(pass)
     case bounds
     when flexible(field) then base = image:offset(base, field.bit_offset // 8)

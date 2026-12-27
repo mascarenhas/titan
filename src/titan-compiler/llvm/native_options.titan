@@ -32,7 +32,7 @@ local function Image:present(ty: types.Type, value: integer): integer
   when option() then
     if self:native_option(ty) then return self:binary(ne,self:load(value,i32,4),self:int(0)) end
     return self:value_present(value)
-  else return self:constant(i1,"\1") end
+  else return self:constant(i1, 1) end
 end
 
 local function Image:present_item(ty: types.Type, value: integer): integer
@@ -52,7 +52,7 @@ local function Image:absent_slot(address: integer, ty: types.Type)
   when foreign() then self:store(address,self:none(),self.pointer_bytes); return
   end
   const layout? = self:native_option(ty)
-  if layout then self:command(40,strings.pack("<I4I4",address,layout.extent.size))
+  if layout then self:emit2(40, address,layout.extent.size)
   else self:nil_value(address) end
 end
 

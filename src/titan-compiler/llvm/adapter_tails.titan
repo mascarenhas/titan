@@ -93,7 +93,7 @@ local function Image:fixed_from_tail(fn: Function, state: integer, module: integ
     when require_present() then
       const kind = is_result and "result" or "argument"
       self:helper(abi.Helper.value_error(), {state,self:c_string("adapter " .. label .. " expected " .. kind .. " " .. position)})
-      self:command(25, "")
+      self:emit0(25)
     when keep_nil() then self:absent_slot(slot,target); self:jump(join)
     when map_absent(step) then
       const value = self:component(fn,state,module,types.Type.nil_type(),target,self:int(0),types.Adjustment.scalar(step),span)

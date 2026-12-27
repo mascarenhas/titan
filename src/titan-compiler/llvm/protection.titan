@@ -626,7 +626,7 @@ local function Flow:success(plan: Outline)
   end
   image:location(self.body_scope, plan.entry.span)
   if self.outline then image:ret()
-  elseif plan.cleanup then image:command(25, "")
+  elseif plan.cleanup then image:emit0(25)
   elseif self.frame.adopted then self:leave_adoption(1)
   else
     const values: {integer} = {}
@@ -720,7 +720,7 @@ local function Flow:cleanup(plan: Outline)
   image:position(resume)
   image:location(self.body_scope, plan.region.cleanup.span)
   image:helper(abi.Helper.unwind(), {state})
-  image:command(25, "")
+  image:emit0(25)
   image:position(normal)
   image:location(self.body_scope, plan.region.cleanup.span)
   image:call(plan.cleanup, {state, self.environment})
@@ -738,5 +738,5 @@ local function Flow:cleanup(plan: Outline)
       end
     end
   end
-  image:command(25, "")
+  image:emit0(25)
 end

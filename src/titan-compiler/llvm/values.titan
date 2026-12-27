@@ -131,7 +131,7 @@ local function Image:require(fn: Function, valid: integer, state: integer, value
     self:helper(abi.Helper.value_failure(),
                   {state, self:copy(state, value), self:c_string(expected), self:c_string(span.file.display_path), self:int(line), self:int(column)})
   else self:helper(abi.Helper.value_error(), {state, self:c_string("expected " .. expected)}) end
-  self:command(25, "")
+  self:emit0(25)
   self:position(success)
   if span and scope then self:location(scope, span) end
 end
@@ -169,7 +169,7 @@ local function Image:reject_unavailable(fn: Function, state: integer, ty: types.
   else
     self:helper(abi.Helper.value_error(), {state, self:c_string(message)})
   end
-  self:command(25, "")
+  self:emit0(25)
   self:position(self:block(fn))
 end
 

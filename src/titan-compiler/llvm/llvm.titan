@@ -142,7 +142,6 @@ local function Emitter:emit_module(lowered: physical.Lowered,
     return diagnostic.Result.failed({issue("LLVMTarget", "verified target differs from the selected pack")})
   end
   const image = Image(ir.name, self.pack.spec, self.policy, lowered.evidence.inline_names, cancel)
-  defer image.out:close()
   image:accept(lowered)
   case metadata.encode_public(ir.declared, self.pack.spec)
   when ok(envelope) then
@@ -173,7 +172,6 @@ function Emitter:launcher(entry: string, modules: const {backend.Module}, cancel
   if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const image = Image("titan.launcher", self.pack.spec, self.policy, {}, cancel)
-  defer image.out:close()
   image:launcher(entry, modules, image_key, no_uv_bootstrap, coverage_modules)
   case self:submit(image, nil, {}, cancel)
   when ok(files) then return diagnostic.Result.ok(files.primary)

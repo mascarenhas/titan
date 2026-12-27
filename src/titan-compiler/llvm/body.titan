@@ -8,38 +8,60 @@ local function Image:file(file: source.SourceFile): integer
   if known then return known end
   const id = self:node()
   const name = file.display_path
-  self:command(26, strings.pack("<I4s4s4", id, path.basename(name), path.dirname(name)))
+  const base, directory = path.basename(name), path.dirname(name)
+  const out = self:begin(26, 12 + #base + #directory)
+  out:word(id)
+  out:text(base)
+  out:text(directory)
   self.files[file] = id
   return id
+end
+
+local function Image:scope(id: integer, fn: integer, file: integer, name: string, line: integer)
+  const out = self:begin(27, 20 + #name)
+  out:word(id)
+  out:word(fn)
+  out:word(file)
+  out:text(name)
+  out:word(line)
 end
 
 local function Image:subprogram(fn: Function, span: source.Span, name: string): integer
   const file = self:file(span.file)
   const id = self:node()
   const line = span:line_column()
-  self:command(27, strings.pack("<I4I4I4s4I4", id, fn.id, file, name, line))
+  self:scope(id, fn.id, file, name, line)
   return id
+end
+
+local function Image:place(op: integer, id: integer, scope: integer, parent: integer, line: integer, column: integer)
+  const out = self:begin(op, 20)
+  out:word(id)
+  out:word(scope)
+  out:word(parent)
+  out:word(line)
+  out:word(column & 0xffff)
 end
 
 local function Image:lexical(scope: integer, span: source.Span): integer
   const file = self:file(span.file)
   const id = self:node()
   const line, column = span:line_column()
-  self:command(28, strings.pack("<I4I4I4I4I4", id, scope, file, line, column & 0xffff))
+  self:place(28, id, scope, file, line, column)
   return id
 end
 
 local function Image:position_id(scope: integer, span: source.Span, origin: integer): integer
   const line, column = span:line_column()
   const id = self:node()
-  self:command(29, strings.pack("<I4I4I4I4I4", id, scope, origin, line, column & 0xffff))
+  self:place(29, id, scope, origin, line, column)
   return id
 end
 
 local function Image:location(scope: integer, span: source.Span)
   const id = self:position_id(scope, span, self.inline_origin)
   self.active_location = id
-  self:command(30, strings.pack("<I4", id))
+  self:emit1(30, id)
 end
 
 local record Inlining
@@ -62,7 +84,7 @@ local function Image:inlining(cache: {tir.InlineFrame: Inlining}, frame: tir.Inl
   const origin = self:position_id(caller, frame.call_site, outer)
   const scope, file = self:node(), self:file(frame.declaration.file)
   const line = frame.declaration:line_column()
-  self:command(27, strings.pack("<I4I4I4s4I4", scope, 0, file, self.frame_names[frame] or "<immediate>", line))
+  self:scope(scope, 0, file, self.frame_names[frame] or "<immediate>", line)
   const result = Inlining(scope, origin)
   cache[frame] = result
   return result
@@ -199,7 +221,7 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
         self.snapshots[def] = true
       else
         const id = image:new_value()
-        image:command(4, strings.pack("<I4I4B", id, self.blocks[block], image:carrier(def.rep)))
+        image:phi(id, self.blocks[block], image:carrier(def.rep))
         self.values[def] = id
         self.incoming[def] = {}
       end
@@ -279,14 +301,14 @@ local function Flow:attach(block: tir.Block)
     const phi = params[i]
     const inputs? = self.incoming[phi]
     if inputs then
-      const row = strings.writer()
-      defer row:close()
-      row:write(strings.pack("<I4I4", self.values[phi], #inputs))
+      const out = self.image:begin(6, 8 + 8 * #inputs)
+      out:word(self.values[phi])
+      out:word(#inputs)
       for j = 1, #inputs do
         const edge = inputs[j]
-        row:write(strings.pack("<I4I4", edge.predecessor, self.values[edge.input]))
+        out:word(edge.predecessor)
+        out:word(self.values[edge.input])
       end
-      self.image:command(6, row:drain())
     end
   end
 end
@@ -298,8 +320,8 @@ local function Flow:operation(inst: tir.Inst): integer
     case value
     when nil_value() then return image:int(0)
     when boolean(b) then return image:int(flag(b))
-    when integer(n) then return image:constant(i64, strings.pack("<i8", n))
-    when float(n) then return image:constant(f64, strings.pack("<d", n))
+    when integer(n) then return image:integer(n)
+    when float(n) then return image:number(n)
     when string(text) then
       const pool = image:object_at(values[self.owner], image.pool_slot)
       return image:object_at(pool, image.pool[text])
@@ -462,7 +484,7 @@ local function Flow:operation(inst: tir.Inst): integer
   when c_read(receiver, field) then return image:load_member(values[receiver], field)
   when c_literal(layout, fields) then
     const slot = image:storage(layout.size, layout.alignment)
-    image:command(40, strings.pack("<I4I4", slot, layout.size))
+    image:emit2(40, slot, layout.size)
     for i = 1, #fields do image:store_member(slot, fields[i].field, values[fields[i].input]) end
     return slot
   when c_constant(value) then return self:numeric():c_constant(value, inst.outputs[1].ty, inst.span)
@@ -613,13 +635,13 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
     const payload = image:boxed(self.state, input.ty, self.values[input])
     image:helper(abi.Helper.recovery_raise(), {self.state, payload, trace})
     image:external("lua_error", i32, {ptr}, {self.state})
-    image:command(25, "")
+    image:emit0(25)
   when ret(results) then
     const returned: {integer} = {}
     for i = 1, #results do returned[i] = self.values[results[i]] end
     image:location(self.body_scope, #results > 0 and results[1].span or block.span)
     self:finish(returned as const {integer})
-  when unreachable() then image:command(25, "")
+  when unreachable() then image:emit0(25)
   else raise located(block.span, "unsupported physical terminator")
   end
 end

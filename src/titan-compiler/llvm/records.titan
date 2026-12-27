@@ -251,10 +251,10 @@ local function Image:accessor(name: string, field: types.Field, storage: types.S
   self:position(write)
   if field.is_const then
     self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign to const field '" .. field.name .. "'")})
-    self:command(25, "")
+    self:emit0(25)
   elseif nonboxable(field.ty) then
     self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign an embedded C object from Lua")})
-    self:command(25, "")
+    self:emit0(25)
   else
     const item = self:dynamic(fn, state, module, field.ty, out)
     self:write_field(state, object, storage, field.ty, item)
@@ -274,7 +274,7 @@ local function Image:projector(name: string, plan: RecordPlan): integer
   for i = 1, #plan.visible do
     const field = plan.visible[i]
     const read, next_item = self:block(fn), self:block(fn)
-    const position = self:constant(i64, strings.pack("<i8", field.logical_index + 1))
+    const position = self:integer(field.logical_index + 1)
     self:branch(self:binary(eq, index, position), read, next_item)
     self:position(read)
     self:project_field(fn,state,object,plan.storage[field.logical_index],field.ty,out)
@@ -282,7 +282,7 @@ local function Image:projector(name: string, plan: RecordPlan): integer
     self:position(next_item)
   end
   self:helper(abi.Helper.value_error(), {state, self:c_string("invalid record projection")})
-  self:command(25, "")
+  self:emit0(25)
   return self:address(fn)
 end
 
@@ -292,7 +292,7 @@ local function Image:constructor(name: string, plan: RecordPlan): integer
   self:start(fn)
   const state, module, tag = self:parameter(fn, 0), self:parameter(fn, 1), self:parameter(fn, 2)
   const input, result = self:parameter(fn, 3), self:parameter(fn, 4)
-  self:require(fn, self:binary(eq, tag, self:constant(i64, strings.pack("<i8", 0))), state, input, "record tag 0")
+  self:require(fn, self:binary(eq, tag, self:integer(0)), state, input, "record tag 0")
   const items = self:helper(abi.Helper.projection_input(), {state, input, self:int(#plan.fields)})
   -- Construction bypasses any user-defined new. Anchor the unfinished
   -- object before its first conversion; a later conversion can collect.

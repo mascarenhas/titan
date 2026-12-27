@@ -245,7 +245,7 @@ local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Func
   const blocked? = nonboxable_signature(shape)
   if blocked then
     self:helper(abi.Helper.value_error(), {state, self:c_string(blocked)})
-    self:command(25, "")
+    self:emit0(25)
     return
   end
   const count = #shape.inputs + flag(receiver ~= nil)
@@ -310,6 +310,6 @@ local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Func
     returned = self:binary(add,returned,self:cast(trunc,size,i32))
   end
   const errfunc = self:offset(state, self:field("lua_State", "errfunc"))
-  self:command(20, strings.pack("<I4I4I4", errfunc, previous, self.pointer_bytes))
+  self:emit3(20, errfunc, previous, self.pointer_bytes)
   self:ret(returned)
 end
