@@ -74,9 +74,9 @@ The successful `K` and `V` locals erase to traced `TValue` homes. They remain
 GC-visible after the temporary Lua-stack roots are removed. No pointer into the
 Map or Lua stack survives the operation. `next` runs once for every entry of
 every Map loop, so it does not use `defer`, which would set up a protected call
-each time. An error from `lua_next` can leave extra slots on the stack, and
-whatever catches it restores the height before any other code runs. See the
-[stack rules](ffi-lua-api-followup.md) for when this is allowed.
+each time. An error from `lua_next` can leave extra slots on the stack. Whatever
+catches it restores the height before the enclosing `catch` or `defer` sees the
+stack. See the [stack rules](ffi-lua-api-followup.md) for when this is allowed.
 
 ## Iterator tuple and option lowering
 
@@ -128,7 +128,7 @@ stack ledger is:
 | Operation | Stack effect and obligation |
 | --- | --- |
 | `lmacro_ttype` | Net zero, before any push. Only full userdata goes on. |
-| `lua_gettop`, `lua_settop` | Save and restore the entry height. Nothing between them can raise. |
+| `lua_gettop`, `lua_settop` | Save and restore the entry height. Once the slots are reserved, nothing before the restore can raise. |
 | `lua_checkstack(L, 4)` | Reserve the key, its metatable, the brand and the wrapped object. |
 | `ffi.lua_pushtvalue(item)` | Push the key. |
 | `lua_getmetatable` | Push the metatable, if there is one. |
