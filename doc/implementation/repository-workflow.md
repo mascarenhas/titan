@@ -33,6 +33,12 @@ self-hosting verification runs out-of-tree via:
 node scripts/bootstrap_stage.mjs full /tmp/titan-070-proof /path/to/distfiles
 ```
 
+The first two stages install Titan 0.6.7, which needs Binaryen 133. Set
+`BOOTSTRAP_WASM_OPT` to its `wasm-opt`;
+`node scripts/browser_toolchain.mjs DIRECTORY bootstrap-binaryen` downloads it and
+prints the setting. The other stages use Binaryen 134 from `WASM_OPT`,
+`BINARYEN_ROOT`, or `PATH`.
+
 Self-hosted compiler unit suites live under `spec/compiler/titan/compiler_tests/`
 and run via `titanc --test` on both native and `--target browser`
 (`titan-browser-run`), alongside the live end-to-end verification harnesses

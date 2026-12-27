@@ -4,10 +4,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync,
-  writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync,
+  symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
+import { findTools } from './browser_toolchain.mjs';
 import { runCases } from './compiler_cases.mjs';
 
 const [, , outRoot] = process.argv;
@@ -36,8 +37,12 @@ function binaryen(dir, version = 134) {
 
 // The archives, and a copy of the script that is pinned to them.
 let requests = 0, served = new Map();
-const server = createServer((request, response) => {
+let during = async () => {}; // What else happens while the next download is on its way.
+const server = createServer(async (request, response) => {
   ++requests;
+  const event = during;
+  during = async () => {};
+  await event();
   const body = served.get(request.url);
   response.writeHead(body ? 200 : 404).end(body);
 });
@@ -59,16 +64,26 @@ for (const name of ['browser_toolchain.mjs', 'bootstrap_progress.mjs']) {
 }
 const pin = (changes = {}) => {
   served = new Map(Object.entries(archives).map(([name, bytes]) => [`/${name}`, bytes]));
+  // With the line endings of a Windows checkout.
   put(join(root, 'repo/vendor/browser-toolchain/dependencies.tsv'), Object.entries(archives).map(([name, bytes]) =>
-    [name, '1', host, changes[name] || createHash('sha256').update(bytes).digest('hex'), `${base}/${name}`].join('\t') + '\n').join(''));
+    [name, '1', host, changes[name] || createHash('sha256').update(bytes).digest('hex'), `${base}/${name}`].join('\t') + '\r\n').join(''));
 };
 pin();
+
+// The host's own tools must not be found. Unpacking needs these two.
+const utilities = join(root, 'utilities');
+mkdirSync(utilities);
+for (const name of ['tar', 'gzip']) {
+  const file = process.env.PATH.split(':').map(entry => join(entry, name)).find(path => existsSync(path));
+  assert(file, `${name} is required`);
+  symlinkSync(file, join(utilities, name));
+}
 
 let count = 0;
 const fresh = () => join(root, `sdk-${++count}`);
 const run = (sdk, env = {}, names = []) => new Promise(done => {
   const child = spawn(process.execPath, [script, sdk, ...names],
-    { env: { PATH: '/usr/bin:/bin', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    { env: { PATH: utilities, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', text => { stdout += text; });
   child.stderr.on('data', text => { stderr += text; });
@@ -84,20 +99,21 @@ const refused = (result, ...patterns) => {
   assert(!/\n\s+at /.test(result.stderr), `a stack trace:\n${result.stderr}`);
   for (const pattern of patterns) assert.match(result.stderr, pattern);
 };
-// Machines that have the real one there select it, before any download.
-const opt = existsSync('/opt/wasi-sdk');
+// A machine with a usable one in /opt selects it, before any download.
+let opt = true;
+try { findTools(['wasi-sdk'], undefined, { PATH: '' }); } catch { opt = false; }
 
 const cases = [
   ['cli.browser_toolchain.test_missing_tools_are_downloaded_once', async () => {
     const sdk = fresh(), tools = join(sdk, 'toolchain');
     // The 130 of a Linux distribution must not stand in the way.
     binaryen(join(root, 'distribution'), 130);
-    const env = { PATH: `${join(root, 'distribution/bin')}:/usr/bin:/bin` };
+    const env = { PATH: `${join(root, 'distribution/bin')}:${utilities}` };
     const first = selected(await run(sdk, env));
-    assert.equal(first.WASM_OPT, join(tools, 'binaryen/bin/wasm-opt'));
-    assert.equal(first.WASI_SDK_PATH, opt ? '/opt/wasi-sdk' : join(tools, 'wasi-sdk'));
-    if (!opt) assert.equal(readlinkSync(join(tools, 'wasi-sdk/bin/clang')), 'clang-23');
-    assert.deepEqual(readdirSync(join(tools, 'binaryen'), { recursive: true }).sort(), ['.titan-managed', 'bin', 'bin/wasm-opt', 'lib']);
+    assert.equal(first.WASM_OPT, join(tools, 'binaryen-134/bin/wasm-opt'));
+    assert.equal(first.WASI_SDK_PATH, opt ? '/opt/wasi-sdk' : join(tools, 'wasi-sdk-34'));
+    if (!opt) assert.equal(readlinkSync(join(tools, 'wasi-sdk-34/bin/clang')), 'clang-23');
+    assert.deepEqual(readdirSync(join(tools, 'binaryen-134'), { recursive: true }).sort(), ['.titan-managed', 'bin', 'bin/wasm-opt', 'lib']);
     assert(!readdirSync(tools).some(name => name.startsWith('.stage')), 'a stage was left');
     const before = requests;
     // An installation without a network reuses them.
@@ -106,7 +122,7 @@ const cases = [
   }],
   ['cli.browser_toolchain.test_offline_names_everything_that_is_missing', async () => {
     const sdk = fresh(), before = requests;
-    const env = { PATH: `${join(root, 'distribution/bin')}:/usr/bin:/bin`, TITAN_OFFLINE: '1' };
+    const env = { PATH: `${join(root, 'distribution/bin')}:${utilities}`, TITAN_OFFLINE: '1' };
     refused(await run(sdk, env), /Binaryen 134 is required, but .*distribution\/bin\/wasm-opt is wasm-opt version 130/,
       /set BINARYEN_ROOT/, /Without TITAN_OFFLINE=1, Titan downloads it/, ...(opt ? [] : [/wasi-sdk 34 is required/, /set WASI_SDK_PATH/]));
     assert.equal(requests, before);
@@ -119,7 +135,7 @@ const cases = [
     selected(await run(sdk, { WASI_SDK_PATH: good.WASI_SDK_PATH })); // Fills the cache with Binaryen.
     assert.deepEqual(selected(await run(sdk, good)), { WASI_SDK_PATH: good.WASI_SDK_PATH, WASM_OPT: mine });
     // A plain name comes from PATH.
-    assert.equal(selected(await run(sdk, { ...good, WASM_OPT: 'wasm-opt', PATH: `${dirname(mine)}:/usr/bin:/bin` })).WASM_OPT, mine);
+    assert.equal(selected(await run(sdk, { ...good, WASM_OPT: 'wasm-opt', PATH: `${dirname(mine)}:${utilities}` })).WASM_OPT, mine);
     const before = requests;
     for (const [version, pattern] of [['33.0\n', /mine-33 is wasi-sdk 33\.0/], ['340.1\n', /mine-340 is wasi-sdk 340\.1/]]) {
       const dir = wasi(join(root, `mine-${parseInt(version, 10)}`), version);
@@ -133,11 +149,26 @@ const cases = [
   }],
   ['cli.browser_toolchain.test_path_needs_the_right_release', async () => {
     const dirs = [wasi(join(root, 'p33'), '33.0\n'), wasi(join(root, 'p340'), '340.1\n'), wasi(join(root, 'p34'))];
-    const PATH = [...dirs.map(dir => join(dir, 'bin')), join(root, 'my-binaryen/bin'), '/usr/bin', '/bin'].join(':');
+    const PATH = [...dirs.map(dir => join(dir, 'bin')), join(root, 'my-binaryen/bin'), utilities].join(':');
     binaryen(join(root, 'my-binaryen'));
     const before = requests;
     assert.deepEqual(selected(await run(fresh(), { PATH })), { WASI_SDK_PATH: dirs[2], WASM_OPT: join(root, 'my-binaryen/bin/wasm-opt') });
     assert.equal(requests, before);
+  }],
+  ['cli.browser_toolchain.test_titanc_would_not_look_further_on_path', async () => {
+    // titanc takes the first wasm-opt, and the first wasi-sdk 34, on PATH. If
+    // that one is unusable, a better one behind it does not help.
+    const good = [join(wasi(join(root, 'p34')), 'bin'), dirname(binaryen(join(root, 'my-binaryen')))];
+    const partial = wasi(join(root, 'partial'));
+    rmSync(join(partial, 'bin/wasm-ld'));
+    binaryen(join(root, 'distribution'), 130);
+    const PATH = [join(partial, 'bin'), join(root, 'distribution/bin'), ...good, utilities].join(':');
+    const sdk = fresh();
+    refused(await run(sdk, { PATH, TITAN_OFFLINE: '1' }), /partial has no bin\/wasm-ld/, /If you have another, set WASI_SDK_PATH to it/,
+      /wasm-opt version 130/, /If you have another, set WASM_OPT to it/);
+    const tools = join(sdk, 'toolchain');
+    assert.deepEqual(selected(await run(sdk, { PATH })),
+      { WASI_SDK_PATH: join(tools, 'wasi-sdk-34'), WASM_OPT: join(tools, 'binaryen-134/bin/wasm-opt') });
   }],
   ['cli.browser_toolchain.test_a_bad_download_installs_nothing', async () => {
     const sdk = fresh(), env = { WASI_SDK_PATH: wasi(join(root, 'mine')) };
@@ -149,6 +180,9 @@ const cases = [
     served.delete('/binaryen');
     refused(await run(sdk, env), /HTTP status 404/);
     nothing();
+    pin();
+    refused(await run(sdk, { ...env, PATH: dirname(root) }), /cannot unpack http.*\/binaryen: tar is not on PATH/, /set BINARYEN_ROOT/);
+    nothing();
     const right = archives.binaryen;
     archives.binaryen = archives['bootstrap-binaryen'];
     pin();
@@ -158,34 +192,51 @@ const cases = [
     pin();
     selected(await run(sdk, env));
   }],
-  ['cli.browser_toolchain.test_only_marked_directories_are_replaced', async () => {
-    const sdk = fresh(), env = { WASI_SDK_PATH: wasi(join(root, 'mine')) }, target = join(sdk, 'toolchain/binaryen');
-    put(join(target, 'notes.txt'), 'mine');
+  ['cli.browser_toolchain.test_nothing_that_is_there_is_removed', async () => {
+    const sdk = fresh(), env = { WASI_SDK_PATH: wasi(join(root, 'mine')) }, target = join(sdk, 'toolchain/binaryen-134');
+    const kept = () => assert.equal(readFileSync(join(target, 'notes.txt'), 'utf8'), 'mine');
     const before = requests;
-    refused(await run(sdk, env), /toolchain\/binaryen is not Binaryen 134, and Titan did not put it there/);
-    assert.equal(readFileSync(join(target, 'notes.txt'), 'utf8'), 'mine');
-    assert.equal(requests, before);
-    // What an earlier Titan downloaded is replaced.
+    put(join(target, 'notes.txt'), 'mine');
+    refused(await run(sdk, env), /toolchain\/binaryen-134 is in the way: .*wasm-opt does not run.*Move it away/);
+    kept();
+    // Not a damaged download either: another installation may be using it.
+    put(join(target, '.titan-managed'), 'url');
     binaryen(target, 133);
-    put(join(target, '.titan-managed'), 'old');
+    refused(await run(sdk, env), /is in the way: .* is wasm-opt version 133/);
+    kept();
+    assert.equal(requests, before);
+    rmSync(target, { recursive: true });
+    during = async () => put(join(target, 'notes.txt'), 'mine');
+    refused(await run(sdk, env), /is in the way/);
+    kept();
+    assert.deepEqual(readdirSync(join(sdk, 'toolchain')), ['binaryen-134']);
+    // An earlier Titan's release stays beside this one.
+    rmSync(target, { recursive: true });
+    const earlier = binaryen(join(sdk, 'toolchain/binaryen-133'), 133);
     selected(await run(sdk, env));
-    assert(!existsSync(join(target, 'notes.txt')));
-    // A user's file beside the tools stays.
-    put(join(sdk, 'toolchain/user.a'), 'mine');
-    selected(await run(sdk, env));
-    assert(existsSync(join(sdk, 'toolchain/user.a')));
+    assert(existsSync(earlier));
+  }],
+  ['cli.browser_toolchain.test_the_first_of_two_installations_wins', async () => {
+    const sdk = fresh(), env = { WASI_SDK_PATH: wasi(join(root, 'mine')) }, file = join(sdk, 'toolchain/binaryen-134/bin/wasm-opt');
+    let winner;
+    during = async () => { selected(await run(sdk, env)); winner = statSync(file).ino; };
+    const before = requests;
+    assert.equal(selected(await run(sdk, env)).WASM_OPT, file);
+    assert.equal(requests, before + 2);
+    assert.equal(statSync(file).ino, winner);
+    assert.deepEqual(readdirSync(join(sdk, 'toolchain')), ['binaryen-134']);
   }],
   ['cli.browser_toolchain.test_installations_may_run_together', async () => {
     const sdk = fresh(), env = { WASI_SDK_PATH: wasi(join(root, 'mine')) };
     const results = await Promise.all(Array.from({ length: 6 }, () => run(sdk, env)));
-    for (const result of results) assert.equal(selected(result).WASM_OPT, join(sdk, 'toolchain/binaryen/bin/wasm-opt'));
-    assert.deepEqual(readdirSync(join(sdk, 'toolchain')), ['binaryen']);
+    for (const result of results) assert.equal(selected(result).WASM_OPT, join(sdk, 'toolchain/binaryen-134/bin/wasm-opt'));
+    assert.deepEqual(readdirSync(join(sdk, 'toolchain')), ['binaryen-134']);
   }],
   ['cli.browser_toolchain.test_the_bootstrap_has_its_own_binaryen', async () => {
     const sdk = fresh(), env = { WASI_SDK_PATH: wasi(join(root, 'mine')) };
     const found = selected(await run(sdk, env, ['binaryen', 'bootstrap-binaryen']));
-    assert.deepEqual(found, { WASM_OPT: join(sdk, 'toolchain/binaryen/bin/wasm-opt'),
-      BOOTSTRAP_WASM_OPT: join(sdk, 'toolchain/bootstrap-binaryen/bin/wasm-opt') });
+    assert.deepEqual(found, { WASM_OPT: join(sdk, 'toolchain/binaryen-134/bin/wasm-opt'),
+      BOOTSTRAP_WASM_OPT: join(sdk, 'toolchain/bootstrap-binaryen-133/bin/wasm-opt') });
     refused(await run(sdk, { ...env, BOOTSTRAP_WASM_OPT: found.WASM_OPT }, ['bootstrap-binaryen']), /Binaryen 133 is required.*version 134/);
     refused(await run(sdk, { ...env, WASM_OPT: found.BOOTSTRAP_WASM_OPT }), /Binaryen 134 is required.*version 133/);
   }],

@@ -967,7 +967,7 @@ function parseCli(argv) {
   return opts;
 }
 
-function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = [], wasiSdk }) {
+function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = [], wasiSdk, wasmOpt }) {
   const cleanEnv = { ...process.env };
   for (const k of [
     'TITAN_PATH', 'TITAN_PATH_0_6', 'TITAN_EXTRA_CPPFLAGS', 'TITAN_EXTRA_CFLAGS', 'TITAN_EXTRA_LDFLAGS',
@@ -978,6 +978,7 @@ function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = []
   cleanEnv.TITAN_BROWSER_SDK = sdkDir;
   cleanEnv.TITAN_PATH_0_7 = binaryRoots.length > 0 ? `${binaryRoots.join(';')};${sdkDir}` : sdkDir;
   if (wasiSdk) cleanEnv.WASI_SDK_PATH = wasiSdk;
+  if (wasmOpt) cleanEnv.WASM_OPT = wasmOpt;
   try {
     return execFileSync(titancBin, args, {
       cwd,
@@ -1455,7 +1456,7 @@ async function main() {
       '-T', 'browser', '--no-source-records', '-j', String(opts.jobs), '-q',
       '-t', 'src;tools',
       '-o', compilerDir, '--exe', runnerMjsPath, 'playground_runner',
-    ], { cwd: repoDir, sdkDir, installTree, wasiSdk });
+    ], { cwd: repoDir, sdkDir, installTree, wasiSdk, wasmOpt });
   }
   const compilerWasmBytes = readFileSync(runnerWasmPath);
   const compilerWasmSha = sha256Hex(compilerWasmBytes);

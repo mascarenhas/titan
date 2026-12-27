@@ -72,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools wasi-sdk binaryen bootstrap-binaryen >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Restore cached verified bootstrap seed
         id: seed-cache
@@ -178,7 +178,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Prepare Lua 5.5.1, pinned external rocks, and verified distfiles
         run: |
@@ -262,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Run dual-host strict compiler lint and zero-drop partition check
         run: |
@@ -337,7 +337,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Run POSIX, Linux-host, and FFI/bridge compiler tests
         run: |
@@ -525,7 +525,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Download playground-llvm-worker artifact
         if: matrix.shard == 'browser'
@@ -772,7 +772,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Run browser stdlib strict lint, closure, inventory parity, and dual-engine suite
         run: |
@@ -980,7 +980,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Run browser-SDK, WASI, DTS, minicoro, and TCQ6 compiler gates
         run: |
@@ -1054,7 +1054,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Restore Playwright browsers
         uses: actions/cache@v4
@@ -1187,7 +1187,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Build and execute genuinely ASan+UBSan-instrumented runtime suites
         run: |
@@ -1241,7 +1241,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Pack, audit, offline-install, relocate, and uninstall both 0.7.3 source rocks
         run: |

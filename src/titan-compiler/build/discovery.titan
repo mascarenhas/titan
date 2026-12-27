@@ -69,7 +69,7 @@ local function downloaded(root: string, name: string): const {string}
 end
 
 local function installed_wasi_sdk(root: string, files: resolver.Files): string?
-  const managed = downloaded(root, "wasi-sdk")
+  const managed = downloaded(root, "wasi-sdk-34")
   for i = 1, #managed do if is_wasi_sdk(files, managed[i]) then return managed[i] end end
   const found? = wasi_sdk(files)
   if found then return found end
@@ -87,7 +87,7 @@ function discover_optimizer(root: string): string
   const name = path.separator == "\\" and "wasm-opt.exe" or "wasm-opt"
   const binaryen? = setting("BINARYEN_ROOT")
   if binaryen then return path.join(binaryen, "bin", name) end
-  const managed = downloaded(root, "binaryen")
+  const managed = downloaded(root, "binaryen-134")
   for i = 1, #managed do
     const file = path.join(managed[i], "bin", name)
     if is_program(file) then return file end

@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
-          echo "$PWD/.browser-tools/toolchain/binaryen/bin" >> "$GITHUB_PATH"
+          dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
       - name: Prepare Lua 5.5.1, pinned external rocks, and verified distfiles
         run: |

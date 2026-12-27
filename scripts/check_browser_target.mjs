@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { findTools } from './browser_toolchain.mjs';
 import { copyPackDir, runCases } from './compiler_cases.mjs';
 
 const [
@@ -135,16 +136,33 @@ await runCases(logFile, [
     // installing the browser SDK downloaded one. The SDK under test may have its own.
     const bareSdk = join(root, 'bare-sdk');
     cpSync(resolve(browserSdk), bareSdk, { recursive: true, filter: (path) => path !== join(resolve(browserSdk), 'toolchain') });
+    const fakeOldOpt = () => {
+      const file = join(root, 'path-old/wasm-opt');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '#!/bin/sh\necho "wasm-opt version 133 (version_133)"\n');
+      chmodSync(file, 0o755);
+      return file;
+    };
     const unset = webEnv({ WASM_OPT: '', BINARYEN_ROOT: '', TITAN_BROWSER_SDK: bareSdk, TITAN_ROOT: join(root, 'no-tools'),
       PATH: `${pathOptDir}:${process.env.PATH}` });
     runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
       '-o', join(root, 'out-opt-3'), 'prog'], 0, unset);
     assert.equal(hits(optPathLog).length, 1);
+    // An SDK build must accept only what titanc then uses: the first one on PATH,
+    // even if a better one is behind it.
+    const mixedOptEnv = { ...unset, PATH: `${dirname(fakeOldOpt())}:${unset.PATH}` };
+    assert.throws(() => findTools(['binaryen'], bareSdk, mixedOptEnv), /version 133/);
+    assert.match(runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-mixed'), 'prog'], 1, mixedOptEnv).stderr, /Binaryen 134.*version 133/);
     const optManagedLog = join(root, 'opt-managed.log');
-    makeOptWrap(join(bareSdk, 'toolchain/binaryen/bin'), optManagedLog);
+    makeOptWrap(join(bareSdk, 'toolchain/binaryen-134/bin'), optManagedLog);
     runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
       '-o', join(root, 'out-opt-4'), 'prog'], 0, unset);
     assert.equal(hits(optManagedLog).length, 1);
+    assert.equal(findTools(['binaryen'], bareSdk, mixedOptEnv).binaryen, join(bareSdk, 'toolchain/binaryen-134/bin/wasm-opt'));
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-5'), 'prog'], 0, mixedOptEnv);
+    assert.equal(hits(optManagedLog).length, 2);
     assert.equal(hits(optPathLog).length, 1);
 
     // 1d. Explicit missing WASM_OPT fails cleanly naming the missing tool (never the output dir!) without fallback

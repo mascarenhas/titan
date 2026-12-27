@@ -144,9 +144,10 @@ There are two ways to build Titan 0.7.3 from source:
 2. **A bare Git checkout:** Git tracks only the minimal S1 bootstrap sources
    (`bootstrap/s1/`), never the compiled `bootstrap/verified/` bundle or
    downloaded `distfiles/`. On Linux x64 (with LLVM/Clang 23.1, LLD,
-   and Node 26+ configured), let `scripts/browser_toolchain.mjs` find or
-   download the browser tools, run the out-of-tree
-   7-stage bootstrap (`make bootstrap-full`) into an external temporary
+   and Node 26+ configured), let `scripts/browser_toolchain.mjs` find the browser
+   tools or download them into `$PREFIX`, where they stay when the checkout goes.
+   The bootstrap alone also needs Binaryen 133. Run the out-of-tree
+   7-stage bootstrap (`make bootstrap-full`) in an external temporary
    workspace, copy and verify `bootstrap/verified/`, and pass its `SEED_SHA256`
    lock to `make all` / `make install` (on macOS or Windows, supply a verified
    `bootstrap/verified/` bundle + `SEED_SHA256` + `make distfiles` instead, as
@@ -157,14 +158,14 @@ There are two ways to build Titan 0.7.3 from source:
 git clone --recurse-submodules https://github.com/mascarenhas/titan
 cd titan
 export PREFIX="$HOME/.local/titan/my-project"
-mkdir -p .browser-tools
-node scripts/browser_toolchain.mjs .browser-tools wasi-sdk binaryen bootstrap-binaryen > .browser-tools/env
-while IFS= read -r line; do export "$line"; done < .browser-tools/env
 make lua PREFIX="$PREFIX"
 export PATH="$PREFIX/bin:$PATH"
 make luarocks PREFIX="$PREFIX"
 make bootstrap-distfiles PREFIX="$PREFIX"
 work="$(mktemp -d)"
+node scripts/browser_toolchain.mjs "$PREFIX/lib/titan-browser/0.7" > "$work/env"
+node scripts/browser_toolchain.mjs "$work/bootstrap-tools" bootstrap-binaryen >> "$work/env"
+while IFS= read -r line; do export "$line"; done < "$work/env"
 make bootstrap-full BOOTSTRAP_PATH="$PATH" BOOTSTRAP_WORK="$work/proof" BOOTSTRAP_DISTFILES="$PWD/distfiles"
 rm -rf bootstrap/verified && mkdir -p bootstrap/verified
 cp -a "$work/proof/verified/." bootstrap/verified/
@@ -284,15 +285,17 @@ The build looks for each tool in this order, before it compiles anything:
 | | `wasi-sdk` 34 | Binaryen 134 |
 | --- | --- | --- |
 | 1. Environment | `WASI_SDK_PATH` | `WASM_OPT`, then `BINARYEN_ROOT` |
-| 2. Downloaded before | `lib/titan-browser/0.7/toolchain/wasi-sdk` in the rocks tree | `lib/titan-browser/0.7/toolchain/binaryen` |
+| 2. Downloaded before | `lib/titan-browser/0.7/toolchain/wasi-sdk-34` in the rocks tree | `lib/titan-browser/0.7/toolchain/binaryen-134` |
 | 3. Installed | a `wasi-sdk` `bin` directory on `PATH`, then `/opt/wasi-sdk` | `wasm-opt` on `PATH` |
 
-A variable that names another release is an error. A tool of another release in
-the other places is passed over, so the `wasm-opt` that a Linux distribution
-packages does no harm. What is still missing is downloaded from its GitHub
+A variable that names another release is an error. If the first `wasm-opt` on
+`PATH` is another release, as in many Linux distributions, Binaryen counts as
+missing. What is missing is downloaded from its GitHub
 release, checked against the SHA-256 in
 `vendor/browser-toolchain/dependencies.tsv`, and kept in the second place, where
-later installations and `titanc` find it. On Linux that is a download of 180 MB
+later installations and `titanc` find it.
+Titan never replaces a directory there; if a download is damaged, the build
+names it and stops. On Linux that is a download of 180 MB
 for `wasi-sdk` and 120 MB for Binaryen; `wasi-sdk` for Windows has 590 MB. It
 needs `tar`, and follows `HTTPS_PROXY` and `NO_PROXY`.
 

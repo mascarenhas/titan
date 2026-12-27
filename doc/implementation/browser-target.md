@@ -1059,8 +1059,13 @@ and `--test` image links only—never compile-only or library builds),
   `vendor/browser-toolchain/dependencies.tsv` has the releases, URLs, and digests
   (tool, release, Node's platform and architecture, SHA-256, URL). CI runs the
   same script. A download is unpacked beside its destination, tried, and renamed
-  into place. The `.titan-managed` file in a directory allows a later build to
-  replace it and an uninstall to remove it; nothing else there is touched.
+  into place, which fails if something is already there. A build never removes or
+  replaces a directory: each release has its own, and another installation may be
+  using it. The `.titan-managed` file allows an uninstall to remove a directory;
+  nothing else there is touched.
+  The build judges the tool that `titanc` would select, the first on `PATH`, and
+  does not search for a better one behind it: `titanc` would not find that one. A
+  download comes before `PATH` for both.
   The directory is outside `sdk-files`, so it changes no pack and no rock.
 - **`wasi-sdk` 34 (`build/discovery.titan`):**
   When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`,
@@ -1068,12 +1073,12 @@ and `--test` image links only—never compile-only or library builds),
   overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and
   `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and
   `TITAN_LLD` on `--target browser`). Without it and
-  `TITAN_CLANG`, `discover_toolchain` tries `toolchain/wasi-sdk` in
+  `TITAN_CLANG`, `discover_toolchain` tries `toolchain/wasi-sdk-34` in
   `TITAN_BROWSER_SDK` and in `<root>/lib/titan-browser/0.7`, then `PATH`, then
   `/opt/wasi-sdk`. Host `CC`, `AR`, and `RANLIB` are never consulted.
 - **Binaryen `version_134.a` (`build/discovery.titan`, `build/host.native.titan`):**
   `discover_optimizer` checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`,
-  then `toolchain/binaryen` in the same two directories, then `PATH`,
+  then `toolchain/binaryen-134` in the same two directories, then `PATH`,
   and the first link verifies `wasm-opt --version` reports `134`.
 
 ## The descriptor

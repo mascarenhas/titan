@@ -83,7 +83,7 @@ else
 		34 | 34.*) resolved_cc=$1/$clang ;;
 		esac
 	}
-	if [ -n "${TITAN_BROWSER_SDK:-}" ]; then select_wasi "$TITAN_BROWSER_SDK/toolchain/wasi-sdk/bin"; fi
+	if [ -n "${TITAN_BROWSER_SDK:-}" ]; then select_wasi "$TITAN_BROWSER_SDK/toolchain/wasi-sdk-34/bin"; fi
 	saved_ifs=$IFS
 	IFS=:
 	for entry in $PATH; do select_wasi "${entry:-.}"; done

@@ -252,7 +252,7 @@ app.titan:156: in app.main
 export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
 ```
 
-  The browser target-pack build verifies `wasi-sdk` 34 (`<root>/VERSION`). When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`, `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` on `--target browser`). When both `WASI_SDK_PATH` and `TITAN_CLANG` are unset, `titanc --target browser` uses the downloaded one in `<PREFIX>/lib/titan-browser/0.7/toolchain/wasi-sdk`, then `wasi-sdk` 34 on `PATH`, which it recognizes by its sibling `../VERSION` (keeping host LLVM first for native builds), then `/opt/wasi-sdk` on Linux and macOS. `CC`, `AR`, and `RANLIB` are ignored for browser builds.
+  The browser target-pack build verifies `wasi-sdk` 34 (`<root>/VERSION`). When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`, `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` on `--target browser`). When both `WASI_SDK_PATH` and `TITAN_CLANG` are unset, `titanc --target browser` uses the downloaded one in `<PREFIX>/lib/titan-browser/0.7/toolchain/wasi-sdk-34`, then `wasi-sdk` 34 on `PATH`, which it recognizes by its sibling `../VERSION` (keeping host LLVM first for native builds), then `/opt/wasi-sdk` on Linux and macOS. `CC`, `AR`, and `RANLIB` are ignored for browser builds.
 
 - **Binaryen `version_134.a` (exact):** Installing `titan-browser` downloads it as well. To use your own, unpack Binaryen `version_134.a`, then set `BINARYEN_ROOT` (or `WASM_OPT`, or put `wasm-opt` on `PATH`):
 
@@ -260,7 +260,7 @@ export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
 export BINARYEN_ROOT=/path/to/binaryen-version_134.a
 ```
 
-  Titan checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then the downloaded one in `<PREFIX>/lib/titan-browser/0.7/toolchain/binaryen`, then `PATH`, and verifies `wasm-opt --version` reports `134`.
+  Titan checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then the downloaded one in `<PREFIX>/lib/titan-browser/0.7/toolchain/binaryen-134`, then `PATH`, and verifies `wasm-opt --version` reports `134`.
 - **Node 26+ with WebAssembly JSPI:** Used for bootstrapping `titan-browser-0.7.3-1.src.rock` and by `titan-browser-run`. `titanc` itself does not invoke Node, and hosted browser applications do not need Node at runtime. Set `TITAN_NODE` or put Node 26+ on `PATH`.
 - **JSPI-capable browser:** Chrome/Chromium 137+, Firefox 153+, or Safari 27+ (the loader checks `WebAssembly.promising` and `WebAssembly.Suspending`). For `titan-browser-run --engine chromium`, set `TITAN_CHROME` or put Chrome/Chromium on `PATH`.
 - **Browser Lua and Browser SDK:** Installed into your Titan `PREFIX` via LuaRocks:
