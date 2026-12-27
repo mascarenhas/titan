@@ -38,9 +38,11 @@ end
 local function copy(source, destination)
     local input <close> = assert(io.open(source, "rb"))
     local output <close> = assert(io.open(destination, "wb"))
-    repeat
-        local bytes = input:read(65536)
-    until not bytes or not assert(output:write(bytes))
+    while true do
+        local bytes, problem = input:read(65536)
+        if not bytes then assert(not problem, problem) break end
+        assert(output:write(bytes))
+    end
     assert(output:flush())
 end
 
