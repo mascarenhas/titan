@@ -340,15 +340,16 @@ local function execute(program: string, args: {string}, cancel: diagnostic.Cance
   end
   child.stdin:close()
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  const ticker = timer.ticker(10)
+  defer ticker:close()
   const watcher = async.run<|nil, nil|>(function(): nil
-    while child:is_running() do
+    while ticker:tick() and child:is_running() do
       if cancel:cancelled() then child:kill("kill"); break end
-      timer.sleep(10)
     end
     return nil
   end)
   defer do
-    watcher:cancel()
+    ticker:close()
     drain_task(watcher)
   end
   const stdout, stderr = child.stdout, child.stderr
