@@ -83,6 +83,11 @@ follows these rules:
   with `lua_settop(L, saved)` on every exit. Put the restore in `defer` whenever
   anything between snapshot and restore can raise. Never balance an exceptional
   path with a guessed series of pops.
+- A function on a hot path may restore the height on its normal exits only, if
+  the stack height is all it has to clean up. Titan's protected calls, coroutine
+  unwinding and Lua's `pcall` all restore `L->top.p` before a `catch`, a
+  `defer` or a `__close` runs. `titan.iteration.next` does this, because a
+  `defer` costs a protected call for every Map entry.
 - Reserve the maximum temporary stack effect with `lua_checkstack` (or
   `luaL_checkstack` in foreign bodies, which cannot `raise`) before the first
   push, and keep an explicit stack-effect ledger for every path, including
