@@ -23,7 +23,6 @@ end
 local function open_source_candidate(filename: string): fs.File?
   local opened: fs.File? = nil
   do
-    if not fs.stat(filename) then return nil end
     opened = fs.open(filename, "r")
   catch
     -- Lua's source searcher treats every failure to open a candidate as a

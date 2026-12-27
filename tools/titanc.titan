@@ -877,33 +877,33 @@ local function run_body(config: Options, pack: target.TargetPack, files: resolve
     if writer then live_mode = true else mode = build.ProgressMode.plain() end
   when quiet() then quiet_mode = true
   end
-  local ticker: async.Task<|nil, nil|>? = nil
-  const stop_ticker = function()
-    const running_ticker? = ticker
-    if running_ticker then
-      ticker = nil
-      running_ticker:cancel()
-      drain_ticker(running_ticker)
+  local clock: timer.Ticker? = nil
+  local animation: async.Task<|nil, nil|>? = nil
+  const stop_animation = function()
+    const ticker?, task? = clock, animation
+    if ticker and task then
+      clock, animation = nil, nil
+      ticker:close()
+      drain_ticker(task)
     end
   end
   const on_close = function()
-    stop_ticker()
+    stop_animation()
     const closer? = close_tty
     if closer then close_tty = nil; closer() end
   end
   const reporter = build.progress_reporter(mode, policy, writer, nil, width_fn, on_close)
   defer do
     reporter:close()
-    stop_ticker()
+    stop_animation()
   end
   local cancel = active
   if live_mode then
     cancel = LiveCancel(active, reporter)
-    ticker = async.run<|nil, nil|>(function(): nil
-      while reporter:animates() do
-        timer.sleep(50)
-        reporter:pulse()
-      end
+    const ticker = timer.ticker(50)
+    clock = ticker
+    animation = async.run<|nil, nil|>(function(): nil
+      while ticker:tick() and reporter:animates() do reporter:pulse() end
       return nil
     end)
     reporter:status("reading libraries")
@@ -914,6 +914,7 @@ local function run_body(config: Options, pack: target.TargetPack, files: resolve
                                 config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
                                 config.omit_source_records, extra, config.jobs, config.testing, extra_objs, c_inputs,
                                 config.no_uv_bootstrap, active_progress, cov_cfg)
+  installation.prime_support()
   const outcome = compiler:build_with(request, optimization, cancel)
   case outcome
   when ok(result) then

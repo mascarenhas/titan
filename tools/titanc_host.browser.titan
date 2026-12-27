@@ -6,6 +6,8 @@ function is_windows(): boolean
   return false
 end
 
+function prime_support() end
+
 function stderr_is_tty(): boolean
   return false
 end
