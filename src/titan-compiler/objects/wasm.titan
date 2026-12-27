@@ -294,7 +294,9 @@ local function Wasm:relocations(image: Image, cur: Cursor)
       if ref >= self.types then reject("invalid Wasm type relocation") end
     elseif ref >= #self.symbols then reject("invalid Wasm relocation symbol") end
     if image.hash then
-      write(image.hash, strings.pack("<BI4i8", kind, offset, addend))
+      image.hash:write_le(kind, 1)
+      image.hash:write_le(offset, 4)
+      word(image.hash, addend)
       if kind == 6 then word(image.hash, ref) else token(image.hash, self.symbols[ref + 1]) end
     end
   end

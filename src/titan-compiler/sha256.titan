@@ -1,5 +1,5 @@
 --- Portable SHA-256 for compiler identities and checked file spans.
--- Only a partial block crosses a write boundary.
+-- A partial block waits in the context, so that small writes make no strings.
 local strings = import "string"
 
 local const rounds: const {integer} = {
@@ -22,8 +22,9 @@ record Context
   local s5: foreign unsigned int
   local s6: foreign unsigned int
   local s7: foreign unsigned int
+  -- Bytes so far; the last count % 64 of them are in `block`.
   local count: integer
-  local tail: string
+  local const block: owned unsigned char[]
   local result: string?
 end
 
@@ -37,11 +38,13 @@ function Context.new(): Context
     s5 = 0x9b05688c as foreign unsigned int,
     s6 = 0x1f83d9ab as foreign unsigned int,
     s7 = 0x5be0cd19 as foreign unsigned int,
-    count = 0, tail = "", result = nil,
+    count = 0, block = foreign unsigned char.new_array(64), result = nil,
   }
 end
 
 local k_table: owned unsigned int[]? = nil
+-- Shared by every context: no other hash can run while one works on its blocks.
+local schedule: owned unsigned int[]? = nil
 
 local function round_table(): owned unsigned int[]
   const known? = k_table
@@ -52,13 +55,19 @@ local function round_table(): owned unsigned int[]
   return table
 end
 
-local function Context:blocks(bytes: string, first: integer, last: integer): integer
-  const table = round_table()
+local function schedule_table(): owned unsigned int[]
+  const known? = schedule
+  if known then return known end
+  const table: owned unsigned int[] = foreign unsigned int.new_array(64)
+  schedule = table
+  return table
+end
+
+-- Hash `count` blocks of 64 bytes. The caller keeps `data` alive.
+local function Context:blocks(data: foreign const *unsigned char, count: integer)
+  const table, words = round_table(), schedule_table()
   const k: foreign *unsigned int = table
-  local w_buf = foreign unsigned int.new_array(64)
-  const w: foreign *unsigned int = w_buf
-  -- Borrow stays strictly inside the checked 1-based [first, last] range.
-  const data = bytes as foreign const *unsigned char
+  const w: foreign *unsigned int = words
   local s0 = self.s0
   local s1 = self.s1
   local s2 = self.s2
@@ -67,10 +76,9 @@ local function Context:blocks(bytes: string, first: integer, last: integer): int
   local s5 = self.s5
   local s6 = self.s6
   local s7 = self.s7
-  local pos = first
-  while last - pos >= 63 do
+  for block = 0, count - 1 do
     for i = 0, 15 do
-      const p = pos - 1 + i * 4
+      const p = block * 64 + i * 4
       w[i] = ((data[p] as foreign unsigned int) << 24) |
              ((data[p + 1] as foreign unsigned int) << 16) |
              ((data[p + 2] as foreign unsigned int) << 8) |
@@ -107,7 +115,6 @@ local function Context:blocks(bytes: string, first: integer, last: integer): int
     s5 = s5 + f
     s6 = s6 + g
     s7 = s7 + h
-    pos = pos + 64
   end
   self.s0 = s0
   self.s1 = s1
@@ -117,7 +124,6 @@ local function Context:blocks(bytes: string, first: integer, last: integer): int
   self.s5 = s5
   self.s6 = s6
   self.s7 = s7
-  return pos
 end
 
 --- Hash an inclusive, one-based span. Use last = first - 1 for an empty span.
@@ -126,29 +132,57 @@ function Context:write(bytes: string, first: integer, last: integer)
   if first < 1 or last < first - 1 or last > #bytes then raise "sha256: invalid byte range" end
   const size = last - first + 1
   if size > 0x1fffffffffffffff - self.count then raise "sha256: message too large" end
+  const block, data = self.block, bytes as foreign const *unsigned char
+  const held = self.count % 64
   self.count = self.count + size
-  if size == 0 then return end
-  local pos = first
-  if #self.tail > 0 then
-    const remaining = 64 - #self.tail
-    if last - pos + 1 < remaining then
-      self.tail = self.tail .. strings.sub(bytes, pos, last)
-      return
-    end
-    self:blocks(self.tail .. strings.sub(bytes, pos, pos + remaining - 1), 1, 64)
-    self.tail = ""
-    pos = pos + remaining
+  local pos = first - 1
+  if held > 0 then
+    local taken = 64 - held
+    if taken > size then taken = size end
+    for i = 0, taken - 1 do block[held + i] = data[pos + i] end
+    if held + taken < 64 then return end
+    self:blocks(block, 1)
+    pos = pos + taken
   end
-  if last - pos >= 63 then pos = self:blocks(bytes, pos, last) end
-  if pos <= last then self.tail = strings.sub(bytes, pos, last) end
+  const whole = (last - pos) // 64
+  if whole > 0 then self:blocks(data + pos, whole) end
+  pos = pos + whole * 64
+  for i = 0, last - pos - 1 do block[i] = data[pos + i] end
+end
+
+--- Hash the low `size` bytes of `n`, at most 8, little-endian.
+function Context:write_le(n: integer, size: integer)
+  if self.result then raise "sha256: hash already finalized" end
+  if size < 0 or size > 8 then raise "sha256: invalid integer size" end
+  if size > 0x1fffffffffffffff - self.count then raise "sha256: message too large" end
+  const block = self.block
+  local held = self.count % 64
+  for i = 0, size - 1 do
+    block[held] = ((n >> (8 * i)) & 0xff) as foreign unsigned char
+    held = held + 1
+    if held == 64 then
+      self:blocks(block, 1)
+      held = 0
+    end
+  end
+  self.count = self.count + size
 end
 
 --- Finalize once; later calls return the same raw 32-byte result.
 function Context:finish(): string
   if self.result then return self.result end
-  const padding = (55 - #self.tail) % 64
-  const final = self.tail .. "\128" .. strings.rep("\0", padding) .. strings.pack(">I8", self.count * 8)
-  self:blocks(final, 1, #final)
+  const block, bits = self.block, self.count * 8
+  local held = self.count % 64
+  block[held] = 0x80 as foreign unsigned char
+  held = held + 1
+  if held > 56 then
+    for i = held, 63 do block[i] = 0 as foreign unsigned char end
+    self:blocks(block, 1)
+    held = 0
+  end
+  for i = held, 55 do block[i] = 0 as foreign unsigned char end
+  for i = 0, 7 do block[56 + i] = ((bits >> (56 - 8 * i)) & 0xff) as foreign unsigned char end
+  self:blocks(block, 1)
   const result = strings.pack(
     ">I4I4I4I4I4I4I4I4",
     self.s0 as integer, self.s1 as integer, self.s2 as integer, self.s3 as integer,

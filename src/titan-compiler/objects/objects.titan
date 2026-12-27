@@ -129,6 +129,13 @@ local function Slice:part(offset: integer, size: integer): string
   return strings.sub(self.bytes, self.base + offset + 1, self.base + offset + size)
 end
 
+-- Hash a range without making a string of it.
+local function Slice:hash(hash: sha256.Context, offset: integer, size: integer)
+  self:range(offset, size)
+  self.budget:spend(size, 0)
+  hash:write(self.bytes, self.base + offset + 1, self.base + offset + size)
+end
+
 local function Slice:copy(): string
   return self:part(0, self.size)
 end
@@ -212,7 +219,7 @@ local function write(hash: sha256.Context, bytes: string)
 end
 
 local function word(hash: sha256.Context, n: integer)
-  write(hash, strings.pack("<i8", n))
+  hash:write_le(n, 8)
 end
 
 local function token(hash: sha256.Context, bytes: string)
@@ -259,9 +266,13 @@ local record Image
 end
 
 local function Image:section(name: string, kind: integer, flags: integer, alignment: integer, size: integer)
-  if self.hash then
-    token(self.hash, name)
-    write(self.hash, strings.pack("<i8i8i8i8", kind, flags, alignment, size))
+  const hash? = self.hash
+  if hash then
+    token(hash, name)
+    word(hash, kind)
+    word(hash, flags)
+    word(hash, alignment)
+    word(hash, size)
   end
 end
 
