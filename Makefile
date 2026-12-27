@@ -252,7 +252,7 @@ install: ## Publish the built ABI 3 native compiler, SDK, and standard library i
 	  INST_PREFIX=$(call make_shell_quote,$(ABI3_OUTPUT)/$(ABI3_NATIVE_LABEL)/pkg) \
 	  INST_BINDIR=$(call make_shell_quote,$(TITAN_INSTALL_TREE)/bin) \
 	  INST_LIBDIR=$(call make_shell_quote,$(TITAN_INSTALL_TREE)/lib/lua/5.5)
-	$(call make_shell_quote,$(ROCK_LUA)) $(call make_shell_quote,$(ABI3_OUTPUT)/$(ABI3_NATIVE_LABEL)/pkg/installer/titan_install.lua) publish \
+	$(call make_shell_quote,$(ROCK_LUA)) -E $(call make_shell_quote,$(ABI3_OUTPUT)/$(ABI3_NATIVE_LABEL)/pkg/installer/titan_install.lua) publish \
 	  $(call make_shell_quote,$(ABI3_OUTPUT)/$(ABI3_NATIVE_LABEL)/pkg) $(call make_shell_quote,$(TITAN_INSTALL_TREE)) \
 	  $(call make_shell_quote,$(PREFIX)) $(call make_shell_quote,$(LUAROCKS_BIN))
 endif

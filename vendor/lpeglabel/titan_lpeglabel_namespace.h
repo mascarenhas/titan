@@ -11,6 +11,12 @@
 #if !defined(titan_lpeglabel_namespace_h)
 #define titan_lpeglabel_namespace_h
 
+/* For Titan on Windows, LUAI_FUNC imports from lua55.dll. These are our own. */
+#if defined(_WIN32)
+#undef LUAI_FUNC
+#define LUAI_FUNC extern
+#endif
+
 #define finddyncap titan_lpeglabel_finddyncap
 #define getcaptures titan_lpeglabel_getcaptures
 #define runtimecap titan_lpeglabel_runtimecap

@@ -27,7 +27,7 @@ local function execute(line)
 end
 
 local function start(program, arguments)
-    local words = { quote(program) }
+    local words = { quote(windows and program:gsub("/", "\\") or program) }
     for _, argument in ipairs(arguments) do words[#words + 1] = quote(argument) end
     local line = table.concat(words, " ")
     -- The program finds the Titan library beside it, whatever the caller uses.
@@ -47,17 +47,23 @@ end
 -- Windows cannot delete a running program or its DLLs. Run a copy instead, and
 -- delete that when it ends, whether it succeeds or not.
 local function start_copy(sdk, arguments)
-    local name = os.tmpname()
-    os.remove(name)
-    local root = name .. "-titan"
     local function native(path) return quote((path:gsub("/", "\\"))) end
-    assert(execute("mkdir " .. native(root .. "/bin") .. " " .. native(root .. "/lib/titan/0.7")) == 0,
-        "cannot create " .. root)
+    local temporary = assert(os.getenv("TEMP") or os.getenv("TMP"), "TEMP is not set")
+    -- mkdir fails if the directory exists, so what is deleted below is ours.
+    local root, attempt = nil, 0
+    repeat
+        attempt = attempt + 1
+        assert(attempt <= 100, "cannot create a directory in " .. temporary)
+        root = temporary .. "/titan-uninstall-" .. attempt
+    until execute("mkdir " .. native(root) .. " 2>nul") == 0
     local guard <close> = setmetatable({}, { __close = function() execute("rmdir /s /q " .. native(root)) end })
+    assert(execute("mkdir " .. native(root .. "/bin") .. " " .. native(root .. "/lib/titan/0.7")) == 0,
+        "cannot create directories in " .. root)
     copy(sdk .. "/bin/titan-installer.exe", root .. "/bin/titan-installer.exe")
     copy(sdk .. "/lib/titan/0.7/titan.dll", root .. "/lib/titan/0.7/titan.dll")
     local names <close> = assert(io.popen("dir /b " .. native(sdk .. "/bin/*.dll")))
     for dll in names:lines() do copy(sdk .. "/bin/" .. dll, root .. "/bin/" .. dll) end
+    assert(names:close(), "cannot list the DLLs of " .. sdk)
     return start(root .. "/bin/titan-installer.exe", arguments)
 end
 

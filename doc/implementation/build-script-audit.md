@@ -525,6 +525,9 @@ destination DLL before replacing or removing it. A running program cannot be
 deleted there either, so `titan_install.lua` runs a full uninstall from a copy of
 the installer and its DLLs in a temporary directory. It deletes that directory
 whether the uninstall succeeds or not, and exits with the installer's status.
+The SDK that a rock keeps for itself therefore includes `lua55.dll`, which the
+program imports before it can look for anything. Publication leaves out that file,
+because it belongs to Lua.
 
 `make uninstall-browser-sdk PREFIX=<prefix> [ROCKS_TREE=<tree>]` runs
 `bin/titan-installer uninstall-browser-sdk <TITAN_INSTALL_TREE>

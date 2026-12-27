@@ -11,7 +11,10 @@ const names = ['naming', 'jsdoc', 'lexer', 'parser', 'lower', 'emit_titan', 'emi
 const modules = [...names.map(name => [`titan-compiler.dts.${name}`, `titan-compiler/dts/${name}.lua`]),
   ['titan-compiler.dts', 'titan-compiler/dts.lua']];
 
-/** Join the generator's modules and `entry`, which runs last, into one Lua chunk. */
+/**
+ * Join the generator's modules and `entry`, which runs last, into one Lua chunk.
+ * Git may have checked the modules out with CRLF line endings.
+ */
 export function dtsBundle(repo, entry) {
   return [`-- Bundled trusted pure-Lua Titan offline .d.ts bindgen.
 local __preload = {}
@@ -27,7 +30,7 @@ function require(name)
   __loaded[name] = res
   return res
 end`,
-  ...modules.map(([name, file]) => `__preload[${JSON.stringify(name)}] = function()\n${readFileSync(join(repo, file), 'utf8')}\nend`),
+  ...modules.map(([name, file]) => `__preload[${JSON.stringify(name)}] = function()\n${readFileSync(join(repo, file), 'utf8').replace(/\r\n?/g, '\n')}\nend`),
   entry].join('\n') + '\n';
 }
 

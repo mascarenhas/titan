@@ -339,12 +339,12 @@ compiler-lint:
 	TITAN_PATH_0_7=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX)/lib/titan/0.7)) \
 	$(call quote,$(PREFIX)/bin/titanc.exe) -q --lint $(TITAN_LINT_FLAGS) \
 	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,tools)) \
-	  $(COMPILER_ROOTS) titanc || status=1; \
+	  -I $(call quote,$(call BROWSER_NATIVE_PATH,vendor/lpeglabel)) $(COMPILER_ROOTS) titanc titan_installer dts_gen || status=1; \
 	TITAN_ROOT=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \
 	TITAN_PATH_0_7=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX)/lib/titan/0.7)) \
 	$(call quote,$(PREFIX)/bin/titanc.exe) -q --lint $(TITAN_LINT_FLAGS) --test \
 	  $(TITAN_COMPILER_TEST_INCLUDES) \
-	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan)) \
+	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan);$(call BROWSER_NATIVE_PATH,tools)) \
 	  --test-dir $(call quote,$(call BROWSER_NATIVE_PATH,spec/compiler/titan/compiler_tests)) || status=1; \
 	test "$$status" = 0
 
@@ -365,7 +365,7 @@ compiler-browser-lint:
 	  $(COMPILER_ROOTS) titanc_runner || status=1; \
 	$(BROWSER_SDK_ENV) $(call quote,$(PREFIX)/bin/titanc.exe) -q --lint $(TITAN_LINT_FLAGS) --target browser --test \
 	  $(TITAN_COMPILER_TEST_INCLUDES) \
-	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan)) \
+	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan);$(call BROWSER_NATIVE_PATH,tools)) \
 	  --test-dir $(call quote,$(call BROWSER_NATIVE_PATH,spec/compiler/titan/compiler_tests)) || status=1; \
 	test "$$status" = 0
 
@@ -378,7 +378,7 @@ compiler-test-build: compiler-test-inventory
 	$(call quote,$(PREFIX)/bin/titanc.exe) --output $(call quote,$(call BROWSER_NATIVE_PATH,$(TITAN_COMPILER_TEST_BUILD_DIR))) \
 	  --test --incremental -j$(TITAN_JOBS) \
 	  $(TITAN_COMPILER_TEST_INCLUDES) \
-	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan)) \
+	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan);$(call BROWSER_NATIVE_PATH,tools)) \
 	  --test-dir $(call quote,$(call BROWSER_NATIVE_PATH,spec/compiler/titan/compiler_tests)) \
 	  $(TITAN_COMPILER_TEST_PORTABLE_EXCLUDES) \
 	  --exe $(call quote,$(call BROWSER_NATIVE_PATH,$(TITAN_COMPILER_TEST_EXECUTABLE)))

@@ -399,7 +399,8 @@ local function Generator:owns(name: string, javascript: boolean): boolean
 end
 
 -- What the generator calls each input. Clean relative paths stay as given.
--- Otherwise use the paths below the directory that contains all inputs.
+-- Otherwise use the paths below the directory that contains all inputs, or the
+-- file names if only the root does.
 local function logical_paths(cwd: string, inputs: {string}): {string}
   const result: {string} = {}
   local clean = true
@@ -425,7 +426,7 @@ local function logical_paths(cwd: string, inputs: {string}): {string}
   end
   for i = 1, #inputs do
     local name = ""
-    for j = common + 1, #parts[i] do name = name == "" and parts[i][j] or name .. "/" .. parts[i][j] end
+    for j = common == 0 and #parts[i] or common + 1, #parts[i] do name = name == "" and parts[i][j] or name .. "/" .. parts[i][j] end
     result[i] = name
   end
   return result

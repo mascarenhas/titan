@@ -339,7 +339,8 @@ export class Destination {
       const helpers = join(this.prefix, 'libexec/titan/0.7');
       for (const tool of [this.worker, query]) copy(tool, join(helpers, basename(tool)));
       if (windows) {
-        const winDlls = ['libuv-1.dll', 'libllhttp-9.4.dll', 'libsqlite3-0.dll', ...opensslMeta.dlls];
+        // The installer runs from here, and then from a copy, before or after Lua's own bin is on PATH.
+        const winDlls = ['lua55.dll', 'libuv-1.dll', 'libllhttp-9.4.dll', 'libsqlite3-0.dll', ...opensslMeta.dlls];
         for (const dll of winDlls) copy(join(base, 'bin', dll), join(this.prefix, 'bin', dll));
       }
     }
@@ -614,6 +615,10 @@ end\n`;
       : '';
     if (stage.linux) assert(linker, 'native Linux destination requires LLD');
     const emptyPath = dir(join(root, 'empty'));
+    // scripts/titan_install.lua starts the installer when nothing of Titan's is on PATH.
+    const alone = {PATH: emptyPath, ...(stage.windows && {TITAN_PATH_0_7: '!\\..\\lib\\titan\\0.7',
+      SystemRoot: process.env.SystemRoot || 'C:\\Windows'})};
+    assert.match(runNative(join(prefix, 'bin', `titan-installer${exeExt}`), [], {env: alone}, 2).stderr, /^Usage: titan-installer /);
     // Compiler helpers on Windows link CLANG64 LLVM/Clang DLLs; keep toolchain bin
     // on PATH only for the compiler invocation, never for the compiled program.
     const runtimePath = stage.windows ? `${join(prefix, 'bin')};${join(stage.base.base, 'bin')}` : emptyPath;

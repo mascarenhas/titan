@@ -599,7 +599,7 @@ titan-dts-gen -o src/gen --check canvas.d.ts
 | Option | Purpose |
 | --- | --- |
 | `-o`, `--out-dir DIR` | Output directory (default `.`). Every output path is verified to stay strictly within `DIR` and never overwrite a symlink or input file. |
-| `-m`, `--module NAME` | Explicit portable Titan logical module name (valid only with a single `.d.ts` input). Otherwise derived from the normalized input path stem (excluding `.d.ts`; absolute or `..`-escaping inputs are made relative to the longest common parent directory of all inputs). Portable module names refuse reserved target suffixes (such as `.browser.d.ts`), exact `titan`, and `titan.*`. |
+| `-m`, `--module NAME` | Explicit portable Titan logical module name (valid only with a single `.d.ts` input). Otherwise derived from the normalized input path stem (excluding `.d.ts`; absolute or `..`-escaping inputs are made relative to the longest common parent directory of all inputs, or reduced to their file names if they share none but the root). Portable module names refuse reserved target suffixes (such as `.browser.d.ts`), exact `titan`, and `titan.*`. |
 | `--combined-bindings PATH` | Emit one self-contained `.bindings.mjs` merging all input `.d.ts` files (must resolve beneath `--out-dir`; cannot combine with `--no-js`). |
 | `--no-js` | Emit only `.browser.titan` modules, omitting `.bindings.mjs` files. |
 | `--check` | Verify byte-for-byte parity between generated output and existing files on disk without modifying disk. |

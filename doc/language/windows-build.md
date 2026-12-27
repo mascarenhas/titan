@@ -129,8 +129,10 @@ Windows output layout and limits:
 Run browser builds from the MSYS2 CLANG64 shell (not `cmd` or PowerShell).
 Install `wasi-sdk` 34 and Binaryen `version_133` (set `WASI_SDK_PATH` and
 `BINARYEN_ROOT` or `WASM_OPT`), install Node 26+, and set `TITAN_NODE` (or put
-Node 26+ first on `PATH`). With `LUAROCKS_CONFIG` pointing at your SDK's
-`config-5.5.lua`, install `titan-browser-0.7.3-1.src.rock` with LuaRocks:
+Node 26+ first on `PATH`). The programs in `wasi-sdk` also need Microsoft's
+Visual C++ runtime for x64; without it they exit with status `-1073741515`. With
+`LUAROCKS_CONFIG` pointing at your SDK's `config-5.5.lua`, install
+`titan-browser-0.7.3-1.src.rock` with LuaRocks:
 
 ```sh
 export LUAROCKS_CONFIG="$(cygpath -m "$PREFIX/etc/luarocks/config-5.5.lua")"

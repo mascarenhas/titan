@@ -92,6 +92,14 @@ local function record_location(owner: string, prefix: string)
         strings.format("return { tree = %q, lua_dir = %q, luarocks = %q }\n", prefix, prefix, prefix .. "/bin/luarocks"))
 end
 
+-- Make a directory whose path is longer than an expression can backtrack.
+local function deep(work: string): string
+  const name = "/" .. strings.rep("d", 200)
+  const path = work .. name .. name .. name
+  proc.mkdir_p(path)
+  return path
+end
+
 -- The SDK
 
 function test_sdk_publish_timestamps_permissions_and_lua_preservation(_: test.Context)
@@ -157,20 +165,22 @@ function test_sdk_windows_path_and_helper_guards(_: test.Context)
 
   const lua_dir, separate = work .. "/Lua", work .. "/separate tree"
   write(package(lua_dir) .. "/titan-sdk" .. native .. "/target.tpk", "pack")
-  refuses(function() installer.publish(host, package(lua_dir), separate, lua_dir, "luarocks.exe") end,
+  refuses(function() installer.publish(host, package(lua_dir), separate .. [[\new\deeper]], lua_dir, "luarocks.exe") end,
           "requires the Lua SDK prefix")
+  test.assert(exists(separate .. "/new/deeper"))
   test.assert(not exists(separate .. native))
 
   const prefix = work .. "/SDKWin"
   const helper, launcher = prefix .. "/bin/titanc.lua", prefix .. "/bin/titan-uninstall.bat"
   const generator = prefix .. "/bin/titan-dts-gen.lua"
-  const generated = "package.path=\"C:\\\\SDK\\\\share\\\\lua\\\\5.5\\\\?.lua;\"..package.path\r\n" ..
-                    "package.cpath=\"C:\\\\SDK\\\\share\\\\lua\\\\5.5\\\\?.lua;\"..package.cpath\r\n"
+  const places = strings.rep("C:\\\\SDK\\\\share\\\\lua\\\\5.5\\\\?.lua;", 50)
+  const generated = "package.path=\"" .. places .. "\"..package.path\r\n" ..
+                    "package.cpath=\"" .. places .. "\"..package.cpath\r\n"
   write(package(prefix) .. "/titan-sdk" .. native .. "/target.tpk", "pack")
   write(prefix .. "/bin/titanc.exe", "native titanc")
   write(helper, generated)
   write(generator, generated)
-  const line = "\"C:\\SDK\\bin\\lua.exe\" \"C:\\SDK\\cleanup.lua\" %*\r\n"
+  const line = "\"C:\\SDK\\bin\\lua.exe\" -e \"" .. places .. "\" \"C:\\SDK\\cleanup.lua\" %*\r\n"
   write(launcher, "@echo off\r\nsetlocal\r\n" .. line .. "exit /b %ERRORLEVEL%\r\n")
   installer.publish(host, package(prefix), prefix, prefix, "luarocks.exe")
   test.assert(not exists(helper) and not exists(generator))
@@ -181,6 +191,14 @@ function test_sdk_windows_path_and_helper_guards(_: test.Context)
   installer.publish(host, package(prefix), prefix, prefix, "luarocks.exe")
   same(helper, "return 'user script'\n")
   same(launcher, "@echo off\r\nsetlocal\r\n(goto) 2>nul & " .. line)
+end
+
+function test_cmd_receives_only_arguments_it_leaves_alone(_: test.Context)
+  const host = installer.native_host(true)
+  const bad: const {string} = {"a&b", "a|b", "a<b", "a>b", "a(b)", "a^b", "a%b%", "a\"b", "a b%c", "a\nb"}
+  for i = 1, #bad do
+    refuses(function() host.run("C:/bin/luarocks.bat", {"list", bad[i]}, true) end, "CMD cannot receive")
+  end
 end
 
 function test_sdk_upgrade_and_failed_removal_keep_files(_: test.Context)
@@ -625,8 +643,9 @@ local function with_compiler(work: string, browser_sdk: boolean): Modules
 end
 
 function test_modules_publish_upgrade_and_remove_providers(_: test.Context)
-  const work = proc.temp_dir()
-  defer proc.remove_tree(work)
+  const root = proc.temp_dir()
+  defer proc.remove_tree(root)
+  const work = deep(root)
   const answer = "function answer(): integer return 1 end\n"
   const native_a, wasm_a = compile_provider(nil, "cui", answer, work), compile_provider("browser", "cui", answer, work)
   const wasm_b = compile_provider("browser", "cui", "function answer(): integer return 2 end\n", work)
@@ -732,8 +751,9 @@ function test_modules_refuse_what_is_not_a_provider_or_an_asset(_: test.Context)
 end
 
 function test_browser_modules_need_the_browser_sdk_only_to_publish(_: test.Context)
-  const work = proc.temp_dir()
-  defer proc.remove_tree(work)
+  const root = proc.temp_dir()
+  defer proc.remove_tree(root)
+  const work = deep(root)
   const ctx = with_compiler(work, false)
   const installed = ctx:stage("first", "browser/cui.a", compile_provider("browser", "cui", "function answer(): integer return 1 end\n", work))
   ctx:stage("first", "include/valid.h")

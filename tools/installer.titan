@@ -29,6 +29,13 @@ local function starts_with(text: string, prefix: string): boolean
   return strings.sub(text, 1, #prefix) == prefix
 end
 
+local function ends_with(text: string, suffix: string): boolean
+  return #text >= #suffix and strings.sub(text, #text - #suffix + 1) == suffix
+end
+
+-- An expression can run out of room to backtrack after 400 characters, if a
+-- repetition in it also matches what follows. Use these two for names, not for
+-- files or for paths of any length.
 local function matches(text: string, expression: string): boolean
   return strings.match(text, expression) ~= nil
 end
@@ -507,8 +514,12 @@ end
 
 -- LuaRocks launchers on Windows
 
-local function unix_lines(text: string): string
-  return strings.gsub(text, [[\r\n]], function(_: string): string return "\n" end)
+local function lines(contents: string): {string}
+  const text = strings.gsub(contents, [[\r\n]], function(_: string): string return "\n" end)
+  const result: {string} = {}
+  for line in strings.split(text, "\n") do result[#result + 1] = line end
+  if result[#result] == "" then result[#result] = nil end
+  return result
 end
 
 -- LuaRocks deletes this launcher while CMD runs it. Leave the batch file before
@@ -522,13 +533,15 @@ local function prepare_cleanup_launcher(host: Host, destination: string)
   const found? = kind(path)
   if not found then return end
   if found ~= "file" then raise "cleanup launcher is not an ordinary file: " .. path end
-  const contents = unix_lines(fs.read_file(path))
-  if matches(contents, [[\n\(goto\) 2>nul & [^\n]+ %\*\n?$]]) then return end
-  const parts? = strings.match(contents, [[^((?:.|\n)*\n)([^\n]+)\nexit /b %ERRORLEVEL%\n?$]])
-  if not parts then raise "unsupported LuaRocks cleanup launcher: " .. path end
-  const text = (parts:group(1) or "") .. "(goto) 2>nul & " .. (parts:group(2) or "") .. "\n"
-  const rewritten = strings.gsub(text, [[\n]], function(_: string): string return "\r\n" end)
-  fs.write_file(path, rewritten)
+  const batch, leave = lines(fs.read_file(path)), "(goto) 2>nul & "
+  const last = #batch
+  if last > 1 and starts_with(batch[last], leave) and ends_with(batch[last], " %*") then return end
+  if last < 3 or batch[last] ~= "exit /b %ERRORLEVEL%" or batch[last - 1] == "" then
+    raise "unsupported LuaRocks cleanup launcher: " .. path
+  end
+  local text = ""
+  for i = 1, last - 2 do text = text .. batch[i] .. "\r\n" end
+  fs.write_file(path, text .. leave .. batch[last - 1] .. "\r\n")
 end
 
 -- LuaRocks writes `bin/<name>.lua` beside each `bin/<name>.exe` that it deploys,
@@ -541,9 +554,13 @@ local function retire_exe_helpers(host: Host, destination: string)
     const relative = "bin/" .. names[i] .. ".lua"
     contained(host, destination, relative)
     const path = destination .. "/" .. relative
-    if kind(path) == "file" and matches(unix_lines(fs.read_file(path)),
-        [[^package\.path="[^\n]*"\.\.package\.path\npackage\.cpath="[^\n]*"\.\.package\.cpath\n$]]) then
-      check(unlink(path), path)
+    if kind(path) == "file" then
+      const helper = lines(fs.read_file(path))
+      if #helper == 2 and
+         starts_with(helper[1], "package.path=\"") and ends_with(helper[1], "\"..package.path") and
+         starts_with(helper[2], "package.cpath=\"") and ends_with(helper[2], "\"..package.cpath") then
+        check(unlink(path), path)
+      end
     end
   end
 end
@@ -625,7 +642,8 @@ end
 local function Transaction:install(path: string, source: string)
   const staged = self:next()
   const executable = starts_with(path, "bin/") or starts_with(path, "libexec/") or
-    path == browser_pack .. "/titan-browser-run" or matches(path, "^(?:lib/titan/0[.]7/[^/]+[.]so|.*[.]dll)$")
+    path == browser_pack .. "/titan-browser-run" or ends_with(path, ".dll") or
+    matches(path, "^lib/titan/0[.]7/[^/]+[.]so$")
   copy_new(self.host, source, staged, executable)
   self:replace(path, staged)
 end
@@ -682,8 +700,9 @@ end
 --- Publish the SDK in `package_dir` into the tree `destination`.
 function publish(host: Host, package_dir: string, destination: string, lua_prefix: string, program: string)
   const owner = physical(host, package_dir)
-  mkdir(destination)
-  const tree, lua_dir = physical(host, destination), physical(host, lua_prefix)
+  const root = slash(host, destination)
+  mkdir(root)
+  const tree, lua_dir = physical(host, root), physical(host, lua_prefix)
   const common_prefix = same(host, tree, lua_dir)
   if host.windows and not common_prefix then
     raise "the Windows Titan rock requires the Lua SDK prefix as its installation tree"
@@ -914,9 +933,9 @@ local function browser_module_path(relative: string, series: string, rest: strin
   const base = capture(rest, "([^/]+)$") or ""
   -- A provider archive at any depth, or its `.ttin` companion. The resolver looks
   -- for module `pkg.sub` in `pkg.a` and in `pkg/sub.a`.
-  const stem? = capture(rest, "^(.*)[.]a(?:[.]ttin)?$")
-  if stem then
-    if strings.find(stem, ".") then
+  const archive = ends_with(rest, ".ttin") and strings.sub(rest, 1, -6) or rest
+  if ends_with(archive, ".a") then
+    if strings.find(strings.sub(archive, 1, -3), ".") then
       raise "browser provider archive does not name a Titan module: " .. relative
     end
     return
@@ -1183,13 +1202,14 @@ end
 function publish_module(host: Host, package_dir: string, rock_dir: string)
   const modules = open_modules(host, package_dir)
   const requested = slash(host, rock_dir)
-  const parts? = strings.match(requested, "^((?:.|\n)*)/lib/luarocks/rocks-5[.]5/([^/]+)/([^/]+)$")
+  const parts? = strings.match(requested, "/lib/luarocks/rocks-5[.]5/([^/]+)/([^/]+)$")
   const absolute = host.windows and matches(requested, "^(?:[A-Za-z]:/|//[^/])") or
     not host.windows and starts_with(requested, "/")
-  if not parts or not absolute or not same(host, (parts:group(1) or "") .. "/", modules.tree) then
+  if not parts or not absolute or
+     not same(host, strings.sub(requested, 1, #requested - #parts:whole()) .. "/", modules.tree) then
     raise "--path must name a LuaRocks 5.5 rock version directory in this Titan installation tree"
   end
-  const name, version = parts:group(2) or "", rock_version(parts:group(3) or "")
+  const name, version = parts:group(1) or "", rock_version(parts:group(2) or "")
   const rock = rock_name(name)
   if rock ~= name then raise "--path must use the installed rock name" end
   const relative = rocks_directory .. "/" .. rock .. "/" .. version
@@ -1239,8 +1259,9 @@ local function expect_exact_version(modules: Modules, rock: string, version: str
   const status, listed = luarocks(modules.host, modules.location, nil, true, {"list", "--porcelain", rock, version})
   if status ~= 0 then raise "could not list installed LuaRocks versions" end
   local exact = false
-  for line in strings.split(unix_lines(listed), "\n") do
-    const parts? = strings.match(line, [[^([^\t]+)\t([^\t]+)\t]])
+  const rows = lines(listed)
+  for i = 1, #rows do
+    const parts? = strings.match(rows[i], [[^([^\t]+)\t([^\t]+)\t]])
     if parts and parts:group(1) == rock then
       const found = parts:group(2) or ""
       if found ~= version then
@@ -1311,12 +1332,13 @@ function native_host(windows: boolean): Host
     local file, argv = program, arguments
     if windows and matches(fold(program), "[.](?:bat|cmd)$") then
       -- Only CMD runs these. It expands percent signs even inside quotes, and
-      -- removes quotes from the ends of a command that begins with one.
-      file, argv = "cmd.exe", {"/d", "/c", "type", "NUL", "&&", program}
+      -- removes quotes from the ends of a command that begins with one. Only an
+      -- argument with a space gets quotes, which protect the other characters.
+      file, argv = "cmd.exe", {"/d", "/c", "type", "NUL", "&&", (strings.gsub(program, "/", function(_: string): string return "\\" end))}
       for i = 1, #arguments do argv[#argv + 1] = arguments[i] end
       for i = 6, #argv do
-        if matches(argv[i], [["|%|\r|\n]]) then
-          raise "Windows command path contains an unsupported quote or percent"
+        if matches(argv[i], [["|%|\r|\n]]) or matches(argv[i], "[&|<>()^]") and not matches(argv[i], [[ |\t]]) then
+          raise "CMD cannot receive this argument: " .. argv[i]
         end
       end
     end

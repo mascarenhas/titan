@@ -1967,6 +1967,21 @@ describe("titan-dts-gen CLI publication, --check, and safety (W2-D8)", function(
             assert.equal(0, ures.status, ures.output or ures.diagnostic)
             assert.equal("rw-------", lfs.attributes(paths.join(umask_dir, "demo.browser.titan"), "permissions"))
 
+            -- Inputs that share only the root are named by their files, which can collide.
+            local far = H.temp_dir(dir:match("^/dev/") and "/tmp" or "/dev/shm")
+            temp_dirs[#temp_dirs + 1] = far
+            local far_out = paths.join(dir, "far_out")
+            files.mkdir(far_out)
+            files.write(paths.join(far, "far.d.ts"), "declare function f(): void;\n")
+            files.write(paths.join(far, "demo.d.ts"), "declare function g(): void;\n")
+            local near = paths.join(dir, "demo.d.ts")
+            local far_ok = run_dts_gen(dir, { "-o", far_out, near, paths.join(far, "far.d.ts") })
+            assert.equal(0, far_ok.status, far_ok.output)
+            assert.equal("file", lfs.attributes(paths.join(far_out, "demo.browser.titan"), "mode"))
+            assert.equal("file", lfs.attributes(paths.join(far_out, "far.browser.titan"), "mode"))
+            local far_same = run_dts_gen(dir, { "-o", far_out, near, paths.join(far, "demo.d.ts") })
+            assert.equal(1, far_same.status, far_same.output)
+
             -- W2-C8 R3: Standalone `a/a.d.ts` rejected by CLI, while `-m a` on `a/a.d.ts` succeeds!
             local aa_src = paths.join(dir, "aa_src")
             local aa_out = paths.join(dir, "aa_out")
