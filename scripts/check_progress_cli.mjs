@@ -2,7 +2,7 @@
 // Live ABI 3 CLI regressions for Item 37 terminal progress reporting
 // (porting spec/coder/titanc_progress_spec.lua and CLI env/TTY behavior).
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runCases } from './compiler_cases.mjs';
@@ -505,6 +505,61 @@ exec clang "$@"
     });
     assert.equal(jsrv.status, 0, jsrv.screen.join('\n'));
     assert(!jsrv.transcript.includes('\x1b[J'), 'MAKEFLAGS jobserver must use plain renderer');
+
+    // The terminal says what the build does before it checks the first module.
+    // That is no event: an early failure still prints only its diagnostic.
+    assert(/reading libraries[\s\S]*app\.one/.test(stripAnsi(noColor.transcript)), noColor.transcript);
+    const early = runPty(['--target-pack', sdkPack, '-t', src, '-o', join(root, 'out-live-early'), 'syntax_bad'], {
+      TERM: 'xterm-256color', LC_ALL: 'C', LANG: 'C',
+    });
+    assert.notEqual(early.status, 0);
+    const left = early.screen.filter((line) => line && !/^Script (?:started|done) /.test(line));
+    assert(left.length === 1 && left[0].includes('syntax error'), early.transcript);
+    assert(!early.transcript.includes('Failed after'), early.transcript);
+  }],
+  ['cli.progress.test_live_progress_never_changes_objects', () => {
+    // Several modules copy the same functions of a library. Drawing between
+    // their stages must not decide who reads its recipes, or what they contain.
+    const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+    writeFiles(root, {
+      'copied/lowest.titan': 'function low(a: integer, b: integer): integer if a < b then return a end return b end\n',
+      ...Object.fromEntries(names.map((name, i) => [`copies/${name}.titan`, `local lowest = import "lowest"
+function least(x: integer, y: integer): integer return lowest.low(x + ${i}, lowest.low(y, x)) end\n`])),
+    });
+    const libs = join(root, 'copied-libs');
+    const lib = runTitanc(['-q', '--opt', '--target-pack', sdkPack, '-t', join(root, 'copied'), '-o', libs, 'lowest']);
+    assert.equal(lib.status, 0, lib.stderr);
+    assert(existsSync(join(libs, 'lowest.a.ttin')), 'expected recipes next to the library');
+    const compile = (jobs) => {
+      const out = join(root, `copies-j${jobs}`);
+      const result = runPty(['--opt', '-c', '-j', String(jobs), '--target-pack', sdkPack, '-t', join(root, 'copies'),
+        '--binary-root', libs, '-o', out, ...names], { TERM: 'xterm-256color', LC_ALL: 'C', LANG: 'C' });
+      assert.equal(result.status, 0, result.screen.join('\n'));
+      assert(result.transcript.includes('\x1b[J'), 'expected live progress');
+      return names.map((name) => readFileSync(join(out, `${name}.o`)));
+    };
+    const alone = compile(1);
+    compile(4).forEach((object, i) => assert(object.equals(alone[i]), `${names[i]}.o depends on -j`));
+  }],
+  ['cli.progress.test_a_signal_stops_a_long_compilation', async () => {
+    // One module keeps the compiler busy for seconds, away from the event loop.
+    const body = Array.from({ length: 1500 }, (_, i) => `function f${i}(a: {integer}, b: {string: integer}): integer
+  local s = ${i}
+  for i = 1, #a do const v? = b["k" .. a[i]]; if v then s = s + v * a[i] else s = s - i end end
+  return s
+end\n`).join('');
+    writeFiles(root, { 'busy/busy.titan': body });
+    const child = spawn(driver, ['--target-pack', sdkPack, '-t', join(root, 'busy'), '-c', '-o', join(root, 'busy-out'), 'busy'],
+      { cwd: root, env: cleanEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '', sent;
+    child.stderr.setEncoding('utf8').on('data', (text) => {
+      stderr += text;
+      if (!sent && stderr.includes('lowering')) { sent = Date.now(); child.kill('SIGTERM'); }
+    });
+    const status = await new Promise((done) => child.on('close', done));
+    assert.equal(status, 143, stderr);
+    assert(!stderr.includes('compiling') && stderr.includes('Failed after'), stderr);
+    assert(Date.now() - sent < 2000, `took ${Date.now() - sent}ms to stop`);
   }],
 ];
 

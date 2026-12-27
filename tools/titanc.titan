@@ -144,6 +144,17 @@ local record GuardCancel
 end
 function GuardCancel:cancelled(): boolean return self.check() end
 
+-- The compiler asks this many times a second, even while it computes, so it
+-- also keeps the terminal moving.
+local record LiveCancel
+  const outer: diagnostic.Cancel
+  const reporter: build.ProgressReporter
+end
+function LiveCancel:cancelled(): boolean
+  self.reporter:pulse()
+  return self.outer:cancelled()
+end
+
 local record Options
   const sources: {string}
   const binaries: {string}
@@ -853,16 +864,14 @@ local function run_body(config: Options, pack: target.TargetPack, files: resolve
     variable("NO_COLOR"), build.locale_from(variable("LC_ALL"), variable("LC_CTYPE"), variable("LANG")),
     installation.is_windows(), build.parse_columns(variable("COLUMNS")))
   const mode = build.select_progress(policy)
-  local width_fn: (function(): integer?)? = nil
-  local close_tty: (function())? = nil
   local live_mode = false
   local quiet_mode = false
   case mode
-  when live() then
-    live_mode = true
-    width_fn, close_tty = installation.open_terminal_width()
+  when live() then live_mode = true
   when quiet() then quiet_mode = true
   end
+  const writer?, width_fn?, opened_tty? = installation.open_progress(live_mode)
+  local close_tty: (function())? = opened_tty
   local ticker: async.Task<|nil, nil|>? = nil
   const stop_ticker = function()
     const running_ticker? = ticker
@@ -877,20 +886,22 @@ local function run_body(config: Options, pack: target.TargetPack, files: resolve
     const closer? = close_tty
     if closer then close_tty = nil; closer() end
   end
-  const reporter = build.progress_reporter(mode, policy, nil, nil, width_fn, on_close)
+  const reporter = build.progress_reporter(mode, policy, writer, nil, width_fn, on_close)
   defer do
     reporter:close()
     stop_ticker()
   end
+  local cancel = active
   if live_mode then
+    cancel = LiveCancel(active, reporter)
     ticker = async.run<|nil, nil|>(function(): nil
       while reporter:animates() do
-        timer.sleep(100)
-        if not reporter:animates() then break end
-        reporter:tick()
+        timer.sleep(50)
+        reporter:pulse()
       end
       return nil
     end)
+    reporter:status("reading libraries")
   end
   local active_progress: build.Progress? = nil
   if not quiet_mode then active_progress = reporter end
@@ -898,7 +909,7 @@ local function run_body(config: Options, pack: target.TargetPack, files: resolve
                                 config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
                                 config.omit_source_records, extra, config.jobs, config.testing, extra_objs, c_inputs,
                                 config.no_uv_bootstrap, active_progress, cov_cfg)
-  const outcome = compiler:build_with(request, optimization, active)
+  const outcome = compiler:build_with(request, optimization, cancel)
   case outcome
   when ok(result) then
     reporter:finish()

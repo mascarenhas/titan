@@ -10,6 +10,7 @@ import {closeSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, open
 import {tmpdir} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
+import {startProgress} from './bootstrap_progress.mjs';
 import {Destination, compareTrees, files, runBrowser, sha, sourceDigest, sourceFiles} from './bootstrap_sdk.mjs';
 import {external, verifyProof} from './bootstrap_stage.mjs';
 import {verifySeed} from './seed_integrity.mjs';
@@ -233,6 +234,7 @@ async function miniature(target, root, lock) {
   assert.equal(readFileSync('Makefile', 'utf8'), stageMake(true), 'not a rehearsal source tree');
   mkdirSync(root, {recursive: true});
   const seed = resolve('bootstrap/verified');
+  startProgress(target);
   const stage = new Destination(root, target, process.env.TITAN_BUILD_PROFILE || 'production', {seed, lock});
   await stage.open(resolve('distfiles'));
   const lib = join(root, 'fixture/stdlib'), compiler = join(root, 'fixture/compiler');

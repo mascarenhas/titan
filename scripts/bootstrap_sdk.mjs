@@ -8,6 +8,7 @@ import {chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readF
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createAbi3Base} from './abi3_base.mjs';
+import {compilerOutput, finishProgress, startProgress, step} from './bootstrap_progress.mjs';
 import {resolveWasmOpt} from './compiler_link.mjs';
 import {openCompiler, openSeed, providerManifest, toGuestPath} from './compiler_seed.mjs';
 import {buildLayoutProbe, buildQuery, buildWorker} from './llvm_worker.mjs';
@@ -68,7 +69,7 @@ export function sourceFiles() {
     'vendor/windows-native/CMakeLists.txt', 'vendor/windows-native/dependencies.tsv',
     'lua-5.5.1/Makefile', 'lua-5.5.1/README.md',
     'lua-5.5.1/tools/install-browser.sh', 'lua-5.5.1/tools/wasm-target-features.awk'];
-  for (const script of ['abi3.mk', 'abi3_base.mjs', 'bootstrap_stage.mjs', 'bootstrap_sdk.mjs', 'pack_source_rocks.mjs',
+  for (const script of ['abi3.mk', 'abi3_base.mjs', 'bootstrap_stage.mjs', 'bootstrap_sdk.mjs', 'bootstrap_progress.mjs', 'pack_source_rocks.mjs',
     'bootstrap_inputs.tsv', 'bootstrap_mirror.lua', 'browser_imports.lua', 'lua_browser.sh', 'compiler_seed.mjs',
     'compiler_link.mjs', 'llvm_worker.mjs', 'provider_support.mjs', 'target_pack.mjs', 'seed_integrity.mjs',
     'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'titan-dts-gen',
@@ -270,10 +271,12 @@ export class Destination {
     assert(['linux', 'darwin', 'windows', 'browser'].includes(this.target));
     assert.equal([producer.image, producer.seed, producer.native].filter(Boolean).length, 1, 'select exactly one producer');
     const host = dir(join(root, 'host'));
+    step('compiler services');
     if (producer.seed) verifySeed(join(producer.seed, 'bundle'), join(producer.seed, 'manifest.json'), producer.lock);
-    this.worker = buildWorker(join(host, 'llvm'));
-    const query = buildQuery(join(host, 'clang'));
-    const layout = buildLayoutProbe(join(host, 'layout'));
+    const objects = new Map();
+    this.worker = buildWorker(join(host, 'llvm'), objects);
+    const query = buildQuery(join(host, 'clang'), objects);
+    const layout = buildLayoutProbe(join(host, 'layout'), objects);
     this.base = createAbi3Base(join(root, 'inputs'), this.target, this.profile, distfiles, layout);
     const {base, pack} = this.base;
     this.baseInventory = snapshot(pack);
@@ -385,7 +388,7 @@ export class Destination {
       } : undefined;
       const request = {pack: this.pack, cwd, ...this.tools, inputs, approved: this.approved,
         ...(onDsym ? {dsymName, onDsym} : {}),
-        args: [...flags, ...args], onTransfer: this.onTransfer};
+        args: [...flags, ...args], onTransfer: this.onTransfer, onOutput: compilerOutput};
       const {files: products, planned} = library ? await this.runner.provider(request) : {files: await this.runner(request)};
       for (const [path, data] of products) {
         const name = path.slice('/out/'.length);
@@ -410,12 +413,13 @@ export class Destination {
   }
 
   async library(name, modules, support, subtree = name === 'titan' ? 'titan' : 'src/titan-compiler') {
-    console.log(`${this.target}: compiling ${name} (${modules.length} roots)`);
+    step(`compiling ${name}`, modules.length);
     const sources = files(subtree).filter(path => /\.(?:titan|h)$/.test(path)).map(path => [join(name, path), join(subtree, path)]);
     const {out, planned} = await this.compile(name, 'src', sources, ['--source-first', ...modules], true, support,
       this.darwin ? name + '.so' : null);
     const names = this.browser ? [name + '.a'] : this.windows ? [name + '.dll'] : [name + '.a', name + '.so'];
     const planDir = join(this.root, 'plans', name);
+    step(`checking ${name}`);
     let plan;
     if (this.runner) {
       const admitted = this.producer.image ? admissions(planned, modules.length) : [];
@@ -698,8 +702,10 @@ export async function buildSdk(root, target, profile, distfiles, producer) {
   await stage.library('titan-compiler', compiler, false);
   const tool = stage.browser ? 'compiler.mjs' : stage.windows ? 'titanc-driver.exe' : 'titanc-driver';
   const sources = files('tools').filter(name => name.endsWith('.titan')).map(name => [name, join('tools', name)]);
+  step('compiling titanc');
   const program = await stage.program('compiler', sources, stage.browser ? 'titanc_runner' : 'titanc', tool);
   let locked;
+  step('assembling the SDK');
   if (stage.browser) {
     const bundle = dir(join(root, 'bundle'));
     const images = readdirSync(dirname(program)).filter(name => name.startsWith('compiler.'));
@@ -716,6 +722,7 @@ export async function buildSdk(root, target, profile, distfiles, producer) {
     copy(program, join(stage.prefix, 'bin', tool));
   }
   const result = stage.finish();
+  step('testing the SDK');
   await checkDestination(stage, locked);
   return {...result, manifest: locked, ...(stage.ir && {ir: snapshot(join(root, 'ir'))}),
     ...(!stage.browser && {diagnostics: snapshot(join(root, 'diagnostics'))})};
@@ -740,7 +747,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       distfiles: resolve(process.env.TITAN_DISTFILES || 'distfiles'), producer: {seed: resolve('bootstrap/verified'), lock: digest}};
   }
   const {root, target, profile, distfiles, producer} = job;
+  startProgress(target);
   const receipt = await buildSdk(root, target, profile, distfiles, producer);
   assert.equal(job.source, sourceDigest(), 'source changed during SDK construction');
   put(join(root, 'receipt.json'), JSON.stringify({...receipt, source: job.source, producer}, null, 2) + '\n');
+  finishProgress(true);
 }

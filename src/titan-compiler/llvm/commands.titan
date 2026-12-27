@@ -45,6 +45,7 @@ local record Image
   const policy: Policy
   -- Functions whose bodies were inlined, by the frame that marks each copy.
   const frame_names: {tir.InlineFrame: string}
+  const cancel: diagnostic.Cancel
   -- Second bodies by function position, and the bodies other modules may copy.
   const versions: {integer: Alternative}
   const alternatives: {Alternative}
@@ -109,9 +110,9 @@ local record Image
 end
 
 local function Image.new(name: string, spec: targets.TargetSpec, policy: Policy,
-                         frame_names: {tir.InlineFrame: string}): Image
+                         frame_names: {tir.InlineFrame: string}, cancel: diagnostic.Cancel): Image
   const size_type = spec.pointer_bits == 32 and i32 or i64
-  return { name = name, spec = spec, policy = policy, frame_names = frame_names,
+  return { name = name, spec = spec, policy = policy, frame_names = frame_names, cancel = cancel,
            versions = {}, alternatives = {}, published = {}, size_type = size_type, pointer_bytes = spec.pointer_bits // 8,
            out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
            modules = {}, bindings = {}, records = {}, unions = {}, variants = {}, call_types = {}, closures = {},
@@ -132,6 +133,8 @@ local function Image:command(op: integer, bytes: string)
   if self.commands > 4000000 or self.length > wire_limit then
     raise Failure("LLVMSize", "LLVM command budget exceeded")
   end
+  -- All emission passes here, so a large module can be cancelled anywhere.
+  if self.commands % 1024 == 0 and self.cancel:cancelled() then raise Cancelled() end
   self.out:write(strings.pack("<BI4", op, #bytes))
   self.out:write(bytes)
 end

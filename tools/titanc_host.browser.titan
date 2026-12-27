@@ -14,8 +14,8 @@ function open_interrupt_guard(): (function(): boolean, function(): integer?, fun
   return function(): boolean return false end, function(): integer? return nil end, function() end
 end
 
-function open_terminal_width(): ((function(): integer?)?, (function())?)
-  return nil, nil
+function open_progress(_: boolean): ((function(string))?, (function(): integer?)?, (function())?)
+  return nil, nil, nil
 end
 
 function exe_dir(): string?

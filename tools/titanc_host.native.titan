@@ -3,6 +3,7 @@ local fs = import "fs"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
+local thread = import "thread"
 local uv = import "uv"
 local host_os = import "titanc_host_os"
 
@@ -26,68 +27,127 @@ local function signal_exit_code(name: string): integer
   return 130
 end
 
--- Install oneshot signal watchers for graceful linker kill, stage cleanup, and
--- TTY restoration. Call finish() on every exit path so the loop never hangs.
-function open_interrupt_guard(): (function(): boolean, function(): integer?, function())
-  local names: const {string} = {"hup", "int", "term"}
-  if is_windows() then names = {"int"} end
-  local triggered: integer? = nil
-  local closed = false
-  const tasks: {async.Task<|nil, nil|>} = {}
+-- Send the names of the signals that arrive, until `stop` closes. Plain watchers
+-- let the thread end without cancelling Tasks: the first error in a process costs
+-- 30 ms, for its traceback, and every run of `titanc` would pay it.
+local function watch_signals(caught: thread.Sender<|string|>, stop: thread.Receiver<|boolean|>, windows: boolean): nil
+  local names: const {string} = {"int", "term", "hup"}
+  const numbers: const {integer} = {uv.SIGINT, uv.SIGTERM, uv.SIGHUP}
+  if windows then names = {"int"} end
+  const watchers: {uv.signal_t} = {}
+  defer do for i = 1, #watchers do uv.close(watchers[i]:as_handle_t()) end end
   for i = 1, #names do
-    const sig = names[i]
-    tasks[i] = async.run<|nil, nil|>(function(): nil
-      const received = os.wait_signal(sig)
-      if not closed and triggered == nil then triggered = signal_exit_code(received) end
-      return nil
-    catch
-      if not (error is async.OperationError) then raise end
-      return nil
-    end)
+    const name = names[i]
+    const watcher = uv.signal_t.new()
+    if uv.signal_init(async.current_loop(), watcher) == 0 then
+      watchers[#watchers + 1] = watcher
+      uv.signal_start(watcher, function(_: uv.signal_t, _: integer) caught:try_send(name) end, numbers[i])
+    end
   end
-  const cancelled = function(): boolean return triggered ~= nil end
+  stop:receive_result()
+  return nil
+end
+
+-- Catch the signals that stop a build, so that it can kill its tools, clean its
+-- stage and restore the terminal. The compiler works for seconds without
+-- returning to the event loop, where signals arrive. A thread with a loop of its
+-- own takes them instead, and asking for one never suspends. Call finish() on
+-- every exit path.
+function open_interrupt_guard(): (function(): boolean, function(): integer?, function())
+  const caught, signals = thread.channel<|string|>(3)
+  const stop, stopped = thread.channel<|boolean|>(1)
+  const watcher = thread.spawn_three<|thread.Sender<|string|>, thread.Receiver<|boolean|>, boolean, nil|>(
+    watch_signals, caught, stopped, is_windows())
+  local triggered: integer? = nil
+  const cancelled = function(): boolean
+    if triggered == nil then
+      const received, name? = signals:try_receive()
+      if received and name then triggered = signal_exit_code(name) end
+    end
+    return triggered ~= nil
+  end
   const code = function(): integer? return triggered end
   const finish = function()
-    if closed then return end
-    closed = true
-    for i = 1, #tasks do tasks[i]:cancel() end
-    for i = 1, #tasks do drain_task(tasks[i]) end
+    stop:close()
+    watcher:join()
   end
   return cancelled, code, finish
 end
 
--- Query live terminal width via a private /dev/tty descriptor on Unix so fd 2
--- stays inherited and blocking for child processes and final messages.
-function open_terminal_width(): ((function(): integer?)?, (function())?)
-  if is_windows() then return nil, nil end
-  const open_req = uv.fs_t()
-  const fd = uv.fs_open(nil, open_req, "/dev/tty", uv.FS_O_RDONLY or 0, 0)
-  uv.fs_req_cleanup(open_req)
-  if fd < 0 then return nil, nil end
-  const tty = uv.tty_t()
-  const status = uv.tty_init(async.current_loop(), tty, fd, 1)
-  if status < 0 then
-    const close_req = uv.fs_t()
-    uv.fs_close(nil, close_req, fd)
-    uv.fs_req_cleanup(close_req)
-    return nil, nil
+-- Write everything before returning. `attempt` returns how many bytes it wrote,
+-- or an error. A parent may have made stderr nonblocking, so it can be busy.
+local function write_all(text: string, attempt: function(uv.buf_t): integer)
+  local rest = text
+  while #rest > 0 do
+    const written = attempt(uv.buf_t.from_string(rest))
+    if written == uv.EAGAIN then uv.sleep(1)
+    elseif written < 0 then
+      raise async.OperationError(written, uv.err_name(written), uv.strerror(written), "titanc.progress")
+    else rest = strings.sub(rest, written + 1) end
   end
-  uv.unref(tty:as_handle_t())
-  local closed = false
-  const probe = function(): integer?
-    if closed then return nil end
-    const rc, width, _ = uv.tty_get_winsize(tty)
-    if rc == 0 and width > 0 then return width end
+end
+
+local function write_stderr(text: string)
+  const request = uv.fs_t()
+  write_all(text, function(bytes: uv.buf_t): integer
+    const written = uv.fs_write(nil, request, 2, {bytes}, -1)
+    uv.fs_req_cleanup(request)
+    return written
+  end)
+end
+
+local function open_console(filename: string, flags: integer): uv.tty_t?
+  const request = uv.fs_t()
+  const fd = uv.fs_open(nil, request, filename, flags, 0)
+  uv.fs_req_cleanup(request)
+  if fd < 0 then return nil end
+  const tty = uv.tty_t()
+  if uv.tty_init(async.current_loop(), tty, fd, 0) < 0 then
+    uv.fs_close(nil, request, fd)
+    uv.fs_req_cleanup(request)
     return nil
   end
-  const finish = function()
+  uv.unref(tty:as_handle_t())
+  return tty
+end
+
+-- How to write progress without suspending the Task, the width of the terminal,
+-- and what closes both. `os.stderr:write` waits for the event loop, which the
+-- compiler can leave alone for seconds. Unix writes to fd 2 itself, which stays
+-- blocking for child processes; a private descriptor tells the width. A Windows
+-- console needs libuv to translate the text.
+function open_progress(live: boolean): ((function(string))?, (function(): integer?)?, (function())?)
+  const windows = is_windows()
+  local writer: (function(string))?
+  if not windows then writer = write_stderr end
+  if not live then return writer, nil, nil end
+  local tty: uv.tty_t?
+  do
+    if windows then tty = open_console("CONOUT$", uv.FS_O_RDWR or 0)
+    else tty = open_console("/dev/tty", uv.FS_O_RDONLY or 0) end
+  catch
+  end
+  if tty == nil then return writer, nil, nil end
+  const console: uv.tty_t = tty
+  local closed = false
+  if windows then
+    writer = function(text: string)
+      if closed then os.stderr:write(text)
+      else write_all(text, function(bytes: uv.buf_t): integer return uv.try_write(console:as_stream_t(), {bytes}) end) end
+    end
+  end
+  const width = function(): integer?
+    if closed then return nil end
+    const status, columns, _ = uv.tty_get_winsize(console)
+    if status == 0 and columns > 0 then return columns end
+    return nil
+  end
+  const close = function()
     if closed then return end
     closed = true
-    uv.close(tty:as_handle_t())
+    uv.close(console:as_handle_t())
   end
-  return probe, finish
-catch
-  return nil, nil
+  return writer, width, close
 end
 
 function exe_dir(): string?
@@ -128,14 +188,4 @@ catch
   if error is async.OperationError then return nil, (error as async.OperationError).message end
   if error is string then return nil, error as string end
   return nil, "cannot determine compiler root"
-end
-
-local function drain_task(task: async.Task<|nil, nil|>)
-  if task:status():has_finished() then return end
-  local remove: (function (): ())?
-  defer do if remove then remove() end end
-  async.await_cleanup<|nil, nil|>(function (resolve, _, _)
-    remove = task:add_terminal_listener(function (_: async.TaskStatus<|nil, nil|>) resolve(nil) end)
-    if task:status():has_finished() then resolve(nil) end
-  end)
 end

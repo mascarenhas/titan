@@ -543,6 +543,27 @@ stdout. Progress, usage errors, and build/check diagnostics go to stderr in
 deterministic order (`problem:format()` for located diagnostics and
 `<name or titanc>: <message>` for external diagnostics).
 
+The compiler computes for seconds without returning to the event loop: checking,
+lowering and emission never suspend. Neither the terminal nor signals may depend
+on the loop, and stages must not start to suspend for their sake, because the
+order in which Tasks optimize modules and decode library recipes would then
+depend on `-j` (`Job:catalog` in `build/bodies.titan`). So everything goes
+through the cancellation check that each stage already makes:
+
+- `LiveCancel` in `tools/titanc.titan` calls `ProgressReporter:pulse()`, which
+  draws the next frame if 100 ms have passed. A ticker Task does the same while
+  the build waits for its tools.
+- `installation.open_progress` supplies a writer that never suspends: `write(2)`
+  on fd 2 on Unix, `uv_try_write` on a private console handle on Windows.
+- `installation.open_interrupt_guard` catches `SIGINT`, `SIGTERM` and `SIGHUP` in
+  a thread with its own loop, and the check asks its channel.
+
+A stage that computes for more than about 100 ms must therefore ask `cancel`
+now and then. Emission does so in `Image:command`, the object readers in
+`Budget:row` (use `objects.seal_with` and `objects.for_link_with` in a build).
+`ProgressReporter:status` names what a build does while no module is active. It
+is not an event, so a build that fails there prints no summary.
+
 ### GNU Make jobserver participation
 
 Parallel compilation in Titan 0.7.0 is bounded by `--jobs N` (or `TITAN_JOBS`,
