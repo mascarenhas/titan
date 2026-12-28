@@ -1,17 +1,68 @@
 -- A native register is not a Lua root. Compute live-in values backwards over
 -- every exit; compute definite slot contents forwards over the same graph.
 local type DefSet = {tir.Def: boolean}
+-- One bit for each home of the function, numbered by `Slots.ids`.
+local type HomeSet = {integer}
+-- The names of one stored value: nearly always one, so a list. Lists never
+-- change once made, and blocks share them.
+local type Names = const {tir.Def}
 local record Slots
-  const initialized: {tir.Home: boolean}
-  const contents: {tir.Home: DefSet}
-  const pins: {tir.Home: boolean}
-  const cells: {tir.Home: boolean}
+  const ids: {tir.Home: integer}
+  const initialized: HomeSet
+  const contents: {tir.Home: Names}
+  const pins: HomeSet
+  const cells: HomeSet
   const ranges: {tir.Def: tir.Home}
 end
 
 local record State
   const live_in: DefSet
   out: Slots?
+  -- Visits, counted over the whole function: this block's last one, and the
+  -- last one that changed `out`.
+  visited: integer
+  changed: integer
+end
+
+local function holds(set: HomeSet, id: integer): boolean
+  return set[(id - 1) // 64 + 1] & (1 << ((id - 1) % 64)) ~= 0
+end
+
+local function include(set: HomeSet, id: integer)
+  const word = (id - 1) // 64 + 1
+  set[word] = set[word] | (1 << ((id - 1) % 64))
+end
+
+local function exclude(set: HomeSet, id: integer)
+  const word = (id - 1) // 64 + 1
+  set[word] = set[word] & ~(1 << ((id - 1) % 64))
+end
+
+local function copy_homes(from: HomeSet): HomeSet
+  const set: HomeSet = {}
+  for w = 1, #from do set[w] = from[w] end
+  return set
+end
+
+local function keep_common(set: HomeSet, other: HomeSet)
+  for w = 1, #set do set[w] = set[w] & other[w] end
+end
+
+local function same_homes(a: HomeSet, b: HomeSet): boolean
+  for w = 1, #a do if a[w] ~= b[w] then return false end end
+  return true
+end
+
+local function named(names: Names, def: tir.Def): boolean
+  for i = 1, #names do if names[i] == def then return true end end
+  return false
+end
+
+local function same_names(a: Names, b: Names): boolean
+  if a == b then return true end
+  if #a ~= #b then return false end
+  for i = 1, #a do if not named(b, a[i]) then return false end end
+  return true
 end
 
 -- Raw C entries have no implicit Lua state or root frame. Their C caller
@@ -59,22 +110,23 @@ end
 -- Parallel transfer adds every parameter bound to the published value.
 -- Keep dominating names too, but never inherit a previous iteration's
 -- parameters: definitions local to the destination are not live-in.
-local function incoming_values(arc: Arc, live: DefSet, previous: DefSet, common: DefSet?): DefSet?
-  local names: DefSet?
-  for def in iteration.pairs(previous) do
-    if live[def] and (not common or common[def]) then
-      if not names then names = {} end
-      names[def] = true
-    end
+local function incoming_values(arc: Arc, live: DefSet, previous: Names, common: Names?): Names?
+  const arguments = arc.edge.arguments
+  local unchanged = not common or common == previous
+  for i = 1, #previous do unchanged = unchanged and live[previous[i]] == true end
+  for i = 1, #arguments do unchanged = unchanged and not named(previous, arguments[i]) end
+  if unchanged then return previous end
+  const names: {tir.Def} = {}
+  for i = 1, #previous do
+    const def = previous[i]
+    if live[def] and (not common or named(common, def)) then names[#names + 1] = def end
   end
-  for i = 1, #arc.edge.arguments do
+  for i = 1, #arguments do
     const param = arc.dest.body.parameters[i]
-    if previous[arc.edge.arguments[i]] and (not common or common[param]) then
-      if not names then names = {} end
-      names[param] = true
-    end
+    if named(previous, arguments[i]) and (not common or named(common, param)) then names[#names + 1] = param end
   end
-  return names
+  if #names == 0 then return nil end
+  return names as Names
 end
 
 -- Dispatch is a refinement of the pending action, not an arbitrary branch.
@@ -88,17 +140,15 @@ local function saved_homes(action: tir.Action, visit: function(tir.Home))
   end
 end
 
-local function cell_exit_slots(arc: Arc, previous: Slots): ({tir.Home: boolean}, {tir.Home: boolean})
+local function cell_exit_slots(arc: Arc, previous: Slots): (HomeSet, HomeSet)
   case arc.origin.body.terminator
   when invoke(op, normal) then
     if arc.exit == normal then
       case op
       when cell_new(home, input) then
-        const init: {tir.Home: boolean}, cells: {tir.Home: boolean} = {}, {}
-        for h in iteration.pairs(previous.initialized) do init[h] = true end
-        for h in iteration.pairs(previous.cells) do cells[h] = true end
-        cells[home] = true
-        if input then init[home] = true else init[home] = nil end
+        const init, cells, id = copy_homes(previous.initialized), copy_homes(previous.cells), previous.ids[home]
+        include(cells, id)
+        if input then include(init, id) else exclude(init, id) end
         return init, cells
       end
     end
@@ -108,13 +158,12 @@ end
 
 local function arc_slots(arc: Arc, previous: Slots, states: {Node: State},
                          exits: {tir.Region: {tir.Action: {Node}}}?,
-                         clears: {tir.Region: {tir.Home: boolean}}?): ({tir.Home: boolean}, {tir.Home: boolean}, boolean)
+                         clears: {tir.Region: HomeSet}?): (HomeSet, HomeSet, boolean)
   case arc.origin.body.terminator
   when dispatch(region, arms) then
     const region_exits? = exits and exits[region]
-    local common_init: {tir.Home: boolean}?
-    local common_cells: {tir.Home: boolean}?
-    local matched = false
+    local common_init: HomeSet?
+    local common_cells: HomeSet?
     -- Intersect every save_exit origin across all arms targeting this edge so
     -- duplicate dispatch targets cannot union an initialized and uninitialized arm.
     for i = 1, #arms do
@@ -126,51 +175,38 @@ local function arc_slots(arc: Arc, previous: Slots, states: {Node: State},
             const origin_out? = states[origin].out
             if origin_out then
               const src_init, src_cells = cell_exit_slots(origin.outgoing[1], origin_out)
-              if not matched then
-                common_init, common_cells, matched = {}, {}, true
-                for home in iteration.pairs(src_init) do common_init[home] = true end
-                for home in iteration.pairs(src_cells) do common_cells[home] = true end
-              else
-                const kept_init = common_init as {tir.Home: boolean}
-                const kept_cells = common_cells as {tir.Home: boolean}
-                for home in iteration.pairs(kept_init) do
-                  if not src_init[home] then kept_init[home] = nil end
-                end
-                for home in iteration.pairs(kept_cells) do
-                  if not src_cells[home] then kept_cells[home] = nil end
-                end
-              end
+              if common_init and common_cells then
+                keep_common(common_init, src_init)
+                keep_common(common_cells, src_cells)
+              else common_init, common_cells = copy_homes(src_init), copy_homes(src_cells) end
             end
           end
         end
       end
     end
-    const init: {tir.Home: boolean}, cells: {tir.Home: boolean} = {}, {}
-    for home in iteration.pairs(previous.initialized) do init[home] = true end
-    for home in iteration.pairs(previous.cells) do cells[home] = true end
-    if matched then
-      const dropped? = clears and clears[region]
-      for home in iteration.pairs(common_init as {tir.Home: boolean}) do
-        if not dropped or not dropped[home] then init[home] = true end
-      end
-      for home in iteration.pairs(common_cells as {tir.Home: boolean}) do
-        if not dropped or not dropped[home] then cells[home] = true end
-      end
+    if not common_init or not common_cells then return previous.initialized, previous.cells, false end
+    const dropped? = clears and clears[region]
+    for w = 1, #common_init do
+      const kept = dropped and ~dropped[w] or -1
+      common_init[w] = previous.initialized[w] | (common_init[w] & kept)
+      common_cells[w] = previous.cells[w] | (common_cells[w] & kept)
     end
-    return init, cells, matched
+    return common_init, common_cells, true
   end
   const init, cells = cell_exit_slots(arc, previous)
   return init, cells, true
 end
 
-local function before(node: Node, states: {Node: State}, fn: tir.Func,
+local function before(node: Node, states: {Node: State}, fn: tir.Func, ids: {tir.Home: integer},
                       exits: {tir.Region: {tir.Action: {Node}}}?,
-                      clears: {tir.Region: {tir.Home: boolean}}?,
+                      clears: {tir.Region: HomeSet}?,
                       defer_unmatched: boolean?): Slots?
-  const slots, live = Slots({}, {}, {}, {}, {}), states[node].live_in
+  const live = states[node].live_in
+  const slots = Slots(ids, {}, {}, {}, {}, {})
+  for w = 1, (#fn.homes + 63) // 64 do slots.initialized[w], slots.pins[w], slots.cells[w] = 0, 0, 0 end
   if node.block == fn.entry then
     for i = 1, #fn.homes do
-      case fn.homes[i].kind when external() then slots.initialized[fn.homes[i]] = true end
+      case fn.homes[i].kind when external() then include(slots.initialized, i) end
     end
   end
   local first = true
@@ -181,9 +217,10 @@ local function before(node: Node, states: {Node: State}, fn: tir.Func,
       const init, cells, ready = arc_slots(arc, previous, states, exits, clears)
       if ready or not defer_unmatched then
         if first then
-          for home in iteration.pairs(init) do slots.initialized[home] = true end
-          for home in iteration.pairs(previous.pins) do slots.pins[home] = true end
-          for home in iteration.pairs(cells) do slots.cells[home] = true end
+          for w = 1, #init do
+            slots.initialized[w] = slots.initialized[w] | init[w]
+            slots.pins[w], slots.cells[w] = previous.pins[w], cells[w]
+          end
           for def, home in iteration.pairs(previous.ranges) do slots.ranges[def] = home end
           for home, names in iteration.pairs(previous.contents) do
             slots.contents[home] = incoming_values(arc, live, names)
@@ -192,12 +229,8 @@ local function before(node: Node, states: {Node: State}, fn: tir.Func,
         else
           -- A home written on both paths is initialized even if the values
           -- differ. Only a common value can witness a live register's root.
-          for home in iteration.pairs(slots.initialized) do
-            if not init[home] then slots.initialized[home] = nil end
-          end
-          for home in iteration.pairs(slots.cells) do
-            if not cells[home] then slots.cells[home] = nil end
-          end
+          keep_common(slots.initialized, init)
+          keep_common(slots.cells, cells)
           for def, home in iteration.pairs(slots.ranges) do
             if previous.ranges[def] ~= home then slots.ranges[def] = nil end
           end
@@ -221,19 +254,20 @@ local function before(node: Node, states: {Node: State}, fn: tir.Func,
 end
 
 local function Slots:replace(home: tir.Home, input: tir.Def?)
-  if self.pins[home] then raise problem(home.span, "PinnedHome", "lifetime pin overwritten before release") end
+  const id = self.ids[home]
+  if holds(self.pins, id) then raise problem(home.span, "PinnedHome", "lifetime pin overwritten before release") end
   case home.kind
   when root_slot() then
-    if input and input.rep then self.contents[home] = {[input] = true}
+    if input and input.rep then self.contents[home] = {input}
     else self.contents[home] = nil end
   when tail_backing() then invalidate_ranges(self, home)
   end
-  if input then self.initialized[home] = true else self.initialized[home] = nil end
+  if input then include(self.initialized, id) else exclude(self.initialized, id) end
 end
 
 local function update(slots: Slots, op: tir.Op, outputs: (const {tir.Def})?, homes: const {tir.Home})
   case op
-  when flex_begin(home) then slots.initialized[home] = true; invalidate_ranges(slots, home)
+  when flex_begin(home) then include(slots.initialized, slots.ids[home]); invalidate_ranges(slots, home)
   when flex_finish(home) then invalidate_ranges(slots, home)
   when run_range(origin) then
     if outputs and #outputs >= 1 then
@@ -247,14 +281,14 @@ local function update(slots: Slots, op: tir.Op, outputs: (const {tir.Def})?, hom
   when root_clear(home) then
     slots:replace(home, nil)
     case home.kind
-    when cell() then slots.cells[home] = nil
+    when cell() then exclude(slots.cells, slots.ids[home])
     when tail_roots() then
       for i = 1, #homes do
         const candidate = homes[i]
         case candidate.kind
         when tail_backing(roots) then
           if roots == home then
-            slots.initialized[candidate] = nil
+            exclude(slots.initialized, i)
             invalidate_ranges(slots, candidate)
           end
         end
@@ -262,26 +296,20 @@ local function update(slots: Slots, op: tir.Op, outputs: (const {tir.Def})?, hom
     end
   when cell_capture() then cell_write(slots, op)
   when cell_set() then cell_write(slots, op)
-  when pin_begin(home, input) then slots:replace(home, input); slots.pins[home] = true
+  when pin_begin(home, input) then slots:replace(home, input); include(slots.pins, slots.ids[home])
   when pin_end(home) then
-    if not slots.pins[home] then raise problem(home.span, "MissingPin", "no active lifetime pin") end
-    slots.pins[home] = nil
+    if not holds(slots.pins, slots.ids[home]) then raise problem(home.span, "MissingPin", "no active lifetime pin") end
+    exclude(slots.pins, slots.ids[home])
     slots:replace(home, nil)
   end
 end
 
-local function same_set<|K|>(a: {K: boolean}, b: {K: boolean}): boolean
-  for key in iteration.pairs(a) do if not b[key] then return false end end
-  for key in iteration.pairs(b) do if not a[key] then return false end end
-  return true
-end
-
 local function changed_slots(old: Slots?, slots: Slots): boolean
-  if not old or not same_set(old.initialized, slots.initialized) or not same_set(old.pins, slots.pins) or
-     not same_set(old.cells, slots.cells) then return true end
+  if not old or not same_homes(old.initialized, slots.initialized) or not same_homes(old.pins, slots.pins) or
+     not same_homes(old.cells, slots.cells) then return true end
   for home, names in iteration.pairs(slots.contents) do
     const prior? = old.contents[home]
-    if not prior or not same_set(prior, names) then return true end
+    if not prior or not same_names(prior, names) then return true end
   end
   for home in iteration.pairs(old.contents) do if not slots.contents[home] then return true end end
   for def, home in iteration.pairs(slots.ranges) do if old.ranges[def] ~= home then return true end end
@@ -316,7 +344,7 @@ local function Graph:save_exits(): {tir.Region: {tir.Action: {Node}}}
   return result
 end
 
-local function Graph:cleanup_clears(exits: {tir.Region: {tir.Action: {Node}}}): {tir.Region: {tir.Home: boolean}}
+local function Graph:cleanup_clears(exits: {tir.Region: {tir.Action: {Node}}}, ids: {tir.Home: integer}): {tir.Region: HomeSet}
   const dispatches: {tir.Region: Node} = {}
   const cleanup_owner: {Node: tir.Region} = {}
   const cleanup_body: {tir.Region: {Node: boolean}} = {}
@@ -352,7 +380,7 @@ local function Graph:cleanup_clears(exits: {tir.Region: {tir.Action: {Node}}}): 
       cleanup_body[region] = body
     end
   end
-  const result: {tir.Region: {tir.Home: boolean}} = {}
+  const result: {tir.Region: HomeSet} = {}
   for i = 1, #self.fn.regions do
     const region = self.fn.regions[i]
     const cleanup? = region.cleanup
@@ -366,7 +394,8 @@ local function Graph:cleanup_clears(exits: {tir.Region: {tir.Action: {Node}}}): 
           inner_regions[#inner_regions + 1] = cand
         end
       end
-      const dropped: {tir.Home: boolean} = {}
+      const dropped: HomeSet = {}
+      for w = 1, (#self.fn.homes + 63) // 64 do dropped[w] = 0 end
       const pending: {Node} = {finish}
       const seen: {Node: boolean} = {[finish] = true}
       const allowed: {tir.Region: {tir.Action: boolean}} = {}
@@ -402,22 +431,22 @@ local function Graph:cleanup_clears(exits: {tir.Region: {tir.Action: {Node}}}): 
         for j = 1, #code do
           case code[j].op
           when root_clear(home) then
-            dropped[home] = true
+            include(dropped, ids[home])
             case home.kind
             when tail_roots() then
               for m = 1, #self.fn.homes do
                 const candidate = self.fn.homes[m]
                 case candidate.kind
-                when tail_backing(roots) then if roots == home then dropped[candidate] = true end
+                when tail_backing(roots) then if roots == home then include(dropped, m) end
                 end
               end
             end
-          when pin_end(home) then dropped[home] = true
+          when pin_end(home) then include(dropped, ids[home])
           end
         end
         case cur.body.terminator
         when invoke(op) then
-          case op when cell_new(home, input) then if not input then dropped[home] = true end end
+          case op when cell_new(home, input) then if not input then include(dropped, ids[home]) end end
         end
         if cur ~= start then
           const owner? = cleanup_owner[cur]
@@ -465,13 +494,24 @@ local function Graph:cleanup_clears(exits: {tir.Region: {tir.Action: {Node}}}): 
   return result
 end
 
-local function Graph:slot_contents(states: {Node: State}): ({tir.Region: {tir.Action: {Node}}}?, {tir.Region: {tir.Home: boolean}}?)
+-- Without cleanup regions a block depends only on its predecessors.
+local function settled(node: Node, states: {Node: State}): boolean
+  const visited = states[node].visited
+  if visited == 0 then return false end
+  for i = 1, #node.incoming do
+    if states[node.incoming[i].origin].changed >= visited then return false end
+  end
+  return true
+end
+
+local function Graph:slot_contents(states: {Node: State}, ids: {tir.Home: integer}): ({tir.Region: {tir.Action: {Node}}}?, {tir.Region: HomeSet}?)
   local exits: {tir.Region: {tir.Action: {Node}}}?
-  local clears: {tir.Region: {tir.Home: boolean}}?
+  local clears: {tir.Region: HomeSet}?
   if #self.fn.regions > 0 then
     exits = self:save_exits()
-    clears = self:cleanup_clears(exits)
+    clears = self:cleanup_clears(exits, ids)
   end
+  local visit = 0
   const converge = function(defer_unmatched: boolean)
     local changed = true
     while changed do
@@ -479,8 +519,11 @@ local function Graph:slot_contents(states: {Node: State}): ({tir.Region: {tir.Ac
       for i = 1, #self.order do
         const node = self.order[i]
         const state = states[node]
-        const slots? = before(node, states, self.fn, exits, clears, defer_unmatched)
+        local slots: Slots?
+        if exits or not settled(node, states) then slots = before(node, states, self.fn, ids, exits, clears, defer_unmatched) end
         if slots then
+          visit = visit + 1
+          state.visited = visit
           const code = node.body.instructions
           for j = 1, #code do
             const inst = code[j]
@@ -489,7 +532,7 @@ local function Graph:slot_contents(states: {Node: State}): ({tir.Region: {tir.Ac
           case node.body.terminator
           when invoke(op) then tail_invalidate(slots, op, node)
           end
-          if changed_slots(state.out, slots) then state.out, changed = slots, true end
+          if changed_slots(state.out, slots) then state.out, state.changed, changed = slots, visit, true end
         end
       end
     end
@@ -513,17 +556,17 @@ local function Graph:rooted(slots: Slots, def: tir.Def): boolean
     when null_closure() then return true -- no collectable object
     end
   end
-  for _, names in iteration.pairs(slots.contents) do if names[def] then return true end end
+  for _, names in iteration.pairs(slots.contents) do if named(names, def) then return true end end
   return false
 end
 
-local function Graph:check_storage(node: Node, states: {Node: State},
+local function Graph:check_storage(node: Node, states: {Node: State}, ids: {tir.Home: integer},
                                     exits: {tir.Region: {tir.Action: {Node}}}?,
-                                    clears: {tir.Region: {tir.Home: boolean}}?)
-  const slots = before(node, states, self.fn, exits, clears) as Slots
+                                    clears: {tir.Region: HomeSet}?)
+  const slots = before(node, states, self.fn, ids, exits, clears) as Slots
   const code = node.body.instructions
   for i = 2, #node.incoming do
-    if not same_set(slots.pins, states[node.incoming[i].origin].out.pins) then
+    if not same_homes(slots.pins, states[node.incoming[i].origin].out.pins) then
       raise problem(node.block.span, "PinScope", "predecessors disagree on the live lifetime pins")
     end
   end
@@ -551,10 +594,10 @@ local function Graph:check_storage(node: Node, states: {Node: State},
       case operation
       when save_exit(_, action) then
         saved_homes(action, function(home: tir.Home)
-          if not slots.initialized[home] then raise problem(span, "UninitializedHome", "saved action has no stored value") end
+          if not holds(slots.initialized, ids[home]) then raise problem(span, "UninitializedHome", "saved action has no stored value") end
         end)
       when load(home) then
-        if not slots.initialized[home] then raise problem(span, "UninitializedHome", "load precedes storage initialization") end
+        if not holds(slots.initialized, ids[home]) then raise problem(span, "UninitializedHome", "load precedes storage initialization") end
       end
     else
       case node.body.terminator when invoke(op, _, _, _, origin) then operation, span = op, origin end
@@ -584,7 +627,9 @@ local function Graph:check_storage(node: Node, states: {Node: State},
     end
   end
   if #node.outgoing == 0 then
-    for home in iteration.pairs(slots.pins) do raise problem(home.span, "PinScope", "lifetime pin not released at exit") end
+    for i = 1, #self.fn.homes do
+      if holds(slots.pins, i) then raise problem(self.fn.homes[i].span, "PinScope", "lifetime pin not released at exit") end
+    end
   end
 end
 
@@ -604,18 +649,20 @@ local function Graph:storage()
     end
   end
   if not needs_check then return end
+  const ids: {tir.Home: integer} = {}
+  for i = 1, #self.fn.homes do ids[self.fn.homes[i]] = i end
   const states: {Node: State} = {}
   for i = 1, #self.order do
     const node = self.order[i]
-    states[node] = State({}, nil)
+    states[node] = State({}, nil, 0, 0)
   end
   if self.module.physical then self:liveness(states) end
-  const exits?, clears? = self:slot_contents(states)
+  const exits?, clears? = self:slot_contents(states, ids)
   for i = 1, #self.order do
     const node = self.order[i]
-    if self.module.physical then self:check_storage(node, states, exits, clears)
+    if self.module.physical then self:check_storage(node, states, ids, exits, clears)
     else
-      const slots = before(node, states, self.fn, exits, clears) as Slots
+      const slots = before(node, states, self.fn, ids, exits, clears) as Slots
       for j = 1, #node.body.instructions do
         const inst = node.body.instructions[j]
         cell_use(slots, inst.op, inst.span)

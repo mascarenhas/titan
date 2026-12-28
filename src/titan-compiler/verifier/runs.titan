@@ -206,12 +206,17 @@ local function tail_output(slots: Slots, op: tir.Op, origin: Node)
     case op
     when flex_push() then
     when flex_append() then
-    else slots.initialized[home] = true end
+    else include(slots.initialized, slots.ids[home]) end
   end
 end
 
 local function tail_ready(slots: Slots, home: tir.Home?, span: source.Span)
-  if home and not slots.initialized[home] then raise problem(span, "UninitializedTail", "descriptor used before publication") end
+  if not home then return end
+  -- Nothing earlier checks that an inherited home belongs to this function.
+  const id? = slots.ids[home]
+  if not id or not holds(slots.initialized, id) then
+    raise problem(span, "UninitializedTail", "descriptor used before publication")
+  end
 end
 
 local function tail_source(slots: Slots, origin: tir.RunSource, span: source.Span)
