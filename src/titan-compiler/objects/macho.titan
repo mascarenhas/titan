@@ -164,7 +164,8 @@ local function Mach:relocations(image: Image, section: MachSection)
       label = self.symbols[ref + 1]
     else label = self:label(ref) end
     if image.hash then
-      write(image.hash, strings.pack("<I4B", offset, bits >> 24))
+      image.hash:write_le(offset, 4)
+      image.hash:write_le(bits >> 24, 1)
       token(image.hash, label)
     end
   end

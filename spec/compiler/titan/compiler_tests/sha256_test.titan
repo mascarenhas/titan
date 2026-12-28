@@ -1,3 +1,4 @@
+local math = import "math"
 local test = import "test"
 local strings = import "string"
 local sha256 = import "titan-compiler.sha256"
@@ -44,6 +45,32 @@ function test_partition_and_bounds(_: test.Context)
   reject(function () hash:write(bytes, 1, #bytes + 1) end, "sha256: invalid byte range")
   for i = 1, #bytes do hash:write(bytes, i, i) end
   test.assert(hash:finish() == sha256.digest(bytes))
+end
+
+function test_integers_hash_like_their_bytes(_: test.Context)
+  const numbers = {0, 1, -1, 0x80, 0x0123456789abcdef, math.mininteger, math.maxinteger}
+  const bytes = strings.rep("0123456789", 7)
+  -- Start at every place in a block, so that integers cross its end at each byte.
+  for held = 0, 64 do
+    for size = 0, 8 do
+      const hash, expected = sha256.Context(), strings.writer()
+      defer expected:close()
+      hash:write(bytes, 1, held)
+      expected:write(strings.sub(bytes, 1, held))
+      for i = 1, #numbers do
+        hash:write_le(numbers[i], size)
+        expected:write(strings.sub(strings.pack("<i8", numbers[i]), 1, size))
+      end
+      hash:write("end", 1, 3)
+      expected:write("end")
+      test.assert(hash:finish() == sha256.digest(expected:drain()))
+    end
+  end
+  const hash = sha256.Context()
+  reject(function () hash:write_le(0, 9) end, "sha256: invalid integer size")
+  reject(function () hash:write_le(0, -1) end, "sha256: invalid integer size")
+  hash:finish()
+  reject(function () hash:write_le(0, 1) end, "sha256: hash already finalized")
 end
 
 function test_known_messages(_: test.Context)

@@ -17,7 +17,9 @@ end
 local record Elf
   const sections: {ElfSection}
   const names: integer
+  -- What a reference to each symbol hashes, for each table. Empty without a hash.
   const symbols: {integer: const {string}}
+  const counts: {integer: integer}
   public_section: ElfSection?
 end
 
@@ -50,9 +52,9 @@ local function Elf:read_symbols(image: Image, index: integer): const {string}
   const labels: {string} = {}
   for offset = table.offset, table.offset + table.size - 1, 24 do
     image.file.budget:row()
-    const symbol = image.file:view(offset, 24)
-    const name = names:name(symbol:u32(0))
-    const flags, visibility, owner = symbol:u8(4), symbol:u8(5), symbol:u16(6)
+    const file = image.file
+    const name = names:name(file:u32(offset))
+    const flags, visibility, owner = file:u8(offset + 4), file:u8(offset + 5), file:u16(offset + 6)
     const binding = flags >> 4
     const kind = flags & 15
     local section = ""
@@ -66,27 +68,33 @@ local function Elf:read_symbols(image: Image, index: integer): const {string}
       local function_body = kind == 2 and binding == 1 and target.kind == 1 and (target.flags & 4) ~= 0
       if function_body then
         const address = image.relocatable and 0 or target.header:u64(16)
-        const offset = symbol:u64(8) - address
-        function_body = offset >= 0 and offset < target.size and symbol:u64(16) <= target.size - offset
+        const value = file:u64(offset + 8) - address
+        function_body = value >= 0 and value < target.size and file:u64(offset + 16) <= target.size - value
       end
       image:symbol(name, function_body)
     end
     -- Section symbols often have an empty name. Include their logical owner
     -- and section-relative value so relocating a reference changes the seal.
-    const label = strings.pack("<s4s4BB", name, section, flags, visibility) .. symbol:part(8, 16)
-    labels[#labels + 1] = label
+    if image.hash then
+      labels[#labels + 1] = strings.pack("<s4s4BBI4I4I4I4", name, section, flags, visibility, file:u32(offset + 8),
+                                         file:u32(offset + 12), file:u32(offset + 16), file:u32(offset + 20))
+    end
   end
   return labels as const {string}
 end
 
+local function Elf:check_symbol(table: integer, ordinal: integer)
+  const count? = self.counts[table]
+  if not count or ordinal < 0 or ordinal >= count then reject("invalid ELF symbol reference") end
+end
+
 local function Elf:symbol(table: integer, ordinal: integer): string
-  const labels? = self.symbols[table]
-  if not labels or ordinal < 0 or ordinal >= #labels then raise Refusal.invalid("invalid ELF symbol reference") end
-  return labels[ordinal + 1]
+  self:check_symbol(table, ordinal)
+  return self.symbols[table][ordinal + 1]
 end
 
 local function Elf:relocations(image: Image, section: ElfSection)
-  const width = section.kind == 4 and 24 or 16
+  const width, hash? = section.kind == 4 and 24 or 16, image.hash
   if section.width ~= width or section.size % width ~= 0 then reject("invalid ELF relocation extent") end
   local limit = 0
   if section.info ~= 0 then
@@ -106,12 +114,11 @@ local function Elf:relocations(image: Image, section: ElfSection)
         reject("ELF relocation targets metadata")
       end
     end
-    const symbol = self:symbol(section.link, ordinal)
-    if image.hash then
-      write(image.hash, image.file:part(start, 12))
-      token(image.hash, symbol)
-      if width == 24 then write(image.hash, image.file:part(start + 16, 8)) end
-    end
+    if hash then
+      image.file:hash(hash, start, 12)
+      token(hash, self:symbol(section.link, ordinal))
+      if width == 24 then image.file:hash(hash, start + 16, 8) end
+    else self:check_symbol(section.link, ordinal) end
   end
 end
 
@@ -177,7 +184,7 @@ local function elf(image: Image, target: targets.TargetSpec)
   const table = headers:view(names * 64, 64)
   if table:u32(4) ~= 3 then reject("not an ELF string table") end
   const labels = file:view(table:u64(24), table:u64(32))
-  const plan = Elf({}, names, {}, nil)
+  const plan = Elf({}, names, {}, {}, nil)
   for i = 1, count - 1 do
     file.budget:row()
     const h = headers:view(i * 64, 64)
@@ -204,7 +211,10 @@ local function elf(image: Image, target: targets.TargetSpec)
   end
   for i = 1, #plan.sections do
     const section = plan.sections[i]
-    if section.kind == 2 or section.kind == 11 then plan.symbols[i] = plan:read_symbols(image, i) end
+    if section.kind == 2 or section.kind == 11 then
+      plan.symbols[i] = plan:read_symbols(image, i)
+      plan.counts[i] = section.size // 24
+    end
   end
   for i = 1, #plan.sections do plan:bind(image, i) end
   image.rewrite = Rewrite.elf(plan)
