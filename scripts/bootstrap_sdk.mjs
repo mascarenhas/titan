@@ -85,7 +85,7 @@ export function sourceFiles() {
   };
   for (const name of ['bootstrap/s1', 'titan', 'src/titan-compiler']) select(name, /\.(?:titan|h)$/);
   select('src/bridge', /\.(?:cpp|hpp|c|h)$/);
-  select('tools', /^(?:(?:titanc[^/]*|installer|titan_installer|dts_gen|dts_bundle)\.titan|titanc_start\.c)$/);
+  select('tools', /^(?:(?:titanc[^/]*|installer|titan_installer|dts_gen|dts_bundle)\.titan|titanc_start\.c|dts_lpeglabel\.c)$/);
   select('titan-runtime', /(?:\.(?:c|h|mjs|titan)|\/titan-browser-run)$/);
   select('lua-5.5.1/src', /(?:^Makefile$|\.(?:c|h|hpp)$)/);
   select('titan-compiler/dts', /\.lua$/);

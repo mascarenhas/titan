@@ -184,6 +184,9 @@ function installBoth(output, prefix, tools, rows, rehearsal) {
         env: {HOME: tools.env.HOME, PATH: '/usr/bin:/bin'}, encoding: 'utf8',
       });
       assert.equal(ver.trim(), 'titan-dts-gen 0.7.3');
+      execFileSync(tools.lua, ['-E', '-', prefix], {cwd: tools.env.TMPDIR, env: {HOME: tools.env.HOME, PATH: '/usr/bin:/bin'},
+        input: `package.path=arg[1]..'/share/lua/5.5/?.lua'; package.cpath=arg[1]..'/lib/lua/5.5/?.so'
+          assert(require('titan-compiler.dts').output_paths_for('a.d.ts', {}).modname == 'a')`});
     }
     row.installed = list.length;
     console.log(`${pkg}: ${list.length} installed files verified against the private rock payload`);

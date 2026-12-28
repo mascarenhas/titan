@@ -39,7 +39,9 @@ build = {
    },
    install_variables = {
       INST_PREFIX = "$(PREFIX)",
-      INST_BINDIR = "$(BINDIR)"
+      INST_BINDIR = "$(BINDIR)",
+      INST_LUADIR = "$(LUADIR)",
+      INST_LIBDIR = "$(LIBDIR)"
    },
    copy_directories = { "LICENSES" }
 }

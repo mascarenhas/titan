@@ -51,9 +51,11 @@ install install-browser-sdk:
 	  mv "$(INST_PREFIX)/titan-sdk/lib/lua/5.5/titan.$(ABI3_SUPPORT_EXT)" "$(INST_LIBDIR)/titan.$(ABI3_SUPPORT_EXT)"; \
 	  rmdir "$(INST_PREFIX)/titan-sdk/lib/lua/5.5" "$(INST_PREFIX)/titan-sdk/lib/lua"; \
 	else \
-	  set -e; test -n "$(INST_BINDIR)"; \
-	  mkdir -p "$(INST_BINDIR)"; \
+	  set -e; test -n "$(INST_BINDIR)" && test -n "$(INST_LUADIR)" && test -n "$(INST_LIBDIR)"; \
+	  mkdir -p "$(INST_BINDIR)" "$(INST_LUADIR)/titan-compiler" "$(INST_LIBDIR)"; \
 	  install -m 0755 "$(ABI3_OUTPUT)/dts-gen/titan-dts-gen$(ABI3_EXE)" "$(INST_BINDIR)/"; \
+	  install -m 0644 "$(ABI3_OUTPUT)/dts-gen/lua/titan-compiler/dts.lua" "$(INST_LUADIR)/titan-compiler/"; \
+	  install -m 0755 "$(ABI3_OUTPUT)/dts-gen/lua/titan_dts_lpeglabel.$(ABI3_SUPPORT_EXT)" "$(INST_LIBDIR)/"; \
 	  if test -n "$(ABI3_EXE)"; then \
 	    mkdir -p "$(INST_PREFIX)/titan-sdk/bin"; \
 	    install -m 0755 "$(ABI3_OUTPUT)/dts-gen/titan-dts-gen-driver.exe" "$(INST_PREFIX)/titan-sdk/bin/"; \

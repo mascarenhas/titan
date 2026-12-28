@@ -2,8 +2,10 @@
 -- Ports all 22 rows of spec/dts_parser_spec.lua and all 30 rows of spec/dts_bindgen_spec.lua
 -- (zero Busted, zero legacy Lua compiler; exercises real ABI 3 titanc + titan-browser-run on Node & Chromium).
 local fs = import "fs"
+local lua = import "lua"
 local os = import "os"
 local path = import "path"
+local peg = import "peg"
 local strings = import "string"
 local test = import "test"
 local proc = import "compiler_tests.process_support"
@@ -76,6 +78,30 @@ local function build_lpeglabel(work: string)
   test.assert(built.code == 0, built.stderr)
 end
 
+-- The language server runs the generator in its own Lua state. It asks package.path
+-- whether there is one, and reads the results as Lua tables.
+local const load_lua_module = [[
+local root, extension = ...
+local name, path, cpath = "titan-compiler.dts", package.path, package.cpath
+package.path, package.cpath = root .. "/?.lua", root .. "/?." .. extension
+assert(package.searchpath(name, package.path), "no module on package.path")
+local globals = {}
+for key, item in pairs(_G) do globals[key] = item end
+local dts = require(name)
+for key, item in pairs(_G) do assert(globals[key] == item, "changed the global " .. key) end
+package.path, package.cpath = path, cpath
+
+local out = dts.output_paths_for("a/b.d.ts", { no_js = false })
+assert(out.modname == "a.b" and out.titan == "a/b.browser.titan" and out.bindings == "a/b.bindings.mjs")
+local plan = dts.plan_project({ { path = "a/b.d.ts", source = "" } }, {}, { no_js = false })
+assert(#plan.diagnostics == 0 and #plan.entries == 1 and plan.entries[1].modname == "a.b")
+local good = dts.compile_project({ { path = "a/b.d.ts", source = "export interface P { x: number }\n" } }, {}, {})
+assert(#good.diagnostics == 0 and good.files["a/b.browser.titan"]:find("function P:x(): float", 1, true))
+assert(good.bindings["a/b.bindings.mjs"])
+local bad = dts.compile_project({ { path = "a/b.d.ts", source = "export interface {" } }, {}, {})
+assert(bad.diagnostics[1].line == 1 and bad.diagnostics[1].col == 18 and next(bad.files) == nil)
+]]
+
 local function run_dts_suite(suite_file: string, filter: string, expected_ran: integer, command: string?)
   const sdk = proc.abi3_prefix()
   const luap = proc.lua_prefix()
@@ -129,6 +155,22 @@ function test_dts_bindgen_node_invariants_abi3_lint_cli_and_import_map(_: test.C
   const work = proc.temp_dir()
   defer proc.remove_tree(work)
   run_dts_suite("bindgen_suite.lua", "titan-dts-gen CLI publication,", 2, build_dts_gen(work))
+end
+
+function test_the_lua_module_shares_a_state_with_titan_peg(_: test.Context)
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  const root = path.join(path.dirname(build_dts_gen(work)), "lua")
+  -- This match needs more than the 400 entries that a newly opened engine allows.
+  const nested = peg.grammar("S", {
+    peg.rule("S", peg.choice(peg.sequence(peg.literal("0"), peg.variable("S")), peg.literal("0"))),
+  })
+  const subject = strings.rep("0", 500)
+  peg.set_max_stack(1004)
+  defer peg.set_max_stack(400)
+  const load = lua.load(load_lua_module, "=load_lua_module", nil) as function (string, string)
+  load(root, "so")
+  test.assert(nested:match(subject) == 501)
 end
 
 -- Ports spec/dts_bindgen_spec.lua groups 8-9 (7 rows: live Node + Chromium WF1..WF4 + DOM_LIVE, provenance, matrices)
