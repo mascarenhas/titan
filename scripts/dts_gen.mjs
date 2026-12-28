@@ -58,7 +58,7 @@ end
   return [out, join(repo, 'tools')];
 }
 
-const windows = process.platform === 'win32';
+const windows = process.platform === 'win32', darwin = process.platform === 'darwin';
 const exe = windows ? '.exe' : '';
 
 const units = ['lplcap', 'lplcode', 'lplprint', 'lpltree', 'lplvm'];
@@ -69,10 +69,13 @@ function buildLuaModule({clang, prefix, out, repo, env}) {
   mkdirSync(join(out, 'lua/titan-compiler'), {recursive: true});
   writeFileSync(join(out, 'lua/titan-compiler/dts.lua'),
     `local __titan_lpeglabel = require("titan_dts_lpeglabel")\n${dtsBundle(repo, main)}`);
+  const lld = process.env.LD_LLD || env.TITAN_LLD;
   const link = windows ? ['-shared', '-Wl,--no-insert-timestamp', '-static-libgcc']
-    : process.platform === 'darwin' ? ['-fPIC', '-bundle', '-undefined', 'dynamic_lookup']
-      : ['-fPIC', '-shared', process.env.LD_LLD ? `--ld-path=${process.env.LD_LLD}` : '-fuse-ld=lld'];
-  execFileSync(clang, ['-std=c99', '-O2', '-fvisibility=hidden', ...(windows ? ['-DLUA_BUILD_AS_DLL'] : []),
+    : darwin ? ['-target', 'arm64-apple-macosx14.0.0', '-fPIC', '-bundle', '-undefined', 'dynamic_lookup', '-Wl,-exported_symbol,_luaopen_titan_dts_lpeglabel']
+      : ['-fPIC', '-shared', lld ? `--ld-path=${lld}` : '-fuse-ld=lld'];
+  // LPegLabel's assertions carry their file names.
+  execFileSync(clang, ['-std=c99', '-O2', '-fvisibility=hidden', `-ffile-prefix-map=${resolve(repo)}=.`,
+    ...(windows ? ['-DLUA_BUILD_AS_DLL'] : []),
     '-DPATTERN_T="titan.dts.lpeglabel.912b0b9e.pattern"', '-DMAXSTACKIDX="titan.dts.lpeglabel.912b0b9e.maxstack"',
     `-I${pack}/include/lua`, `-I${lpeglabel}`, join(repo, 'tools/dts_lpeglabel.c'), ...units.map(name => join(lpeglabel, name + '.c')),
     ...(windows ? [join(pack, 'lib/liblua55.a')] : []), ...link,
@@ -88,6 +91,7 @@ export function buildDtsGen(prefix, out, repo = '.') {
   Object.assign(env, {TITAN_CLANG: clang, TITAN_AR: join(bindir, 'llvm-ar' + exe)});
   if (windows) env.TITAN_LLD = process.env.LD_LLD || join(bindir, 'ld.lld.exe');
   else if (process.env.LD_LLD) env.TITAN_LLD = process.env.LD_LLD;
+  if (darwin && !env.SDKROOT) env.SDKROOT = execFileSync('xcrun', ['--show-sdk-path'], {encoding: 'utf8'}).trim();
   rmSync(out, {recursive: true, force: true});
   const lpeglabel = join(repo, 'vendor/lpeglabel');
   const objects = units.flatMap(name => ['--c-source', join(lpeglabel, name + '.c')]);

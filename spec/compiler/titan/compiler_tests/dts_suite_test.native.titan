@@ -83,13 +83,17 @@ end
 local const load_lua_module = [[
 local root, extension = ...
 local name, path, cpath = "titan-compiler.dts", package.path, package.cpath
-package.path, package.cpath = root .. "/?.lua", root .. "/?." .. extension
-assert(package.searchpath(name, package.path), "no module on package.path")
 local globals = {}
 for key, item in pairs(_G) do globals[key] = item end
-local dts = require(name)
-for key, item in pairs(_G) do assert(globals[key] == item, "changed the global " .. key) end
+local ok, dts = pcall(function()
+  package.path, package.cpath = root .. "/?.lua", root .. "/?." .. extension
+  assert(package.searchpath(name, package.path), "no module on package.path")
+  return require(name)
+end)
 package.path, package.cpath = path, cpath
+package.loaded[name], package.loaded.titan_dts_lpeglabel = nil, nil
+assert(ok, dts)
+for key, item in pairs(_G) do assert(globals[key] == item, "changed the global " .. key) end
 
 local out = dts.output_paths_for("a/b.d.ts", { no_js = false })
 assert(out.modname == "a.b" and out.titan == "a/b.browser.titan" and out.bindings == "a/b.bindings.mjs")
@@ -169,7 +173,7 @@ function test_the_lua_module_shares_a_state_with_titan_peg(_: test.Context)
   peg.set_max_stack(1004)
   defer peg.set_max_stack(400)
   const load = lua.load(load_lua_module, "=load_lua_module", nil) as function (string, string)
-  load(root, "so")
+  load(root, path.separator == "\\" and "dll" or "so")
   test.assert(nested:match(subject) == 501)
 end
 

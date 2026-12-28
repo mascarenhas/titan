@@ -39,19 +39,22 @@ all browser-sdk:
 
 install: label := $(ABI3_NATIVE_LABEL)
 install-browser-sdk: label := browser
+install: install_directories := INST_PREFIX INST_BINDIR INST_LIBDIR
+install-browser-sdk: install_directories := INST_PREFIX INST_BINDIR INST_LIBDIR INST_LUADIR
 install install-browser-sdk:
-	@test -n "$(INST_PREFIX)" && test -s "$(ABI3_OUTPUT)/$(label)/receipt.json"
+	$(foreach name,$(install_directories),$(if $($(name)),,$(error $(name) is not set)))
+	@test -s "$(ABI3_OUTPUT)/$(label)/receipt.json"
 	mkdir -p "$(INST_PREFIX)/installer" "$(INST_PREFIX)/titan-sdk"
 	install -m 0644 scripts/titan_install.lua "$(INST_PREFIX)/installer/titan_install.lua"
 	cp -R "$(ABI3_OUTPUT)/$(label)/prefix/." "$(INST_PREFIX)/titan-sdk/"
 	@if test "$(label)" != browser; then \
-	  set -e; test -n "$(INST_BINDIR)" && test -n "$(INST_LIBDIR)"; \
+	  set -e; \
 	  mkdir -p "$(INST_BINDIR)" "$(INST_LIBDIR)"; \
 	  install -m 0755 scripts/titan-install scripts/titan-uninstall "$(INST_BINDIR)/"; \
 	  mv "$(INST_PREFIX)/titan-sdk/lib/lua/5.5/titan.$(ABI3_SUPPORT_EXT)" "$(INST_LIBDIR)/titan.$(ABI3_SUPPORT_EXT)"; \
 	  rmdir "$(INST_PREFIX)/titan-sdk/lib/lua/5.5" "$(INST_PREFIX)/titan-sdk/lib/lua"; \
 	else \
-	  set -e; test -n "$(INST_BINDIR)" && test -n "$(INST_LUADIR)" && test -n "$(INST_LIBDIR)"; \
+	  set -e; \
 	  mkdir -p "$(INST_BINDIR)" "$(INST_LUADIR)/titan-compiler" "$(INST_LIBDIR)"; \
 	  install -m 0755 "$(ABI3_OUTPUT)/dts-gen/titan-dts-gen$(ABI3_EXE)" "$(INST_BINDIR)/"; \
 	  install -m 0644 "$(ABI3_OUTPUT)/dts-gen/lua/titan-compiler/dts.lua" "$(INST_LUADIR)/titan-compiler/"; \
