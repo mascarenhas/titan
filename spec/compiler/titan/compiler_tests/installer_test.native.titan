@@ -84,7 +84,7 @@ local function Fake:host(windows: boolean): installer.Host
 end
 
 local function package(prefix: string, version: string?): string
-  return prefix .. rocks .. "/titan/" .. (version or "0.7.3-1")
+  return prefix .. rocks .. "/titan/" .. (version or "0.7.4-1")
 end
 
 local function record_location(owner: string, prefix: string)
@@ -206,7 +206,7 @@ function test_sdk_upgrade_and_failed_removal_keep_files(_: test.Context)
   defer proc.remove_tree(work)
   const prefix, state = work .. "/SDK", fake()
   const host = state:host(false)
-  const old, new = package(prefix), package(prefix, "0.7.4-1")
+  const old, new = package(prefix), package(prefix, "0.7.5-1")
   write(old .. "/titan-sdk" .. native .. "/titan.so", "provider")
   write(old .. "/titan-sdk" .. native .. "/include/stale.h", "old")
   write(prefix .. "/include/unrelated.h", "other SDK")
@@ -232,7 +232,7 @@ function test_sdk_upgrade_and_failed_removal_keep_files(_: test.Context)
   same(prefix .. "/include/unrelated.h", "other SDK")
 
   -- A publication that fails halfway leaves everything as it was.
-  const broken = package(prefix, "0.7.5-1")
+  const broken = package(prefix, "0.7.6-1")
   write(broken .. "/titan-sdk" .. native .. "/include/added.h", "added")
   write(broken .. "/titan-sdk" .. native .. "/titan.a", "added")
   write(broken .. "/titan-sdk" .. native .. "/titan.so", "broken")
@@ -259,7 +259,7 @@ function test_sdk_refuses_links_and_keeps_a_separate_lua(_: test.Context)
   same(outside .. "/titan.a", "external owner")
 
   -- The same Lua prefix by another name, and a tree apart from it.
-  const lua, alias, separate, owner = work .. "/LuaOrig", work .. "/Lua alias", work .. "/separate tree", work .. "/rocks/titan/0.7.3-1"
+  const lua, alias, separate, owner = work .. "/LuaOrig", work .. "/Lua alias", work .. "/separate tree", work .. "/rocks/titan/0.7.4-1"
   write(owner .. "/titan-sdk/lib/liblua.a", "packaged SDK")
   write(owner .. "/titan-sdk/src/lua-5.5.1/lua.h", "packaged internal")
   write(owner .. "/titan-sdk" .. native .. "/target.tpk", "pack")
@@ -281,7 +281,7 @@ function test_uninstall_removes_every_version_and_only_titan(_: test.Context)
   const prefix, state = work .. "/SDK", fake()
   const host = state:host(false)
   const current, legacy = package(prefix), package(prefix, "0.6.7-1")
-  const portable = prefix .. rocks .. "/titan-browser/0.7.3-1"
+  const portable = prefix .. rocks .. "/titan-browser/0.7.4-1"
   const ours: {string} = {native .. "/titan.so", native .. "/titan.a", native .. "/titan.so.ttin", native .. "/target.tpk", "/bin/titanc"}
   for i = 1, #ours do write(current .. "/titan-sdk" .. ours[i], "native") end
   const assets: const {string} = {"/titan.a", "/titan.a.ttin", "/target.tpk"}

@@ -33,7 +33,7 @@ function inventory(root) {
   return files.sort(); // Portable names above are ASCII and sort by byte.
 }
 
-const header = {format: 1, compiler: '0.7.3', abi: 3, protocols: ['TPK1', 'TCQ6', 'TLE2', 'TLK2']};
+const header = {format: 1, compiler: '0.7.4', abi: 3, protocols: ['TPK1', 'TCQ6', 'TLE2', 'TLK2']};
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 /** Write the manifest of a new bundle, check it, and return its digest. */
