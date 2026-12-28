@@ -177,6 +177,8 @@ local record Job
   const link_key: sha256.Context
   const runner_source: string?
   const synthetic_name: string?
+  -- Modules that another module of the build imports as `module.titan`.
+  const source_imported: {string: boolean}
   const coverage_target: string?
   const coverage_selected: {string: boolean}
   const coverage_modules: const {string}
@@ -245,7 +247,7 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel:
   const lowered = take(physical.lower_with(optimized.module, optimized.evidence, cancel, self.policy:enabled()))
   const verified = lowered.module
   if progress then progress:module_phase(name, "compiling", nil) end
-  const emitted = take(llvm.emit_lowered(self.services.emitter, lowered, cancel))
+  const emitted = take(llvm.emit_in_build(self.services.emitter, lowered, self.source_imported[name] == true, cancel))
   checkpoint(cancel)
   local sealed = emitted
   if recipe then
@@ -590,6 +592,24 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   return run_with(files, source_roots, binary_roots, queries, services, request, opt.disabled(), cancel, options)
 end
 
+-- The generated test or coverage runner imports sources too, but calls only public
+-- functions. Leaving it out lets it share objects with other builds.
+local function source_imports(graph: resolver.Graph, runner: string?): {string: boolean}
+  const found: {string: boolean} = {}
+  const add = function (imports: const {types.Import})
+    for i = 1, #imports do if imports[i].source_required then found[imports[i].name] = true end end
+  end
+  for i = 1, #graph.ordered do
+    const checked = graph.ordered[i].checked
+    if checked.name ~= runner then add(checked:declared_interface().imports) end
+  end
+  for i = 1, #graph.bindings do
+    const provider? = graph.bindings[i].provider
+    if provider then add(provider.view.imports) end
+  end
+  return found
+end
+
 --- Build with an optimization policy. The emitter in `services` carries its own
 -- emission policy; open it with the matching one, because `policy` alone keys
 -- the reusable objects.
@@ -742,7 +762,7 @@ function run_with(files: resolver.Files, source_roots: const {string}, binary_ro
     options = effective, stage = stage, reader = reader, obligations = nil, rechecked = {},
     graph = graph, roots = roots, by_name = {}, providers = {}, projections = {}, modules = {}, compiled = {},
     reused = {}, inputs = {}, link_key = sha256.Context(), runner_source = runner_source,
-    synthetic_name = synthetic_name, coverage_target = coverage_target,
+    synthetic_name = synthetic_name, source_imported = source_imports(graph, synthetic_name), coverage_target = coverage_target,
     coverage_selected = cov_selected, coverage_modules = cov_modules,
     synthetic_item = nil, bodies = Bodies({}, {}, {}, {}, {}), recipes = {}, entry = nil, link = true,
   }

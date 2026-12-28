@@ -861,6 +861,12 @@ own link certificate under `build/.titan-links/`. Under `make -j2 test`,
 because GNU Make exports it to recipes and Titan's runtime SDK fallback may
 invoke it directly.
 
+Tests that import a module's source (`import "app.model.titan"`) are an exception.
+Such a module is compiled differently for them, so in a shared directory it is
+compiled again whenever you switch between the application and its tests. With
+`--opt`, so are modules that may contain copies of its functions. Give the tests
+their own directory, such as `build/tests`, to avoid this.
+
 If you need separate compile-only and link steps (for example to precompile
 modules or inspect certified `--c-source` object paths), pair `-c --incremental`
 with a final `--incremental` link passing link-only flags (`--exe`, `-L`, `-l`,

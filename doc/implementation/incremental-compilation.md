@@ -107,6 +107,14 @@ policy](driver.md#titans-optimizer), switching target packs, switching between
 `production` and `validation`, or updating Lua/runtime headers invalidates all
 cached objects automatically.
 
+The recipe also records whether another module of the build imports this one's
+source, because its private functions then need [entries for
+Lua](codegen-overview.md#private-functions-without-entries). Adding the first such
+importer or removing the last one recompiles the module, whether the earlier object
+came from `-c`, an ordinary build or an incremental one. With the optimizer on, the
+modules that could copy bodies from it are recompiled too, because their keys
+include its key.
+
 ### Bodies copied from other modules
 
 The optimizer can [copy small functions](driver.md#bodies-from-other-modules) from

@@ -145,8 +145,7 @@ end
     const b1 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-I", s, "-o", o, "-c", "--incremental", "nom_inc_prov"}, nil, nil)
     test.assert(b1.code == 0 and b1.signal_number == 0, "compile inc provider: " .. b1.stdout .. b1.stderr)
     const obj_path = path.join(o, "nom_inc_prov.o")
-    const obj_before = fs.read_file(obj_path)
-    fs.write_file(path.join(s, "inc_app.titan"), [[
+    const app = [[
 local provider = import "nom_inc_prov.titan"
 function main(_: {string}): integer
   const state = provider.make()
@@ -156,13 +155,22 @@ function main(_: {string}): integer
   state.label = "public"
   return provider.check(state) - 43
 end
-]])
+]]
+    fs.write_file(path.join(s, "inc_app.titan"), app)
     const exe = path.join(root, "inc_app" .. exe_suffix)
     const args: {string} = {"-t", s, "-I", s, "-o", o, "--incremental", "--verbose", "--exe", exe}
     if not win then args[#args + 1] = "--static" end
     args[#args + 1] = "inc_app"
+    -- The first importer of its source makes the producer compile again, with entries
+    -- for its private functions. After that, a change to the importer reuses it.
+    const b1b = proc.spawn_capture(exec.titanc_bin(), args, nil, nil)
+    test.assert(b1b.code == 0 and b1b.signal_number == 0, "compile inc_app: " .. b1b.stdout .. b1b.stderr)
+    test.assert(strings.find(b1b.stdout .. b1b.stderr, "compiled nom_inc_prov", 1, true) ~= nil,
+                "expected the first source importer to recompile nom_inc_prov")
+    const obj_before = fs.read_file(obj_path)
+    fs.write_file(path.join(s, "inc_app.titan"), app .. "function unused(): integer return 1 end\n")
     const b2 = proc.spawn_capture(exec.titanc_bin(), args, nil, nil)
-    test.assert(b2.code == 0 and b2.signal_number == 0, "compile inc_app: " .. b2.stdout .. b2.stderr)
+    test.assert(b2.code == 0 and b2.signal_number == 0, "recompile inc_app: " .. b2.stdout .. b2.stderr)
     const b2_out = b2.stdout .. b2.stderr
     test.assert(strings.find(b2_out, "reused nom_inc_prov", 1, true) ~= nil,
                 "expected incremental verbose output to confirm reuse of nom_inc_prov:\n" .. b2_out)

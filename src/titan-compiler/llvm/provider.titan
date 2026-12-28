@@ -64,6 +64,28 @@ local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
   return Entry(ir.symbol, ir.entry.span, native, lua, strict, key, false, captures)
 end
 
+-- The private functions that can become values: read or bound by a body of this
+-- module, or the constructor of a type that others can inspect.
+local function Image:value_functions(ir: tir.TirModule): {string: boolean}
+  const found: {string: boolean} = {}
+  const visit = function (op: tir.Op)
+    case op
+    when global_read(module, name) then if module == ir.name then found[name] = true end
+    when bound_method(_, method) then if method.module == ir.name then found[qualified(method)] = true end
+    end
+  end
+  for i = 1, #ir.functions do ir.functions[i]:each_op(visit) end
+  for i = 1, #self.alternatives do self.alternatives[i].fast:each_op(visit) end
+  for i = 1, #ir.local_surface do
+    case ir.local_surface[i]
+    when record_type(_, _, _, constructor) then if constructor then found[qualified(constructor)] = true end
+    when union_type(_, variants) then
+      for j = 1, #variants do found[qualified(variants[j].constructor)] = true end
+    end
+  end
+  return found
+end
+
 local function Image:publish_bytes(fn: Function, bytes: integer, size: integer)
   self:start(fn)
   self:external("lua_pushlstring", ptr, {ptr, ptr, self.size_type}, {self:parameter(fn, 0), bytes, self:size(size)})
@@ -371,13 +393,18 @@ local function Image:emit_coverage_reader(prefix: string, sites: const {tir.Cove
   self:ret(self:int(1))
 end
 
-local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagnostic.Cancel): boolean
+-- Private functions need entries that Lua can call, a closure, and rows for
+-- reflection and transfer only when they can be values. Any of them can when
+-- another module imports this one's source.
+local function Image:provider(ir: tir.TirModule, envelope: string, source_imported: boolean,
+                              cancel: diagnostic.Cancel): boolean
   const stem = mangle(ir.name)
   const prefix = stem .. "_"
   const name = self:c_string(ir.name)
   const nothing = self:none()
   const symbols: {Symbol} = {}
   const entries: {string: Entry} = {}
+  const natives: {string: Function} = {}
   const traced: {Entry} = {}
   const raw_traced: {RawTrace} = {}
   self.c_declarations = ir.c_declarations
@@ -385,6 +412,9 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   self.scope_identity = self:address(physical)
   if ir.coverage_enabled and #ir.coverage > 0 then self.coverage_counters = self:counters(#ir.coverage) end
   self:public_reverse(ir.adapters)
+  const rows = metadata.inventory(ir.declared)
+  const values = self:value_functions(ir)
+  for i = 1, #rows do if rows[i].kind == 1 then values[rows[i].name] = true end end
   for i = 1, #ir.functions do
     if cancel:cancelled() then return false end
     const fn = ir.functions[i]
@@ -399,13 +429,20 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     when initializer() then self.initializer = self:native(prefix .. "initialize", fn.signature, internal, #fn.regions > 0)
     else
       const member = qualified(fn.symbol)
-      const entry = self:entry(fn, prefix, member)
-      entries[member] = entry
-      if entry.captures then self.lambdas[fn.symbol] = entry end
-      traced[#traced + 1] = entry
+      local needs_entries = source_imported or values[member] == true
+      case fn.role when lambda() then needs_entries = true end
+      if needs_entries then
+        const entry = self:entry(fn, prefix, member)
+        entries[member], natives[member] = entry, entry.native
+        if entry.captures then self.lambdas[fn.symbol] = entry end
+        traced[#traced + 1] = entry
+      else
+        const native = self:native(body_name(fn.symbol), fn.signature, nil, #fn.regions > 0)
+        natives[member] = native
+        raw_traced[#raw_traced + 1] = RawTrace(native.name, tir.trace_name(fn.symbol, nil))
+      end
     end
   end
-  const rows = metadata.inventory(ir.declared)
   const members: {integer} = {}
   const closures: {Entry} = {}
   for i = 1, #rows do
@@ -513,11 +550,13 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
       if not self:body(fn, self.initializer, ir.name .. " initialization", cancel) then return false end
     else
       const member = qualified(fn.symbol)
-      const entry = entries[member]
-      const display = tir.trace_name(entry.symbol, entry.captures and entry.span)
-      if not self:versioned_body(i, fn, entry.native, display, cancel) then return false end
-      self:wrapper(entry, display, payload, false)
-      self:wrapper(entry, display, payload, true)
+      const entry? = entries[member]
+      const display = tir.trace_name(fn.symbol, entry and entry.captures and entry.span)
+      if not self:versioned_body(i, fn, natives[member], display, cancel) then return false end
+      if entry then
+        self:wrapper(entry, display, payload, false)
+        self:wrapper(entry, display, payload, true)
+      end
     end
   end
   self:emit_interfaces(payload)
