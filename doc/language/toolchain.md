@@ -917,7 +917,7 @@ stderr, keeping stdout clean for `-h` / `--help`, `-V` / `--version`,
 
 | Mode | Selection | Stderr output |
 | --- | --- | --- |
-| Live | Default when stderr is a TTY, `TERM` is not `dumb`, and `MAKEFLAGS` does not advertise a GNU Make jobserver | Interactive spinner and status rows showing per-module phases (`checking`, `lowering`, `compiling`) and link phases (`linking`, `optimizing`), using UTF-8 glyphs on UTF-8 Unix locales (ASCII on Windows or non-UTF-8 locales) and ANSI color unless `NO_COLOR` is nonempty. |
+| Live | Default when stderr is a TTY, `TERM` is not `dumb`, and `MAKEFLAGS` does not advertise a GNU Make jobserver | Interactive spinner and status rows showing per-module phases (`checking`, `lowering`, `compiling`) and link phases (`linking`, `optimizing`), or what the build does between modules, using UTF-8 glyphs on UTF-8 Unix locales (ASCII on Windows or non-UTF-8 locales) and ANSI color unless `NO_COLOR` is nonempty. |
 | Plain | Default when stderr is not a TTY, `TERM=dumb`, under a GNU Make jobserver, or with `-v` / `--verbose` | Line-oriented progress (`-v` adds `compiled`, `reused`, `checked`, and `published` lines). |
 | Quiet | `-q` / `--quiet` | Diagnostics and native tool output only. |
 

@@ -220,6 +220,11 @@ function SlotCancel:cancelled(): boolean
   return limit ~= nil and self.index > limit
 end
 
+-- Only the terminal shows these; `Progress` has no method for them.
+local function status(progress: Progress?, text: string)
+  if progress and progress is ProgressReporter then (progress as ProgressReporter):status(text) end
+end
+
 local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel: diagnostic.Cancel,
                            report_progress: boolean?): backend.ObjectSet
   const checked = item.checked
@@ -245,7 +250,7 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel:
   local sealed = emitted
   if recipe then
     const source_record = recipe:certificate(item.checked, verified.ir.declared, emitted.companions)
-    sealed = take(objects.seal(emitted, source_record, self.services.pack.spec, verified.ir.declared))
+    sealed = take(objects.seal_with(emitted, source_record, self.services.pack.spec, verified.ir.declared, cancel))
   end
   reported_done = true
   if progress then progress:module_done(name, false) end
@@ -259,7 +264,7 @@ local function Job:finish_object(item: resolver.SourceModule, filename: string,
   local mapped = backend.ObjectSet(backend.ObjectFile(filename, files.primary.bytes), files.companions, files.ir_text)
   local stripped: backend.ObjectSet?
   if self.link then
-    stripped = take<|backend.ObjectSet|>(objects.for_link(mapped, self.services.pack.spec, item.checked.name))
+    stripped = take<|backend.ObjectSet|>(objects.for_link_with(mapped, self.services.pack.spec, item.checked.name, self.cancel))
     -- Link-only publication uses the checked public bytes, not an
     -- independently serialized (or accidentally reusable) loose object.
     if self.request.omit_source_records or synthetic then mapped = stripped end
@@ -325,6 +330,7 @@ local function Job:build_objects()
       end
     end
     progress:plan(planned)
+    status(progress, "preparing objects")
   end
   const limit = worker_limit(self.request.jobs)
   if limit <= 1 then
@@ -543,6 +549,7 @@ local function Job:finish(): Report
     end
   end
   checkpoint(self.cancel)
+  status(self.request.progress, "publishing")
   self:revalidate()
   if support then support:revalidate(self.files, self.cancel) end
   if extra then extra:revalidate(self.files, self.cancel) end

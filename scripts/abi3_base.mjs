@@ -9,6 +9,7 @@ import {closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdte
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {step} from './bootstrap_progress.mjs';
 import {resolveWasiSdk} from './compiler_link.mjs';
 import {buildLayoutProbe} from './llvm_worker.mjs';
 import {providerSupport} from './provider_support.mjs';
@@ -84,6 +85,7 @@ function nativeLua(ctx, lua) {
   const {base, bin, cc, jobs, run, ld, darwin, windows, exe} = ctx;
   const src = join(lua, 'src');
   const headers = join(base, 'src/lua-5.5.1');
+  step('Lua 5.5.1');
   if (windows) {
     const res = join(src, 'lua-windows.res');
     run(join(bin, `llvm-rc${exe}`), ['/FO', res, resolve('vendor/lua/lua-5.5.1-windows.rc')],
@@ -132,6 +134,7 @@ function nativeLua(ctx, lua) {
 function backtrace(ctx, cwd) {
   const {base, bin, cc, jobs, run, ld, darwin} = ctx;
   const ldFlags = darwin ? [] : [`LDFLAGS=${ld}`];
+  step('libbacktrace');
   run('./configure', ['--disable-shared', '--enable-static', `CC=${cc}`, `AR=${bin}/llvm-ar`,
     `RANLIB=${bin}/llvm-ranlib`, `CFLAGS=${ctx.nativeFlags.join(' ')}`, ...ldFlags], {cwd});
   run('make', [`-j${jobs}`, 'libbacktrace.la'], {cwd});
@@ -155,6 +158,7 @@ function patchSpawn(uv) {
 
 function libuv(ctx, src) {
   const {base, bin, cc, jobs, run, work, ld, darwin} = ctx;
+  step('libuv');
   patchSpawn(src);
   const out = join(work, 'uv-build');
   // Keep internal uv__* symbols hidden while preserving uv.h's UV_EXTERN
@@ -173,6 +177,7 @@ function libuv(ctx, src) {
 
 function windowsNativeSdk(ctx) {
   const {base, work, run, profile, jobs, distfiles} = ctx;
+  step('native libraries');
   const winDist = join(work, 'win-dist');
   const winBuild = join(work, 'win-build');
   const winSrc = join(winBuild, 'native-src');
@@ -207,6 +212,7 @@ function windowsNativeSdk(ctx) {
 }
 
 function openssl(ctx) {
+  step('OpenSSL');
   const pkg = flag => ctx.run(process.env.OPENSSL_PKG_CONFIG || 'pkg-config', [flag, 'openssl']).trim();
   pkg('--atleast-version=3.0.0');
   const version = pkg('--modversion');
@@ -248,6 +254,7 @@ int main(void) { return !TLS_method() || OpenSSL_version_num() != OPENSSL_VERSIO
 
 function browserLua(ctx, lua) {
   const {base, run, jobs} = ctx;
+  step('Lua 5.5.1');
   run('sh', ['scripts/lua_browser.sh'], {env: {PREFIX: slash(base), LUA_DIR: slash(lua), FORK_REVISION: fork,
     WASI_SDK_PATH: slash(ctx.wasi), MAKEFLAGS: `-j${jobs}`, TMPDIR: posixPath(ctx.work),
     LUA_BROWSER_MYCFLAGS: '-fdebug-compilation-dir=. -ffunction-sections -fdata-sections'}});
@@ -285,6 +292,7 @@ export function checkSqliteService(file) {
 function sqliteService(ctx, sqlite) {
   const {cc, base, bin, run, work} = ctx;
   const objects = [];
+  step('SQLite service');
   for (const source of ['titan-runtime/browser/sqlite3_service.c', join(sqlite, 'sqlite3.c')]) {
     const obj = join(work, `service-${objects.length}.o`);
     run(cc, ['--target=wasm32-wasip1', '-O2', '-std=c99', '-DSQLITE_THREADSAFE=0',
@@ -309,6 +317,7 @@ function supportInputs(ctx, dirs, headers) {
     run(cc, [...ctx.flags, '-std=c99', ...vis, ...extra, '-c', source, '-o', file]);
     groups.push({owner, file});
   };
+  step('LPegLabel');
   copy('vendor/lpeglabel/titan_lpeglabel.h', join(base, 'include/titan_lpeglabel.h'));
   for (const name of ['lplcap', 'lplcode', 'lplprint', 'lpltree', 'lplvm']) {
     compile('titan.peg', `vendor/lpeglabel/${name}.c`, `-I${headers}`, '-Ivendor/lpeglabel');
@@ -317,10 +326,12 @@ function supportInputs(ctx, dirs, headers) {
   // links its 5-DLL native SDK (libuv-1, libllhttp-9.4, libsqlite3-0, SSL).
   if (ctx.wasi || ctx.windows) return groups;
   groups.push({owner: 'titan.uv', file: libuv(ctx, dirs.libuv)});
+  step('llhttp');
   copy(join(dirs.llhttp, 'include/llhttp.h'), join(base, 'include/llhttp.h'));
   for (const name of ['llhttp', 'http', 'api']) {
     compile('titan.http', join(dirs.llhttp, `src/${name}.c`), `-I${dirs.llhttp}/include`);
   }
+  step('SQLite');
   copy(join(dirs.sqlite3, 'sqlite3.h'), join(base, 'include/sqlite3.h'));
   compile('titan.sqlite3', join(dirs.sqlite3, 'sqlite3.c'), '-DSQLITE_THREADSAFE=1');
   return groups;
@@ -396,6 +407,7 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
       writeFileSync(join(stage, 'openssl.json'), JSON.stringify(openssl(ctx)) + '\n');
     }
     const groups = supportInputs(ctx, dirs, headers);
+    step('Titan runtime');
     const layout = probe ? resolve(probe) : buildLayoutProbe(join(work, 'probe'));
     const {abiKey, buildKey} = createTargetPack(pack, label, profile, layout, resolve('titan-runtime'), base);
     const members = providerSupport(pack, groups, join(bin, `llvm-ar${exe}`));

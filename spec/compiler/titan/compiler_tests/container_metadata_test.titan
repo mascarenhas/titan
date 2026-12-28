@@ -18,6 +18,9 @@ local types = import "titan-compiler.types"
 local record Running end
 function Running:cancelled(): boolean return false end
 local const running = Running()
+local record Stopped end
+function Stopped:cancelled(): boolean return true end
+local const stopped = Stopped()
 
 local function spec_for(format: targets.ObjectFormat, features: (const {string})?): targets.TargetSpec
   local label, triple, bits = targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", 64
@@ -1251,6 +1254,13 @@ function test_source_metadata_cycles_layouts_and_envelopes(_: test.Context)
     -- Stripping for link restores a clean public object accepted by lookup.
     const stripped = ok(objects.for_link(sealed, sp))
     expect_public(stripped.primary.bytes, "pkg.mod", sp)
+    -- Both stages can take a second on a large object, so a build can stop them.
+    const again = ok(objects.seal_with(set, src_rec, sp, pv, running))
+    test.assert(again.primary.bytes == sealed.primary.bytes)
+    case objects.seal_with(set, src_rec, sp, pv, stopped) when cancelled() then
+    else raise "expected sealing to stop" end
+    case objects.for_link_with(sealed, sp, "pkg.mod", stopped) when cancelled() then
+    else raise "expected link preparation to stop" end
   end
 
   -- Reject absent source metadata on restore, mismatched public/object digest, and old ABI=2 source record.

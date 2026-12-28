@@ -166,7 +166,7 @@ export async function openCompiler(bundleDir, manifestPath, expectedDigest, work
 
 async function runner({ default: create, compile }, worker, legacy) {
   const bundle = await compile();
-  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, ar, linker, dsymutil, dsymName, onDsym, extraLinkFlags, resources, systemIncludes = [], cwd, onTransfer }, inspect, onArchive) {
+  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, ar, linker, dsymutil, dsymName, onDsym, extraLinkFlags, resources, systemIncludes = [], cwd, onTransfer, onOutput }, inspect, onArchive) {
     if (!legacy && approved.length) throw new Error('legacy approvals require the private S1 compiler');
     // Clang jobs share the host's approved header roots. The guest sees
     // authored files and a manifest, not a filesystem bridge to those roots.
@@ -236,7 +236,7 @@ async function runner({ default: create, compile }, worker, legacy) {
         if (size > limit) throw new Error('seed output limit exceeded');
         chunks.push(Buffer.from(bytes));
       },
-      stderr(bytes) { process.stderr.write(bytes); },
+      stderr(bytes) { if (onOutput) onOutput(bytes); else process.stderr.write(bytes); },
     });
     try {
       const operation = inspect ? ['--check-provider'] : ['-o', '/out'];
@@ -253,6 +253,7 @@ async function runner({ default: create, compile }, worker, legacy) {
       onTransfer?.({ input: input.length, output: size });
       return published;
     } finally {
+      onOutput?.(); // An unfinished line is complete now.
       try { await instance.dispose(); }
       finally { if (stdinDir) rmSync(stdinDir, { recursive: true, force: true }); }
     }

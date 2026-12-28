@@ -20,6 +20,12 @@ bootstrap are owned by `scripts/abi3.mk`, `scripts/bootstrap_sdk.mjs`,
     `bin/titanc-driver`, `libexec/titan/0.7/{llvm-worker,query}`,
     `titan.{so,a}`, and `titan-compiler.{so,a}` (or the browser SDK + `titan.a`
     + `titan-compiler.a`).
+  - `scripts/bootstrap_progress.mjs` reports each step. The build blocks its
+    thread in child processes and in the portable compiler, whose host calls
+    must stay synchronous, so on a terminal a worker thread draws the current
+    step. A log gets one line per step and per compiled module. The seed prints
+    plain `titanc` progress to stderr, which `compilerOutput` reads; a line it
+    does not know passes through unchanged, so any seed works.
   - `install` stages `scripts/titan_install.lua`, `titan-sdk/`,
     `bin/titan-install`, `bin/titan-uninstall`, and `lib/lua/5.5/titan.so`
     (linked with `scripts/titan_support_exports.map` exporting only

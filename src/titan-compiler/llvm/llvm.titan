@@ -63,6 +63,9 @@ local record Failure
   const message: string
 end
 
+local record Cancelled
+end
+
 local function issue(label: string, message: string): diagnostic.Issue
   const reason = diagnostic.Reason.external(nil, label, message)
   return diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(), reason)
@@ -138,7 +141,7 @@ local function Emitter:emit_module(lowered: physical.Lowered,
   if not matches(ir.target, self.pack) then
     return diagnostic.Result.failed({issue("LLVMTarget", "verified target differs from the selected pack")})
   end
-  const image = Image(ir.name, self.pack.spec, self.policy, lowered.evidence.inline_names)
+  const image = Image(ir.name, self.pack.spec, self.policy, lowered.evidence.inline_names, cancel)
   defer image.out:close()
   image:accept(lowered)
   case metadata.encode_public(ir.declared, self.pack.spec)
@@ -150,6 +153,7 @@ local function Emitter:emit_module(lowered: physical.Lowered,
   end
   return self:submit(image, ir.environment, ir.adapters, cancel)
 catch
+  if error is Cancelled then return diagnostic.Result.cancelled() end
   if error is abi.LayoutError then
     return diagnostic.Result.failed({issue("LLVMLayout", (error as abi.LayoutError).message)})
   end
@@ -168,7 +172,7 @@ function Emitter:launcher(entry: string, modules: const {backend.Module}, cancel
                           coverage_modules: (const {string})?): diagnostic.Result<|backend.ObjectFile|>
   if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
-  const image = Image("titan.launcher", self.pack.spec, self.policy, {})
+  const image = Image("titan.launcher", self.pack.spec, self.policy, {}, cancel)
   defer image.out:close()
   image:launcher(entry, modules, image_key, no_uv_bootstrap, coverage_modules)
   case self:submit(image, nil, {}, cancel)
@@ -177,6 +181,7 @@ function Emitter:launcher(entry: string, modules: const {backend.Module}, cancel
   when cancelled() then return diagnostic.Result.cancelled()
   end
 catch
+  if error is Cancelled then return diagnostic.Result.cancelled() end
   if not (error is Failure) then raise end
   const problem: Failure = error
   return diagnostic.Result.failed({issue(problem.label, problem.message)})

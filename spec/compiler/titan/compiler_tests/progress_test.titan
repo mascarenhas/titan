@@ -549,6 +549,52 @@ function test_live_concurrent_suspending_writer_serialization_and_enospc(_: test
   test.assert(attempts == 1, "expected progress to stop writing after ENOSPC OperationError")
 end
 
+-- The compiler can compute for seconds without returning to the event loop. Its
+-- cancellation checks call pulse(), which must draw without another Task.
+function test_pulse_and_status_draw_without_the_event_loop(_: test.Context)
+  const buf = strings.writer()
+  defer buf:close()
+  local now = 0.0
+  const policy = build.ProgressPolicy(false, false, true, "xterm", nil, "1", "C", false, 80)
+  const open = function(): build.ProgressReporter
+    return build.progress_reporter(build.ProgressMode.live(), policy,
+      function(text: string) buf:write(text) end, function(): float return now end)
+  end
+  const shown = function(): string return screen_text(render_screen(buf:drain())) end
+  const p = open()
+  p:status("reading libraries")
+  test.assert(strings.find(shown(), "- reading libraries", 1, true) ~= nil, "the first frame must not wait")
+  p:pulse()
+  test.assert(shown() == "", "pulse drew before the next frame was due")
+  now = 0.15
+  p:pulse()
+  const second = shown()
+  test.assert(strings.find(second, "\\ reading libraries", 1, true) ~= nil, second)
+  p:pulse()
+  test.assert(shown() == "", "pulse drew the same frame twice")
+  -- A module takes the place of the status, which returns after it.
+  p:module_begin("app")
+  p:module_phase("app", "compiling", nil)
+  const busy = shown()
+  test.assert(strings.find(busy, "app", 1, true) ~= nil and strings.find(busy, "reading", 1, true) == nil, busy)
+  now = 0.3
+  p:pulse()
+  test.assert(strings.find(shown(), "| app", 1, true) ~= nil)
+  p:module_done("app", false)
+  const after = shown()
+  test.assert(strings.find(after, "ok app", 1, true) ~= nil and strings.find(after, "reading libraries", 1, true) ~= nil, after)
+  p:finish()
+  test.assert(strings.find(shown(), "Finished in 0.3s: 1 compiled", 1, true) ~= nil)
+  p:pulse()
+  p:status("late")
+  test.assert(shown() == "", "a closed reporter drew")
+  -- A status alone is no event: an early failure prints only its diagnostic.
+  const early = open()
+  early:status("reading libraries")
+  early:fail()
+  test.assert(not early:has_events() and shown() == "", "an early failure left output behind")
+end
+
 -- #2374/#2376: finish()/close() must drain an active suspending ticker Task
 -- BEFORE on_close cancels/joins it, preserving queued diagnostics and done rows.
 function test_close_drains_flushing_ticker_before_cancelling_on_close(_: test.Context)

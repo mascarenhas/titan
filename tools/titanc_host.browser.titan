@@ -10,12 +10,12 @@ function stderr_is_tty(): boolean
   return false
 end
 
-function open_interrupt_guard(): (function(): boolean, function(): integer?, function())
-  return function(): boolean return false end, function(): integer? return nil end, function() end
+function open_interrupt_guard(): (function(), function(): boolean, function(): integer?, function())
+  return function() end, function(): boolean return false end, function(): integer? return nil end, function() end
 end
 
-function open_terminal_width(): ((function(): integer?)?, (function())?)
-  return nil, nil
+function open_terminal(): ((function(string))?, (function(): integer?)?, (function())?)
+  return nil, nil, nil
 end
 
 function exe_dir(): string?
