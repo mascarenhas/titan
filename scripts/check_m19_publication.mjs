@@ -199,7 +199,7 @@ const manifest = JSON.stringify({format: 1, protocol: 'TS1', abi: 3, files: read
   return {name, bytes: bytes.length, sha256: sha(bytes).toString('hex')};
 })});
 const lock = sha(manifest).toString('hex');
-const version = '0.7.3-1';
+const version = '0.7.4-1';
 function packRock(name, kind, broken = false, staged = null) {
   const tag = broken ? 'damaged' : name;
   const stage = directory(join(rockRoot, tag));

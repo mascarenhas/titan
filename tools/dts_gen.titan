@@ -9,7 +9,7 @@ local strings = import "string"
 local uv = import "uv"
 local dts_bundle = import "dts_bundle"
 
-local const version = "0.7.3"
+local const version = "0.7.4"
 
 local const usage = [[
 Usage: titan-dts-gen [-h] [-o <out_dir>] [-m <module>]

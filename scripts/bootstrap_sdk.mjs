@@ -60,7 +60,7 @@ export function snapshot(root) {
 // The same closed list defines the compiler inputs attested by the proof
 // and copied into a source distribution. Do not traverse an SDK or a cache.
 export function sourceFiles() {
-  const result = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'titan-0.7.3-1.rockspec', 'titan-browser-0.7.3-1.rockspec',
+  const result = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'titan-0.7.4-1.rockspec', 'titan-browser-0.7.4-1.rockspec',
     'vendor/browser-toolchain/dependencies.tsv',
     'vendor/libuv/libuv-1.53.0-spawn-close.patch', 'vendor/libuv/libuv-1.53.0-windows-write-reentry.patch',
     'vendor/libbacktrace/dependencies.tsv', 'vendor/libbacktrace/libbacktrace-0b9b49c-alloc-growth.patch',

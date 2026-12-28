@@ -1,14 +1,14 @@
 # Build and installation responsibilities
 
-In Titan 0.7.3 (ABI 3), release source-rock builds and offline self-hosting
+In Titan 0.7.4 (ABI 3), release source-rock builds and offline self-hosting
 bootstrap are owned by `scripts/abi3.mk`, `scripts/bootstrap_sdk.mjs`,
 `scripts/bootstrap_stage.mjs`, `scripts/pack_source_rocks.mjs`, and
 `tools/installer.titan`. The `titan` rock depends on Lua only, and
 `titan-browser` on Lua and `titan` only; other Lua rocks serve development
 scripts and tests.
 
-* **Two-rock offline staging (`titan-0.7.3-1.src.rock` and
-  `titan-browser-0.7.3-1.src.rock`):** `scripts/pack_source_rocks.mjs` packs
+* **Two-rock offline staging (`titan-0.7.4-1.src.rock` and
+  `titan-browser-0.7.4-1.src.rock`):** `scripts/pack_source_rocks.mjs` packs
   the release sources, pinned native C distfiles (`libbacktrace`, `libuv`,
   `llhttp`, `sqlite3`), the digest-locked verified portable WebAssembly
   compiler (`bootstrap/verified/{bundle,manifest.json,proof.json}`), and a
@@ -59,12 +59,12 @@ scripts and tests.
      no installation uses it.
   2. `S1`: compiles the isolated bootstrap portable compiler using
      `bootstrap/s1/titan-compiler/metaread.titan` ahead of `src/`.
-  3. `W2`: compiles the 0.7.3 browser compiler & SDK using `S1`.
-  4. `W3`: recompiles the 0.7.3 browser compiler & SDK using `W2` and asserts
+  3. `W2`: compiles the 0.7.4 browser compiler & SDK using `S1`.
+  4. `W3`: recompiles the 0.7.4 browser compiler & SDK using `W2` and asserts
      byte-for-byte fixed-point equality `W2 == W3` (bundle, providers, SDK,
      manifests, and target keys).
-  5. `S2`: compiles the native Linux 0.7.3 compiler & SDK using `W3`.
-  6. `S3`: recompiles the native Linux 0.7.3 compiler & SDK using `S2` and
+  5. `S2`: compiles the native Linux 0.7.4 compiler & SDK using `W3`.
+  6. `S3`: recompiles the native Linux 0.7.4 compiler & SDK using `S2` and
      asserts byte-for-byte equality `S2 == S3` (including emitted IR and
      diagnostics).
   7. `regen W`: regenerates the browser compiler & SDK using native `S3` and
@@ -459,7 +459,7 @@ with `+` and `RECURSIVE_WRAPPER_GUARD`, and delegates native parallelism to
 | `install` (LuaRocks pass) | `install-compiler`, `install-rock-tools`, `stage-rock-payload`. |
 | `binary-rock` | `luarocks pack titan`, renaming the `.all.rock` result to the suffix from `luarocks config arch`. |
 | `browser-sdk` | After the compiler is installed, build the browser runtime and LPegLabel archives through the installed `titanc --target browser -c --incremental --print-c-objects`, stage the factory, loader, and runner assets, record the build profile in `build-profile` (browser links under the other profile are refused), publish the browser standard provider `titan.a` (the [browser stdlib](browser-target.md#the-browser-standard-library) roots in `BROWSER_STDLIB_ROOTS`, with LPegLabel as the only `-X` payload and include path) through ordinary library mode, certify its dependency closure, and write `sdk-digests` last, all into `$(TITAN_INSTALL_TREE)/lib/titan-browser/<ver>/` ([The browser SDK](browser-target.md#the-browser-sdk)). With `make lua-browser` and `make titan-stdlib-browser-test`, one of the three Titan targets that need `wasi-sdk` and Binaryen. |
-| `pack-source-rocks` | Pack and audit `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock` via `scripts/pack_source_rocks.mjs` ([browser source rock publishing](browser-target.md#publishing-the-browser-source-rock)). |
+| `pack-source-rocks` | Pack and audit `titan-0.7.4-1.src.rock` and `titan-browser-0.7.4-1.src.rock` via `scripts/pack_source_rocks.mjs` ([browser source rock publishing](browser-target.md#publishing-the-browser-source-rock)). |
 
 Standard-library installation copies the built provider pair, licenses, and
 optional symbols. SDK installation also publishes Titan's own `LICENSE` at
@@ -773,7 +773,7 @@ selection.
 `packaging-smoke` CI job) checks what the packed rocks carry:
 
 * **Source rock.** `pack_source_rocks.mjs` packs and audits both
-  `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock` against the
+  `titan-0.7.4-1.src.rock` and `titan-browser-0.7.4-1.src.rock` against the
   self-hosting input set (`scripts/bootstrap_inputs.tsv` and
   `scripts/bootstrap_sdk.mjs` `sourceFiles()`): compiler sources under
   `src/`, `tools/`, and `bootstrap/s1/`; the standard-library tree under
