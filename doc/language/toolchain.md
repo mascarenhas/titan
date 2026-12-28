@@ -834,7 +834,7 @@ rules or header lists. Mark `titanc` recipes `.PHONY`:
 ```make
 TITANC ?= titanc
 TITAN_JOBS ?= 4
-TITAN_FLAGS = --static --incremental --output build -j $(TITAN_JOBS) \
+TITAN_FLAGS = --static --incremental --opt --output build -j $(TITAN_JOBS) \
   -I include --c-source src/native_helper.c
 
 .PHONY: all app tests test clean
@@ -855,11 +855,22 @@ clean:
 
 Application and `--test` builds can share `build/`: unchanged production
 modules without `test_` functions compile once, while each binary keeps its
-own link certificate under `build/.titan-links/`. Under `make -j2 test`,
+own link certificate under `build/.titan-links/`. Both builds need the same
+optimizer setting for that. With a production SDK, the default is `--opt` for an
+application but `--no-opt` with `--test` or `--coverage`, and without an explicit
+flag each switch between the two would compile the shared modules again. The
+example passes `--opt` to both; use `--no-opt` if you prefer test tracebacks with
+every frame. Under `make -j2 test`,
 `build/.titan-build.lock` serializes the two `titanc` invocations cleanly. Keep
 `TITANC` a single executable name or path (never a command with arguments)
 because GNU Make exports it to recipes and Titan's runtime SDK fallback may
 invoke it directly.
+
+A module whose source only the tests import (`import "app.model.titan"`) is an
+exception. It is compiled differently for them, so in a shared directory it is
+compiled again whenever you switch between the application and its tests. With
+`--opt`, so are modules that may contain copies of its functions. Give the tests
+their own directory, such as `build/tests`, to avoid this.
 
 If you need separate compile-only and link steps (for example to precompile
 modules or inspect certified `--c-source` object paths), pair `-c --incremental`

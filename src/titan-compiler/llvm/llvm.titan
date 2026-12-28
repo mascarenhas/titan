@@ -120,20 +120,28 @@ local function Emitter:submit(image: Image, environment: cmodel.Environment?, ad
 end
 
 function Emitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
-  return self:emit_module(physical.Lowered(module, physical.PhysicalEvidence({}), nil, {}), cancel)
+  return self:emit_module(physical.Lowered(module, physical.PhysicalEvidence({}), nil, {}), true, cancel)
 end
 
 --- Emit a lowered module with the names of its inlined frames and its second
 -- bodies. Another backend emits only the original bodies.
 function emit_lowered(emitter: backend.Backend, lowered: physical.Lowered,
                       cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  return emit_in_build(emitter, lowered, true, cancel)
+end
+
+--- Emit a lowered module of a build that knows all its importers. When none of
+-- them imports the source, private functions that are only ever called get no
+-- entries for Lua. `emit_lowered` assumes that one might.
+function emit_in_build(emitter: backend.Backend, lowered: physical.Lowered, source_imported: boolean,
+                       cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
   if emitter is Emitter then
-    return (emitter as Emitter):emit_module(lowered, cancel)
+    return (emitter as Emitter):emit_module(lowered, source_imported, cancel)
   end
   return emitter:emit(lowered.module, cancel)
 end
 
-local function Emitter:emit_module(lowered: physical.Lowered,
+local function Emitter:emit_module(lowered: physical.Lowered, source_imported: boolean,
                                  cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
   if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
@@ -146,7 +154,7 @@ local function Emitter:emit_module(lowered: physical.Lowered,
   case metadata.encode_public(ir.declared, self.pack.spec)
   when ok(envelope) then
     if cancel:cancelled() then return diagnostic.Result.cancelled() end
-    if not image:provider(ir, envelope, cancel) then return diagnostic.Result.cancelled() end
+    if not image:provider(ir, envelope, source_imported, cancel) then return diagnostic.Result.cancelled() end
   when failed(issues) then return diagnostic.Result.failed(issues)
   when cancelled() then return diagnostic.Result.cancelled()
   end

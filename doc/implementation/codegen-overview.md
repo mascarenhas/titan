@@ -71,7 +71,8 @@ prefix `a_b_` (dots and hyphens replaced by `_`).
   `<prefix>lambda_<ordinal>_titan`).
 - **Entry wrappers:** internal `<stem>_titanentry_lua` and
   `<stem>_titanentry_strict`, paired with a counted `TAK\1` callable key
-  `<stem>_key`.
+  `<stem>_key`. A private function has them only if it [can become a
+  value](#private-functions-without-entries).
 - **Outlined protected bodies:** `<ordinary>__protected_<ordinal>` emitted by
   `llvm/protection.titan` for `catch` / `defer` / `in` regions.
 - **Module protocol exports:** public `<prefix>abi`, `<prefix>abi_value`,
@@ -79,6 +80,30 @@ prefix `a_b_` (dots and hyphens replaced by `_`).
   `<prefix>symbols`, and `luaopen_<stem>`, plus hidden `<prefix>source_owner`
   used as the process-wide physical module identity token for `in <token>`
   state scopes.
+
+### Private functions without entries
+
+Lua, closures, reflection and transfers reach a function through its entry
+wrappers. A private function that is only called directly needs none, so
+`Image:provider` (`llvm/provider.titan`) emits its body and its traceback name and
+leaves out the wrappers, the closure, and the rows for reflection and transfer.
+Those rows come from one list, so they stay in step.
+
+A private function keeps its entries if any of these holds:
+
+- a body of the module, after optimization, reads it as a value or binds it as a
+  method (`Image:value_functions`);
+- it constructs a variant of a private union, which `titan.reflect` can call. The
+  public `new` of a private record keeps its entries too, although reflection does
+  not list it today;
+- another module of the build imports the source (`import "m.titan"`), because that
+  module may use any private function as a value.
+
+The build finds source importers in its resolved import graph (the generated test or
+coverage runner does not count, because it calls only public functions) and passes the answer
+to `llvm.emit_in_build`. `llvm.emit_lowered` has no graph, so it keeps every entry.
+The answer is part of the [object
+recipe](incremental-compilation.md#configuration-toolchain-and-target-pack-certificates).
 
 ### Storage and visibility
 

@@ -342,7 +342,9 @@ These rules keep a rewrite safe:
 Optimization comes before exact tracebacks. An inlined body gets an
 `InlineFrame`, and the evidence below names it in the native debug information,
 but LLVM can still merge two such frames. A browser traceback has one frame for
-each Wasm function, so it omits them. `llvm.Policy.inline_functions` also lets
+each Wasm function, so it omits them. The frame that remains keeps the caller's
+name but can show the file and line of the inlined body, as in
+`parser.titan:446: in titan.json.decode`. `llvm.Policy.inline_functions` also lets
 LLVM inline Titan functions that have no recovery region; the entries for Lua
 callers stay separate. Use `--no-opt` for exact frames.
 

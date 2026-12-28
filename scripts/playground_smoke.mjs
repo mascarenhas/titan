@@ -62,9 +62,9 @@ function checkCanonicalGzip(gzBytes, expectedRaw, expectedSha) {
   return new Uint8Array(decoded);
 }
 
-function optimizeMapped(rawWasm, prepWasm, prepMap, dir, optLevel = '-O2') {
+function optimizeMapped(rawWasm, prepWasm, prepMap, dir, optLevel = '-O2', extraFlags = []) {
   mkdirSync(dir, { recursive: true });
-  const flags = [optLevel, ...linkPlan.optimizer_flags];
+  const flags = [optLevel, ...linkPlan.optimizer_flags, ...extraFlags];
   const inWasm = join(dir, 'in.wasm');
   const inMap = join(dir, 'in.map');
   const outWasm = join(dir, 'out.wasm');
@@ -548,7 +548,16 @@ end
         'function main(_args: {string}): integer\n  return middle_frame()\nend\n';
       const { linked: rawLinked } = await emitAndLink(sharedCompiler, sharedWorker, { 'main.titan': jsonProg }, id);
       const prep = await sharedCompiler.prepare_trace(rawLinked);
-      const opt = optimizeMapped(rawLinked, prep.wasm, prep.map, join(workDir, 'l1045-json'));
+      // Binaryen skips inlining-optimizing and duplicate-function-elimination
+      // when DWARF is present (P3), while running both on DWARF-stripped
+      // pre-mapped images (P4). Match build/link.titan's frame-preserving skip
+      // flags for frame-policy parity (P3 === P4), then also verify unmodified
+      // production -O2 P4 symbolization below.
+      const framePolicyFlags = [
+        '--skip-pass=inlining-optimizing',
+        '--skip-pass=duplicate-function-elimination',
+      ];
+      const opt = optimizeMapped(rawLinked, prep.wasm, prep.map, join(workDir, 'l1045-json'), '-O2', framePolicyFlags);
       const p3 = await sharedCompiler.build_trace({
         linked: opt.postOptDwarf, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
       });
@@ -578,6 +587,34 @@ end
       assert.ok(d4.includes('main.titan:3: in main.bad_json'), d4);
       assert.ok(d4.includes('main.titan:8: in main.middle_frame'), d4);
       assert.ok(d4.includes('main.titan:11: in main.main'), d4);
+
+      // Production -O2 P4 (unmodified linkPlan.optimizer_flags): keep full
+      // Binaryen optimization enabled and verify module inventory plus ordered
+      // symbolized frames, allowing an inlined callee location on titan.json.decode.
+      const prodOpt = optimizeMapped(null, prep.wasm, prep.map, join(workDir, 'l1045-json-prod'));
+      const prodP4 = await sharedCompiler.build_trace({
+        linked: prodOpt.wasm, map: prodOpt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      });
+      assert.deepEqual(prep.capabilities, prodP4.capabilities);
+      const prodMod = await WebAssembly.compile(prodP4.wasm);
+      assert.deepEqual(WebAssembly.Module.imports(prodMod), WebAssembly.Module.imports(p3Mod));
+      assert.deepEqual(WebAssembly.Module.exports(prodMod), WebAssembly.Module.exports(p3Mod));
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: rawLinked, map: prodOpt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      }), /unstripped DWARF section in pre-mapped image/);
+      const prodRun = await runBuiltImage(prodP4, join(workDir, 'l1045-p4-prod'));
+      assert.notEqual(prodRun.status, 0);
+      const dProd = prodRun.stderr + String(prodRun.error || '');
+      const parityLines = d4.trimEnd().split('\n');
+      const prodLines = dProd.trimEnd().split('\n');
+      assert.equal(prodLines.length, parityLines.length, `production -O2 trace line count mismatch:\n--- PARITY ---\n${d4}\n--- PROD ---\n${dProd}`);
+      for (let i = 0; i < parityLines.length; i++) {
+        if (parityLines[i].includes(': in titan.json.decode')) {
+          assert.match(prodLines[i], /^\t[^\s:]+:[1-9]\d*: in titan\.json\.decode$/, `unexpected decode frame in production -O2 trace:\n${dProd}`);
+        } else {
+          assert.equal(prodLines[i], parityLines[i], `production -O2 trace line ${i + 1} mismatch:\n--- PARITY ---\n${d4}\n--- PROD ---\n${dProd}`);
+        }
+      }
 
       // Coroutine 256 KiB stack-check oracle: shallow (16) -> SUM=16; deep (2000) -> unreachable trap!
       const makeRec = (depth) => 'local async = import "async"\nlocal io = import "io"\n' +
