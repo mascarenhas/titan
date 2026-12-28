@@ -102,10 +102,11 @@ between Lua states.
 ## Metadata and canonical paths
 
 `stat` and `lstat` copy public UV `stat_t` results into `Stat`. Only `uv.ENOENT`
-becomes nil (`missing_path`); every other failure keeps its structured error and
-traceback. `device` and `inode` carry the complete unsigned native bit patterns
-through Titan's signed integer and form an opaque equality pair, not a portable
-ordering or size.
+becomes nil, without raising: the first error in a process loads its debug
+information, which costs far more than the lookup. Every other failure keeps its
+structured error and traceback. `device` and `inode` carry the complete unsigned
+native bit patterns through Titan's signed integer and form an opaque equality
+pair, not a portable ordering or size.
 
 `realpath` is an ordinary `perform` over `uv.fs_realpath` that copies the
 result before cleanup. `list` copies each `uv.fs_scandir_next` entry before

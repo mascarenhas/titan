@@ -1,5 +1,6 @@
 local async = import "async"
 local fs = import "fs"
+local lua = import "lua"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
@@ -14,6 +15,14 @@ end
 
 function is_windows(): boolean
   return host_os.name() == "windows"
+end
+
+-- A build finds Titan's support module by name. Load it with Lua's own `require`,
+-- because `lua.require` raises an error for each path where the module is not.
+function prime_support()
+  const globals: {string: value} = lua.require("_G")
+  const load: (function(string): value)? = globals["require"]
+  if load then load("titan") end
 end
 
 function stderr_is_tty(): boolean

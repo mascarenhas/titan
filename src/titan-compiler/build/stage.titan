@@ -30,6 +30,7 @@ local function absolute(filename: string): string
 end
 
 local function try_realpath(p: string): string?
+  if not fs.lstat(p) then return nil end
   return fs.realpath(p)
 catch
   if not (error is async.OperationError) then raise end
