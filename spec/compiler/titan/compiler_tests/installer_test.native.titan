@@ -291,6 +291,7 @@ function test_uninstall_removes_every_version_and_only_titan(_: test.Context)
   end
   installer.publish(host, current, prefix, prefix, prefix .. "/bin/luarocks")
   installer.publish(host, portable, prefix, prefix, prefix .. "/bin/luarocks")
+  ours[#ours + 1] = strings.sub(downloaded(prefix, "wasi-sdk"), #prefix + 1)
   -- Titan 0.6 in the same tree. It left a record of digests, but no receipt.
   write(legacy .. "/titan-sdk/lib/titan/0.6/titan.so", "0.6")
   write(legacy .. "/installer/location.lua", strings.format(
@@ -379,6 +380,52 @@ function test_uninstall_browser_sdk_keeps_applications(_: test.Context)
   refuses(function() installer.uninstall_browser_sdk(host, work, "../0.6") end, "invalid Titan release")
 end
 
+-- A tool that scripts/browser_toolchain.mjs downloaded.
+local function downloaded(tree: string, name: string): string
+  const dir = tree .. browser .. "/toolchain/" .. name
+  write(dir .. "/.titan-managed", "https://example.org\n")
+  write(dir .. "/bin/tool-23", "tool")
+  symlink("tool-23", dir .. "/bin/tool")
+  return dir
+end
+
+function test_uninstall_removes_only_the_tools_it_downloaded(_: test.Context)
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  const host = fake():host(false)
+  const publish = function()
+    write(work .. browser .. "/titan.a", "arch")
+    write(work .. browser .. "/sdk-files", "lib/titan-browser/0.7/titan.a\n")
+  end
+  -- An interrupted download has a mark too. A link inside a tool is not followed.
+  publish()
+  write(work .. "/precious/file", "mine")
+  symlink(work .. "/precious", downloaded(work, "binaryen") .. "/lib")
+  downloaded(work, ".stage-x7Yz01")
+  installer.uninstall_browser_sdk(host, work, "0.7")
+  test.assert(not exists(work .. "/lib"))
+  same(work .. "/precious/file", "mine")
+
+  publish()
+  downloaded(work, "binaryen")
+  write(work .. browser .. "/toolchain/wasi-sdk/bin/clang", "my own")
+  write(work .. browser .. "/toolchain/notes.txt", "mine")
+  symlink(work .. "/precious", work .. browser .. "/toolchain/linked")
+  write(work .. "/precious/.titan-managed", "")
+  installer.uninstall_browser_sdk(host, work, "0.7")
+  test.assert(#fs.list(work .. browser) == 1 and #fs.list(work .. browser .. "/toolchain") == 3)
+  same(work .. browser .. "/toolchain/wasi-sdk/bin/clang", "my own")
+  same(work .. "/precious/file", "mine")
+  -- The whole directory may be a link as well.
+  publish()
+  proc.remove_tree(work .. browser .. "/toolchain")
+  proc.mkdir_p(work .. "/elsewhere/binaryen")
+  write(work .. "/elsewhere/binaryen/.titan-managed", "")
+  symlink(work .. "/elsewhere", work .. browser .. "/toolchain")
+  installer.uninstall_browser_sdk(host, work, "0.7")
+  test.assert(exists(work .. "/elsewhere/binaryen/.titan-managed"))
+end
+
 function test_hostile_receipts_are_refused(_: test.Context)
   const work = proc.temp_dir()
   defer proc.remove_tree(work)
@@ -448,7 +495,7 @@ function test_modules_cannot_take_paths_of_the_sdk(_: test.Context)
     "lib/liblua55.a", "lib/libbacktrace.a", "lib/libuv.dll.a", "lib/Lua/module.so", "lib/luarocks/rocks-5.5/payload",
     "lib/titan/0.6/bypass.titan", "lib/titan-browser/0.6/foo.a", "lib/browser/include/lua.h",
     "lib/titan/0.7/bypass.titan", "lib/titan-browser/0.7/foo.a",
-    "modules/target.tpk", "modules/titan-compiler", "modules/titan.so.ttin",
+    "modules/target.tpk", "modules/titan-compiler", "modules/titan.so.ttin", "browser/Toolchain/user.a",
   }
   for i = 1, #reserved do
     const ctx = modules(work, fake():host(false))
@@ -459,6 +506,12 @@ function test_modules_cannot_take_paths_of_the_sdk(_: test.Context)
   const ctx = modules(work, fake():host(false))
   ctx:stage("first", "bin/command")
   ctx:rejects(ctx:stage("first", "include/valid.h"), "unexpected module staging directory")
+  -- Titan 0.7.3 did not reserve this one. A rock that has it can still go.
+  const old = "lib/titan-browser/0.7/toolchain/user.a"
+  write(ctx.prefix .. "/" .. old, "payload")
+  write(ctx:records() .. "/old.paths", "1.0-1\n\n" .. old .. "\n")
+  installer.uninstall_module(ctx.host, ctx.sdk, "old")
+  test.assert(not exists(ctx.prefix .. "/" .. old))
 end
 
 function test_modules_refuse_aliases_strangers_and_conflicts(_: test.Context)
@@ -640,6 +693,24 @@ local function with_compiler(work: string, browser_sdk: boolean): Modules
     write(ctx.prefix .. browser .. "/sdk-files", "lib/titan-browser/0.7/target.tpk\nlib/titan-browser/0.7/titan.a\n")
   end
   return ctx
+end
+
+function test_modules_may_have_long_names(_: test.Context)
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  const ctx, long = with_compiler(work, true), strings.rep("a", 200)
+  const paths: const {string} = {
+    "include/" .. long .. ".h", "browser/pkg/" .. long .. ".js", "browser/pkg/" .. long .. ".d.ts", "browser/pkg/license." .. long,
+  }
+  for i = 1, #paths do ctx:stage(long, paths[i], nil, long .. "-1") end
+  const refused = ctx:stage(long, "browser/pkg/" .. long .. ".css", nil, long .. "-1")
+  ctx:rejects(refused, "unsupported browser package asset type")
+  fs.unlink(refused .. "/dist/browser/pkg/" .. long .. ".css")
+  ctx:publish(refused)
+  same(ctx.prefix .. browser .. "/pkg/" .. long .. ".js", "payload")
+  proc.remove_tree(ctx.prefix .. rocks .. "/" .. long)
+  installer.uninstall_module(ctx.host, ctx.sdk, long)
+  test.assert(not exists(ctx.prefix .. "/include") and not exists(ctx.prefix .. browser .. "/pkg") and not exists(ctx:records()))
 end
 
 function test_modules_publish_upgrade_and_remove_providers(_: test.Context)

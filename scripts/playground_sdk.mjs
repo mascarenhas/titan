@@ -23,6 +23,7 @@ import {
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { findTools, ToolchainError } from './browser_toolchain.mjs';
 import { dtsBundle } from './dts_gen.mjs';
 import { auditWorkerWasm, buildPlaygroundLlvmWorker } from './playground_llvm_worker.mjs';
 import { providerSupport } from './provider_support.mjs';
@@ -907,11 +908,8 @@ function parseCli(argv) {
     titancBin: process.env.TITANC || null,
     llvmWorker: process.env.TITAN_WASM_LLVM_WORKER || null,
     llvmBuild: process.env.TITAN_WASM_LLVM_BUILD || null,
-    wasiSdk: process.env.WASI_SDK_PATH || null,
-    wasmOpt: process.env.WASM_OPT ||
-      (process.env.BINARYEN_ROOT
-        ? join(process.env.BINARYEN_ROOT, 'bin', process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt')
-        : 'wasm-opt'),
+    wasiSdk: null,
+    wasmOpt: null,
     jobs: process.env.TITAN_JOBS || '4',
     playgroundRunnerDir: null,
     skipSmoke: false,
@@ -969,7 +967,7 @@ function parseCli(argv) {
   return opts;
 }
 
-function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = [], wasiSdk }) {
+function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = [], wasiSdk, wasmOpt }) {
   const cleanEnv = { ...process.env };
   for (const k of [
     'TITAN_PATH', 'TITAN_PATH_0_6', 'TITAN_EXTRA_CPPFLAGS', 'TITAN_EXTRA_CFLAGS', 'TITAN_EXTRA_LDFLAGS',
@@ -980,6 +978,7 @@ function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = []
   cleanEnv.TITAN_BROWSER_SDK = sdkDir;
   cleanEnv.TITAN_PATH_0_7 = binaryRoots.length > 0 ? `${binaryRoots.join(';')};${sdkDir}` : sdkDir;
   if (wasiSdk) cleanEnv.WASI_SDK_PATH = wasiSdk;
+  if (wasmOpt) cleanEnv.WASM_OPT = wasmOpt;
   try {
     return execFileSync(titancBin, args, {
       cwd,
@@ -1144,7 +1143,13 @@ async function main() {
     : existsSync(join(installTree, 'bin', `titanc${exe}`))
       ? join(installTree, 'bin', `titanc${exe}`)
       : join(prefixDir, 'bin', `titanc${exe}`);
-  const wasiSdk = opts.wasiSdk ? physical(opts.wasiSdk) : null;
+  // An option wins over what the environment or the SDK selects.
+  const tool = name => {
+    try { return findTools([name], sdkDir)[name]; }
+    catch (error) { if (error instanceof ToolchainError) fail(error.message); throw error; }
+  };
+  const wasiSdk = physical(opts.wasiSdk || tool('wasi-sdk'));
+  const wasmOpt = opts.wasmOpt || tool('binaryen');
 
   // 1. Resolve all CLI paths physically left-to-right ONCE, then run EVERY
   //    overlap, final-symlink, ownership, hardlink, and publication operation
@@ -1181,7 +1186,7 @@ async function main() {
     ['the prefix', prefixDir],
     ['the browser SDK', sdkDir],
   ];
-  if (wasiSdk) protectedDirs.push(['wasi-sdk', wasiSdk]);
+  protectedDirs.push(['wasi-sdk', wasiSdk]);
   refuseOverlaps(protectedDirs);
   if (within(buildDir, outDir) || within(outDir, buildDir)) {
     fail(`the build directory '${buildDir}' and the output directory '${outDir}' overlap`);
@@ -1283,7 +1288,6 @@ async function main() {
   const sdkPackBytes = readFileSync(join(sdkDir, 'target.tpk'));
   const sdkPack = parseBrowserTargetPack(sdkPackBytes);
   if (!existsSync(titancBin)) fail(`cannot locate titanc binary '${titancBin}'`);
-  if (!wasiSdk) fail('WASI_SDK_PATH (or --wasi-sdk) is required');
   const arBin = join(wasiSdk, 'bin', `llvm-ar${exe}`);
   const objcopyBin = join(wasiSdk, 'bin', `llvm-objcopy${exe}`);
 
@@ -1452,7 +1456,7 @@ async function main() {
       '-T', 'browser', '--no-source-records', '-j', String(opts.jobs), '-q',
       '-t', 'src;tools',
       '-o', compilerDir, '--exe', runnerMjsPath, 'playground_runner',
-    ], { cwd: repoDir, sdkDir, installTree, wasiSdk });
+    ], { cwd: repoDir, sdkDir, installTree, wasiSdk, wasmOpt });
   }
   const compilerWasmBytes = readFileSync(runnerWasmPath);
   const compilerWasmSha = sha256Hex(compilerWasmBytes);
@@ -1674,7 +1678,7 @@ async function main() {
       smokeProviders,
     ], {
       stdio: 'inherit',
-      env: { ...process.env, WASM_OPT: opts.wasmOpt },
+      env: { ...process.env, WASM_OPT: wasmOpt },
     });
   }
 

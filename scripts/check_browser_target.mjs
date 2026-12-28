@@ -9,11 +9,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync,
+  chmodSync, cpSync, copyFileSync, existsSync, mkdirSync, mkdtempSync,
   readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { findTools } from './browser_toolchain.mjs';
 import { copyPackDir, runCases } from './compiler_cases.mjs';
 
 const [
@@ -131,10 +132,37 @@ await runCases(logFile, [
     assert.equal(hits(optBinLog).length, 1);
     assert.equal(hits(optPathLog).length, 0);
 
-    // 1c. Unset/empty WASM_OPT and BINARYEN_ROOT -> PATH wasm-opt selected
+    // 1c. Unset/empty WASM_OPT and BINARYEN_ROOT -> PATH wasm-opt selected, unless
+    // installing the browser SDK downloaded one. The SDK under test may have its own.
+    const bareSdk = join(root, 'bare-sdk');
+    cpSync(resolve(browserSdk), bareSdk, { recursive: true, filter: (path) => path !== join(resolve(browserSdk), 'toolchain') });
+    const fakeOldOpt = () => {
+      const file = join(root, 'path-old/wasm-opt');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '#!/bin/sh\necho "wasm-opt version 133 (version_133)"\n');
+      chmodSync(file, 0o755);
+      return file;
+    };
+    const unset = webEnv({ WASM_OPT: '', BINARYEN_ROOT: '', TITAN_BROWSER_SDK: bareSdk, TITAN_ROOT: join(root, 'no-tools'),
+      PATH: `${pathOptDir}:${process.env.PATH}` });
     runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
-      '-o', join(root, 'out-opt-3'), 'prog'], 0,
-      webEnv({ WASM_OPT: '', BINARYEN_ROOT: '', PATH: `${pathOptDir}:${process.env.PATH}` }));
+      '-o', join(root, 'out-opt-3'), 'prog'], 0, unset);
+    assert.equal(hits(optPathLog).length, 1);
+    // An SDK build must accept only what titanc then uses: the first one on PATH,
+    // even if a better one is behind it.
+    const mixedOptEnv = { ...unset, PATH: `${dirname(fakeOldOpt())}:${unset.PATH}` };
+    assert.throws(() => findTools(['binaryen'], bareSdk, mixedOptEnv), /version 133/);
+    assert.match(runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-mixed'), 'prog'], 1, mixedOptEnv).stderr, /Binaryen 134.*version 133/);
+    const optManagedLog = join(root, 'opt-managed.log');
+    makeOptWrap(join(bareSdk, 'toolchain/binaryen-134/bin'), optManagedLog);
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-4'), 'prog'], 0, unset);
+    assert.equal(hits(optManagedLog).length, 1);
+    assert.equal(findTools(['binaryen'], bareSdk, mixedOptEnv).binaryen, join(bareSdk, 'toolchain/binaryen-134/bin/wasm-opt'));
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-5'), 'prog'], 0, mixedOptEnv);
+    assert.equal(hits(optManagedLog).length, 2);
     assert.equal(hits(optPathLog).length, 1);
 
     // 1d. Explicit missing WASM_OPT fails cleanly naming the missing tool (never the output dir!) without fallback
@@ -150,15 +178,15 @@ await runCases(logFile, [
     assert(!missOpt.stderr.includes('out-opt-miss'), `must not blame output dir:\n${missOpt.stderr}`);
     assert(!missOpt.stderr.includes('stack traceback'));
 
-    // 1e. L215 + L1026 Binaryen 133 version pin: reject different release (132) and unrecognized banner!
-    const oldOpt = join(root, 'wasm-opt-132');
-    writeFileSync(oldOpt, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "wasm-opt version 132 (version_132)"; exit 0; fi\nexec '${realWasmOpt}' "$@"\n`);
+    // 1e. L215 + L1026 Binaryen 134 version pin: reject different release (133) and unrecognized banner!
+    const oldOpt = join(root, 'wasm-opt-133');
+    writeFileSync(oldOpt, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "wasm-opt version 133 (version_133)"; exit 0; fi\nexec '${realWasmOpt}' "$@"\n`);
     chmodSync(oldOpt, 0o755);
     const oldRes = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
-      '-o', join(root, 'out-opt-132'), 'prog'], 1, webEnv({ WASM_OPT: oldOpt }));
+      '-o', join(root, 'out-opt-133'), 'prog'], 1, webEnv({ WASM_OPT: oldOpt }));
     assert(oldRes.stderr.includes(oldOpt), `old wasm-opt must name tool path:\n${oldRes.stderr}`);
-    assert.match(oldRes.stderr, /Binaryen 133.*version 132/);
-    assert(!existsSync(join(root, 'out-opt-132/prog.mjs')), 'rejected Binaryen 132 must not publish output');
+    assert.match(oldRes.stderr, /Binaryen 134.*version 133/);
+    assert(!existsSync(join(root, 'out-opt-133/prog.mjs')), 'rejected Binaryen 133 must not publish output');
 
     const badOpt = join(root, 'wasm-opt-garbage');
     writeFileSync(badOpt, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "weird-tool-banner"; exit 0; fi\nexit 0\n');
@@ -166,7 +194,7 @@ await runCases(logFile, [
     const badRes = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
       '-o', join(root, 'out-opt-bad'), 'prog'], 1, webEnv({ WASM_OPT: badOpt }));
     assert(badRes.stderr.includes(badOpt), `unrecognized wasm-opt must name tool path:\n${badRes.stderr}`);
-    assert.match(badRes.stderr, /Binaryen 133.*weird-tool-banner/);
+    assert.match(badRes.stderr, /Binaryen 134.*weird-tool-banner/);
 
     // L1055: WASI_SDK_PATH selects <sdk>/bin/{clang,wasm-ld,llvm-ar} when TITAN_AR unset;
     // empty WASI_SDK_PATH falls back to TITAN_CLANG/TITAN_AR!
@@ -211,15 +239,16 @@ await runCases(logFile, [
     delete pathOnlyEnv.TITAN_CLANG;
     delete pathOnlyEnv.TITAN_AR;
     delete pathOnlyEnv.TITAN_CLANG_RESOURCES;
+    const pathWebEnv = { ...pathOnlyEnv, TITAN_BROWSER_SDK: bareSdk, TITAN_ROOT: join(root, 'no-tools') };
 
     runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
-      '-o', join(root, 'out-path-wasi-lib'), 'lib'], 0, pathOnlyEnv);
+      '-o', join(root, 'out-path-wasi-lib'), 'lib'], 0, pathWebEnv);
     assert.equal(hits(wasiArLog).length, 2, 'PATH wasi-sdk 34 must supply llvm-ar for browser archives');
     assert.equal(hits(wasi33Log).length, 0, 'PATH scan must skip wasi-sdk 33');
 
     const pathWasiProgOut = join(root, 'out-path-wasi-prog');
     runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
-      '-o', pathWasiProgOut, 'prog'], 0, pathOnlyEnv);
+      '-o', pathWasiProgOut, 'prog'], 0, pathWebEnv);
     assert.equal(hits(wasiCcLog).length, 2, 'PATH wasi-sdk 34 must supply clang for browser link');
     assert.equal(hits(wasi33Log).length, 0, 'PATH scan must skip wasi-sdk 33');
     const pathWasiRes = await runBrowserImage(join(pathWasiProgOut, 'prog.mjs'));

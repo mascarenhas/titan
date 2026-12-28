@@ -74,7 +74,7 @@ LuaRocks itself is unmodified.
 | Readline development files | Lua's `linux-readline` and `macosx` targets. |
 | OpenSSL 3.0+ development files and `pkg-config` | System OpenSSL 3+ mode for `titan.ssl`. |
 | `git` | Cloning checkouts and updating the `lua-5.5.1` submodule. |
-| `wasi-sdk` 34 and Binaryen `version_133` | Only for `--target browser` and [the browser Lua and SDK](#the-browser-lua-and-sdk). |
+| `wasi-sdk` 34 and Binaryen `version_134.a` | Only for `--target browser` and [the browser Lua and SDK](#the-browser-lua-and-sdk). Installing `titan-browser` downloads them if they are missing. |
 | JSPI-capable Chrome or Chromium headless shell | Only for browser-engine runs via `titan-browser-run`. |
 
 Package-manager commands for the core prerequisites (plus LLVM/Clang 23.1,
@@ -86,6 +86,9 @@ sudo apt-get install build-essential cmake curl git libreadline-dev libssl-dev p
 
 # Fedora
 sudo dnf install clang lld llvm-devel clang-devel make cmake curl git readline-devel openssl-devel pkgconf-pkg-config
+
+# Arch Linux
+sudo pacman -S --needed base-devel clang lld llvm cmake curl git readline openssl nodejs
 
 # macOS (curl, tar, shasum, and git come with Xcode Command Line Tools)
 xcode-select --install
@@ -140,10 +143,11 @@ There are two ways to build Titan 0.7.3 from source:
    with no separate bootstrap step.
 2. **A bare Git checkout:** Git tracks only the minimal S1 bootstrap sources
    (`bootstrap/s1/`), never the compiled `bootstrap/verified/` bundle or
-   downloaded `distfiles/`. On Linux x64 (with LLVM/Clang 23.1, LLD, `wasi-sdk`
-   34 in `WASI_SDK_PATH`, Binaryen 133 in `BINARYEN_ROOT`, and Node 26+
-   configured), export `WASI_SDK_PATH` and `WASM_OPT`, run the out-of-tree
-   7-stage bootstrap (`make bootstrap-full`) into an external temporary
+   downloaded `distfiles/`. On Linux x64 (with LLVM/Clang 23.1, LLD,
+   and Node 26+ configured), let `scripts/browser_toolchain.mjs` find the browser
+   tools or download them into `$PREFIX`, where they stay when the checkout goes.
+   The bootstrap alone also needs Binaryen 133. Run the out-of-tree
+   7-stage bootstrap (`make bootstrap-full`) in an external temporary
    workspace, copy and verify `bootstrap/verified/`, and pass its `SEED_SHA256`
    lock to `make all` / `make install` (on macOS or Windows, supply a verified
    `bootstrap/verified/` bundle + `SEED_SHA256` + `make distfiles` instead, as
@@ -154,13 +158,14 @@ There are two ways to build Titan 0.7.3 from source:
 git clone --recurse-submodules https://github.com/mascarenhas/titan
 cd titan
 export PREFIX="$HOME/.local/titan/my-project"
-export WASI_SDK_PATH="${WASI_SDK_PATH:?set WASI_SDK_PATH to wasi-sdk 34}"
-export WASM_OPT="${WASM_OPT:-${BINARYEN_ROOT:?set BINARYEN_ROOT or WASM_OPT to Binaryen 133}/bin/wasm-opt}"
 make lua PREFIX="$PREFIX"
 export PATH="$PREFIX/bin:$PATH"
 make luarocks PREFIX="$PREFIX"
 make bootstrap-distfiles PREFIX="$PREFIX"
 work="$(mktemp -d)"
+node scripts/browser_toolchain.mjs "$PREFIX/lib/titan-browser/0.7" > "$work/env"
+node scripts/browser_toolchain.mjs "$work/bootstrap-tools" bootstrap-binaryen >> "$work/env"
+while IFS= read -r line; do export "$line"; done < "$work/env"
 make bootstrap-full BOOTSTRAP_PATH="$PATH" BOOTSTRAP_WORK="$work/proof" BOOTSTRAP_DISTFILES="$PWD/distfiles"
 rm -rf bootstrap/verified && mkdir -p bootstrap/verified
 cp -a "$work/proof/verified/." bootstrap/verified/
@@ -264,25 +269,51 @@ The installed target pack (`lib/titan/0.7/target.tpk`) and
 ### The browser Lua and SDK
 
 Targeting WebAssembly (`titanc --target browser`) requires **`wasi-sdk` 34**
-(LLVM 23.1), **Binaryen `version_133`** (`wasm-opt`), Node 26+ with JSPI, and
+(LLVM 23.1), **Binaryen `version_134.a`** (`wasm-opt`), Node 26+ with JSPI, and
 the `titan-browser` SDK in the same prefix as Titan (plus headless
 Chrome/Chromium for browser-engine runs with `titan-browser-run`). Plain
 `luarocks install titan` never requires `wasi-sdk` or Binaryen.
 
-After installing `titan` and making `wasi-sdk` 34, Binaryen `version_133`, and
-Node 26+ available (for example, by setting `WASI_SDK_PATH` and
-`BINARYEN_ROOT`, or placing their `bin` directories on `PATH`), install
-`titan-browser`:
+After installing `titan`, install `titan-browser`:
 
 ```sh
-export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
-export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
+The build looks for each tool in this order, before it compiles anything:
+
+| | `wasi-sdk` 34 | Binaryen 134 |
+| --- | --- | --- |
+| 1. Environment | `WASI_SDK_PATH` | `WASM_OPT`, then `BINARYEN_ROOT` |
+| 2. Downloaded before | `lib/titan-browser/0.7/toolchain/wasi-sdk-34` in the rocks tree | `lib/titan-browser/0.7/toolchain/binaryen-134` |
+| 3. Installed | a `wasi-sdk` `bin` directory on `PATH`, then `/opt/wasi-sdk` | `wasm-opt` on `PATH` |
+
+A variable that names another release is an error. If the first `wasm-opt` on
+`PATH` is another release, as in many Linux distributions, Binaryen counts as
+missing. What is missing is downloaded from its GitHub
+release, checked against the SHA-256 in
+`vendor/browser-toolchain/dependencies.tsv`, and kept in the second place, where
+later installations and `titanc` find it.
+Titan never replaces a directory there; if a download is damaged, the build
+names it and stops. On Linux that is a download of 180 MB
+for `wasi-sdk` and 120 MB for Binaryen; `wasi-sdk` for Windows has 590 MB. It
+needs `tar`, and follows `HTTPS_PROXY` and `NO_PROXY`.
+
+Set `TITAN_OFFLINE=1` to forbid the download: a missing tool is then an error
+that names it. There are downloads for Linux x64, macOS arm64, and Windows x64;
+elsewhere, or to use your own copies, set the variables:
+
+```sh
+export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
+export BINARYEN_ROOT=/path/to/binaryen-version_134.a
+luarocks install titan-browser
+```
+
+On Arch Linux, the `wasi-sdk-bin` package of the AUR installs into
+`/opt/wasi-sdk` and is used if its release is 34.
+
 From a seeded Git checkout (with `bootstrap/verified/`, `SEED_SHA256`,
-`WASI_SDK_PATH`, `BINARYEN_ROOT`, and Node 26+ configured, and the native SDK
-installed), build and publish the ABI 3 browser SDK into `$PREFIX`
+and Node 26+ configured, and the native SDK installed), build and publish the ABI 3 browser SDK into `$PREFIX`
 (`bootstrap_sdk.mjs` builds the browser Lua archive via `scripts/lua_browser.sh`
 inside its own isolated base; `make lua-browser` is also available as an
 optional standalone target):
@@ -303,9 +334,9 @@ the active rocks tree (pass `--tree "$ROCKS_TREE"` for a
 - Building the browser target pack verifies `wasi-sdk` **34** (any `34.x`
   point release). When `WASI_SDK_PATH` is set, `titanc` locates `clang`,
   `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin` (`TITAN_AR` still
-  overrides `llvm-ar`, and archive indexing uses `llvm-ar rcsD`). `titanc`
-  locates `wasm-opt` from `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`,
-  then `PATH`, and verifies exact Binaryen **133** (`version_133`).
+  overrides `llvm-ar`, and archive indexing uses `llvm-ar rcsD`). Otherwise it
+  looks in the same places as the build above, and never downloads. It verifies
+  exact Binaryen **134** (`version_134.a`) when it links.
 
 - `titan-browser-0.7.3-1.src.rock` builds the browser Lua archive, browser
   runtime, `target.tpk` pack, loader, storage worker, SQLite service, runner,
@@ -440,6 +471,6 @@ name (and optional full rock version) as `titan-uninstall ROCK [VERSION]`; see
 
 | Command | Removes |
 | --- | --- |
-| `titan-uninstall` | Installed `titan-browser` (when present) and `titan` rocks, native SDK/provider files tracked by `lib/titan/0.7/sdk-files`, and browser SDK files tracked by `lib/titan-browser/0.7/sdk-files`. |
+| `titan-uninstall` | Installed `titan-browser` (when present) and `titan` rocks, native SDK/provider files tracked by `lib/titan/0.7/sdk-files`, browser SDK files tracked by `lib/titan-browser/0.7/sdk-files`, and the browser tools that an installation downloaded. |
 | `titan-uninstall ROCK [VERSION]` | Selected Titan module rock and its `titan-install`-published files under `lib/titan/0.7/`, `lib/titan-browser/0.7/`, `include/`, and `lib/` ([Uninstalling modules](modules.md#uninstalling)). |
 | `luarocks remove titan-browser` | The `titan-browser` LuaRocks registration and `bin/titan-dts-gen` (`lib/titan-browser/0.7/` files tracked by `sdk-files` are removed by `titan-uninstall` or `uninstall-browser-sdk`). |

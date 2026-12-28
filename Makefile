@@ -5,7 +5,7 @@
 #
 # Release and checkout builds delegate ABI 3 SDK construction to scripts/abi3.mk
 # and scripts/bootstrap_sdk.mjs (pinned LLVM/Clang 23.1, LLD, wasi-sdk 34,
-# Binaryen 133, Node 26 with JSPI, Lua 5.5.1). Native and browser test suites
+# Binaryen 134, Node 26 with JSPI, Lua 5.5.1). Native and browser test suites
 # compile and execute directly through the installed ABI 3 `titanc` binary with
 # zero Busted, zero LuaCov, and zero Python dependencies.
 #
@@ -157,7 +157,7 @@ help: ## Show this help
 	  awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-26s\033[0m %s\n", $$1, $$2}'
 	@echo
 	@echo "Prerequisites: LLVM/Clang 23.1+, LLD, CMake, Node 26 (JSPI), OpenSSL >= $(OPENSSL_MIN_VERSION),"
-	@echo "and for browser targets wasi-sdk 34 + Binaryen 133. Zero Python required."
+	@echo "and for browser targets wasi-sdk 34 + Binaryen 134. Zero Python required."
 	@echo "Standalone prefix setup:"
 	@echo "  make lua luarocks PREFIX=/path"
 	@echo "  export PATH=/path/bin:\$$PATH"
@@ -596,6 +596,7 @@ compiler-cli-test: | check-titan-test-sdk ## Run migrated M4 ABI 3 CLI harnesses
 	  run_cli scripts/check_titanc_orchestration.mjs "$$work/titanc-orchestration" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
 	fi; \
 	if test "$$shard" = all || test "$$shard" = browser; then \
+	  run_cli scripts/check_browser_toolchain.mjs "$$work/browser-toolchain"; \
 	  run_cli scripts/check_browser_target.mjs "$$work/browser-target" "$$driver" "$$linux_pack" "$$browser_val_pack" "$$browser_prod_pack" "$$llvm_worker" "$$query_worker" "$$browser_sdk" "$$repo_root"; \
 	  run_cli scripts/check_browser_isolation.mjs "$$work/browser-isolation" "$$driver" "$$linux_pack" "$$browser_val_pack" "$$browser_prod_pack" "$$llvm_worker" "$$query_worker" "$$browser_sdk"; \
 	  run_cli scripts/check_path_grammar.mjs "$$work/path-grammar" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$repo_root"; \

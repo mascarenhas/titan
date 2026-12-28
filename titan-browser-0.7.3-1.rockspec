@@ -10,7 +10,7 @@ description = {
    detailed = [[
       Builds the browser Lua runtime, standard and compiler providers,
       generated-image loader support, runner and SQLite service. Requires
-      the matching native Titan, wasi-sdk 34, Binaryen 133 and Node 26.
+      the matching native Titan, wasi-sdk 34, Binaryen 134 and Node 26.
    ]],
    homepage = "https://titan-lang.dev",
    license = "MIT"

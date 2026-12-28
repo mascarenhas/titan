@@ -127,10 +127,13 @@ Windows output layout and limits:
 ## Build for the browser
 
 Run browser builds from the MSYS2 CLANG64 shell (not `cmd` or PowerShell).
-Install `wasi-sdk` 34 and Binaryen `version_133` (set `WASI_SDK_PATH` and
-`BINARYEN_ROOT` or `WASM_OPT`), install Node 26+, and set `TITAN_NODE` (or put
-Node 26+ first on `PATH`). The programs in `wasi-sdk` also need Microsoft's
-Visual C++ runtime for x64; without it they exit with status `-1073741515`. With
+Install Node 26+, and set `TITAN_NODE` (or put Node 26+ first on `PATH`).
+Installing `titan-browser` [downloads](installation.md#the-browser-lua-and-sdk)
+`wasi-sdk` 34 and Binaryen `version_134.a`, unless `WASI_SDK_PATH` and
+`BINARYEN_ROOT` or `WASM_OPT` name yours. Their programs need the
+[Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+for x64, which Windows does not include; without it, the build stops before the
+download and says so. With
 `LUAROCKS_CONFIG` pointing at your SDK's `config-5.5.lua`, install
 `titan-browser-0.7.3-1.src.rock` with LuaRocks:
 

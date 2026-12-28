@@ -5,7 +5,7 @@ environment with **LLVM 23.1**, **Clang 23.1**, **LLD** (`lld-link` /
 `clang -fuse-ld=lld`), **Node 26+** (with JSPI), CMake, Ninja, `pkg-config`,
 OpenSSL 3+, and native GNU Make 4.3+ (`mingw32-make`), with zero Python
 dependencies; browser builds additionally require `wasi-sdk` 34 and Binaryen
-133 (`wasm-opt`). Installed Windows 0.7.3 trees stage `bin/titanc.exe` →
+134 (`wasm-opt`). Installed Windows 0.7.3 trees stage `bin/titanc.exe` →
 `bin/titanc-driver.exe`, `libexec/titan/0.7/{llvm-worker,query}.exe`,
 `lib/titan/0.7/{target.tpk,sdk-files,titan.dll,titan-compiler.dll}`, and
 (when `titan-browser-0.7.3-1` is installed) `lib/titan-browser/0.7/`.
@@ -977,7 +977,7 @@ refer to the same location.
 The CLI admits `--target browser` on Windows; browser option-policy tests
 assert the same disabled-line-directive diagnostic on all three hosts.
 Browser object compilation uses the fork's browser Lua, `wasi-sdk` 34, and
-Binaryen `version_133`, not the native DLL and compiler. Run `lua-browser` and `browser-sdk` through
+Binaryen `version_134.a`, not the native DLL and compiler. Run `lua-browser` and `browser-sdk` through
 `Makefile.win` under MSYS2 CLANG64. The SDK's Wasm archives and JavaScript
 are published under `lib/titan-browser/0.7/`; the runner's job supervisor
 uses the ordinary native executable/DLL layout. The runner is part of

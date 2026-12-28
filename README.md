@@ -99,7 +99,7 @@ the same installation. The `titan` source rock bundles the verified portable
 bootstrap compiler and pinned C dependencies (libuv, llhttp, SQLite, and
 libbacktrace), and needs no other Lua rock. For
 `--target browser` and the `titan-dts-gen` TypeScript binding generator, also
-install `wasi-sdk` 34, Binaryen `version_133`, and `luarocks install titan-browser`.
+run `luarocks install titan-browser`, which downloads `wasi-sdk` 34 and Binaryen `version_134.a` if they are missing.
 
 ### Other installation options
 

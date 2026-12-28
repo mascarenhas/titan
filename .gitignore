@@ -18,8 +18,9 @@
 # Retired Lua release archives; Lua source is a tracked submodule.
 /lua-5.*.tar.gz
 
-# local lua install
+# local lua install, and the tools that scripts/browser_toolchain.mjs downloads
 /.lua
+/.browser-tools/
 /.lua-validation/
 /windows-build/
 /windows-build-validation/

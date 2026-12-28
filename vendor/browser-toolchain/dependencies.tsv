@@ -1,0 +1,7 @@
+wasi-sdk	34.0	linux-x64	b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4	https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+wasi-sdk	34.0	darwin-arm64	9c59398106b417f8f14913380fdf0097a8cc0ff4af9eb3ce0065a859e88d49e9	https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-arm64-macos.tar.gz
+wasi-sdk	34.0	win32-x64	cccb5c323a9b34f0349a9b09e8804a0a7632c68c3310f4b5f437ed57d7e71d8f	https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-windows.tar.gz
+binaryen	134.a	linux-x64	1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd	https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz
+binaryen	134.a	darwin-arm64	59b85a599916ea2956cf2cd83d7daf26911b3aa695c2102bb1daf39b818d732c	https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-arm64-macos.tar.gz
+binaryen	134.a	win32-x64	ef0abc38c2ff255e767709ee8796597bfb728f3eb5715eed9041b6398ac7ed16	https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-windows.tar.gz
+bootstrap-binaryen	133	linux-x64	2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489	https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz

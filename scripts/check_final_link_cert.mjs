@@ -44,7 +44,7 @@ const realAr = join(bindir, 'llvm-ar');
 const realLld = existsSync(join(bindir, 'ld.lld'))
   ? join(bindir, 'ld.lld')
   : execFileSync('sh', ['-c', 'command -v ld.lld'], { encoding: 'utf8' }).trim();
-const realOpt = execFileSync('sh', ['-c', 'command -v wasm-opt'], { encoding: 'utf8' }).trim();
+const realOpt = process.env.WASM_OPT || execFileSync('sh', ['-c', 'command -v wasm-opt'], { encoding: 'utf8' }).trim();
 const resources = execFileSync(realClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
 const wasiClang = process.env.WASI_SDK_PATH ? join(process.env.WASI_SDK_PATH, 'bin', 'clang') : realClang;
 const wasiResources = execFileSync(wasiClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();

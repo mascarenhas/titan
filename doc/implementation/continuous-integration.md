@@ -5,7 +5,7 @@ The executable definitions are `.github/workflows/ci.yml`,
 `.github/workflows/bundled-deps.yml`. Every Titan 0.7.3 CI lane builds and
 verifies the self-hosted ABI 3 compiler using **LLVM/Clang 23.1**, **LLD**,
 **Node 26.15.0 (JSPI)**, **Lua 5.5.1**, and **zero Python** (plus `wasi-sdk`
-34 and Binaryen `version_133` for browser targets), qualifying
+34 and Binaryen `version_134.a` for browser targets), qualifying
 `{Linux x64, macOS arm64, Windows x64 CLANG64} × {native, browser}` with zero
 Busted and zero LuaCov dependencies.
 
@@ -63,10 +63,19 @@ targets. No downstream Linux test job rebuilds the SDK from scratch.
 
 ## Browser CI jobs
 
+Every job that needs `wasi-sdk` or Binaryen gets them from
+`node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"`, the code that
+[an installation runs](browser-target.md#toolchain-pins-and-tool-location). The
+cache key is the hash of `vendor/browser-toolchain/dependencies.tsv`, the only
+place that holds a version, URL, or digest. `bootstrap-seed` also gets Binaryen
+133, as `BOOTSTRAP_WASM_OPT`, for the two stages that run Titan 0.6.7.
+`build-wasm-llvm` asks for `wasi-sdk` alone, and its cache key has only that
+digest, so a new Binaryen does not rebuild LLVM.
+
 ### `browser-toolchain` job
 
 Inside `ci.yml`, `browser-gate` owns the real-toolchain browser gate (`wasi-sdk`
-34 + Binaryen `version_133` + Node 26 JSPI + Chrome for Testing headless shell):
+34 + Binaryen `version_134.a` + Node 26 JSPI + Chrome for Testing headless shell):
 
 - Runs `make titan-stdlib-browser-lint` (all-rules lint +
   `scripts/check_browser_gate.lua lint-roots` coverage proof).
@@ -77,7 +86,7 @@ Inside `ci.yml`, `browser-gate` owns the real-toolchain browser gate (`wasi-sdk`
 The parallel `test-linux-browser-gates` job runs
 `make compiler-browser-gates-test` (all 15 browser-SDK, WASI, DTS, minicoro,
 and `TCQ\6` compiler gate suites) against the same unpacked Linux ABI 3 SDK,
-`wasi-sdk` 34, Binaryen `version_133`, Node 26 JSPI, and Chrome headless shell.
+`wasi-sdk` 34, Binaryen `version_134.a`, Node 26 JSPI, and Chrome headless shell.
 
 ### `browser-stdlib` job
 
@@ -139,7 +148,7 @@ publishes `bootstrap-verified` and `seed_sha256` (and also support manual
 `.github/workflows/macos.yml` runs on `macos-15` (arm64):
 
 - Installs Homebrew `llvm` (23.1), `cmake`, `openssl@3`, Node `26.15.0` (JSPI),
-  `wasi-sdk` 34 (`arm64-macos`), and Binaryen `version_133` (`arm64-macos`).
+  `wasi-sdk` 34 (`arm64-macos`), and Binaryen `version_134.a` (`arm64-macos`).
 - Prepares Lua 5.5.1, LuaRocks 3.13.0, pinned external rocks, and verified
   distfiles (`make lua luarocks luarocks-deps distfiles`).
 - Verifies `bootstrap/verified` against `SEED_SHA256`, sequentially builds and
@@ -156,7 +165,7 @@ publishes `bootstrap-verified` and `seed_sha256` (and also support manual
 `mingw-w64-clang-x86_64-{clang,lld,llvm,cmake,make,ninja,openssl,pkgconf}`):
 
 - Exposes Node `26.15.0` (JSPI) on MSYS2 `PATH` and installs `wasi-sdk` 34
-  (`x86_64-windows`) and Binaryen `version_133` (`x86_64-windows`) while
+  (`x86_64-windows`) and Binaryen `version_134.a` (`x86_64-windows`) while
   keeping host CLANG64 `clang` first.
 - Prepares Lua 5.5.1, LuaRocks, external rocks, and distfiles via
   `mingw32-make -f Makefile.win lua luarocks compiler-deps distfiles`.

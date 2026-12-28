@@ -136,7 +136,7 @@ function rockTools(root, prefix, mirror, rehearsal) {
     PATH: `${join(prefix, 'bin')}:${process.env.BOOTSTRAP_PATH || '/usr/bin:/bin'}`, TZ: 'UTC', LC_ALL: 'C',
     SOURCE_DATE_EPOCH: process.env.SOURCE_DATE_EPOCH || '0', TITAN_JOBS: process.env.TITAN_JOBS || '4',
     TITAN_BUILD_PROFILE: process.env.TITAN_BUILD_PROFILE || 'production', TITAN_NODE: process.execPath,
-    GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0'};
+    TITAN_OFFLINE: '1', GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0'};
   for (const name of ['LD_LLD', 'OPENSSL_PKG_CONFIG']) if (process.env[name]) env[name] = resolve(process.env[name]);
   const browser = {...env};
   for (const name of ['WASI_SDK_PATH', 'WASM_OPT', 'BINARYEN_ROOT']) if (process.env[name]) browser[name] = resolve(process.env[name]);

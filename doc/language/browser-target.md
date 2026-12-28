@@ -1,6 +1,6 @@
 # WebAssembly and the Browser Target
 
-`titanc --target browser` compiles Titan programs, tests, and libraries directly to WebAssembly object files through LLVM 23.1, links them with `wasi-sdk` 34 (`wasm-ld`), and optimizes them with Binaryen `version_133` so they run in web pages, bundled web apps, and Node 26+. The compiler itself also compiles to a portable WebAssembly image (`compiler.mjs` / `compiler.wasm`), used to bootstrap both `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock`. A compiled program consists of an ES module (`.mjs`), its WebAssembly binary (`.wasm`), and its gzip-compressed trace table (`.wasm.trace.gz`), plus a source map (`.wasm.map`) for browser developer tools; programs that use the browser filesystem or SQLite also emit companion runtime files (`.worker.mjs` and, for SQLite, `.sqlite3.wasm`). Pages run the program through Titan's embedded JavaScript [loader](#the-loader-api); command-line tests run the same files through [`titan-browser-run`](#testing-from-the-command-line) under Node or headless Chrome.
+`titanc --target browser` compiles Titan programs, tests, and libraries directly to WebAssembly object files through LLVM 23.1, links them with `wasi-sdk` 34 (`wasm-ld`), and optimizes them with Binaryen `version_134.a` so they run in web pages, bundled web apps, and Node 26+. The compiler itself also compiles to a portable WebAssembly image (`compiler.mjs` / `compiler.wasm`), used to bootstrap both `titan-0.7.3-1.src.rock` and `titan-browser-0.7.3-1.src.rock`. A compiled program consists of an ES module (`.mjs`), its WebAssembly binary (`.wasm`), and its gzip-compressed trace table (`.wasm.trace.gz`), plus a source map (`.wasm.map`) for browser developer tools; programs that use the browser filesystem or SQLite also emit companion runtime files (`.worker.mjs` and, for SQLite, `.sqlite3.wasm`). Pages run the program through Titan's embedded JavaScript [loader](#the-loader-api); command-line tests run the same files through [`titan-browser-run`](#testing-from-the-command-line) under Node or headless Chrome.
 
 ## A first web page
 
@@ -246,28 +246,26 @@ app.titan:156: in app.main
 ## Prerequisites
 
 - **Host OS:** Linux, macOS, or Windows (MSYS2 CLANG64 shell; native PowerShell/`cmd` is unsupported).
-- **`wasi-sdk` 34 (any `34.x` release, LLVM 23.1):** Download and unpack a `wasi-sdk-34` release (for example `wasi-sdk-34.0`), then set `WASI_SDK_PATH` (or put `<wasi-sdk>/bin` on `PATH` after your normal LLVM):
+- **`wasi-sdk` 34 (any `34.x` release, LLVM 23.1):** Installing `titan-browser` [downloads it](installation.md#the-browser-lua-and-sdk) if it is missing, unless `TITAN_OFFLINE=1`. To use your own, unpack a `wasi-sdk-34` release (for example `wasi-sdk-34.0`), then set `WASI_SDK_PATH` (or put `<wasi-sdk>/bin` on `PATH` after your normal LLVM):
 
 ```sh
 export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
 ```
 
-  The browser target-pack build verifies `wasi-sdk` 34 (`<root>/VERSION`). When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`, `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` on `--target browser`). When both `WASI_SDK_PATH` and `TITAN_CLANG` are unset, `titanc --target browser` locates `wasi-sdk` 34 on `PATH` by its sibling `../VERSION` (keeping host LLVM first for native builds). `CC`, `AR`, and `RANLIB` are ignored for browser builds.
+  The browser target-pack build verifies `wasi-sdk` 34 (`<root>/VERSION`). When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`, `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` on `--target browser`). When both `WASI_SDK_PATH` and `TITAN_CLANG` are unset, `titanc --target browser` uses the downloaded one in `<PREFIX>/lib/titan-browser/0.7/toolchain/wasi-sdk-34`, then `wasi-sdk` 34 on `PATH`, which it recognizes by its sibling `../VERSION` (keeping host LLVM first for native builds), then `/opt/wasi-sdk` on Linux and macOS. `CC`, `AR`, and `RANLIB` are ignored for browser builds.
 
-- **Binaryen `version_133` (exact):** Download and unpack Binaryen `version_133`, then set `BINARYEN_ROOT` (or `WASM_OPT`, or put `wasm-opt` on `PATH`):
+- **Binaryen `version_134.a` (exact):** Installing `titan-browser` downloads it as well. To use your own, unpack Binaryen `version_134.a`, then set `BINARYEN_ROOT` (or `WASM_OPT`, or put `wasm-opt` on `PATH`):
 
 ```sh
-export BINARYEN_ROOT=/path/to/binaryen-version_133
+export BINARYEN_ROOT=/path/to/binaryen-version_134.a
 ```
 
-  Titan checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then `PATH`, and verifies `wasm-opt --version` reports `133`.
+  Titan checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then the downloaded one in `<PREFIX>/lib/titan-browser/0.7/toolchain/binaryen-134`, then `PATH`, and verifies `wasm-opt --version` reports `134`.
 - **Node 26+ with WebAssembly JSPI:** Used for bootstrapping `titan-browser-0.7.3-1.src.rock` and by `titan-browser-run`. `titanc` itself does not invoke Node, and hosted browser applications do not need Node at runtime. Set `TITAN_NODE` or put Node 26+ on `PATH`.
 - **JSPI-capable browser:** Chrome/Chromium 137+, Firefox 153+, or Safari 27+ (the loader checks `WebAssembly.promising` and `WebAssembly.Suspending`). For `titan-browser-run --engine chromium`, set `TITAN_CHROME` or put Chrome/Chromium on `PATH`.
 - **Browser Lua and Browser SDK:** Installed into your Titan `PREFIX` via LuaRocks:
 
 ```sh
-export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
-export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
@@ -292,7 +290,7 @@ Browser Lua, Titan's runtime, LLVM-compiled Titan modules, and authored C helper
 | `titan-protobuf.mjs` | Standalone JavaScript peer for typed `protobuf` record exchange |
 | `titan-browser-run`, `titan-browser-run.mjs`, `titan-browser-page.mjs`, `titan-browser-node-worker.mjs` | Command-line runner for Node and Chromium |
 
-Every browser link verifies the sealed SHA-256 asset digests in `<PREFIX>/lib/titan-browser/0.7/target.tpk` and verifies that `wasm-opt --version` reports Binaryen `133`.
+Every browser link verifies the sealed SHA-256 asset digests in `<PREFIX>/lib/titan-browser/0.7/target.tpk` and verifies that `wasm-opt --version` reports Binaryen `134`.
 
 ### Editor type checking
 

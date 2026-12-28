@@ -33,9 +33,8 @@ local function ends_with(text: string, suffix: string): boolean
   return #text >= #suffix and strings.sub(text, #text - #suffix + 1) == suffix
 end
 
--- An expression can run out of room to backtrack after 400 characters, if a
--- repetition in it also matches what follows. Use these two for names, not for
--- files or for paths of any length.
+-- An expression can run out of room to backtrack after about 200 characters, if a
+-- repetition in it also matches what follows. A file name can be longer than that.
 local function matches(text: string, expression: string): boolean
   return strings.match(text, expression) ~= nil
 end
@@ -331,7 +330,10 @@ end
 -- Whether every platform can hold a file of this name.
 local function portable_component(name: string): boolean
   -- Win32 also gives device names to a file whose name before the first dot is one.
-  const stem = capture(fold(name), "^([^.]*[^. ]|) *(?:[.].*)?$") or ""
+  const dot? = strings.find(name, ".")
+  local last = dot and dot - 1 or #name
+  while last > 0 and strings.sub(name, last, last) == " " do last = last - 1 end
+  const stem = fold(strings.sub(name, 1, last))
   return name ~= "" and matches(name, "^[ -~]+$") and not matches(name, [=[[<>:"/\\|?*]]=]) and
     not matches(name, "[ .]$") and not matches(stem, [[~\d+$]]) and
     not matches(stem, [[^(?:con|prn|aux|nul|conin\$|conout\$|com\d|lpt\d)$]])
@@ -348,7 +350,8 @@ local function rock_name(name: string): string
 end
 
 local function rock_version(version: string): string
-  if not matches(version, [[^[A-Za-z0-9][A-Za-z0-9_.-]*-\d+$]]) or not portable_component(version) then
+  if not matches(version, "^[A-Za-z0-9][A-Za-z0-9_.-]*$") or not matches(version, [[-\d+$]]) or
+     not portable_component(version) then
     raise "expected an exact LuaRocks version (including revision): " .. version
   end
   return version
@@ -641,9 +644,10 @@ end
 
 local function Transaction:install(path: string, source: string)
   const staged = self:next()
+  const native? = below(path, native_pack)
   const executable = starts_with(path, "bin/") or starts_with(path, "libexec/") or
     path == browser_pack .. "/titan-browser-run" or ends_with(path, ".dll") or
-    matches(path, "^lib/titan/0[.]7/[^/]+[.]so$")
+    (native ~= nil and not strings.find(native, "/") and ends_with(native, ".so"))
   copy_new(self.host, source, staged, executable)
   self:replace(path, staged)
 end
@@ -695,6 +699,29 @@ end
 local function matching_receipt(receipts: {Receipt}, pack: string): Receipt?
   for i = 1, #receipts do if receipts[i].pack == pack then return receipts[i] end end
   return nil
+end
+
+-- Where scripts/browser_toolchain.mjs puts the tools that it downloads, and how
+-- it marks a directory of its own.
+local const toolchain = browser_pack .. "/toolchain"
+local const managed = ".titan-managed"
+
+-- Remove the downloaded tools. Anything else in their directory is the user's.
+local function remove_toolchain(host: Host, tree: string)
+  contained(host, tree, toolchain)
+  const root = tree .. "/" .. toolchain
+  if kind(root) ~= "directory" then return end
+  const names = fs.list(root)
+  for i = 1, #names do
+    const tool = root .. "/" .. names[i]
+    if kind(tool) == "directory" and kind(tool .. "/" .. managed) == "file" then
+      -- The mark goes last, so that a removal that fails can be repeated.
+      const parts = fs.list(tool)
+      for j = 1, #parts do if parts[j] ~= managed then remove_tree(tool .. "/" .. parts[j]) end end
+      remove_tree(tool)
+    end
+  end
+  prune(tree, {toolchain .. "/" .. managed})
 end
 
 --- Publish the SDK in `package_dir` into the tree `destination`.
@@ -864,6 +891,7 @@ function uninstall(host: Host, package_dir: string, program: string?)
     if status ~= 0 then raise removal_failed(status, "SDK") end
   end
   do
+    if current then remove_toolchain(host, tree) end
     remove_packs(host, tree, packs)
   catch
     if error is string then raise cleanup_failed(error as string) end
@@ -883,7 +911,9 @@ end
 function uninstall_browser_sdk(host: Host, tree: string, series: string)
   const destination = physical(host, tree)
   if series == release then
-    remove_packs(host, destination, read_pack(destination, browser_pack))
+    const paths = read_pack(destination, browser_pack)
+    remove_toolchain(host, destination)
+    remove_packs(host, destination, paths)
     return
   end
   if not matches(series, [[^\d+[.]\d+$]]) then raise "invalid Titan release: " .. series end
@@ -921,6 +951,8 @@ local const reserved: const {string} = {
 -- Where a module may put `rest`, the folded path below the browser directory of
 -- `series`. Like module_path, this looks at names only, so that it says the same
 -- about a staged file and about an inventory at removal.
+local const browser_assets: const {string} = {".mjs", ".js", ".json", ".d.ts", ".map", ".txt", ".md", ".wasm"}
+
 local function browser_module_path(relative: string, series: string, rest: string)
   if series ~= release then
     raise "browser module path names Titan release " .. series .. ", not the installed " .. release .. ": " .. relative
@@ -944,7 +976,10 @@ local function browser_module_path(relative: string, series: string, rest: strin
     raise "browser package asset must be inside a package directory: " .. relative
   end
   const legal? = strings.match(base, "^(?:license|notice)(?:[.]([a-z0-9_-]+))?$")
-  local accepted = matches(base, "^.+[.](?:mjs|js|json|d[.]ts|map|txt|md|wasm)$")
+  local accepted = false
+  for i = 1, #browser_assets do
+    if #base > #browser_assets[i] and ends_with(base, browser_assets[i]) then accepted = true end
+  end
   if legal then
     const extension? = legal:group(1)
     accepted = accepted or not extension or
@@ -1067,8 +1102,9 @@ local function open_modules(host: Host, package_dir: string): Modules
   if inspect:exists(module_inventory, "directory") then
     const names = fs.list(tree .. "/" .. module_inventory)
     for i = 1, #names do
-      const rock? = capture(fold(names[i]), "^(.*)[.]paths$")
-      if rock then
+      const name = fold(names[i])
+      if ends_with(name, ".paths") then
+        const rock = strings.sub(name, 1, -7)
         if rock_name(rock) .. ".paths" ~= names[i] then raise "invalid module inventory name: " .. names[i] end
         inspect:exists(module_inventory .. "/" .. names[i], "file")
         const publication = read_publication(tree .. "/" .. module_inventory .. "/" .. names[i])
@@ -1221,7 +1257,11 @@ function publish_module(host: Host, package_dir: string, rock_dir: string)
   end
   const installed = modules.tree .. "/" .. relative
   const staged = staged_files(installed .. "/dist")
-  for i = 1, #staged.paths do module_path(host, staged.paths[i]) end
+  for i = 1, #staged.paths do
+    module_path(host, staged.paths[i])
+    -- Only here: a rock that Titan 0.7.3 let in must still be removable.
+    if below(fold(staged.paths[i]), toolchain) then raise "reserved SDK path: " .. staged.paths[i] end
+  end
   modules:check_staged(staged, installed .. "/dist")
   const previous? = modules.publications[rock]
   modules:preflight(rock, staged.paths)

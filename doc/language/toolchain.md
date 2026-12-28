@@ -318,7 +318,8 @@ Both targets default `TITAN_LINT_FLAGS` to
 | `TITAN_CLANG_RESOURCES` | Override the Clang resource directory (`clang -print-resource-dir`) passed to C-FFI queries and `--c-source` compiles. |
 | `TITAN_LLVM_WORKER`, `TITAN_CLANG_WORKER` | Override the LLVM replay worker (`libexec/titan/0.7/llvm-worker`) and Clang FFI query worker (`libexec/titan/0.7/query`). |
 | `WASI_SDK_PATH` | Active `wasi-sdk` 34 root (`$WASI_SDK_PATH/bin/clang`, `wasm-ld`, `llvm-ar`) for `--target browser`; when set, its `clang` and `wasm-ld` take precedence over `TITAN_CLANG` and `TITAN_LLD`. |
-| `BINARYEN_ROOT`, `WASM_OPT` | Active Binaryen `version_133` root (`$BINARYEN_ROOT/bin/wasm-opt`) or explicit `wasm-opt` executable for `--target browser`. |
+| `BINARYEN_ROOT`, `WASM_OPT` | Active Binaryen `version_134.a` root (`$BINARYEN_ROOT/bin/wasm-opt`) or explicit `wasm-opt` executable for `--target browser`. |
+| `TITAN_OFFLINE` | `1` forbids installing `titan-browser` to [download](installation.md#the-browser-lua-and-sdk) a missing `wasi-sdk` or Binaryen. `titanc` never downloads anything. |
 
 
 ### Flag ordering
