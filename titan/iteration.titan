@@ -15,7 +15,6 @@ foreign import "titan/ffi.h"
 function next<|K, V|>(map: {K: V}, key: K?): (K?, V?)
   -- Implementation notes: doc/implementation/iteration-library.md#next-as-an-audited-lua-stack-operation
   const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
   if ffi.lua_checkstack(L, 3) == 0 then
     raise "cannot reserve Lua stack for map iteration"
   end
@@ -23,11 +22,13 @@ function next<|K, V|>(map: {K: V}, key: K?): (K?, V?)
   ffi.lua_pushtvalue(L, map)
   ffi.lua_pushtvalue(L, key)
   if ffi.lua_next(L, -2) == 0 then
+    ffi.lua_settop(L, top)
     return nil, nil
   end
 
   const next_key: K = ffi.lua_totvalue(L, -2)
   const next_value: V = ffi.lua_totvalue(L, -1)
+  ffi.lua_settop(L, top)
   return next_key, next_value
 end
 
@@ -38,20 +39,23 @@ local function nominal(item: value): (integer, value)
   local raw: foreign TValue = item
   if ffi.lmacro_ttype(raw) ~= ffi.LUA_TUSERDATA then return 0, nil end
   const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
   if ffi.lua_checkstack(L, 4) == 0 then
     raise "cannot reserve Lua stack for map iteration"
   end
 
   ffi.lua_pushtvalue(L, item)
-  if ffi.lua_getmetatable(L, -1) == 0 then return 0, nil end
-  ffi.lua_rawgetp(L, -1, ffi.TITAN_BRAND)
-  if ffi.lua_isinteger(L, -1) == 0 then return 0, nil end
-  const brand = ffi.lua_tointegerx(L, -1, nil) as integer
-  if brand == ffi.TITAN_RECORD or brand == ffi.TITAN_UNION then return brand, nil end
-  if brand ~= ffi.TITAN_INTERFACE then return 0, nil end
-  ffi.lua_getiuservalue(L, -3, 2)
-  return brand, ffi.lua_totvalue(L, -1)
+  local brand = 0
+  local inner: value
+  if ffi.lua_getmetatable(L, -1) ~= 0 then
+    ffi.lua_rawgetp(L, -1, ffi.TITAN_BRAND)
+    if ffi.lua_isinteger(L, -1) ~= 0 then brand = ffi.lua_tointegerx(L, -1, nil) as integer end
+    if brand == ffi.TITAN_INTERFACE then
+      ffi.lua_getiuservalue(L, -3, 2)
+      inner = ffi.lua_totvalue(L, -1)
+    elseif brand ~= ffi.TITAN_RECORD and brand ~= ffi.TITAN_UNION then brand = 0 end
+  end
+  ffi.lua_settop(L, top)
+  return brand, inner
 end
 
 local function wraps(outer: value, inner: value): boolean

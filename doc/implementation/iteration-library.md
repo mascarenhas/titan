@@ -60,7 +60,7 @@ follow-up](ffi-lua-api-followup.md). Its stack ledger is:
 | `ffi.lua_pushtvalue(key)` | Push and root the `K?` control value, including nil. |
 | `lua_next(L, -2)` | Pop the control key; on success push the next key and item, or on exhaustion push nothing. It can raise for an invalid key. |
 | `ffi.lua_totvalue` | Copy each successful raw `TValue` directly into a rigid `K`/`V` local. |
-| deferred `lua_settop` | Restore the saved height on success, exhaustion, return, or a Lua error. |
+| `lua_settop` | Restore the saved height on success and on exhaustion. An error needs none, as explained below. |
 
 The source contains no intermediate `value` casts or dynamic facade. Once `K`
 and `V` erase to `value`, the focused second adjustment pass sees the ordinary
@@ -72,9 +72,11 @@ coder case.
 
 The successful `K` and `V` locals erase to traced `TValue` homes. They remain
 GC-visible after the temporary Lua-stack roots are removed. No pointer into the
-Map or Lua stack survives the operation. An error from `lua_next` crosses the
-generated Titan error boundary, and the enclosing `defer` is the single cleanup
-path rather than a guessed sequence of pops.
+Map or Lua stack survives the operation. `next` runs once for every entry of
+every Map loop, so it does not use `defer`, which would set up a protected call
+each time. An error from `lua_next` can leave extra slots on the stack. Whatever
+catches it restores the height before the enclosing `catch` or `defer` sees the
+stack. See the [stack rules](ffi-lua-api-followup.md) for when this is allowed.
 
 ## Iterator tuple and option lowering
 
@@ -126,7 +128,7 @@ stack ledger is:
 | Operation | Stack effect and obligation |
 | --- | --- |
 | `lmacro_ttype` | Net zero, before any push. Only full userdata goes on. |
-| `lua_gettop`, deferred `lua_settop` | Save and restore the entry height. |
+| `lua_gettop`, `lua_settop` | Save and restore the entry height. Once the slots are reserved, nothing before the restore can raise. |
 | `lua_checkstack(L, 4)` | Reserve the key, its metatable, the brand and the wrapped object. |
 | `ffi.lua_pushtvalue(item)` | Push the key. |
 | `lua_getmetatable` | Push the metatable, if there is one. |

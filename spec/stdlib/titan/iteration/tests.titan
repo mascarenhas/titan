@@ -2,6 +2,7 @@ local test = import "test"
 local gc = import "gc"
 local iteration = import "iteration"
 local support = import "support.common.titan"
+foreign import "lua.h"
 
 -- A literal value crosses an unconstrained generic boundary as its erased
 -- carrier. These helpers deliberately leave a bad value in otherwise precise
@@ -299,4 +300,29 @@ function test_iteration_resumes_only_from_the_same_object(_: test.Context)
   test.assert(step(state, nil) == stored)
   const other: {value: integer} = {[stored] = 1}
   support.assert_raises_contains(function() step(other, item) end, "invalid key to 'next'")
+end
+
+local function stack_height(): integer return ffi.lua_gettop(L) end
+
+-- `next` leaves its error to whoever catches it, so both a `defer` and a
+-- `catch` must find the stack at the same height as after a normal call.
+function test_iteration_errors_leave_no_stack_slots(_: test.Context)
+  const map: {integer: string} = {[1] = "one", [2] = "two"}
+  local cleanups, deferred_height = 0, 0
+  const step = function(key: integer)
+    defer cleanups, deferred_height = cleanups + 1, stack_height()
+    iteration.next<|integer, string|>(map, key)
+  end
+  const start = stack_height()
+  step(1)
+  const usual = deferred_height
+  for i = 1, 1000 do
+    local caught = 0
+    do iteration.next<|integer, string|>(map, 100 + i) catch caught = caught + 1 end
+    test.assert(stack_height() == start, "a caught error left slots on the stack")
+    do step(100 + i) catch caught = caught + 1 end
+    test.assert(stack_height() == start, "an error through defer left slots on the stack")
+    test.assert(deferred_height == usual, "defer ran before the stack was restored")
+    test.assert(caught == 2 and cleanups == i + 1)
+  end
 end
