@@ -20,7 +20,7 @@ In Titan 0.7.0, the browser compiler pipeline lives in:
 * `lib/titan-browser/0.7/target.tpk` (`TPK\1`) + `sdk-files` receipt, built
   from `scripts/abi3.mk` / `scripts/bootstrap_sdk.mjs` and packaged by
   `titan-browser-0.7.3-1.rockspec` (which also installs the decoupled offline
-  `.d.ts` generator `bin/titan-dts-gen` and `titan-compiler/{dts.lua,path.lua,dts/*.lua}`);
+  `.d.ts` generator `bin/titan-dts-gen`);
 * `src/titan-compiler/llvm/` + `src/bridge/{llvm_replay.c,clang.cpp,query.cpp}`:
   emit `wasm32-unknown-wasip1` relocatable objects directly via `TLB\1`/`TLE\2`
   and `TCQ\6`, plus `wasm-exnref` SJLJ flags for C-ABI adapters and `--c-source`;
@@ -47,7 +47,7 @@ In Titan 0.7.0, the browser compiler pipeline lives in:
   `scripts/pack_source_rocks.mjs`, `scripts/lua_browser.sh`, and
   `scripts/browser_imports.lua`: the ABI 3 browser build, target-pack, SDK,
   and source-rock packaging pipeline used by `titan-browser-0.7.3-1.rockspec`
-  (which also installs `bin/titan-dts-gen` and `titan-compiler/dts*.lua`).
+  (which also installs `bin/titan-dts-gen`).
 
 The source label and the target name are both `browser`. `wasm32` is a
 physical ABI and toolchain fact only: it never names a target, an SDK path
@@ -82,9 +82,8 @@ live Wasm toolchain.
 ### Bootstrap order
 
 Both the repository proof (`scripts/bootstrap_stage.mjs`) and the companion
-source rock `titan-browser-0.7.3-1.rockspec` (depending on `lua ~> 5.5`,
-`titan == 0.7.3-1`, `lpeglabel >= 1.6.2`, and `argparse >= 0.7.0`) use the
-same ABI 3 pipeline in `scripts/abi3.mk`, `scripts/abi3_base.mjs`,
+source rock `titan-browser-0.7.3-1.rockspec` (depending on `lua ~> 5.5` and
+`titan == 0.7.3-1`) use the same ABI 3 pipeline in `scripts/abi3.mk`, `scripts/abi3_base.mjs`,
 `scripts/target_pack.mjs`, and `scripts/bootstrap_sdk.mjs`:
 
 1. `scripts/abi3_base.mjs` builds the browser Lua 5.5.1 static archive
@@ -101,7 +100,8 @@ same ABI 3 pipeline in `scripts/abi3.mk`, `scripts/abi3_base.mjs`,
    installation writes `lib/titan-browser/0.7/` (including `build-profile`,
    JavaScript/runner/service assets, `lib/{titan-runtime.a,liblua.a}`,
    `include/`, `sysroot/`, and the `sdk-files` transaction receipt) plus
-   `bin/titan-dts-gen`.
+   `bin/titan-dts-gen`, which `scripts/dts_gen.mjs` compiles with the installed
+   native `titanc`.
 
 The main `titan-0.7.3-1.src.rock` stays completely independent of `wasi-sdk`
 and Binaryen.
@@ -3291,17 +3291,16 @@ User-facing CLI, annotation, and composition reference:
 [Generating typed bindings from `.d.ts`](../language/browser-target.md#generating-typed-bindings-from-dts);
 in-browser compiler integration: [Browser playground bundle](playground-bundle.md).
 
-`titan-compiler/dts.lua`, `titan-compiler/path.lua`, and the seven submodules
-under `titan-compiler/dts/` (`lexer.lua`, `parser.lua`, `jsdoc.lua`,
+`titan-compiler/dts.lua` and the seven submodules under `titan-compiler/dts/` (`lexer.lua`, `parser.lua`, `jsdoc.lua`,
 `naming.lua`, `lower.lua`, `emit_titan.lua`, `emit_js.lua`) form a decoupled,
-pure-Lua compiler pipeline with zero host I/O, zero dependency on the legacy
-0.6 Lua compiler, zero `lfs`, and zero `argparse`. In Titan 0.7.0,
-`titan-browser-0.7.3-1.rockspec` (via `scripts/abi3.mk`'s `install-browser-sdk`
-target) installs `scripts/titan-dts-gen` to `$(INST_BINDIR)/titan-dts-gen`
-and `titan-compiler/{dts.lua,path.lua,dts/*.lua}` under
-`$(INST_LUADIR)/titan-compiler/` (alongside `lpeglabel >= 1.6.2` and
-`argparse >= 0.7.0` rock dependencies), keeping the core `titan-0.7.3-1` rock
-free of Lua compiler dependencies.
+pure-Lua compiler pipeline with zero host I/O. `dtsBundle` in
+`scripts/dts_gen.mjs` joins them into one text, and `tools/dts_bundle.titan` runs
+that text with the private LPegLabel engine as its only library beyond Lua's own.
+Two programs do so: the playground's `titanc.wasm`
+(`tools/playground_dts.browser.titan`), and `titan-dts-gen`
+(`tools/dts_gen.titan`), which carries the text inside. `titan-dts-gen` is
+static on Unix. On Windows, `titan-dts-gen.exe` is `tools/titanc_start.c` and
+starts `titan-dts-gen-driver.exe`, which loads the installed `titan.dll`.
 
 ### Linear-time and browser-Lua-safe invariants
 
@@ -3360,17 +3359,16 @@ and avoids quadratic backtracking:
   `bindingsEnvelope`, `composeBindings`, and frozen `requested*`/`required*`
   host-approval metadata (with `options.allowAmbient` defaulting to `false`).
 
-### CLI host safety (`scripts/titan-dts-gen`)
+### CLI host safety (`tools/dts_gen.titan`)
 
-`scripts/titan-dts-gen` enforces bounded input reads (`MAX_FILE_BYTES`,
+`tools/dts_gen.titan` enforces bounded input reads (`MAX_FILE_BYTES`,
 `MAX_PROJECT_BYTES`), canonicalizes `--out-dir` and every planned output path
-before compilation and again after `mkdir_p` (rejecting symlinked outputs,
+before compilation and again once its directories exist (rejecting symlinked outputs,
 path escapes, input overwrites, and physical destination aliases), classifies
 existing files strictly by their line-1 generator sentinel (`"generated"` vs
 `"user"`), checks byte-for-byte parity in `--check` mode without modifying disk,
-and replaces outputs atomically via a sibling temporary file (`wx` for
-brand-new targets; `uv.fs_mkstemp` when replacing an existing Unix file or
-writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
+and replaces outputs atomically via an exclusively created sibling file, Unix
+`fs_fchmod` permission preservation, and `fs_rename`.
 
 ## Validation
 

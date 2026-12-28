@@ -271,7 +271,7 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
-  `titan-browser` (`titan-browser-0.7.3-1.src.rock`) depends on the matching `titan` release (`titan == 0.7.3-1`) plus `lpeglabel >= 1.6.2` and `argparse >= 0.7.0` (for `titan-dts-gen`), and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
+  `titan-browser` (`titan-browser-0.7.3-1.src.rock`) depends on the matching `titan` release (`titan == 0.7.3-1`), whose `titanc` compiles `titan-dts-gen`, and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
 
 ### Wasm-EH longjmp contract
 
@@ -279,7 +279,7 @@ Browser Lua, Titan's runtime, LLVM-compiled Titan modules, and authored C helper
 
 ### Installing the browser SDK
 
-`luarocks install titan-browser` installs `bin/titan-dts-gen` (and its Lua modules) and publishes the browser SDK pack under `<PREFIX>/lib/titan-browser/0.7/`:
+`luarocks install titan-browser` installs `bin/titan-dts-gen` and publishes the browser SDK pack under `<PREFIX>/lib/titan-browser/0.7/`:
 
 | File | Purpose |
 | --- | --- |
@@ -599,7 +599,7 @@ titan-dts-gen -o src/gen --check canvas.d.ts
 | Option | Purpose |
 | --- | --- |
 | `-o`, `--out-dir DIR` | Output directory (default `.`). Every output path is verified to stay strictly within `DIR` and never overwrite a symlink or input file. |
-| `-m`, `--module NAME` | Explicit portable Titan logical module name (valid only with a single `.d.ts` input). Otherwise derived from the normalized input path stem (excluding `.d.ts`; absolute or `..`-escaping inputs are made relative to the longest common parent directory of all inputs). Portable module names refuse reserved target suffixes (such as `.browser.d.ts`), exact `titan`, and `titan.*`. |
+| `-m`, `--module NAME` | Explicit portable Titan logical module name (valid only with a single `.d.ts` input). Otherwise derived from the normalized input path stem (excluding `.d.ts`; absolute or `..`-escaping inputs are made relative to the longest common parent directory of all inputs, or reduced to their file names if they share none but the root). Portable module names refuse reserved target suffixes (such as `.browser.d.ts`), exact `titan`, and `titan.*`. |
 | `--combined-bindings PATH` | Emit one self-contained `.bindings.mjs` merging all input `.d.ts` files (must resolve beneath `--out-dir`; cannot combine with `--no-js`). |
 | `--no-js` | Emit only `.browser.titan` modules, omitting `.bindings.mjs` files. |
 | `--check` | Verify byte-for-byte parity between generated output and existing files on disk without modifying disk. |

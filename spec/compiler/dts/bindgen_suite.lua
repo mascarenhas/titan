@@ -1,5 +1,5 @@
 -- Standalone pure-Lua port of spec/dts_bindgen_spec.lua (30 tests; zero Busted, zero legacy compiler).
--- Exercises decoupled titan-compiler/dts/*.lua + scripts/titan-dts-gen + real ABI 3 titanc + titan-browser-run (Node + Chromium).
+-- Exercises decoupled titan-compiler/dts/*.lua + the compiled titan-dts-gen + real ABI 3 titanc + titan-browser-run (Node + Chromium).
 return function(H, env)
 local assert = H.assert
 local describe, it, after_each, pending = env.describe, env.it, env.after_each, env.pending
@@ -12,6 +12,7 @@ local REPO = assert(os.getenv("TEST_REPO"), "TEST_REPO required")
 local ABI3 = assert(os.getenv("TITAN_ABI3_PREFIX"), "TITAN_ABI3_PREFIX required")
 local LUA_PREFIX = os.getenv("TITAN_LUA_PREFIX") or ABI3
 local LUA_EXE = LUA_PREFIX .. "/bin/lua"
+local DTS_GEN = os.getenv("TITAN_DTS_GEN") -- only for the CLI group
 local TITANC = ABI3 .. "/bin/titanc"
 local BROWSER_RUN = ABI3 .. "/lib/titan-browser/0.7/titan-browser-run"
 local NODE_BIN = os.getenv("TITAN_NODE") or "node"
@@ -246,12 +247,7 @@ local function cleanup_all()
 end
 
 local function run_dts_gen(cwd, args, env_extra)
-  local init = string.format(
-    "package.path=%q..%q; package.cpath=%q;",
-    REPO .. "/?.lua;" .. REPO .. "/?/init.lua;",
-    LUA_PREFIX .. "/share/lua/5.5/?.lua;" .. LUA_PREFIX .. "/share/lua/5.5/?/init.lua",
-    LUA_PREFIX .. "/lib/lua/5.5/?.so")
-  local argv = { LUA_EXE, "-E", "-e", init, REPO .. "/scripts/titan-dts-gen" }
+  local argv = { DTS_GEN }
   for _, a in ipairs(args) do argv[#argv + 1] = a end
   return H.capture(argv, { cwd = cwd, env = base_tool_env(env_extra) })
 end
@@ -1962,10 +1958,7 @@ describe("titan-dts-gen CLI publication, --check, and safety (W2-D8)", function(
             -- Honor restrictive umask 077 on first creation (no group/other bits!)
             local umask_dir = paths.join(dir, "umask_first")
             files.mkdir(umask_dir)
-            local script_path = paths.join(REPO, "scripts/titan-dts-gen")
-            local cmd = string.format(
-                "umask 077 && %q %q -o %q demo.d.ts",
-                LUA_EXE, script_path, umask_dir)
+            local cmd = string.format("umask 077 && %q -o %q demo.d.ts", DTS_GEN, umask_dir)
             local ures = process.capture({ "/bin/sh", "-c", cmd }, {
                 cwd = dir,
                 stderr_to_stdout = true,
@@ -1973,6 +1966,21 @@ describe("titan-dts-gen CLI publication, --check, and safety (W2-D8)", function(
             })
             assert.equal(0, ures.status, ures.output or ures.diagnostic)
             assert.equal("rw-------", lfs.attributes(paths.join(umask_dir, "demo.browser.titan"), "permissions"))
+
+            -- Inputs that share only the root are named by their files, which can collide.
+            local far = H.temp_dir(dir:match("^/dev/") and "/tmp" or "/dev/shm")
+            temp_dirs[#temp_dirs + 1] = far
+            local far_out = paths.join(dir, "far_out")
+            files.mkdir(far_out)
+            files.write(paths.join(far, "far.d.ts"), "declare function f(): void;\n")
+            files.write(paths.join(far, "demo.d.ts"), "declare function g(): void;\n")
+            local near = paths.join(dir, "demo.d.ts")
+            local far_ok = run_dts_gen(dir, { "-o", far_out, near, paths.join(far, "far.d.ts") })
+            assert.equal(0, far_ok.status, far_ok.output)
+            assert.equal("file", lfs.attributes(paths.join(far_out, "demo.browser.titan"), "mode"))
+            assert.equal("file", lfs.attributes(paths.join(far_out, "far.browser.titan"), "mode"))
+            local far_same = run_dts_gen(dir, { "-o", far_out, near, paths.join(far, "demo.d.ts") })
+            assert.equal(1, far_same.status, far_same.output)
 
             -- W2-C8 R3: Standalone `a/a.d.ts` rejected by CLI, while `-m a` on `a/a.d.ts` succeeds!
             local aa_src = paths.join(dir, "aa_src")

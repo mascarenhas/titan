@@ -14,7 +14,6 @@ on:
     paths:
       - "Makefile"
       - "Makefile.win"
-      - "luarocks.lock"
       - "titan-*.rockspec"
       - "vendor/**"
       - "scripts/check_bundled_deps.lua"

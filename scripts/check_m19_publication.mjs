@@ -3,6 +3,7 @@
 // or: node scripts/check_m19_publication.mjs OUT DRIVER S1_IMAGE LLVM_WORKER LINUX_PACK BROWSER_PACK
 // TITAN_PROVIDER_CHECKER may select a separately built --check-provider
 // compiler for the miniature SDK. By default it uses the supplied driver.
+// TITAN_INSTALLER is a titan-installer, by default the one in TITAN_ROOT.
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -183,7 +184,7 @@ const rockEnv = {HOME: home, XDG_CACHE_HOME: env.XDG_CACHE_HOME,
   // The bootstrap compiler itself still imports the metered 0.6 SDK.
   TITAN_PATH_0_6: join(sdk, 'lib/titan/0.6'), TITAN_LLVM_WORKER: worker,
   M19_CHECKER: resolve(process.env.TITAN_PROVIDER_CHECKER || driver),
-  M19_DRIVER: driver, M19_LINUX: linux, M19_BROWSER: browser,
+  M19_DRIVER: driver, M19_INSTALLER: resolve(process.env.TITAN_INSTALLER || join(sdk, 'bin/titan-installer')), M19_LINUX: linux, M19_BROWSER: browser,
   PATH: [dirname(process.execPath), join(process.env.LLVM_PREFIX, 'bin'), join(process.env.WASI_SDK_PATH, 'bin'),
     '/usr/bin', '/bin'].join(':'), M19_WORKER: worker, WASI_SDK_PATH: process.env.WASI_SDK_PATH,
   WASM_OPT: process.env.WASM_OPT};
@@ -282,7 +283,7 @@ for (const [target, installed] of [[linux, modules], [browser, portable]]) {
   }
   packed.push(...list, `lib/${dir}/0.7/sdk-files`);
 }
-for (const program of ['bin/titanc', 'bin/titanc-driver', 'libexec/titan/0.7/llvm-worker']) {
+for (const program of ['bin/titanc', 'bin/titanc-driver', 'bin/titan-installer', 'libexec/titan/0.7/llvm-worker']) {
   assert(packed.includes(program));
   assert.equal(statSync(join(tree, program)).mode & 0o777, 0o755);
 }

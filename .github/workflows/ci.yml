@@ -227,7 +227,7 @@ jobs:
       - name: Prepare Lua 5.5.1, pinned external rocks, and verified distfiles
         run: |
           set -euo pipefail
-          make lua luarocks luarocks-deps luarocks-browser-deps distfiles \
+          make lua luarocks luarocks-deps distfiles \
             PREFIX="$PREFIX" DISTFILES="$DISTFILES"
           echo "$PREFIX/bin" >> "$GITHUB_PATH"
 

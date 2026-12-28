@@ -194,7 +194,6 @@ function test_abi3_mk_install_copy_only_and_base_requires_lua_source(_: test.Con
       "INST_PREFIX=" .. inst,
       "INST_BINDIR=" .. path.join(inst, "bin"),
       "INST_LIBDIR=" .. path.join(inst, "lib"),
-      "INST_LUADIR=" .. path.join(inst, "lua"),
       targets_to_check[i],
     }, proc.clean_env())
     test.assert(res.code == 0, res.stderr)
@@ -522,7 +521,7 @@ function test_abi3_mk_publishes_provider_pair_and_prefix_uses_combined_image(_: 
   defer proc.remove_tree(dir)
 
   -- L1254: Stage a prepared provider pair into ABI3_OUTPUT/linux/prefix, run actual
-  -- `make -f scripts/abi3.mk install` + `scripts/titan_install.lua publish`, and compare
+  -- `make -f scripts/abi3.mk install` + `titan_install.lua publish`, and compare
   -- bytes against staged providers with zero compiler test source or split providers.
   const stage = path.join(dir, "abi3-stage")
   const staged_prefix = path.join(stage, "linux", "prefix")
@@ -536,6 +535,7 @@ function test_abi3_mk_publishes_provider_pair_and_prefix_uses_combined_image(_: 
   fs.write_file(staged_so, "prepared dynamic provider image\n")
   fs.write_file(staged_tpk, "TPK\1staged-pack")
   fs.write_file(staged_sup, "prepared support module\n")
+  proc.copy_exec(path.join(ap, "bin", "titan-installer"), path.join(staged_prefix, "bin", "titan-installer"))
   fs.write_file(path.join(stage, "linux", "receipt.json"), "{}\n")
 
   const tree = path.join(dir, "tree")
@@ -554,14 +554,11 @@ function test_abi3_mk_publishes_provider_pair_and_prefix_uses_combined_image(_: 
   test.assert(fs.read_file(path.join(tree, "lib", "lua", "5.5", "titan.so")) == "prepared support module\n")
   test.assert(fs.lstat(path.join(priv, "titan-sdk", "lib", "lua", "5.5", "titan.so")) == nil)
 
+  -- The hook of the rock. It must not need any Lua module.
   const pub = proc.spawn_capture(path.join(lp, "bin", "lua"), {
-    "-E", path.join(priv, "installer", "titan_install.lua"),
+    path.join(priv, "installer", "titan_install.lua"),
     "publish", priv, tree, lp, path.join(lp, "bin", "luarocks"),
-  }, proc.clean_env({
-    ["LUA_PATH_5_5"] = path.join(lp, "share", "lua", "5.5", "?.lua") .. ";" ..
-                       path.join(lp, "share", "lua", "5.5", "?", "init.lua"),
-    ["LUA_CPATH_5_5"] = path.join(lp, "lib", "lua", "5.5", "?.so"),
-  }), dir)
+  }, proc.clean_env({["LUA_PATH_5_5"] = "", ["LUA_CPATH_5_5"] = ""}), dir)
   test.assert(pub.code == 0, pub.stdout .. pub.stderr)
   test.assert(fs.read_file(path.join(tree, "lib", "titan", "0.7", "titan.a")) == fs.read_file(staged_a))
   test.assert(fs.read_file(path.join(tree, "lib", "titan", "0.7", "titan.so")) == fs.read_file(staged_so))
@@ -586,8 +583,6 @@ function test_abi3_mk_publishes_provider_pair_and_prefix_uses_combined_image(_: 
   test.assert(lr_bin.code == 0 and strings.find(lr_bin.stdout, path.join(lp, "bin")) ~= nil, lr_bin.stdout)
   const lr_list = proc.spawn_capture(luarocks, {"--tree", lp, "list", "--porcelain"}, lr_env, dir)
   test.assert(lr_list.code == 0, lr_list.stderr)
-  test.assert(strings.find(lr_list.stdout, "luafilesystem\t", 1, true) ~= nil, lr_list.stdout)
-  test.assert(strings.find(lr_list.stdout, "luv\t", 1, true) ~= nil, lr_list.stdout)
   if fs.lstat(path.join(lp, "lib", "luarocks", "rocks-5.5", "titan", "0.7.3-1")) ~= nil then
     test.assert(strings.find(lr_list.stdout, "titan\t0.7.3-1\t", 1, true) ~= nil, lr_list.stdout)
   end

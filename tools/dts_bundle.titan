@@ -1,0 +1,106 @@
+--- Runs the trusted pure-Lua `.d.ts` generator, `titan-compiler/dts*.lua`, for
+-- titan-dts-gen and for the browser playground. `scripts/dts_gen.mjs` joins its
+-- modules into one text. It gets an `_ENV` with the base, math, string, table and
+-- utf8 libraries and the private LPegLabel of `titan_lpeglabel_open`, without
+-- `io`, `os`, `debug` or `titan.lua`. That restricts accidental access by our own
+-- code; it is NOT a sandbox for untrusted Lua.
+foreign import "lua.h"
+foreign import "lauxlib.h"
+foreign import "stddef.h"
+foreign import "titan/ffi.h"
+foreign import "titan_lpeglabel.h"
+
+local const safe_globals: const {string} = {
+  "assert", "error", "ipairs", "next", "pairs", "pcall", "select",
+  "setmetatable", "getmetatable", "tonumber", "tostring", "type", "xpcall",
+  "math", "string", "table", "utf8",
+}
+
+--- The text of an error that Lua raised.
+function error_text(err: value): string
+  if err is string then return err as string end
+  return "dts bundle runtime error"
+end
+
+-- Trusted raw Lua boundary: push the private LPegLabel C loader and copy it
+-- into a traced Titan `value` before restoring the Lua stack.
+-- Stack effect: net 0 (snapshots `top`, reserves +2, max height +1, restores
+-- `top` via `defer`). May allocate one C closure; never yields or calls Lua.
+local function lpeg_opener(): (value, string?)
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 2) == 0 then
+    return nil, "cannot reserve Lua stack for LPegLabel loader"
+  end
+  ffi.lua_pushcclosure(L, ffi.titan_lpeglabel_open, 0)
+  return ffi.lua_totvalue(L, -1), nil
+end
+
+-- Trusted raw Lua boundary: build a minimal pure-Lua `_ENV` with `lpeg_table`,
+-- compile `bundle_lua` strictly as text (`"t"` mode, rejecting bytecode), bind
+-- `_ENV` as upvalue 1, and copy the compiled chunk into a traced Titan `value`.
+-- Stack effect: net 0 (snapshots `top`, reserves +6, max height +3:
+-- `[env, chunk, env_copy]`, restores `top` via `defer`). Does not execute Lua.
+local function compile_bundle(bundle_lua: string, lpeg_table: value): (value, string?)
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 6) == 0 then
+    return nil, "cannot reserve Lua stack for dts bundle"
+  end
+
+  -- Stack: +1 (`env`)
+  ffi.lua_createtable(L, 0, (#safe_globals + 2) as foreign int)
+  for i = 1, #safe_globals do
+    const name = safe_globals[i]
+    ffi.lua_getglobal(L, name)  -- +1 (height +2)
+    ffi.lua_setfield(L, -2, name) -- -1 (height +1)
+  end
+  ffi.lua_pushvalue(L, -1) -- +1 (height +2)
+  ffi.lua_setfield(L, -2, "_G") -- -1 (height +1)
+
+  ffi.lua_pushtvalue(L, lpeg_table) -- +1 (height +2)
+  ffi.lua_setfield(L, -2, "__titan_lpeglabel") -- -1 (height +1)
+
+  -- Compile trusted Lua source text-only ("t" refuses binary bytecode).
+  -- Stack on LUA_OK: +1 (`chunk`, height +2); on error: +1 (`errmsg`, height +2).
+  const load_status = ffi.luaL_loadbufferx(
+      L, bundle_lua, #bundle_lua as foreign size_t, "=(dts-bundle)", "t")
+  if load_status ~= ffi.LUA_OK then
+    return nil, "invalid dts bundle: " .. error_text(ffi.lua_totvalue(L, -1))
+  end
+
+  -- Bind `env` as upvalue 1 of `chunk` (consumes `env_copy`, height returns to +2).
+  ffi.lua_pushvalue(L, -2) -- +1 (height +3)
+  if ffi.lua_setupvalue(L, -2, 1) == nil then
+    return nil, "dts bundle has no environment upvalue"
+  end
+  return ffi.lua_totvalue(L, -1), nil
+end
+
+--- Run the text of a bundle and return the value that it returns.
+function load(bundle_lua: string): (value, string?)
+  const raw_opener, open_err? = lpeg_opener()
+  if open_err then return nil, open_err end
+  if not (raw_opener is function (): value) then
+    return nil, "LPegLabel loader is not callable"
+  end
+  const opener = raw_opener as function (): value
+  local lpeg_table: value = nil
+  do
+    lpeg_table = opener()
+  catch
+    return nil, "cannot initialize LPegLabel for dts bundle: " .. error_text(error)
+  end
+
+  const raw_chunk, compile_err? = compile_bundle(bundle_lua, lpeg_table)
+  if compile_err then return nil, compile_err end
+  if not (raw_chunk is function (): value) then
+    return nil, "compiled dts bundle is not callable"
+  end
+  const init_chunk = raw_chunk as function (): value
+  do
+    return init_chunk(), nil
+  catch
+    return nil, "dts bundle failed to initialize: " .. error_text(error)
+  end
+end

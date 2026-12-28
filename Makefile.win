@@ -104,7 +104,7 @@ COMPILER_ROOTS := $(addprefix titan-compiler.,$(COMPILER_MODULES))
 
 .PHONY: help lua-source lua-source-check lua-build lua lua-check toolchain-check \
 	libbacktrace native-source native native-source-check native-check \
-	luarocks compiler-deps browser-deps distfiles sqlite3-sources compiler all install check-rocks-tree \
+	luarocks compiler-deps distfiles sqlite3-sources compiler all install check-rocks-tree \
 	compiler-lint compiler-test-build compiler-test-run compiler-test \
 	titan-stdlib-test-build titan-stdlib-test-run titan-stdlib-test windows-stdlib-test-native \
 	$(TITAN_WINDOWS_COVERAGE_GOALS) rock-test test FORCE
@@ -116,7 +116,7 @@ help:
 	@echo '  luarocks                 install standalone LuaRocks into PREFIX'
 	@echo '  libbacktrace             build and install pinned static Windows libbacktrace'
 	@echo '  native                   build and install Windows 5-DLL native SDK (libuv/llhttp/sqlite3/OpenSSL)'
-	@echo '  compiler-deps            install LuaRocks runtime dependencies for titan-$(TITAN_ROCK_VERSION).rockspec'
+	@echo '  compiler-deps            install the Lua rocks that development scripts and tests use'
 	@echo '  all                      build the Windows ABI 3 SDK via scripts/abi3.mk'
 	@echo '  install                  stage or publish the Windows ABI 3 SDK'
 	@echo '  compiler                 build and install titan-$(TITAN_ROCK_VERSION).rockspec with LuaRocks'
@@ -259,18 +259,6 @@ compiler-deps: luarocks
 	  --tree=$(call quote,$(call WIN_PATH,$(PREFIX))) install luv 1.53.0-1 \
 	  CC=$(call quote,$(CC)) LD=$(call quote,$(CC)) AR=$(call quote,$(AR)) RANLIB=$(call quote,$(RANLIB))
 
-browser-deps: luarocks
-	env -u MSYS2_ARG_CONV_EXCL \
-	  LUAROCKS_CONFIG=$(call quote,$(call WIN_PATH,$(LUAROCKS_CONFIG))) \
-	  $(call quote,$(LUAROCKS)) --lua-version=5.5 \
-	  --tree=$(call quote,$(call WIN_PATH,$(PREFIX))) install lpeglabel 1.6.2-1 \
-	  CC=$(call quote,$(CC)) LD=$(call quote,$(CC)) AR=$(call quote,$(AR)) RANLIB=$(call quote,$(RANLIB))
-	env -u MSYS2_ARG_CONV_EXCL \
-	  LUAROCKS_CONFIG=$(call quote,$(call WIN_PATH,$(LUAROCKS_CONFIG))) \
-	  $(call quote,$(LUAROCKS)) --lua-version=5.5 \
-	  --tree=$(call quote,$(call WIN_PATH,$(PREFIX))) install argparse 0.7.2-1 \
-	  CC=$(call quote,$(CC)) LD=$(call quote,$(CC)) AR=$(call quote,$(AR)) RANLIB=$(call quote,$(RANLIB))
-
 compiler: luarocks
 	env -u MSYS2_ARG_CONV_EXCL \
 	  LUAROCKS_CONFIG=$(call quote,$(call WIN_PATH,$(LUAROCKS_CONFIG))) \
@@ -351,12 +339,12 @@ compiler-lint:
 	TITAN_PATH_0_7=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX)/lib/titan/0.7)) \
 	$(call quote,$(PREFIX)/bin/titanc.exe) -q --lint $(TITAN_LINT_FLAGS) \
 	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,tools)) \
-	  $(COMPILER_ROOTS) titanc || status=1; \
+	  -I $(call quote,$(call BROWSER_NATIVE_PATH,vendor/lpeglabel)) $(COMPILER_ROOTS) titanc titan_installer dts_gen || status=1; \
 	TITAN_ROOT=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \
 	TITAN_PATH_0_7=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX)/lib/titan/0.7)) \
 	$(call quote,$(PREFIX)/bin/titanc.exe) -q --lint $(TITAN_LINT_FLAGS) --test \
 	  $(TITAN_COMPILER_TEST_INCLUDES) \
-	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan)) \
+	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan);$(call BROWSER_NATIVE_PATH,tools)) \
 	  --test-dir $(call quote,$(call BROWSER_NATIVE_PATH,spec/compiler/titan/compiler_tests)) || status=1; \
 	test "$$status" = 0
 
@@ -377,7 +365,7 @@ compiler-browser-lint:
 	  $(COMPILER_ROOTS) titanc_runner || status=1; \
 	$(BROWSER_SDK_ENV) $(call quote,$(PREFIX)/bin/titanc.exe) -q --lint $(TITAN_LINT_FLAGS) --target browser --test \
 	  $(TITAN_COMPILER_TEST_INCLUDES) \
-	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan)) \
+	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan);$(call BROWSER_NATIVE_PATH,tools)) \
 	  --test-dir $(call quote,$(call BROWSER_NATIVE_PATH,spec/compiler/titan/compiler_tests)) || status=1; \
 	test "$$status" = 0
 
@@ -390,7 +378,7 @@ compiler-test-build: compiler-test-inventory
 	$(call quote,$(PREFIX)/bin/titanc.exe) --output $(call quote,$(call BROWSER_NATIVE_PATH,$(TITAN_COMPILER_TEST_BUILD_DIR))) \
 	  --test --incremental -j$(TITAN_JOBS) \
 	  $(TITAN_COMPILER_TEST_INCLUDES) \
-	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan)) \
+	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan);$(call BROWSER_NATIVE_PATH,tools)) \
 	  --test-dir $(call quote,$(call BROWSER_NATIVE_PATH,spec/compiler/titan/compiler_tests)) \
 	  $(TITAN_COMPILER_TEST_PORTABLE_EXCLUDES) \
 	  --exe $(call quote,$(call BROWSER_NATIVE_PATH,$(TITAN_COMPILER_TEST_EXECUTABLE)))
@@ -442,6 +430,7 @@ TITAN_TEST_NATIVE_INPUT_DIR = $(TITAN_TEST_BUILD_DIR)/cwd/spec/fixtures/stdlib/n
 windows-stdlib-test-native: spec/support/build_windows_stdlib_native.sh \
 		$(call make_path,$(TITAN_TEST_NATIVE_INPUT_DIR)/os_process_host_child.c) \
 		$(call make_path,$(TITAN_TEST_NATIVE_INPUT_DIR)/os_process_host_child_windows.h) \
+		$(call make_path,$(TITAN_TEST_NATIVE_INPUT_DIR)/titan_test_module.c) \
 		$(call make_path,$(TITAN_TEST_NATIVE_INPUT_DIR)/windows_test_supervisor.c) \
 		$(call make_path,$(TITAN_TEST_BUILD_DIR)/native-flags.config)
 	bash spec/support/build_windows_stdlib_native.sh $(call quote,$(TITAN_TEST_BUILD_DIR))

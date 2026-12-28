@@ -1,8 +1,0 @@
-return {
-   dependencies = {
-      argparse = "0.7.2-1",
-      lpeglabel = "1.6.2-1",
-      luafilesystem = "1.9.0-1",
-      luv = "1.53.0-1"
-   },
-}

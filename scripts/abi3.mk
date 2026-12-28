@@ -24,6 +24,7 @@ else
   endif
   ABI3_SUPPORT_EXT := $(if $(filter windows,$(ABI3_NATIVE_LABEL)),dll,so)
 endif
+ABI3_EXE := $(if $(filter windows,$(ABI3_NATIVE_LABEL)),.exe)
 
 .PHONY: all browser-sdk install install-browser-sdk bootstrap-full bootstrap-check bootstrap-update
 all: label := $(ABI3_NATIVE_LABEL)
@@ -31,6 +32,9 @@ browser-sdk: label := browser
 all browser-sdk:
 	@test -n "$(SEED_SHA256)" || { echo 'Missing seed lock: use a verified source rock or make bootstrap-full' >&2; exit 1; }
 	rm -rf "$(ABI3_OUTPUT)/$(label)"
+	@if test "$(label)" = browser; then \
+	  ROCKS_TREE="$(ROCKS_TREE)" PREFIX="$(PREFIX)" "$(TITAN_NODE)" scripts/dts_gen.mjs "$(ABI3_OUTPUT)/dts-gen"; \
+	fi
 	PREFIX="$(PREFIX)" LUA="$(ROCK_LUA)" TITAN_DISTFILES="$(DISTFILES)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
 
 install: label := $(ABI3_NATIVE_LABEL)
@@ -47,11 +51,13 @@ install install-browser-sdk:
 	  mv "$(INST_PREFIX)/titan-sdk/lib/lua/5.5/titan.$(ABI3_SUPPORT_EXT)" "$(INST_LIBDIR)/titan.$(ABI3_SUPPORT_EXT)"; \
 	  rmdir "$(INST_PREFIX)/titan-sdk/lib/lua/5.5" "$(INST_PREFIX)/titan-sdk/lib/lua"; \
 	else \
-	  set -e; test -n "$(INST_BINDIR)" && test -n "$(INST_LUADIR)"; \
-	  mkdir -p "$(INST_BINDIR)" "$(INST_LUADIR)/titan-compiler/dts"; \
-	  install -m 0755 scripts/titan-dts-gen "$(INST_BINDIR)/titan-dts-gen"; \
-	  install -m 0644 titan-compiler/dts.lua titan-compiler/path.lua "$(INST_LUADIR)/titan-compiler/"; \
-	  install -m 0644 titan-compiler/dts/*.lua "$(INST_LUADIR)/titan-compiler/dts/"; \
+	  set -e; test -n "$(INST_BINDIR)"; \
+	  mkdir -p "$(INST_BINDIR)"; \
+	  install -m 0755 "$(ABI3_OUTPUT)/dts-gen/titan-dts-gen$(ABI3_EXE)" "$(INST_BINDIR)/"; \
+	  if test -n "$(ABI3_EXE)"; then \
+	    mkdir -p "$(INST_PREFIX)/titan-sdk/bin"; \
+	    install -m 0755 "$(ABI3_OUTPUT)/dts-gen/titan-dts-gen-driver.exe" "$(INST_PREFIX)/titan-sdk/bin/"; \
+	  fi; \
 	fi
 	install -m 0644 THIRD_PARTY_NOTICES.md LICENSE "$(INST_PREFIX)/"
 

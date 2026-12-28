@@ -65,8 +65,8 @@ function commands(root, env) {
   };
 }
 
-// Lua and LuaRocks themselves precede the Lua mirror verifier. Admit only
-// these three pinned bootstrap inputs until the new Lua can load lfs.
+// The historical S0 needs a mirror of its rocks, and LuaFileSystem to make it. The
+// rocks of this release need no other rock, so anything else gets an empty server.
 function prepare(root, distfiles, historical) {
   const prefix = dir(join(root, 'prefix'));
   const env = environment(root, historical);
@@ -89,7 +89,6 @@ function prepare(root, distfiles, historical) {
     return out;
   };
   const rock = admit('titan-0.6.7-1.src.rock', root);
-  const lfs = admit('luafilesystem-1.9.0-1.src.rock', root);
   const tools = dir(join(root, 'tools'));
   run('unzip', ['-q', rock, 'titan/*', '-x', 'titan/*/.git', '-d', tools]);
   const tree = join(tools, 'titan');
@@ -97,13 +96,16 @@ function prepare(root, distfiles, historical) {
   run('make', ['-C', tree, `-j${jobs}`, `PREFIX=${prefix}`, `ROCKS_TREE=${prefix}`, 'LUA_PLATFORM=linux', 'luarocks']);
   const flags = ['--lua-version', '5.5', '--lua-dir', prefix, '--tree', prefix];
   const rocks = bin(prefix, 'luarocks');
-  run(rocks, [...flags, '--only-server', pathToFileURL(dir(join(root, 'empty'))).href,
-    'install', lfs, '--deps-mode=one', '--no-doc'], env.TMPDIR);
   const mirror = join(root, 'mirror');
-  run(bin(prefix, 'lua'), ['-E', resolve('scripts/bootstrap_mirror.lua'), distfiles, mirror]);
+  if (historical) {
+    const lfs = admit('luafilesystem-1.9.0-1.src.rock', root);
+    run(rocks, [...flags, '--only-server', pathToFileURL(dir(join(root, 'empty'))).href,
+      'install', lfs, '--deps-mode=one', '--no-doc'], env.TMPDIR);
+    run(bin(prefix, 'lua'), ['-E', resolve('scripts/bootstrap_mirror.lua'), distfiles, mirror]);
+  } else dir(mirror);
   run(bin(prefix, 'luarocks-admin'), ['make_manifest', mirror, '--deps-mode=one']);
   const server = pathToFileURL(mirror).href;
-  const files = ['bin/lua', 'bin/luarocks', 'lib/liblua.a', 'src/lua-5.5.1/lobject.h', 'lib/lua/5.5/lfs.so'];
+  const files = ['bin/lua', 'bin/luarocks', 'lib/liblua.a', 'src/lua-5.5.1/lobject.h'];
   if (historical) {
     const bundle = join(distfiles, 'libbacktrace.bundle');
     assert(lstatSync(bundle).isFile(), 'expected an ordinary historical libbacktrace bundle');
@@ -115,16 +117,16 @@ function prepare(root, distfiles, historical) {
       `${key}_URL=${pathToFileURL(join(distfiles, `${stem}.tar.gz`)).href}`)].join(' ');
     run(rocks, [...flags, '--only-server', server, 'install', 'titan-browser', '0.6.7-1', '--deps-mode=one'], env.TMPDIR);
     assert.equal(realpathSync(run(bin(prefix, 'titanc'), ['--print-root'], root, true)), prefix);
-    files.push('bin/titanc', 'lib/titan/0.6/titan.a', 'lib/titan/0.6/titan.so', 'lib/lua/5.5/titan.so',
+    files.push('lib/lua/5.5/lfs.so', 'bin/titanc', 'lib/titan/0.6/titan.a', 'lib/titan/0.6/titan.so', 'lib/lua/5.5/titan.so',
       'lib/titan-browser/0.6/titan.a', 'lib/browser/liblua.a', 'lib/browser/liblua-config.txt');
   }
-  const packages = run(rocks, [...flags, 'list', '--porcelain'], root, true).split('\n');
+  const packages = run(rocks, [...flags, 'list', '--porcelain'], root, true).split('\n').filter(Boolean);
   const installed = packages.map(line => line.split('\t').slice(0, 2).join('-')).sort();
   const expected = readdirSync(mirror).filter(name => name.endsWith('.src.rock')).map(name => name.slice(0, -9)).sort();
-  assert.deepEqual(installed, historical ? expected : ['luafilesystem-1.9.0-1']);
+  assert.deepEqual(installed, expected);
   run(bin(prefix, 'lua'), ['-E', '-e', `
     assert(_VERSION == 'Lua 5.5')
-    for _, name in ipairs(${historical ? "{'lfs','luv','titan','lpeglabel','inspect','argparse','titan-compiler.driver'}" : "{'lfs'}"}) do
+    for _, name in ipairs(${historical ? "{'lfs','luv','titan','lpeglabel','inspect','argparse','titan-compiler.driver'}" : '{}'}) do
       local path = package.searchpath(name, package.path) or assert(package.searchpath(name, package.cpath))
       assert(path:sub(1, #arg[1] + 1) == arg[1] .. '/', name .. ': ' .. path)
       assert(require(name))
@@ -184,14 +186,9 @@ export async function verifyProof(root, expected) {
 }
 
 // The historical SDK is not a host service or target input after S1. Use a
-// fresh Lua + LuaRocks pair for manifest generation and real post-installation.
+// fresh Lua + LuaRocks pair to test the SDK with and for real post-installation.
 function hostLua(root, distfiles) {
-  const prefix = prepare(root, distfiles, false);
-  const env = environment(root, false);
-  env.PATH = `${bin(prefix, '')}:${basePath}`;
-  commands(root, env)(bin(prefix, 'luarocks'), ['--lua-version', '5.5', '--lua-dir', prefix, '--tree', prefix,
-    '--only-server', pathToFileURL(join(root, 'mirror')).href, 'install', 'luv', '1.53.0-1', '--deps-mode=one'], env.TMPDIR);
-  return prefix;
+  return prepare(root, distfiles, false);
 }
 
 async function prove(work, distfiles, image, sourceHash) {
@@ -238,15 +235,19 @@ async function prove(work, distfiles, image, sourceHash) {
     assert.deepEqual(result.producer, producer);
     const prefix = join(root, 'prefix');
     assert.deepEqual(snapshot(prefix), result.files, 'SDK changed before publication');
+    if (browser) verifySeed(join(root, 'bundle'), join(root, 'manifest.json'), result.manifest);
+    // Publish with the installer of this SDK, or of the native one that built it.
+    // W2 and W3 come before there is one.
+    const installer = browser ? producer.native && bin(producer.native, 'titan-installer') : bin(prefix, 'titan-installer');
+    if (!installer) return {root, prefix, result};
     const sdk = dir(join(root, 'installed'));
     const owner = dir(join(root, 'package', browser ? 'titan-browser' : 'titan', '0.7.3-1'));
     cpSync(prefix, join(owner, 'titan-sdk'), {recursive: true});
-    run(lua, ['-E', 'scripts/titan_install.lua', 'publish', owner, sdk, tools, bin(tools, 'luarocks')], src);
+    run(installer, ['publish', owner, sdk, tools, bin(tools, 'luarocks')], src);
     const list = `lib/${browser ? 'titan-browser' : 'titan'}/0.7/sdk-files`;
     assert.deepEqual(snapshot(sdk).filter(file => file.name !== list), result.files, 'publication differs from staged SDK');
-    if (browser) verifySeed(join(root, 'bundle'), join(root, 'manifest.json'), result.manifest);
-    else assert.equal(run(bin(sdk, 'titanc'), ['--print-root'], root, true), sdk);
-    return {root, sdk, result};
+    if (!browser) assert.equal(run(bin(sdk, 'titanc'), ['--print-root'], root, true), sdk);
+    return {root, prefix, sdk, result};
   };
   const equal = (a, b, browser) => {
     if (browser) {
@@ -254,7 +255,7 @@ async function prove(work, distfiles, image, sourceHash) {
       assert.equal(a.result.manifest, b.result.manifest, 'different W manifests');
     }
     compareTrees(join(a.root, 'providers'), join(b.root, 'providers'));
-    compareTrees(a.sdk, b.sdk);
+    compareTrees(a.prefix, b.prefix);
     assert.deepEqual(a.result.providers, b.result.providers, 'provider owners or ordered object plan changed');
     assert.equal(a.result.abi, b.result.abi);
     assert.equal(a.result.baseKey, b.result.baseKey);

@@ -1,0 +1,1357 @@
+--- Publishes the Titan SDK, and module rocks built with it, from the private
+-- directory of a LuaRocks package into its installation tree, and removes them.
+-- Paths use slashes on every platform. A check that fails raises a string.
+local async = import "async"
+local fs = import "fs"
+local iteration = import "iteration"
+local os = import "os"
+local strings = import "string"
+local uv = import "uv"
+
+--- What the installer needs from its platform.
+record Host
+  const windows: boolean
+  -- Run a program without a shell. Returns its exit status and, if the last
+  -- argument asks to capture it, what it wrote to stdout.
+  const run: function(string, {string}, boolean): (integer, string)
+end
+
+local const release = "0.7"
+local const native_pack = "lib/titan/0.7"
+local const browser_pack = "lib/titan-browser/0.7"
+local const rocks_directory = "lib/luarocks/rocks-5.5"
+local const module_inventory = "lib/titan/.module-rocks"
+local const module_marker = "titan-module-published"
+
+-- Files
+
+local function starts_with(text: string, prefix: string): boolean
+  return strings.sub(text, 1, #prefix) == prefix
+end
+
+local function ends_with(text: string, suffix: string): boolean
+  return #text >= #suffix and strings.sub(text, #text - #suffix + 1) == suffix
+end
+
+-- An expression can run out of room to backtrack after 400 characters, if a
+-- repetition in it also matches what follows. Use these two for names, not for
+-- files or for paths of any length.
+local function matches(text: string, expression: string): boolean
+  return strings.match(text, expression) ~= nil
+end
+
+local function capture(text: string, expression: string): string?
+  const found? = strings.match(text, expression)
+  if found then return found:group(1) end
+  return nil
+end
+
+-- The part of `path` below `directory`.
+local function below(path: string, directory: string): string?
+  if starts_with(path, directory .. "/") then return strings.sub(path, #directory + 2) end
+  return nil
+end
+
+local function parent(path: string): string?
+  local slash = #path - 1
+  while slash > 0 and strings.byte(path, slash) ~= 47 do slash = slash - 1 end
+  if slash <= 0 or strings.byte(path, -1) == 47 then return nil end
+  return strings.sub(path, 1, slash - 1)
+end
+
+local function fold(name: string): string
+  return strings.lower(name)
+end
+
+local function attempt(operation: function(uv.fs_t): integer): integer
+  const request = uv.fs_t()
+  const status = operation(request)
+  uv.fs_req_cleanup(request)
+  return status
+end
+
+local function check(status: integer, path: string)
+  if status < 0 then raise path .. ": " .. uv.strerror(status) end
+end
+
+local function lstat(path: string): uv.stat_t?
+  const request = uv.fs_t()
+  const status = uv.fs_lstat(nil, request, path)
+  local result: uv.stat_t? = nil
+  if status == 0 then result = uv.fs_get_statbuf(request) end
+  uv.fs_req_cleanup(request)
+  if status ~= uv.ENOENT and status ~= uv.ENOTDIR then check(status, path) end
+  return result
+end
+
+local function kind_of(stat: uv.stat_t?): string?
+  if not stat then return nil end
+  const kind = stat.st_mode & 0xf000
+  if kind == 0x4000 then return "directory" end
+  if kind == 0x8000 then return "file" end
+  if kind == 0xa000 then return "link" end
+  return "other"
+end
+
+local function kind(path: string): string?
+  return kind_of(lstat(path))
+end
+
+-- An ordinary file that nobody else holds a hard link to.
+local function regular(stat: uv.stat_t?): boolean
+  return stat ~= nil and kind_of(stat) == "file" and stat.st_nlink == 1
+end
+
+local function unlink(path: string): integer
+  return attempt(function(request: uv.fs_t): integer return uv.fs_unlink(nil, request, path) end)
+end
+
+local function rmdir(path: string): integer
+  return attempt(function(request: uv.fs_t): integer return uv.fs_rmdir(nil, request, path) end)
+end
+
+local function rename(from: string, to: string): integer
+  return attempt(function(request: uv.fs_t): integer return uv.fs_rename(nil, request, from, to) end)
+end
+
+local function mkdir(path: string)
+  const found? = fs.stat(path)
+  if found and found.kind == "directory" then return end
+  const outer? = parent(path)
+  if outer and outer ~= "" then mkdir(outer) end
+  check(attempt(function(request: uv.fs_t): integer return uv.fs_mkdir(nil, request, path, 511) end), path)
+end
+
+local function temporary_directory(prefix: string): string
+  const request = uv.fs_t()
+  const status = uv.fs_mkdtemp(nil, request, prefix .. "XXXXXX")
+  local created: string? = nil
+  if status >= 0 then created = uv.fs_get_path(request) end
+  uv.fs_req_cleanup(request)
+  check(status, prefix)
+  return created or prefix
+end
+
+local function remove_tree(path: string)
+  const found? = kind(path)
+  if not found then return end
+  if found == "directory" then
+    const names = fs.list(path)
+    for i = 1, #names do remove_tree(path .. "/" .. names[i]) end
+    check(rmdir(path), path)
+  else check(unlink(path), path) end
+end
+
+local function sort(items: {string})
+  for i = 2, #items do
+    const item = items[i]
+    local j = i - 1
+    while j >= 1 and item < items[j] do
+      items[j + 1] = items[j]
+      j = j - 1
+    end
+    items[j + 1] = item
+  end
+end
+
+local function list_files(root: string, relative: string, result: {string})
+  const names = fs.list(relative == "" and root or root .. "/" .. relative)
+  for i = 1, #names do
+    const child = relative == "" and names[i] or relative .. "/" .. names[i]
+    const found? = kind(root .. "/" .. child)
+    if found == "directory" then list_files(root, child, result)
+    else
+      if found ~= "file" then raise "payload is not an ordinary file: " .. child end
+      result[#result + 1] = child
+    end
+  end
+end
+
+local function files(root: string): {string}
+  const result: {string} = {}
+  list_files(root, "", result)
+  sort(result)
+  return result
+end
+
+-- Remove the directories of `paths` that are empty now, innermost first.
+local function prune(destination: string, paths: {string})
+  const seen: {string: boolean}, ordered: {string} = {}, {}
+  local deepest = 0
+  for i = 1, #paths do
+    local directory? = parent(paths[i])
+    while directory and not seen[directory] do
+      seen[directory] = true
+      ordered[#ordered + 1] = directory
+      if #directory > deepest then deepest = #directory end
+      directory = parent(directory)
+    end
+  end
+  sort(ordered)
+  -- A directory sorts before everything inside it.
+  for i = #ordered, 1, -1 do
+    const path = destination .. "/" .. ordered[i]
+    if kind(path) == "directory" then rmdir(path) end
+  end
+end
+
+local function write_atomic(path: string, data: string, mode: integer?)
+  const staging = temporary_directory(path .. ".tmp-")
+  const staged = staging .. "/data"
+  defer do unlink(staged); rmdir(staging) end
+  fs.write_file(staged, data)
+  if mode then
+    check(attempt(function(request: uv.fs_t): integer return uv.fs_chmod(nil, request, staged, mode) end), staged)
+  end
+  check(rename(staged, path), path)
+end
+
+-- Copy bytes and times to a new file, with the permissions of a published one.
+local function copy_new(host: Host, source: string, target: string, executable: boolean)
+  const stat? = lstat(source)
+  if not stat or not regular(stat) then raise "SDK input is not an ordinary file: " .. source end
+  check(attempt(function(request: uv.fs_t): integer
+    return uv.fs_copyfile(nil, request, source, target, 0)
+  end), source)
+  if not host.windows then
+    check(attempt(function(request: uv.fs_t): integer
+      return uv.fs_chmod(nil, request, target, executable and 493 or 420)
+    end), target)
+  end
+  check(attempt(function(request: uv.fs_t): integer
+    return uv.fs_utime(nil, request, target, stat.st_atim.tv_sec as float, stat.st_mtim.tv_sec as float)
+  end), target)
+end
+
+-- Install one file of a module. Never truncate the old one: another process may
+-- have it mapped. It also stays intact if copying fails.
+local function copy(host: Host, source: string, destination: string, executable: boolean)
+  const directory = parent(destination) or "."
+  mkdir(directory)
+  const existing? = kind(destination)
+  if existing and existing ~= "file" then
+    raise "installation destination is not an ordinary file: " .. destination
+  end
+  const staging = temporary_directory(directory .. "/.titan-install-")
+  const staged = staging .. "/payload"
+  defer do unlink(staged); rmdir(staging) end
+  copy_new(host, source, staged, executable)
+  check(rename(staged, destination), destination)
+end
+
+local function slash(host: Host, path: string): string
+  if host.windows then return strings.gsub(path, [[\\]], function(_: string): string return "/" end) end
+  return path
+end
+
+local function physical(host: Host, path: string): string
+  return slash(host, fs.realpath(path))
+catch
+  if error is async.OperationError then raise path .. ": " .. (error as async.OperationError).message end
+  raise
+end
+
+local function same(host: Host, left: string, right: string): boolean
+  const a, b = physical(host, left), physical(host, right)
+  return a == b or (host.windows and fold(a) == fold(b))
+end
+
+-- Installed packages
+
+local record Location
+  const tree: string
+  const lua_dir: string
+  const luarocks: string
+  -- Written by Titan 0.6 only.
+  const digests: string?
+end
+
+-- Read a string that Lua's %q wrote, from after its first quote.
+local function unquote(text: string, first: integer): string?
+  const out = strings.writer()
+  defer out:close()
+  local at = first
+  while at <= #text do
+    const byte = strings.byte(text, at)
+    if byte == 34 then return out:drain() end
+    if byte ~= 92 then
+      out:write(strings.sub(text, at, at))
+      at = at + 1
+    else
+      const digits? = capture(strings.sub(text, at + 1, at + 3), [[^(\d+)]])
+      if digits then
+        local code = 0
+        for i = 1, #digits do code = code * 10 + strings.byte(digits, i) - 48 end
+        if code > 255 then return nil end
+        out:write(strings.char(code))
+        at = at + 1 + #digits
+      else
+        out:write(strings.sub(text, at + 1, at + 1))
+        at = at + 2
+      end
+    end
+  end
+  return nil
+end
+
+-- The file is a Lua table constructor, because earlier installers load it.
+local function read_location(path: string): Location
+  const text = fs.read_file(path)
+  const field = function(name: string): string?
+    const before = name .. " = \""
+    const start? = strings.find(text, before)
+    if start then return unquote(text, start + #before) end
+    return nil
+  end
+  const tree?, lua_dir?, luarocks? = field("tree"), field("lua_dir"), field("luarocks")
+  if not tree or not lua_dir or not luarocks then raise "invalid installation record: " .. path end
+  return Location(tree, lua_dir, luarocks, field("digests"))
+end
+
+local function write_location(package_dir: string, tree: string, lua_dir: string, luarocks: string)
+  mkdir(package_dir .. "/installer")
+  write_atomic(package_dir .. "/installer/location.lua",
+    strings.format("return { tree = %q, lua_dir = %q, luarocks = %q }\n", tree, lua_dir, luarocks))
+end
+
+local function luarocks(host: Host, location: Location, program: string?, capturing: boolean,
+                        arguments: {string}): (integer, string)
+  local command = program or location.luarocks
+  if not program then
+    const found? = fs.stat(command)
+    if not found or found.kind ~= "file" then command = host.windows and "luarocks.exe" or "luarocks" end
+  end
+  const argv: {string} = {"--lua-version", "5.5", "--lua-dir", location.lua_dir, "--tree", location.tree}
+  for i = 1, #arguments do argv[#argv + 1] = arguments[i] end
+  return host.run(command, argv, capturing)
+end
+
+-- Names
+
+-- Whether every platform can hold a file of this name.
+local function portable_component(name: string): boolean
+  -- Win32 also gives device names to a file whose name before the first dot is one.
+  const stem = capture(fold(name), "^([^.]*[^. ]|) *(?:[.].*)?$") or ""
+  return name ~= "" and matches(name, "^[ -~]+$") and not matches(name, [=[[<>:"/\\|?*]]=]) and
+    not matches(name, "[ .]$") and not matches(stem, [[~\d+$]]) and
+    not matches(stem, [[^(?:con|prn|aux|nul|conin\$|conout\$|com\d|lpt\d)$]])
+end
+
+local function rock_name(name: string): string
+  if not matches(name, "^[A-Za-z0-9][A-Za-z0-9_.-]*$") or not portable_component(name) then
+    raise "invalid rock name: " .. name
+  end
+  const folded = fold(name)
+  if folded == "titan" then raise "the Titan rock is reserved; expected a Titan module rock name" end
+  if matches(folded, "[.]rock(?:spec)?$") then raise "expected a rock name, not a rock filename: " .. folded end
+  return folded
+end
+
+local function rock_version(version: string): string
+  if not matches(version, [[^[A-Za-z0-9][A-Za-z0-9_.-]*-\d+$]]) or not portable_component(version) then
+    raise "expected an exact LuaRocks version (including revision): " .. version
+  end
+  return version
+end
+
+local function lua_owned(host: Host, relative: string, common_prefix: boolean): boolean
+  const name = host.windows and fold(relative) or relative
+  if name == "bin/lua55.dll" then return true end
+  return common_prefix and (starts_with(name, "src/lua-5.5.1/") or
+    matches(name, "^lib/liblua(?:55)?[.]a$") or
+    matches(name, "^include/(?:lua|luaconf|lauxlib|lualib)[.]h$") or name == "include/lua.hpp")
+end
+
+local const sdk_directories: const {string} = {"include", "lib", "sysroot"}
+local const sdk_names: const {string} = {
+  "target.tpk", "sdk-files", "build-profile", "titan.a", "titan-compiler.a", "libtitan.a",
+}
+local const browser_names: const {string} = {
+  "titan.a.ttin", "titan-compiler.a.ttin", "titan-browser-run", "absent-modules", "libtitan-lpeglabel.a",
+}
+
+local function contains(items: const {string}, item: string): boolean
+  for i = 1, #items do if items[i] == item then return true end end
+  return false
+end
+
+-- Which pack owns an SDK path. Each pack has one receipt, and only these names
+-- can be in it; the path of a module rock is never enough to own anything.
+local function sdk_pack(relative: string): string?
+  const native?, browser? = below(relative, native_pack), below(relative, browser_pack)
+  const path? = native or browser
+  if path then
+    const head = capture(path, "^([^/]+)") or ""
+    if contains(sdk_directories, head) or contains(sdk_names, head) then
+      return native and native_pack or browser_pack
+    end
+    if native and matches(head, "^titan(?:-compiler)?[.]") then return native_pack end
+    if browser and (contains(browser_names, head) or
+       matches(head, "[.](?:mjs|wasm|wasm[.]map|wasm[.]trace[.]gz)$")) then
+      return browser_pack
+    end
+  end
+  if matches(relative, "^(?:bin/(?:titanc|titanc-driver|titan-installer)|" ..
+                       "libexec/titan/0[.]7/(?:llvm-worker|query))(?:[.]exe)?$") or
+     matches(relative, "^bin/(?:libuv-1|libllhttp-9[.]4|libsqlite3-0|lib(?:crypto|ssl)(?:-[A-Za-z0-9_.-]+)?)[.]dll$") then
+    return native_pack
+  end
+  if relative == "bin/titan-browser-job.exe" or relative == "bin/titan-dts-gen-driver.exe" then
+    return browser_pack
+  end
+  return nil
+end
+
+local function titan_owned(relative: string): boolean
+  return sdk_pack(relative) ~= nil or
+    matches(relative, [[^lib/titan/\d+[.]\d+/(?:libtitan[.]a|titan[.](?:a|so|dll)|titan[.]so[.]dSYM/.+)$]]) or
+    matches(relative, "^include/(?:titan[.]h|minicoro[.]h|transfer[.]h|titan/(?:ffi|browser|scope)[.]h)$") or
+    starts_with(relative, "share/titan/") or relative == "etc/titan/build-profile"
+end
+
+local function pack_owner(path: string): string?
+  const pack? = sdk_pack(path)
+  if not pack and not starts_with(path, "lib/") and titan_owned(path) then return native_pack end
+  return pack
+end
+
+local function check_sdk_path(path: string)
+  for part in strings.split(path, "/") do
+    if not portable_component(part) then raise "invalid SDK path: " .. path end
+  end
+end
+
+--- What Titan 0.6 installed for the browser. Titan 0.7 has a receipt instead.
+const browser_sdk_owned: const {string} = {
+  "libtitan.a",
+  "libtitan-lpeglabel.a",
+  "titan.a",
+  "titan-browser.mjs",
+  "titan-protobuf.mjs",
+  "titan-wasm-factory.mjs",
+  "titan-browser-run",
+  "titan-browser-run.mjs",
+  "titan-browser-node-worker.mjs",
+  "titan-browser-page.mjs",
+  "titan-browser-vfs.mjs",
+  "titan-browser-sql.mjs",
+  "titan-storage-worker.mjs",
+  "titan-sqlite3-service.wasm",
+  "titan-browser-process.mjs",
+  "titan-browser-thread.mjs",
+  "build-profile",
+  "absent-modules",
+  "analysis-target",
+  "sdk-digests",
+}
+
+-- Paths inside the tree
+
+-- Refuse to go through a link, or out of the tree.
+local function contained(host: Host, root: string, relative: string)
+  const slashed = slash(host, relative)
+  local path = root
+  const parts: {string} = {}
+  for part in strings.split(slashed, "/") do
+    if part == "." or part == ".." then raise "invalid SDK path: " .. relative end
+    if part ~= "" then parts[#parts + 1] = part end
+  end
+  for i = 1, #parts - 1 do
+    path = path .. "/" .. parts[i]
+    const found? = kind(path)
+    if found and found ~= "directory" then
+      raise "SDK destination parent is not an ordinary directory: " .. path
+    end
+  end
+end
+
+-- Checks paths against directory entries as well as with lstat. Lookup alone
+-- cannot tell another spelling on a file system that ignores case, or see a
+-- sibling that differs in case on one that does not.
+local record Inspector
+  local const root: string
+  -- The folded names in each directory; "" if two names fold to one.
+  local const entries: {string: {string: string}}
+end
+
+local function inspector(root: string): Inspector
+  return Inspector(root, {})
+end
+
+local function Inspector:names(directory: string): {string: string}
+  const known? = self.entries[directory]
+  if known then return known end
+  const found: {string: string} = {}
+  const names = fs.list(directory)
+  for i = 1, #names do
+    const key = fold(names[i])
+    found[key] = found[key] and "" or names[i]
+  end
+  self.entries[directory] = found
+  return found
+end
+
+-- Whether `relative` exists. Raises unless it is of that kind, and all its
+-- parents are directories.
+local function Inspector:exists(relative: string, expected: string): boolean
+  local path, rest = self.root, relative
+  for part in strings.split(relative, "/") do
+    const name? = self:names(path)[fold(part)]
+    path = path .. "/" .. part
+    const stat? = lstat(path)
+    if name ~= part and (name ~= nil or stat ~= nil) then raise "path alias at " .. path end
+    if not stat then return false end
+    const last = rest == part
+    const wanted = last and expected or "directory"
+    if (wanted == "file" and not regular(stat)) or (wanted == "directory" and kind_of(stat) ~= "directory") then
+      raise "not an ordinary " .. wanted .. ": " .. path
+    end
+    if last then return true end
+    rest = strings.sub(rest, #part + 2)
+  end
+  return false
+end
+
+-- LuaRocks launchers on Windows
+
+local function lines(contents: string): {string}
+  const text = strings.gsub(contents, [[\r\n]], function(_: string): string return "\n" end)
+  const result: {string} = {}
+  for line in strings.split(text, "\n") do result[#result + 1] = line end
+  if result[#result] == "" then result[#result] = nil end
+  return result
+end
+
+-- LuaRocks deletes this launcher while CMD runs it. Leave the batch file before
+-- Lua starts, but return Lua's status, so that a batch file that called this one
+-- continues. An exit on the same line would make CMD open the deleted file.
+local function prepare_cleanup_launcher(host: Host, destination: string)
+  if not host.windows then return end
+  const relative = "bin/titan-uninstall.bat"
+  contained(host, destination, relative)
+  const path = destination .. "/" .. relative
+  const found? = kind(path)
+  if not found then return end
+  if found ~= "file" then raise "cleanup launcher is not an ordinary file: " .. path end
+  const batch, leave = lines(fs.read_file(path)), "(goto) 2>nul & "
+  const last = #batch
+  if last > 1 and starts_with(batch[last], leave) and ends_with(batch[last], " %*") then return end
+  if last < 3 or batch[last] ~= "exit /b %ERRORLEVEL%" or batch[last - 1] == "" then
+    raise "unsupported LuaRocks cleanup launcher: " .. path
+  end
+  local text = ""
+  for i = 1, last - 2 do text = text .. batch[i] .. "\r\n" end
+  fs.write_file(path, text .. leave .. batch[last - 1] .. "\r\n")
+end
+
+-- LuaRocks writes `bin/<name>.lua` beside each `bin/<name>.exe` that it deploys,
+-- does not record it, and leaves it behind. Nothing reads it. Remove exactly the
+-- two lines that LuaRocks generates.
+local function retire_exe_helpers(host: Host, destination: string)
+  if not host.windows then return end
+  const names: const {string} = {"titanc", "titan-dts-gen"}
+  for i = 1, #names do
+    const relative = "bin/" .. names[i] .. ".lua"
+    contained(host, destination, relative)
+    const path = destination .. "/" .. relative
+    if kind(path) == "file" then
+      const helper = lines(fs.read_file(path))
+      if #helper == 2 and
+         starts_with(helper[1], "package.path=\"") and ends_with(helper[1], "\"..package.path") and
+         starts_with(helper[2], "package.cpath=\"") and ends_with(helper[2], "\"..package.cpath") then
+        check(unlink(path), path)
+      end
+    end
+  end
+end
+
+-- The SDK
+
+-- The paths in a pack's receipt, and the receipt. It is plain text, never code,
+-- and it outlives the private directory of the package.
+local function read_pack(destination: string, pack: string): {string}
+  const inspect = inspector(destination)
+  const receipt = pack .. "/sdk-files"
+  const paths: {string} = {}
+  if not inspect:exists(receipt, "file") then return paths end
+  const text = fs.read_file(destination .. "/" .. receipt)
+  if #text == 0 then raise "empty SDK inventory: " .. receipt end
+  if strings.sub(text, -1) ~= "\n" then raise "truncated SDK inventory: " .. receipt end
+  const seen: {string: boolean} = {}
+  for path in strings.split(strings.sub(text, 1, -2), "\n") do
+    check_sdk_path(path)
+    const key = fold(path)
+    if key == receipt or seen[key] or pack_owner(path) ~= pack then
+      raise "invalid SDK inventory path: " .. path
+    end
+    seen[key] = true
+    inspect:exists(path, "file")
+    paths[#paths + 1] = path
+  end
+  paths[#paths + 1] = receipt
+  return paths
+end
+
+local record Change
+  const final: string
+  saved: string?
+  installed: boolean
+end
+
+-- Replaces files all or none. A file that goes away moves into the stage until
+-- the commit, so its inode survives: another process may have it mapped. If the
+-- old files cannot be restored, the stage stays, for recovery by hand.
+local record Transaction
+  local const host: Host
+  local const destination: string
+  local const stage: string
+  local const changes: {Change}
+  local const created: {string}
+end
+
+local function Transaction:ensure(directory: string)
+  if directory == self.destination or kind(directory) == "directory" then return end
+  self:ensure(parent(directory) or self.destination)
+  check(attempt(function(request: uv.fs_t): integer return uv.fs_mkdir(nil, request, directory, 511) end), directory)
+  self.created[#self.created + 1] = directory
+end
+
+local function Transaction:next(): string
+  return self.stage .. "/" .. (#self.changes + 1)
+end
+
+-- Put the staged file at `path`, or only remove what is there.
+local function Transaction:replace(path: string, staged: string?)
+  const final = self.destination .. "/" .. path
+  const old = self:next() .. ".previous"
+  const change = Change(final, nil, false)
+  self.changes[#self.changes + 1] = change
+  const existing? = lstat(final)
+  if existing then
+    if not regular(existing) then raise "not an ordinary SDK file: " .. final end
+    check(rename(final, old), final)
+    change.saved = old
+  end
+  if staged then
+    self:ensure(parent(final) or self.destination)
+    check(rename(staged, final), final)
+    change.installed = true
+  end
+end
+
+local function Transaction:install(path: string, source: string)
+  const staged = self:next()
+  const executable = starts_with(path, "bin/") or starts_with(path, "libexec/") or
+    path == browser_pack .. "/titan-browser-run" or ends_with(path, ".dll") or
+    matches(path, "^lib/titan/0[.]7/[^/]+[.]so$")
+  copy_new(self.host, source, staged, executable)
+  self:replace(path, staged)
+end
+
+local function Transaction:write(path: string, data: string)
+  const staged = self:next()
+  local mode: integer? = nil
+  if not self.host.windows then mode = 420 end
+  write_atomic(staged, data, mode)
+  self:replace(path, staged)
+end
+
+local function Transaction:roll_back()
+  for i = #self.changes, 1, -1 do
+    const change = self.changes[i]
+    if change.installed then check(unlink(change.final), change.final) end
+    const saved? = change.saved
+    if saved then check(rename(saved, change.final), change.final) end
+  end
+  for i = #self.created, 1, -1 do rmdir(self.created[i]) end
+end
+
+local function transact(host: Host, destination: string, apply: function(Transaction))
+  const transaction = Transaction(host, destination, temporary_directory(destination .. "/.titan-sdk-"), {}, {})
+  do
+    apply(transaction)
+  catch
+    const cause = error
+    transaction:roll_back()
+    remove_tree(transaction.stage)
+    raise cause
+  end
+  remove_tree(transaction.stage)
+end
+
+local function remove_packs(host: Host, destination: string, paths: {string})
+  if #paths == 0 then return end
+  transact(host, destination, function(transaction: Transaction)
+    for i = 1, #paths do transaction:replace(paths[i], nil) end
+  end)
+  prune(destination, paths)
+end
+
+local record Receipt
+  const pack: string
+  const paths: {string}
+end
+
+local function matching_receipt(receipts: {Receipt}, pack: string): Receipt?
+  for i = 1, #receipts do if receipts[i].pack == pack then return receipts[i] end end
+  return nil
+end
+
+--- Publish the SDK in `package_dir` into the tree `destination`.
+function publish(host: Host, package_dir: string, destination: string, lua_prefix: string, program: string)
+  const owner = physical(host, package_dir)
+  const root = slash(host, destination)
+  mkdir(root)
+  const tree, lua_dir = physical(host, root), physical(host, lua_prefix)
+  const common_prefix = same(host, tree, lua_dir)
+  if host.windows and not common_prefix then
+    raise "the Windows Titan rock requires the Lua SDK prefix as its installation tree"
+  end
+  const payload = owner .. "/titan-sdk"
+  if kind(payload) ~= "directory" then raise "not an ordinary SDK payload: " .. payload end
+  const config? = kind(owner .. "/installer")
+  if config and config ~= "directory" then raise "not an ordinary SDK installer directory" end
+  const inventory = files(payload)
+  const inspect = inspector(tree)
+  const wrong_pack = matches(owner, "/titan-browser/0[.]7[.][^/]+$") and native_pack or
+    matches(owner, "/titan/0[.]7[.][^/]+$") and browser_pack or ""
+  const roots: const {string} = {"include", "lib", "share", "etc", "src", "bin"}
+  const incoming: {string: string}, spellings: {string: string} = {}, {}
+  const receipts: {Receipt} = {}
+  for i = 1, #inventory do
+    const path = inventory[i]
+    check_sdk_path(path)
+    const key, pack? = fold(path), pack_owner(path)
+    if spellings[key] then raise "SDK file/directory conflict: " .. path end
+    local directory? = parent(path)
+    while directory do
+      const folded = fold(directory)
+      const spelled? = spellings[folded]
+      if incoming[folded] or (spelled and spelled ~= directory) then raise "SDK path alias: " .. path end
+      if spelled then break end
+      spellings[folded] = directory
+      directory = parent(directory)
+    end
+    const first? = capture(path, "^([^/]+)/")
+    if not first or not (contains(roots, first) or (first == "libexec" and pack)) then
+      raise "unexpected SDK payload path: " .. path
+    end
+    if key == native_pack .. "/sdk-files" or key == browser_pack .. "/sdk-files" then
+      raise "reserved SDK path: " .. path
+    end
+    const provider = matches(key, "^lib/titan(?:-browser)?/")
+    if provider and not below(path, native_pack) and not below(path, browser_pack) then
+      raise "wrong SDK series: " .. path
+    end
+    if pack == wrong_pack then raise "wrong SDK package for " .. path end
+    if not lua_owned(host, path, common_prefix) then
+      if inspect:exists(path, "file") and not pack and provider then
+        raise "SDK payload conflicts with unowned provider: " .. path
+      end
+      if incoming[key] then raise "duplicate SDK path: " .. path end
+      incoming[key] = path
+      if pack then
+        const receipt? = matching_receipt(receipts, pack)
+        if receipt then receipt.paths[#receipt.paths + 1] = path
+        else receipts[#receipts + 1] = Receipt(pack, {path}) end
+      end
+    end
+  end
+  const stale: {string} = {}
+  for i = 1, #receipts do
+    const previous = read_pack(tree, receipts[i].pack)
+    -- The last one is the receipt.
+    for j = 1, #previous - 1 do
+      const replacement? = incoming[fold(previous[j])]
+      if not replacement then stale[#stale + 1] = previous[j]
+      elseif replacement ~= previous[j] then raise "SDK path alias: " .. previous[j] end
+    end
+  end
+  transact(host, tree, function(transaction: Transaction)
+    for i = 1, #inventory do
+      const path = inventory[i]
+      if incoming[fold(path)] then transaction:install(path, payload .. "/" .. path) end
+    end
+    for i = 1, #stale do transaction:replace(stale[i], nil) end
+    for i = 1, #receipts do
+      const text = strings.writer()
+      defer text:close()
+      for j = 1, #receipts[i].paths do text:write(receipts[i].paths[j] .. "\n") end
+      transaction:write(receipts[i].pack .. "/sdk-files", text:drain())
+    end
+    prepare_cleanup_launcher(host, tree)
+    retire_exe_helpers(host, tree)
+    write_location(owner, tree, lua_dir, program)
+  end)
+  prune(tree, stale)
+end
+
+local function removal_failed(status: integer, preserved: string): string
+  return "LuaRocks removal failed (exit " .. status .. "); Titan " .. preserved .. " files were preserved"
+end
+
+local function cleanup_failed(problem: string): string
+  return "LuaRocks removed Titan, but cleanup could not remove " .. problem ..
+    ". Close programs using Titan, reinstall the rock to restore its cleanup command, " ..
+    "then run titan-uninstall again."
+end
+
+local function has_directory(path: string): boolean
+  if kind(path) ~= "directory" then return false end
+  const names = fs.list(path)
+  for i = 1, #names do if kind(path .. "/" .. names[i]) == "directory" then return true end end
+  return false
+end
+
+--- Remove Titan from the tree that `package_dir` is installed in, with every
+-- version of it and its browser SDK. Lua and other packages stay.
+function uninstall(host: Host, package_dir: string, program: string?)
+  const owner = physical(host, package_dir)
+  const location = read_location(owner .. "/installer/location.lua")
+  const tree = physical(host, location.tree)
+  -- Read every inventory now: LuaRocks is about to remove them.
+  const legacy: {string}, packs: {string} = {}, {}
+  local current = false
+  const versions = parent(owner) or "."
+  const names = fs.list(versions)
+  for i = 1, #names do
+    const candidate = versions .. "/" .. names[i]
+    const record_file = candidate .. "/installer/location.lua"
+    const found? = fs.stat(record_file)
+    const series? = capture(names[i], "^([0-9]+[.][0-9]+)[.]")
+    if found and found.kind == "file" and series then
+      const installed = read_location(record_file)
+      const installed_tree? = fs.stat(installed.tree)
+      if installed_tree and installed_tree.kind == "directory" and same(host, installed.tree, tree) then
+        if series == release then current = true
+        else
+          -- Titan 0.6 had no receipts. Its package says what it installed.
+          const payload = files(candidate .. "/titan-sdk")
+          for j = 1, #payload do
+            if titan_owned(payload[j]) and not sdk_pack(payload[j]) then legacy[#legacy + 1] = payload[j] end
+          end
+          for j = 1, #browser_sdk_owned do
+            legacy[#legacy + 1] = "lib/titan-browser/" .. series .. "/" .. browser_sdk_owned[j]
+          end
+          const digests? = installed.digests
+          if digests and matches(digests, [[^lib/titan/\d+[.]\d+/sdk-digests$]]) then
+            legacy[#legacy + 1] = digests
+          end
+        end
+      end
+    end
+  end
+  if current then
+    const roots: const {string} = {native_pack, browser_pack}
+    for i = 1, #roots do
+      const paths = read_pack(tree, roots[i])
+      for j = 1, #paths do packs[#packs + 1] = paths[j] end
+    end
+  end
+  for i = 1, #legacy do
+    contained(host, tree, legacy[i])
+    const found? = kind(tree .. "/" .. legacy[i])
+    if found and found ~= "file" and found ~= "link" then
+      raise "cleanup destination is not a file: " .. tree .. "/" .. legacy[i]
+    end
+  end
+  const rocks: {string} = {"titan"}
+  if has_directory(tree .. "/" .. rocks_directory .. "/titan-browser") then
+    rocks[1], rocks[2] = "titan-browser", "titan"
+  end
+  for i = 1, #rocks do
+    const status, _ = luarocks(host, location, program, false, {"remove", rocks[i]})
+    if status ~= 0 then raise removal_failed(status, "SDK") end
+  end
+  do
+    remove_packs(host, tree, packs)
+  catch
+    if error is string then raise cleanup_failed(error as string) end
+    raise
+  end
+  for i = 1, #legacy do
+    const path = tree .. "/" .. legacy[i]
+    const status = unlink(path)
+    if status < 0 and status ~= uv.ENOENT and status ~= uv.ENOTDIR then
+      raise cleanup_failed(path .. ": " .. uv.strerror(status))
+    end
+  end
+  prune(tree, legacy)
+end
+
+--- Remove the browser SDK of one release from a tree, and nothing else.
+function uninstall_browser_sdk(host: Host, tree: string, series: string)
+  const destination = physical(host, tree)
+  if series == release then
+    remove_packs(host, destination, read_pack(destination, browser_pack))
+    return
+  end
+  if not matches(series, [[^\d+[.]\d+$]]) then raise "invalid Titan release: " .. series end
+  const paths: {string} = {}
+  for i = 1, #browser_sdk_owned do
+    paths[i] = "lib/titan-browser/" .. series .. "/" .. browser_sdk_owned[i]
+  end
+  if host.windows then paths[#paths + 1] = "bin/titan-browser-job.exe" end
+  for i = 1, #paths do
+    contained(host, destination, paths[i])
+    const found? = kind(destination .. "/" .. paths[i])
+    if found and found ~= "file" and found ~= "link" then
+      raise "browser SDK file is not a file: " .. destination .. "/" .. paths[i]
+    end
+  end
+  for i = 1, #paths do
+    const status = unlink(destination .. "/" .. paths[i])
+    if status ~= uv.ENOENT and status ~= uv.ENOTDIR then check(status, "cannot remove " .. paths[i]) end
+  end
+  rmdir(destination .. "/lib/titan-browser/" .. series)
+  rmdir(destination .. "/lib/titan-browser")
+end
+
+-- Module rocks
+
+-- What the SDK may install, also when this installation has none of it.
+local const reserved: const {string} = {
+  "include/titan", "include/openssl", "include/uv", "include/uv.h", "include/llhttp.h", "include/sqlite3.h",
+  "include/backtrace.h", "include/backtrace-supported.h", "include/titan_longjmp.h",
+  "lib/libbacktrace.a", "lib/libtitan.a", "lib/libuv.a", "lib/libuv.dll.a", "lib/libllhttp.dll.a",
+  "lib/libsqlite3.dll.a", "lib/libcrypto.dll.a", "lib/libssl.dll.a",
+  "lib/browser", "lib/lua", "lib/luarocks", "lib/titan", "lib/titan-browser",
+}
+
+-- Where a module may put `rest`, the folded path below the browser directory of
+-- `series`. Like module_path, this looks at names only, so that it says the same
+-- about a staged file and about an inventory at removal.
+local function browser_module_path(relative: string, series: string, rest: string)
+  if series ~= release then
+    raise "browser module path names Titan release " .. series .. ", not the installed " .. release .. ": " .. relative
+  end
+  const first = capture(rest, "^([^/]+)") or ""
+  if matches(first, "^(?:titan|libtitan|_titan)") or first == "target.tpk" or
+     sdk_pack(browser_pack .. "/" .. first) or contains(browser_sdk_owned, first) then
+    raise "reserved SDK path: " .. relative
+  end
+  const base = capture(rest, "([^/]+)$") or ""
+  -- A provider archive at any depth, or its `.ttin` companion. The resolver looks
+  -- for module `pkg.sub` in `pkg.a` and in `pkg/sub.a`.
+  const archive = ends_with(rest, ".ttin") and strings.sub(rest, 1, -6) or rest
+  if ends_with(archive, ".a") then
+    if strings.find(strings.sub(archive, 1, -3), ".") then
+      raise "browser provider archive does not name a Titan module: " .. relative
+    end
+    return
+  end
+  if base == rest then
+    raise "browser package asset must be inside a package directory: " .. relative
+  end
+  const legal? = strings.match(base, "^(?:license|notice)(?:[.]([a-z0-9_-]+))?$")
+  local accepted = matches(base, "^.+[.](?:mjs|js|json|d[.]ts|map|txt|md|wasm)$")
+  if legal then
+    const extension? = legal:group(1)
+    accepted = accepted or not extension or
+      not matches(extension, "^(?:so|dll|dylib|lib|exp|pdb|o|obj|exe|a|titan)$")
+  end
+  if not accepted then raise "unsupported browser package asset type: " .. relative end
+end
+
+-- Whether a module may own `relative`.
+local function module_path(host: Host, relative: string)
+  for part in strings.split(relative, "/") do
+    if not portable_component(part) then raise "invalid module payload path: " .. relative end
+  end
+  const key = fold(relative)
+  const browser? = strings.match(key, [[^lib/titan-browser/(\d+[.]\d+)/(.+)$]])
+  if browser then
+    browser_module_path(relative, browser:group(1) or "", browser:group(2) or "")
+    return
+  end
+  const native? = strings.match(key, [[^(lib/titan/\d+[.]\d+/)([^/]+)]])
+  if native then
+    const base = native:group(2) or ""
+    if titan_owned((native:group(1) or "") .. base) or
+       matches(base, "^(?:sdk-digests|target[.]tpk|titan-compiler|titan[.]so[.]dsym|_titan_browser|titan|titan[.]titan)$") then
+      raise "reserved SDK path: " .. relative
+    end
+    return
+  end
+  if not matches(key, "^(?:include|lib)/[^/]") then raise "invalid module destination: " .. relative end
+  local path? = key
+  while path and strings.find(path, "/") do
+    if contains(reserved, path) or titan_owned(path) or lua_owned(host, path, true) then
+      raise "reserved SDK path: " .. relative
+    end
+    path = parent(path)
+  end
+end
+
+-- What one rock published. The record is separate from the rock. While its files
+-- are being replaced it has the old and the new paths, so that a failed copy, or
+-- LuaRocks undoing the installation, leaves no file without an owner.
+local record Publication
+  const active: string?
+  const pending: string?
+  const paths: {string}
+end
+
+local function read_publication(path: string): Publication
+  const text = fs.read_file(path)
+  const parts? = strings.match(text, [[^([^\n]*)\n([^\n]*)\n((?:.|\n)*)$]])
+  if not parts then raise "invalid module inventory: " .. path end
+  const version = function(index: integer): string?
+    const found = parts:group(index) or ""
+    if found == "" then return nil end
+    return rock_version(found)
+  end
+  const active?, pending? = version(1), version(2)
+  if not active and not pending then raise "invalid module inventory: " .. path end
+  const paths: {string} = {}
+  for line in strings.split(parts:group(3) or "", "\n") do
+    if line ~= "" then paths[#paths + 1] = line end
+  end
+  return Publication(active, pending, paths)
+end
+
+local function write_publication(path: string, active: string, pending: string, paths: {string})
+  const text = strings.writer()
+  defer text:close()
+  text:write(active .. "\n" .. pending .. "\n")
+  for i = 1, #paths do text:write(paths[i] .. "\n") end
+  write_atomic(path, text:drain())
+end
+
+local record Entry
+  const path: string
+  -- The rock that owns a file; nil for a directory.
+  const owner: string?
+end
+
+-- The tree that module rocks go to, and what they have in it.
+local record Modules
+  local const host: Host
+  local const tree: string
+  local const location: Location
+  local const inspect: Inspector
+  local const publications: {string: Publication}
+  -- Files and their directories, by folded path.
+  local const index: {string: Entry}
+end
+
+local function Modules:claim(rock: string, paths: {string})
+  for i = 1, #paths do
+    module_path(self.host, paths[i])
+    local path?, owner? = paths[i], rock
+    while path do
+      const key = fold(path)
+      const entry? = self.index[key]
+      if entry and (entry.path ~= path or entry.owner ~= owner) then
+        const other? = entry.owner
+        raise "module path conflicts with " .. entry.path .. (other and " owned by " .. other or "") .. ": " .. paths[i]
+      end
+      if entry and not owner then break end
+      if not entry then self.index[key] = Entry(path, owner) end
+      path, owner = parent(path), nil
+    end
+  end
+end
+
+local function open_modules(host: Host, package_dir: string): Modules
+  const owner = physical(host, package_dir)
+  const location = read_location(owner .. "/installer/location.lua")
+  const tree = physical(host, location.tree)
+  const inspect = inspector(tree)
+  if not inspect:exists(rocks_directory, "directory") then raise "cannot locate the LuaRocks installation tree" end
+  if not matches(owner, "/titan/0[.]7[.][^/]+$") or
+     not same(host, parent(parent(owner) or "") or "", tree .. "/" .. rocks_directory) then
+    raise "Titan's launcher does not belong to the recorded LuaRocks tree"
+  end
+  const modules = Modules(host, tree, location, inspect, {}, {})
+  if inspect:exists(module_inventory, "directory") then
+    const names = fs.list(tree .. "/" .. module_inventory)
+    for i = 1, #names do
+      const rock? = capture(fold(names[i]), "^(.*)[.]paths$")
+      if rock then
+        if rock_name(rock) .. ".paths" ~= names[i] then raise "invalid module inventory name: " .. names[i] end
+        inspect:exists(module_inventory .. "/" .. names[i], "file")
+        const publication = read_publication(tree .. "/" .. module_inventory .. "/" .. names[i])
+        modules:claim(rock, publication.paths)
+        modules.publications[rock] = publication
+      end
+    end
+  end
+  return modules
+end
+
+local function Modules:record_file(rock: string): string
+  return self.tree .. "/" .. module_inventory .. "/" .. rock .. ".paths"
+end
+
+-- What is at `paths` already must belong to `rock`.
+local function Modules:preflight(rock: string, paths: {string})
+  for i = 1, #paths do
+    if self.inspect:exists(paths[i], "file") then
+      const entry? = self.index[fold(paths[i])]
+      if not entry or entry.path ~= paths[i] or entry.owner ~= rock then
+        raise "module destination already exists: " .. self.tree .. "/" .. paths[i]
+      end
+    end
+  end
+end
+
+local function Modules:remove(paths: {string})
+  for i = 1, #paths do
+    const path = self.tree .. "/" .. paths[i]
+    const status = unlink(path)
+    if status ~= uv.ENOENT and status ~= uv.ENOTDIR then check(status, "cannot remove " .. path) end
+  end
+  prune(self.tree, paths)
+end
+
+-- Files that a rock staged: where each goes, and where it is.
+local record Staged
+  const paths: {string}
+  const sources: {string: string}
+end
+
+local function Staged:walk(source: string, destination: string)
+  const names = fs.list(source)
+  for i = 1, #names do
+    const from, to = source .. "/" .. names[i], destination .. "/" .. names[i]
+    if not portable_component(names[i]) then raise "invalid module payload path: " .. from end
+    if destination == "lib" and contains(reserved, "lib/" .. fold(names[i])) then
+      raise "reserved SDK path: " .. to
+    end
+    const stat? = lstat(from)
+    if kind_of(stat) == "directory" then self:walk(from, to)
+    else
+      if not regular(stat) then raise "module payload is not an ordinary file: " .. from end
+      self.paths[#self.paths + 1] = to
+      self.sources[to] = from
+    end
+  end
+end
+
+local function staged_files(dist: string): Staged
+  const staged = Staged({}, {})
+  const roots: {string: string} = {
+    ["include"] = "include", ["lib"] = "lib", ["modules"] = native_pack, ["browser"] = browser_pack,
+  }
+  const names = fs.list(dist)
+  for i = 1, #names do
+    const source, destination? = dist .. "/" .. names[i], roots[names[i]]
+    if not destination then raise "unexpected module staging directory: " .. source end
+    if kind(source) ~= "directory" then raise "not an ordinary directory: " .. source end
+    staged:walk(source, destination)
+  end
+  if #staged.paths == 0 then raise "no files to publish under " .. dist end
+  sort(staged.paths)
+  return staged
+end
+
+-- Ask the installed compiler about all providers for one target together, so that
+-- it compares their declarations. Nothing here loads a provider, and a rock
+-- cannot name another compiler.
+local function Modules:check_providers(target: string, pack: string, root: string?, inputs: {string})
+  if #inputs == 0 then return end
+  const compiler = self.host.windows and "bin/titanc.exe" or "bin/titanc"
+  if not self.inspect:exists(compiler, "file") then
+    raise "missing installed compiler: " .. self.tree .. "/" .. compiler
+  end
+  if not self.inspect:exists(pack .. "/target.tpk", "file") then
+    raise "missing installed " .. target .. " target pack: " .. self.tree .. "/" .. pack
+  end
+  const argv: {string} = {"--check-provider", "-T", target, "--target-pack", self.tree .. "/" .. pack}
+  if root then
+    argv[#argv + 1] = "--provider-root"
+    argv[#argv + 1] = root
+  else argv[#argv + 1] = "--support-only" end
+  argv[#argv + 1] = "--"
+  for i = 1, #inputs do argv[#argv + 1] = inputs[i] end
+  const status, _ = self.host.run(self.tree .. "/" .. compiler, argv, false)
+  if status ~= 0 then
+    raise "installed compiler rejected " .. target .. " " .. (root and "provider" or "support") ..
+      " inputs (exit " .. status .. ")"
+  end
+end
+
+local function Modules:check_staged(staged: Staged, dist: string)
+  const native: {string}, support: {string}, portable: {string} = {}, {}, {}
+  local assets = false
+  for i = 1, #staged.paths do
+    const path = staged.paths[i]
+    const suffix, source = capture(fold(path), "[.]([^./]+)$") or "", staged.sources[path]
+    if below(path, browser_pack) then
+      if suffix == "a" then portable[#portable + 1] = source else assets = true end
+    elseif below(path, native_pack) then
+      if suffix == "o" or suffix == "obj" then raise "staged intermediate object: " .. path end
+      if suffix == "a" or suffix == "so" or suffix == "dll" or suffix == "dylib" then native[#native + 1] = source end
+    elseif starts_with(path, "lib/") and suffix == "a" then support[#support + 1] = source end
+  end
+  self:check_providers("native", native_pack, dist .. "/modules", native)
+  self:check_providers("native", native_pack, nil, support)
+  if assets and #portable == 0 then
+    -- A package with only assets still needs a working browser SDK.
+    if not self.inspect:exists(browser_pack .. "/titan.a", "file") then
+      raise "missing installed browser SDK provider"
+    end
+    const sdk = self.tree .. "/" .. browser_pack
+    self:check_providers("browser", browser_pack, sdk, {sdk .. "/titan.a"})
+  else self:check_providers("browser", browser_pack, dist .. "/browser", portable) end
+end
+
+--- Publish what the module rock installed in `rock_dir` staged in its `dist`.
+-- `package_dir` is where Titan itself is installed.
+function publish_module(host: Host, package_dir: string, rock_dir: string)
+  const modules = open_modules(host, package_dir)
+  const requested = slash(host, rock_dir)
+  const parts? = strings.match(requested, "/lib/luarocks/rocks-5[.]5/([^/]+)/([^/]+)$")
+  const absolute = host.windows and matches(requested, "^(?:[A-Za-z]:/|//[^/])") or
+    not host.windows and starts_with(requested, "/")
+  if not parts or not absolute or
+     not same(host, strings.sub(requested, 1, #requested - #parts:whole()) .. "/", modules.tree) then
+    raise "--path must name a LuaRocks 5.5 rock version directory in this Titan installation tree"
+  end
+  const name, version = parts:group(1) or "", rock_version(parts:group(2) or "")
+  const rock = rock_name(name)
+  if rock ~= name then raise "--path must use the installed rock name" end
+  const relative = rocks_directory .. "/" .. rock .. "/" .. version
+  if not modules.inspect:exists(relative .. "/rock_manifest", "file") then
+    raise "--path does not name an installed rock"
+  end
+  if not modules.inspect:exists(relative .. "/dist", "directory") then
+    raise "missing module staging directory: " .. requested .. "/dist"
+  end
+  const installed = modules.tree .. "/" .. relative
+  const staged = staged_files(installed .. "/dist")
+  for i = 1, #staged.paths do module_path(host, staged.paths[i]) end
+  modules:check_staged(staged, installed .. "/dist")
+  const previous? = modules.publications[rock]
+  modules:preflight(rock, staged.paths)
+  modules:claim(rock, staged.paths)
+  const combined: {string}, stale: {string} = {}, {}
+  for i = 1, #staged.paths do combined[i] = staged.paths[i] end
+  if previous then
+    modules:preflight(rock, previous.paths)
+    for i = 1, #previous.paths do
+      if not staged.sources[previous.paths[i]] then
+        combined[#combined + 1] = previous.paths[i]
+        stale[#stale + 1] = previous.paths[i]
+      end
+    end
+  else
+    -- An existing record was checked already. A new one must not have an alias.
+    modules.inspect:exists(module_inventory .. "/" .. rock .. ".paths", "file")
+  end
+  modules.inspect:exists(relative .. "/" .. module_marker, "file")
+  const record_file = modules:record_file(rock)
+  mkdir(modules.tree .. "/" .. module_inventory)
+  write_publication(record_file, previous and previous.active or "", version, combined)
+  for i = 1, #staged.paths do
+    const path = staged.paths[i]
+    copy(host, staged.sources[path], modules.tree .. "/" .. path, matches(path, "[.]so$"))
+  end
+  modules:remove(stale)
+  write_atomic(installed .. "/" .. module_marker, rock .. " " .. version .. "\n")
+  write_publication(record_file, version, "", staged.paths)
+end
+
+-- LuaRocks compares versions by meaning, so removing 1.1 also removes 1.01. Ask
+-- it what it would match.
+local function expect_exact_version(modules: Modules, rock: string, version: string)
+  const status, listed = luarocks(modules.host, modules.location, nil, true, {"list", "--porcelain", rock, version})
+  if status ~= 0 then raise "could not list installed LuaRocks versions" end
+  local exact = false
+  const rows = lines(listed)
+  for i = 1, #rows do
+    const parts? = strings.match(rows[i], [[^([^\t]+)\t([^\t]+)\t]])
+    if parts and parts:group(1) == rock then
+      const found = parts:group(2) or ""
+      if found ~= version then
+        raise "LuaRocks cannot remove " .. version .. " without also matching " .. found
+      end
+      exact = true
+    end
+  end
+  if not exact then raise "LuaRocks could not find the installed version of " .. rock .. ": " .. version end
+end
+
+--- Remove one version of a module rock, by default the published one, with the
+-- files it published. Returns what happened.
+function uninstall_module(host: Host, package_dir: string, name: string, requested: string?): string
+  const rock = rock_name(name)
+  if requested then rock_version(requested) end
+  const modules = open_modules(host, package_dir)
+  const publication? = modules.publications[rock]
+  local active: string? = nil
+  if publication then active = publication.active or publication.pending end
+  const version? = requested or active
+  if not version then
+    if modules.inspect:exists(rocks_directory .. "/" .. rock, "directory") then
+      raise "no active Titan module publication for " .. rock
+    end
+    return "No published files to remove for " .. rock .. "."
+  end
+  const relative = rocks_directory .. "/" .. rock .. "/" .. version
+  const installed = modules.inspect:exists(relative, "directory")
+  if installed then
+    const marker = relative .. "/" .. module_marker
+    if not modules.inspect:exists(marker, "file") or
+       fs.read_file(modules.tree .. "/" .. marker) ~= rock .. " " .. version .. "\n" then
+      raise "not a published Titan module rock: " .. rock .. " " .. version
+    end
+  end
+  local recorded: {string}? = nil
+  if publication and version == active then recorded = publication.paths end
+  if recorded then modules:preflight(rock, recorded) end
+  if installed then
+    expect_exact_version(modules, rock, version)
+    const status, _ = luarocks(host, modules.location, nil, false, {"remove", rock, version})
+    if status ~= 0 then raise removal_failed(status, "module") end
+  end
+  if recorded then
+    modules:remove(recorded)
+    check(unlink(modules:record_file(rock)), modules:record_file(rock))
+    rmdir(modules.tree .. "/" .. module_inventory)
+    return "Cleaned published files for " .. rock .. " " .. version .. "."
+  end
+  if installed then return "Removed " .. rock .. " " .. version .. "." end
+  return "Nothing to remove for " .. rock .. " " .. version .. "."
+end
+
+-- The platform
+
+local function read_all(stream: os.InputStream): string
+  const text = strings.writer()
+  defer text:close()
+  defer stream:close()
+  for chunk in stream:read do text:write(chunk) end
+  return text:drain()
+end
+
+--- The platform this program runs on.
+function native_host(windows: boolean): Host
+  return Host(windows, function(program: string, arguments: {string}, capturing: boolean): (integer, string)
+    local file, argv = program, arguments
+    if windows and matches(fold(program), "[.](?:bat|cmd)$") then
+      -- Only CMD runs these. It expands percent signs even inside quotes, and
+      -- removes quotes from the ends of a command that begins with one. Only an
+      -- argument with a space gets quotes, which protect the other characters.
+      file, argv = "cmd.exe", {"/d", "/c", "type", "NUL", "&&", (strings.gsub(program, "/", function(_: string): string return "\\" end))}
+      for i = 1, #arguments do argv[#argv + 1] = arguments[i] end
+      for i = 6, #argv do
+        if matches(argv[i], [["|%|\r|\n]]) or matches(argv[i], "[&|<>()^]") and not matches(argv[i], [[ |\t]]) then
+          raise "CMD cannot receive this argument: " .. argv[i]
+        end
+      end
+    end
+    const output = capturing and os.with_stdout or os.with_parent_stdout
+    const child = os.spawn(file, argv, os.with_parent_stdin, output, os.with_parent_stderr)
+    local text = ""
+    const stream? = child.stdout
+    if stream then text = read_all(stream) end
+    const status = child:wait()
+    if status.signal_number ~= 0 then return 128 + status.signal_number, text end
+    return status.code, text
+  catch
+    if error is async.OperationError then raise program .. ": " .. (error as async.OperationError).message end
+    raise
+  end)
+end

@@ -76,18 +76,12 @@ function test_lua_require_loads_stock_c_modules(_context: test.Context)
   runtime_test.run(function ()
     const package_table = lua_support.lua_package_table()
     const loaded = lua_support.package_loaded_table(package_table)
-    const saved: value = loaded["lfs"]
-    defer loaded["lfs"] = saved
-    loaded["lfs"] = nil
+    defer loaded["titan_test_module"] = nil
 
-    const lfs_module = tlua.require("lfs")
-    const has_attributes = common.lua_helper([==[
-      return function(module)
-        return type(module) == "table" and
-               type(module.attributes) == "function"
-      end
-    ]==]) as function (value): (boolean)
-    test.assert(has_attributes(lfs_module),
+    const answer = common.lua_helper([==[
+      return function(module) return module.answer() end
+    ]==]) as function (value): (integer)
+    test.assert(answer(tlua.require("titan_test_module")) == 42,
                 "titan.lua.require did not use Lua's C searcher")
   end)
 end

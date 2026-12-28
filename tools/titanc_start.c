@@ -15,15 +15,27 @@
 #include "lauxlib.h"
 #include "titan.h"
 
+/* titan-dts-gen has a launcher of its own on Windows. Only titanc answers
+ * --print-root itself. */
+#ifndef TITAN_START_NAME
+#define TITAN_START_NAME "titanc"
+#define TITAN_START_QUERY
+#endif
+#ifdef TITAN_START_QUERY
+#define TITAN_START_IS_QUERY 1
+#else
+#define TITAN_START_IS_QUERY 0
+#endif
+
 /* Use the support module's exact rules, without loading any Lua libraries.
  * Keep both path lookup and construction of the sibling name protected. */
 static int driver_path(lua_State *L) {
     int count = titan_path_lua_executable_dir(L);
     if (count != 1) return count;
 #ifdef _WIN32
-    lua_pushliteral(L, "\\titanc-driver.exe");
+    lua_pushliteral(L, "\\" TITAN_START_NAME "-driver.exe");
 #else
-    lua_pushliteral(L, "/titanc-driver");
+    lua_pushliteral(L, "/" TITAN_START_NAME "-driver");
 #endif
     lua_concat(L, 2);
     return 1;
@@ -51,18 +63,18 @@ static int read_win_env(const wchar_t *name, wchar_t **out) {
         if (error == ERROR_SUCCESS) {
             *out = _wcsdup(L"");
             if (!*out) {
-                fputs("titanc: out of memory reading environment\n", stderr);
+                fputs(TITAN_START_NAME ": out of memory reading environment\n", stderr);
                 return -1;
             }
             return 1;
         }
-        fprintf(stderr, "titanc: cannot read environment (Windows error %lu)\n", error);
+        fprintf(stderr, TITAN_START_NAME ": cannot read environment (Windows error %lu)\n", error);
         return -1;
     }
     for (;;) {
         wchar_t *buf = malloc((size_t)capacity * sizeof(*buf));
         if (!buf) {
-            fputs("titanc: out of memory reading environment\n", stderr);
+            fputs(TITAN_START_NAME ": out of memory reading environment\n", stderr);
             return -1;
         }
         SetLastError(ERROR_SUCCESS);
@@ -79,7 +91,7 @@ static int read_win_env(const wchar_t *name, wchar_t **out) {
                 return 1;
             }
             free(buf);
-            fprintf(stderr, "titanc: cannot read environment (Windows error %lu)\n", error);
+            fprintf(stderr, TITAN_START_NAME ": cannot read environment (Windows error %lu)\n", error);
             return -1;
         }
         if (length < capacity) {
@@ -107,13 +119,13 @@ static int isolate_driver_path(void) {
     } else {
         size_t len = wcslen(caller);
         if (len > SIZE_MAX / sizeof(wchar_t) - 5) {
-            fputs("titanc: environment value is too large\n", stderr);
+            fputs(TITAN_START_NAME ": environment value is too large\n", stderr);
             free(caller);
             return 0;
         }
         wchar_t *tagged = malloc((4 + len + 1) * sizeof(*tagged));
         if (!tagged) {
-            fputs("titanc: out of memory preparing driver environment\n", stderr);
+            fputs(TITAN_START_NAME ": out of memory preparing driver environment\n", stderr);
             free(caller);
             return 0;
         }
@@ -125,11 +137,11 @@ static int isolate_driver_path(void) {
         free(caller);
     }
     if (!ok) {
-        fprintf(stderr, "titanc: cannot record caller Titan path (Windows error %lu)\n", error);
+        fprintf(stderr, TITAN_START_NAME ": cannot record caller Titan path (Windows error %lu)\n", error);
         return 0;
     }
     if (!SetEnvironmentVariableW(TITAN_WIN_VERSIONED_PATH_VAR, TITAN_WIN_DRIVER_PATH)) {
-        fprintf(stderr, "titanc: cannot isolate driver Titan path (Windows error %lu)\n", GetLastError());
+        fprintf(stderr, TITAN_START_NAME ": cannot isolate driver Titan path (Windows error %lu)\n", GetLastError());
         return 0;
     }
     return 1;
@@ -144,16 +156,16 @@ static int forward(const char *driver) {
     DWORD code = EXIT_FAILURE;
     if (!command || !program ||
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, driver, -1, program, size)) {
-        fputs("titanc: cannot prepare the driver command line\n", stderr);
+        fputs(TITAN_START_NAME ": cannot prepare the driver command line\n", stderr);
     } else if (!isolate_driver_path()) {
         /* Diagnostic already printed. */
     } else if (!CreateProcessW(program, command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &child)) {
-        fprintf(stderr, "titanc: cannot start '%s' (Windows error %lu)\n", driver, GetLastError());
+        fprintf(stderr, TITAN_START_NAME ": cannot start '%s' (Windows error %lu)\n", driver, GetLastError());
     } else {
         CloseHandle(child.hThread);
         if (WaitForSingleObject(child.hProcess, INFINITE) != WAIT_OBJECT_0 ||
             !GetExitCodeProcess(child.hProcess, &code)) {
-            fprintf(stderr, "titanc: cannot wait for driver (Windows error %lu)\n", GetLastError());
+            fprintf(stderr, TITAN_START_NAME ": cannot wait for driver (Windows error %lu)\n", GetLastError());
             code = EXIT_FAILURE;
         }
         CloseHandle(child.hProcess);
@@ -164,21 +176,21 @@ static int forward(const char *driver) {
 }
 
 int wmain(int argc, wchar_t **argv) {
-    int query = argc == 2 && wcscmp(argv[1], L"--print-root") == 0;
+    int query = TITAN_START_IS_QUERY && argc == 2 && wcscmp(argv[1], L"--print-root") == 0;
 #else
 int main(int argc, char **argv) {
-    int query = argc == 2 && strcmp(argv[1], "--print-root") == 0;
+    int query = TITAN_START_IS_QUERY && argc == 2 && strcmp(argv[1], "--print-root") == 0;
 #endif
     lua_State *L = luaL_newstate();
     if (!L) {
-        fputs("titanc: cannot initialize path lookup\n", stderr);
+        fputs(TITAN_START_NAME ": cannot initialize path lookup\n", stderr);
         return EXIT_FAILURE;
     }
     int result = EXIT_FAILURE;
     lua_pushcfunction(L, query ? titan_path_lua_compiler_root : driver_path);
     if (lua_pcall(L, 0, LUA_MULTRET, 0) != LUA_OK || lua_gettop(L) != 1 || !lua_isstring(L, 1)) {
         const char *message = lua_tostring(L, -1);
-        fprintf(stderr, "cannot locate the Titan %s: %s\n", query ? "installation root" : "compiler driver",
+        fprintf(stderr, "cannot locate the Titan %s: %s\n", query ? "installation root" : TITAN_START_NAME " driver",
                 message ? message : "path lookup failed");
     } else if (query) {
         if (puts(lua_tostring(L, 1)) >= 0 && fflush(stdout) == 0) result = EXIT_SUCCESS;
@@ -188,7 +200,7 @@ int main(int argc, char **argv) {
         result = forward(driver);
 #else
         execv(driver, argv);
-        fprintf(stderr, "titanc: cannot start '%s': %s\n", driver, strerror(errno));
+        fprintf(stderr, TITAN_START_NAME ": cannot start '%s': %s\n", driver, strerror(errno));
 #endif
     }
     lua_close(L);

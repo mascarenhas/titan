@@ -1,7 +1,8 @@
 // pack_source_rocks.mjs pack OUT VERIFIED PROOF_SHA256 DISTFILES LUA_PREFIX MIRROR
 // `rehearse` accepts a locked metered compiler instead of a completed proof.
 // Its two miniature providers are built and executed in the disposable test
-// prefix only. No bootstrap candidate or release receipt is produced by it.
+// prefix only. TITAN_NATIVE_PREFIX names an installed Titan of this version, which
+// gives it a real installer and compiles titan-dts-gen. No bootstrap candidate or release receipt is produced by it.
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -128,7 +129,7 @@ export function auditRocks(rocks, seed, lock, rehearsal = false) {
   } finally { rmSync(work, {recursive: true, force: true}); }
 }
 
-function rockTools(root, prefix, mirror) {
+function rockTools(root, prefix, mirror, rehearsal) {
   const home = dir(join(root, 'home'));
   const lua = join(prefix, 'bin/lua');
   const env = {HOME: home, TMPDIR: dir(join(root, 'tmp')), XDG_CACHE_HOME: dir(join(home, 'cache')),
@@ -139,6 +140,7 @@ function rockTools(root, prefix, mirror) {
   for (const name of ['LD_LLD', 'OPENSSL_PKG_CONFIG']) if (process.env[name]) env[name] = resolve(process.env[name]);
   const browser = {...env};
   for (const name of ['WASI_SDK_PATH', 'WASM_OPT', 'BINARYEN_ROOT']) if (process.env[name]) browser[name] = resolve(process.env[name]);
+  if (rehearsal) env.TITAN_NATIVE_PREFIX = browser.TITAN_NATIVE_PREFIX = resolve(process.env.TITAN_NATIVE_PREFIX);
   const invoke = (args, cwd, portable = false) => {
     const fd = openSync(join(root, 'luarocks.log'), 'a');
     try {
@@ -196,7 +198,7 @@ async function pack(output, seed, lock, distfiles, prefix, mirror, rehearsal) {
     assert(!lstatSync(join(prefix, path), {throwIfNoEntry: false}), `use a fresh LuaRocks prefix: ${path} already exists`);
   }
   mkdirSync(output, {mode: 0o700});
-  const tools = rockTools(output, prefix, mirror);
+  const tools = rockTools(output, prefix, mirror, rehearsal);
   const source = sourceDigest();
   for (const pkg of packages) {
     const stage = dir(join(output, 'staging', pkg)), folder = `${pkg}-${version}`;
@@ -268,6 +270,7 @@ end\n`);
     const dynamic = await stage.program('dynamic', [['app.titan', app]], 'app', 'run', true);
     assert.equal(spawnSync(dynamic, [], {env: {PATH: '', TITAN_PATH_0_7: stage.providers}, stdio: 'inherit'}).status, 37);
   }
+  if (!stage.browser) copy(join(process.env.TITAN_NATIVE_PREFIX, 'bin/titan-installer'), join(stage.prefix, 'bin/titan-installer'));
   write(join(root, 'receipt.json'), JSON.stringify(stage.finish()) + '\n');
   finishProgress(true);
   console.log(`${target}: source-free rehearsal client returned 37`);

@@ -502,7 +502,7 @@ When `build.Product` is `Product.program(path, static_link)` (or
 - **Lint mode (`--lint`, `--lint-enable`, `--lint-allow`, `--lint-deny`,
   `--lint-format=human|json`):** runs `lint.check` without emitting objects.
 - **Provider validation (`--check-provider`):** runs `objects.check_provider`
-  on compiled archives/shared libraries (used by `scripts/titan_install.lua`).
+  on compiled archives/shared libraries (used by `tools/installer.titan`).
 
 Early-exit informational flags and usage diagnostics are handled inside
 `tools/titanc.titan`:

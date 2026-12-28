@@ -33,10 +33,11 @@ pending_output=
 trap '[[ -z $pending_output ]] || rm -f "$pending_output"' EXIT
 compile_program() {
   local source=$1 output=$2
+  shift 2
   pending_output=$output
   "${compiler[@]}" -std=c99 -Wall -Wextra -Werror \
-    ${cppflags[@]+"${cppflags[@]}"} ${cflags[@]+"${cflags[@]}"} ${ldflags[@]+"${ldflags[@]}"} -municode \
-    "$(cygpath -m -C UTF8 "$source")" -o "$(cygpath -m -C UTF8 "$output")"
+    ${cppflags[@]+"${cppflags[@]}"} ${cflags[@]+"${cflags[@]}"} ${ldflags[@]+"${ldflags[@]}"} \
+    "$(cygpath -m -C UTF8 "$source")" "$@" -o "$(cygpath -m -C UTF8 "$output")"
   [[ -f $output ]]
   pending_output=
 }
@@ -44,9 +45,15 @@ recipe="$source_root/spec/support/build_windows_stdlib_native.sh"
 host_child="$work/sdk/bin/process child ação 東京.exe"
 if needs_build "$host_child" "$inputs/os_process_host_child.c" \
     "$inputs/os_process_host_child_windows.h" "$policy" "$recipe"; then
-  compile_program "$inputs/os_process_host_child.c" "$host_child"
+  compile_program "$inputs/os_process_host_child.c" "$host_child" -municode
 fi
 supervisor="$work/sdk/bin/windows-test-supervisor.exe"
 if needs_build "$supervisor" "$inputs/windows_test_supervisor.c" "$policy" "$recipe"; then
-  compile_program "$inputs/windows_test_supervisor.c" "$supervisor"
+  compile_program "$inputs/windows_test_supervisor.c" "$supervisor" -municode
+fi
+lua_module="$work/sdk/lib/lua/5.5/titan_test_module.dll"
+if needs_build "$lua_module" "$inputs/titan_test_module.c" "$policy" "$recipe"; then
+  pack=$(cygpath -m -C UTF8 "$work/sdk/lib/titan/0.7")
+  compile_program "$inputs/titan_test_module.c" "$lua_module" -shared -DLUA_BUILD_AS_DLL \
+    "-I$pack/include/lua" "$pack/lib/liblua55.a"
 fi

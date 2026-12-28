@@ -80,10 +80,9 @@ that the complete compiler, standard library or language server works.
 The Windows Titan backend publishes DLLs and does not implement Titan
 static-provider emission or selection. Native dependency import libraries and the embedded runtime
 archive remain SDK build inputs. The standalone LuaRocks 3.13.0 executable
-installs compiler dependencies and the Titan source rock into the Lua prefix.
-On all three platforms, LuaRocks installs `luv` for the compiler's worker and
-subprocess transport; its ordinary LuaRocks build uses CMake and a bundled
-libuv independently of Titan's stdlib libuv.
+installs the Titan source rock into the Lua prefix. `compiler-deps` adds the rocks
+that development scripts and tests use; `luv` among them builds with CMake and a
+bundled libuv independently of Titan's stdlib libuv.
 
 `mingw32-make -f Makefile.win test` / `rock-test` runs the ABI 3 compiler test
 suite (`compiler-test`) and native stdlib aggregate (`titan-stdlib-test`) on
@@ -609,15 +608,16 @@ the rest of the compiler. Before starting the dynamically linked
 `TITAN_PATH_0_7` (or `TITAN_PATH`) in `TITAN_DRIVER_CALLER_PATH` (`"unset"` or
 `"set:<value>"`) and sets `TITAN_PATH_0_7` to `!\..\lib\titan\0.7` so custom
 target paths (such as `lib/titan-browser/0.7` or present-empty `""`) never
-prevent the driver from loading its own sibling DLLs. `scripts/abi3.mk`, `Makefile.win`, and
-`scripts/titan_install.lua` install and publish `bin/titanc.exe`,
+prevent the driver from loading its own sibling DLLs. `titan-dts-gen.exe` starts
+`titan-dts-gen-driver.exe` in the same way. `scripts/abi3.mk`, `Makefile.win`, and
+`titan-installer.exe` install and publish `bin/titanc.exe`,
 `bin/titanc-driver.exe`, `libexec/titan/0.7/{llvm-worker.exe,query.exe}`, and
 the Windows `target.tpk` packs. LuaRocks 3.13's Windows deployment also writes an
 unrecorded `bin/titanc.lua` package-path helper beside the deployed `.exe`,
 which `luarocks remove` would leave behind. The Windows `post_install` publish
-step (`retire_windows_exe_helper` in `scripts/titan_install.lua`) deletes
-exactly that generated two-line helper and leaves a `bin/titanc.lua` with any
-other content alone, so the installed tree has no helper and uninstall needs no
+step (`retire_windows_exe_helper` in `tools/installer.titan`) deletes
+exactly that generated two-line helper, and the one of `titan-dts-gen.exe`, and
+leaves a file with any other content alone, so the installed tree has no helper and uninstall needs no
 extra step.
 
 `titanc.exe` is upstream `lua.c` with a wide-character entry
@@ -664,7 +664,7 @@ objects (`titan.o`, `minicoro.o`, `titan_path.o`, `ltitanlib.o`, `abi3_entry.o`,
 `abi3_values.o`, `abi3_codecs.o`), the `lib/lua/5.5/titan.dll` support module
 (exporting `luaopen_titan`), the host bridge binaries
 `libexec/titan/0.7/{llvm-worker.exe,query.exe}`, and the native `bin/titanc.exe`
-+ `bin/titanc-driver.exe` executables, with `scripts/titan_install.lua`
++ `bin/titanc-driver.exe` executables, with `bin/titan-installer.exe`
 publishing the staged payload into the target prefix.
 The private, namespaced LPegLabel archive contains exactly its five upstream
 translation units and remains build payload. All objects use the installed,
@@ -720,14 +720,14 @@ with `install-local` available for direct local prefix publication) compiles
 all 26 standard-library roots into the Windows ABI 3 `titan.dll` provider
 (paired with `target.tpk` metadata; no Titan `.a` import archive is published
 on Windows) and publishes it into `lib/titan/0.7/` via
-`scripts/titan_install.lua`, keeping all compiled objects and final-link
+`titan-installer.exe`, keeping all compiled objects and final-link
 certificates below the stage build root.
 The provider carries no `ltitanlib.o` and does not export `luaopen_titan`.
 `TITAN_JOBS` bounds concurrent LLVM compilations and C-FFI query workers under
 the coordinator's slot ledger.
 
 `mingw32-make -f Makefile.win` delegates packaging and publication to
-`scripts/abi3.mk` and `scripts/titan_install.lua` with the SDK's LuaRocks
+`scripts/abi3.mk` and `titan-installer.exe` with the SDK's LuaRocks
 configuration, including its module-based ZIP backend. Plain LuaRocks 3.13 packing retains the
 native payload but labels it `.all.rock`, so use the Make target rather than the
 one-step `--pack-binary-rock` path. `titan-uninstall` follows the shared

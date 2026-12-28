@@ -19,8 +19,29 @@ local helpers: Helpers? = nil
 local function helper_functions(): Helpers
   if not helpers then
     helpers = common.lua_helper([==[
-      local lfs = require "lfs"
+      local uv = require "titan.uv"
       local system = require "titan.os"
+
+      -- Synchronous: these also run where there is no Titan Task.
+      local function call(operation, path, ...)
+        local request = uv.fs_t()
+        local status = uv["fs_" .. operation](nil, request, path, ...)
+        local result
+        if status >= 0 and operation:match("stat$") then
+          local kind = uv.fs_get_statbuf(request).st_mode & uv.S_IFMT
+          result = kind == uv.S_IFDIR and "directory" or "other"
+        elseif operation == "scandir" and status >= 0 then
+          result = {}
+          while true do
+            local next_status, entry = uv.fs_scandir_next(request)
+            if next_status == uv.EOF then break end
+            result[#result + 1] = entry.name
+          end
+        end
+        uv.fs_req_cleanup(request)
+        if status < 0 then return nil, path .. ": " .. uv.strerror(status), status end
+        return result or true
+      end
       local is_windows = package.config:sub(1, 1) == "\\"
 
       local function join_path(directory, name)
@@ -138,7 +159,7 @@ local function helper_functions(): Helpers
       -- cooperative test Task, including when launching the child fails.
       local function run(capture, argv, directory, environment, unset, input)
         argv = argv_table(argv)
-        local previous_directory = assert(lfs.currentdir())
+        local previous_directory = system.cwd()
         local saved, changed = {}, {}
         local function remember(name)
           if not changed[name] then
@@ -160,7 +181,7 @@ local function helper_functions(): Helpers
               system.unsetenv(name)
             end
           end
-          if directory then assert(lfs.chdir(directory)) end
+          if directory then system.chdir(directory) end
           if capture then
             assert(input == nil, "captured test command does not accept stdin")
             local command = render(argv, true)
@@ -194,8 +215,7 @@ local function helper_functions(): Helpers
             else system.setenv(name, saved[name]) end
           end
         end))
-        local restored_directory, directory_error = lfs.chdir(previous_directory)
-        assert(restored_directory, directory_error)
+        system.chdir(previous_directory)
         if not restored[1] then error(restored[2], 0) end
         if not result[1] then error(result[2], 0) end
         return table.unpack(result, 2, result.n)
@@ -208,28 +228,25 @@ local function helper_functions(): Helpers
       end
 
       local function remove_tree(path)
-        local mode, message, code = lfs.symlinkattributes(path, "mode")
+        local mode, message, code = call("lstat", path)
         if not mode then
-          if code == 2 then return end
+          if code == uv.ENOENT then return end
           error(message, 0)
         end
         if mode == "directory" then
-          for entry in lfs.dir(path) do
-            if entry ~= "." and entry ~= ".." then
-              remove_tree(join_path(path, entry))
-            end
+          for _, entry in ipairs(assert(call("scandir", path, 0))) do
+            remove_tree(join_path(path, entry))
           end
-          assert(lfs.rmdir(path))
+          assert(call("rmdir", path))
         else
           assert(os.remove(path))
         end
       end
 
       local function ensure_dir(path)
-        local mode = lfs.attributes(path, "mode")
-        if mode == "directory" then return end
-        local ok, err = lfs.mkdir(path)
-        if not ok and lfs.attributes(path, "mode") ~= "directory" then
+        if call("stat", path) == "directory" then return end
+        local ok, err = call("mkdir", path, 511)
+        if not ok and call("stat", path) ~= "directory" then
           error(err, 0)
         end
       end
@@ -243,7 +260,7 @@ local function helper_functions(): Helpers
         -- The controlled loader resolves native dependencies beside the EXE.
         -- Each child owns copies from the same validated SDK as its compiler;
         -- removing the fixture workspace also removes these runtime DLLs.
-        for name in lfs.dir(source) do
+        for _, name in ipairs(assert(call("scandir", source, 0))) do
           if name:lower():match("%.dll$") then
             local contents = assert(read_file(join_path(source, name)))
             assert(write_file(join_path(destination, name), contents))
@@ -308,7 +325,7 @@ local function helper_functions(): Helpers
         end,
         fixture_object = function(name)
           local directory = system.getenv("TITAN_TEST_BUILD_DIR") or
-            join_path(assert(lfs.currentdir()), ".titan-tests")
+            join_path(system.cwd(), ".titan-tests")
           return join_path(directory, name .. ".o")
         end,
         remove_tree = remove_tree,

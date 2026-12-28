@@ -1,0 +1,45 @@
+-- The program behind `titan-install`, `titan-uninstall` and the hooks of the two
+-- Titan rocks. scripts/titan_install.lua starts it.
+local async = import "async"
+local installer = import "installer"
+local os = import "os"
+local path = import "path"
+
+local const usage = [[Usage: titan-installer publish PACKAGE TREE LUA_PREFIX LUAROCKS
+       titan-installer publish-module PACKAGE ROCK_VERSION_DIR
+       titan-installer uninstall PACKAGE [LUAROCKS]
+       titan-installer uninstall-module PACKAGE ROCK [VERSION]
+       titan-installer uninstall-browser-sdk TREE RELEASE
+]]
+
+local function run(args: {string}): integer
+  const host = installer.native_host(path.separator == "\\")
+  const command = args[1] or ""
+  if command == "publish" and #args == 5 then
+    installer.publish(host, args[2], args[3], args[4], args[5])
+  elseif command == "publish-module" and #args == 3 then
+    installer.publish_module(host, args[2], args[3])
+  elseif command == "uninstall" and (#args == 2 or #args == 3) then
+    installer.uninstall(host, args[2], args[3])
+    os.stdout:write("Titan was removed. Lua and shared dependencies were preserved.\n")
+  elseif command == "uninstall-module" and (#args == 3 or #args == 4) then
+    os.stdout:write(installer.uninstall_module(host, args[2], args[3], args[4]) .. "\n")
+  elseif command == "uninstall-browser-sdk" and #args == 3 then
+    installer.uninstall_browser_sdk(host, args[2], args[3])
+  else
+    os.stderr:write(usage)
+    return 2
+  end
+  return 0
+catch
+  if error is string then os.stderr:write((error as string) .. "\n"); return 1 end
+  if error is async.OperationError then
+    os.stderr:write((error as async.OperationError).message .. "\n")
+    return 1
+  end
+  raise
+end
+
+function main(args: {string}): integer
+  return run(args)
+end
