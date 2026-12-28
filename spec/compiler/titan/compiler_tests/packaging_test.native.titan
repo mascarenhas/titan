@@ -194,6 +194,7 @@ function test_abi3_mk_install_copy_only_and_base_requires_lua_source(_: test.Con
       "INST_PREFIX=" .. inst,
       "INST_BINDIR=" .. path.join(inst, "bin"),
       "INST_LIBDIR=" .. path.join(inst, "lib"),
+      "INST_LUADIR=" .. path.join(inst, "share"),
       targets_to_check[i],
     }, proc.clean_env())
     test.assert(res.code == 0, res.stderr)
@@ -201,6 +202,14 @@ function test_abi3_mk_install_copy_only_and_base_requires_lua_source(_: test.Con
     test.assert(strings.find(res.stdout, "abi3_base.mjs") == nil, res.stdout)
     test.assert(strings.find(res.stdout, "titan_install.lua") ~= nil, res.stdout)
   end
+
+  -- A missing directory must stop the installation before it writes anything.
+  const without = proc.spawn_capture("/usr/bin/make", {
+    "-f", path.join(repo, "scripts", "abi3.mk"), "ABI3_OUTPUT=" .. stage, "INST_PREFIX=" .. inst,
+    "INST_BINDIR=" .. path.join(inst, "bin"), "INST_LIBDIR=" .. path.join(inst, "lib"), "install-browser-sdk",
+  }, proc.clean_env())
+  test.assert(without.code == 2 and strings.find(without.stderr, "INST_LUADIR is not set") ~= nil, without.stderr)
+  test.assert(fs.lstat(inst) == nil)
 
   -- L3513: stageLua runs BEFORE vendor/distfiles, so an uninitialized lua-5.5.1
   -- checkout fails specifically on lua-5.5.1 (not vendor/libbacktrace or llvm-config),

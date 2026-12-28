@@ -428,8 +428,10 @@ No `lpeglabel.so`, `relabel.lua`, child DSO, or extra Lua file is installed for
 `titan.peg`.
 
 `titan-dts-gen` compiles the same sources into its own executable for the Lua
-code of the `.d.ts` generator (`tools/dts_bundle.titan`). No Titan program or rock
-uses the external `lpeglabel` module; only tests of that Lua code do.
+code of the `.d.ts` generator (`tools/dts_bundle.titan`). `titan-browser` also
+installs them as `titan_dts_lpeglabel`, for the Lua module `titan-compiler.dts`.
+That copy has other registry names, since both engines can be in one Lua state.
+No Titan program or rock uses the external `lpeglabel` module; only tests of that Lua code do.
 
 Validation:
 

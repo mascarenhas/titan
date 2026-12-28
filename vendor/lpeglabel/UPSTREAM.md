@@ -49,7 +49,7 @@ copyright headers from which they derive.
   The public upstream opener is renamed to the private
   `titan_lpeglabel_open`.
 - `lpltypes.h` includes that namespace header and replaces the two registry
-  strings with revisioned Titan-private keys.
+  strings with revisioned Titan-private keys, which a build can replace.
 - `lpltree.c` preserves whether a throw label was supplied as an integer or a
   string, leaves that value in its original Lua type when returning a labeled
   failure, and recognizes only the integer key `1` as the grammar's positional

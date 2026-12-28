@@ -1059,10 +1059,10 @@ and `--test` image links only—never compile-only or library builds),
   `vendor/browser-toolchain/dependencies.tsv` has the releases, URLs, and digests
   (tool, release, Node's platform and architecture, SHA-256, URL). CI runs the
   same script. A download is unpacked beside its destination, tried, and renamed
-  into place, which fails if something is already there. A build never removes or
-  replaces a directory: each release has its own, and another installation may be
-  using it. The `.titan-managed` file allows an uninstall to remove a directory;
-  nothing else there is touched.
+  into place, which cannot replace a directory that has anything in it. A build
+  never removes or replaces a directory: each release has its own, and another
+  installation may be using it. The `.titan-managed` file allows an uninstall to
+  remove a directory; nothing else there is touched.
   The build judges the tool that `titanc` would select, the first on `PATH`, and
   does not search for a better one behind it: `titanc` would not find that one. A
   download comes before `PATH` for both.
@@ -3320,6 +3320,15 @@ Two programs do so: the playground's `titanc.wasm`
 (`tools/dts_gen.titan`), which carries the text inside. `titan-dts-gen` is
 static on Unix. On Windows, `titan-dts-gen.exe` is `tools/titanc_start.c` and
 starts `titan-dts-gen-driver.exe`, which loads the installed `titan.dll`.
+
+The language server calls the generator from its own Lua state, so the rock also
+installs the same text as the Lua module `titan-compiler.dts`
+(`share/lua/5.5/titan-compiler/dts.lua`). It keeps its globals to itself. It needs
+Lua and the C module `titan_dts_lpeglabel` (`tools/dts_lpeglabel.c`), the vendored
+LPegLabel with other registry names than in `titan.peg`: opening an engine resets
+the stack limit and the pattern metatable under its names. Its callers use
+`MAX_FILE_BYTES`, `MAX_PROJECT_BYTES`, `GENERATOR_TITAN_SENTINEL`,
+`GENERATOR_JS_SENTINEL`, `output_paths_for`, `plan_project`, and `compile_project`.
 
 ### Linear-time and browser-Lua-safe invariants
 

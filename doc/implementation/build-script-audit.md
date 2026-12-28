@@ -36,10 +36,13 @@ scripts and tests.
   - `browser-sdk` also runs `scripts/dts_gen.mjs`, which compiles
     `titan-dts-gen` with the native `titanc` that is already installed in
     `TITAN_NATIVE_PREFIX`, `ROCKS_TREE` or `PREFIX`: the portable compiler
-    cannot compile the C sources of LPegLabel for the host.
+    cannot compile the C sources of LPegLabel for the host. It also writes the
+    Lua module `titan-compiler/dts.lua` and compiles its `titan_dts_lpeglabel`.
   - `install-browser-sdk` stages the browser `titan-sdk/` plus
     `bin/titan-dts-gen`. On Windows that is a launcher, and the program is
-    `titan-dts-gen-driver.exe` in `titan-sdk/bin`.
+    `titan-dts-gen-driver.exe` in `titan-sdk/bin`. The Lua module goes to
+    `INST_LUADIR` and `INST_LIBDIR`; it belongs to the rock, as `bin/titan-dts-gen`
+    does, and not to `sdk-files`.
   - `browser-sdk` finds or downloads `wasi-sdk` and Binaryen first
     ([`scripts/browser_toolchain.mjs`](browser-target.md#toolchain-pins-and-tool-location)).
   - `bootstrap-full`, `bootstrap-check`, and `bootstrap-update` delegate to

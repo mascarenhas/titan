@@ -63,7 +63,9 @@ install-browser-sdk: ## Stage the built ABI 3 browser SDK for LuaRocks
 	  PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	  ABI3_OUTPUT=$(call make_shell_quote,$(ABI3_OUTPUT)) \
 	  INST_PREFIX=$(call make_shell_quote,$(INST_PREFIX)) \
-	  INST_BINDIR=$(call make_shell_quote,$(INST_BINDIR))
+	  INST_BINDIR=$(call make_shell_quote,$(INST_BINDIR)) \
+	  INST_LUADIR=$(call make_shell_quote,$(INST_LUADIR)) \
+	  INST_LIBDIR=$(call make_shell_quote,$(INST_LIBDIR))
 else
 install-browser-sdk: ## Publish the built ABI 3 browser SDK into PREFIX
 	rm -rf $(call make_shell_quote,$(ABI3_OUTPUT)/browser/pkg)
@@ -71,7 +73,9 @@ install-browser-sdk: ## Publish the built ABI 3 browser SDK into PREFIX
 	  PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	  ABI3_OUTPUT=$(call make_shell_quote,$(ABI3_OUTPUT)) \
 	  INST_PREFIX=$(call make_shell_quote,$(ABI3_OUTPUT)/browser/pkg) \
-	  INST_BINDIR=$(call make_shell_quote,$(BROWSER_INSTALL_TREE)/bin)
+	  INST_BINDIR=$(call make_shell_quote,$(BROWSER_INSTALL_TREE)/bin) \
+	  INST_LUADIR=$(call make_shell_quote,$(BROWSER_INSTALL_TREE)/share/lua/5.5) \
+	  INST_LIBDIR=$(call make_shell_quote,$(BROWSER_INSTALL_TREE)/lib/lua/5.5)
 	$(call make_shell_quote,$(ROCK_LUA)) -E $(call make_shell_quote,$(ABI3_OUTPUT)/browser/pkg/installer/titan_install.lua) publish \
 	  $(call make_shell_quote,$(ABI3_OUTPUT)/browser/pkg) $(call make_shell_quote,$(BROWSER_INSTALL_TREE)) \
 	  $(call make_shell_quote,$(PREFIX)) \

@@ -19,8 +19,11 @@
 #define VERSION         "1.6.1"
 
 
+/* tools/dts_lpeglabel.c needs other names. */
+#if !defined(PATTERN_T)
 #define PATTERN_T	"titan.peg.lpeglabel.912b0b9e.pattern"
 #define MAXSTACKIDX	"titan.peg.lpeglabel.912b0b9e.maxstack"
+#endif
 
 
 /*

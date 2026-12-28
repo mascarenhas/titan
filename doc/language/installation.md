@@ -342,7 +342,8 @@ the active rocks tree (pass `--tree "$ROCKS_TREE"` for a
   runtime, `target.tpk` pack, loader, storage worker, SQLite service, runner,
   24-module browser standard library (`titan.a`), and 28-module browser
   compiler library (`titan-compiler.a`) into `lib/titan-browser/0.7/`, and
-  installs `bin/titan-dts-gen`.
+  installs `bin/titan-dts-gen`, and the same generator as a Lua module for the
+  language server.
 - Reinstall with `luarocks install --force titan-browser` after updating
   `wasi-sdk`, Binaryen, or Titan. Use `luarocks remove titan-browser` to
   unregister the browser rock; removing the installed pack files in
@@ -473,4 +474,4 @@ name (and optional full rock version) as `titan-uninstall ROCK [VERSION]`; see
 | --- | --- |
 | `titan-uninstall` | Installed `titan-browser` (when present) and `titan` rocks, native SDK/provider files tracked by `lib/titan/0.7/sdk-files`, browser SDK files tracked by `lib/titan-browser/0.7/sdk-files`, and the browser tools that an installation downloaded. |
 | `titan-uninstall ROCK [VERSION]` | Selected Titan module rock and its `titan-install`-published files under `lib/titan/0.7/`, `lib/titan-browser/0.7/`, `include/`, and `lib/` ([Uninstalling modules](modules.md#uninstalling)). |
-| `luarocks remove titan-browser` | The `titan-browser` LuaRocks registration and `bin/titan-dts-gen` (`lib/titan-browser/0.7/` files tracked by `sdk-files` are removed by `titan-uninstall` or `uninstall-browser-sdk`). |
+| `luarocks remove titan-browser` | The `titan-browser` LuaRocks registration, `bin/titan-dts-gen`, and its Lua module (`lib/titan-browser/0.7/` files tracked by `sdk-files` are removed by `titan-uninstall` or `uninstall-browser-sdk`). |
