@@ -64,9 +64,19 @@ local function in_lua(fn: function (integer): integer): integer
   when is_integer(n) then return n
   else raise "unexpected result" end
 end
+local function described(fn: function (integer): integer): integer
+  case reflect.inspect(fn)
+  when is_titan_function{same = value, signature = type} then
+    if #signature.param_descriptors ~= 1 or #signature.return_descriptors ~= 1 or
+        signature.vararg_descriptor ~= nil or signature.flexret_descriptor ~= nil then raise "wrong shape" end
+    case signature.param_descriptors[1] when is_integer() then else raise "wrong parameter" end
+    case signature.return_descriptors[1] when is_integer() then else raise "wrong result" end
+    return same(4) as integer
+  else raise "no Titan function" end
+end
 function main(args: {string}): integer
   const functions: const {function (integer): integer} = {lib.read(), lib.bind(10), lib.nest(20)}
-  for i = 1, #functions do io.print(apply(functions[i]), in_lua(functions[i]), elsewhere(functions[i])) end
+  for i = 1, #functions do io.print(apply(functions[i]), in_lua(functions[i]), elsewhere(functions[i]), described(functions[i])) end
   io.print(lib.call(5), lib.read() == lib.read())
   case reflect.inspect(lib.hidden(3)) when is_record(item) then io.print(item:get(1)) else raise "no record" end
   case reflect.inspect(lib.shape(6)) when is_union(item) then io.print(item:get(1)) else raise "no union" end
@@ -79,7 +89,7 @@ function main(args: {string}): integer
   return 0
 end
 `;
-const printed = '8\t8\t8\n14\t14\t14\n32\t32\t32\n14\ttrue\n30\n6\n2\t7\n';
+const printed = '8\t8\t8\t8\n14\t14\t14\t14\n32\t32\t32\t32\n14\ttrue\n30\n6\n2\t7\n';
 // Imports the source: reads one private function as a value, and calls another.
 const peek = `local lib = import "lib.titan"
 function peek(n: integer): integer

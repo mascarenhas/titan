@@ -93,8 +93,9 @@ A private function keeps its entries if any of these holds:
 
 - a body of the module, after optimization, reads it as a value or binds it as a
   method (`Image:value_functions`);
-- it is a public constructor of a private record or union, which
-  `titan.reflect` can call;
+- it constructs a variant of a private union, which `titan.reflect` can call. The
+  public `new` of a private record keeps its entries too, although reflection does
+  not list it today;
 - another module of the build imports the source (`import "m.titan"`), because that
   module may use any private function as a value.
 

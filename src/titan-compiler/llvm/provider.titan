@@ -65,7 +65,8 @@ local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
 end
 
 -- The private functions that can become values: read or bound by a body of this
--- module, or the constructor of a type that others can inspect.
+-- module, or the constructor of a private type that others can inspect. Reflection
+-- calls those of unions; it does not list a private record's `new`.
 local function Image:value_functions(ir: tir.TirModule): {string: boolean}
   const found: {string: boolean} = {}
   const visit = function (op: tir.Op)

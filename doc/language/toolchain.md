@@ -866,8 +866,8 @@ every frame. Under `make -j2 test`,
 because GNU Make exports it to recipes and Titan's runtime SDK fallback may
 invoke it directly.
 
-Tests that import a module's source (`import "app.model.titan"`) are an exception.
-Such a module is compiled differently for them, so in a shared directory it is
+A module whose source only the tests import (`import "app.model.titan"`) is an
+exception. It is compiled differently for them, so in a shared directory it is
 compiled again whenever you switch between the application and its tests. With
 `--opt`, so are modules that may contain copies of its functions. Give the tests
 their own directory, such as `build/tests`, to avoid this.
