@@ -9,6 +9,7 @@ local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local llvm = import "titan-compiler.llvm.titan"
 local lower = import "titan-compiler.lower"
+local math = import "math"
 local metadata = import "titan-compiler.metadata"
 local parser = import "titan-compiler.parser"
 local physical = import "titan-compiler.physical"
@@ -728,4 +729,37 @@ function test_verifier_rejects_malformed_conversion_and_adjustment_plans(_: test
   expect_code("bad_opt_wrap_flag", opt_int, int_t,
     adj(int_t, types.Adjustment.optional(types.Absence.require_present(), true, types.Adjustment.scalar(types.Conversion.identity()))),
     "Adjustment")
+end
+
+function test_command_stream_keeps_every_byte_between_blocks(_: test.Context)
+  const sizes: {integer} = {0, 1, 3, llvm.block_size - 9, llvm.block_size - 1, llvm.block_size,
+                            llvm.block_size + 1, 3 * llvm.block_size + 7}
+  -- Each lead moves the words that follow to another offset from a block's end.
+  for lead = 0, 8 do
+    const out, expected = llvm.Stream.open(), strings.writer()
+    const write = function (size: integer)
+      const text = strings.rep("\0\1\255z", size // 4 + 1)
+      const part = strings.sub(text, 1, size)
+      out:byte(7)
+      out:word(0xfffefdfc)
+      out:text(part)
+      out:words({1, 0x80000000, 0xffffffff})
+      expected:write(strings.pack("<BI4s4I4I4I4I4", 7, 0xfffefdfc, part, 3, 1, 0x80000000, 0xffffffff))
+    end
+    for _ = 1, lead do out:byte(0xee); expected:write("\xee") end
+    for i = 1, #sizes do write(sizes[i]) end
+    test.assert(out:drain() == expected:drain(), "stream differs with lead " .. lead)
+    out:word(5)
+    test.assert(out:drain() == "\5\0\0\0", "drain left bytes behind")
+  end
+end
+
+function test_command_stream_refuses_operands_outside_32_bits(_: test.Context)
+  const wide: {integer} = {-1, 0x100000000, math.mininteger}
+  for i = 1, #wide do
+    local refused = false
+    do llvm.Stream.open():word(wide[i])
+    catch refused = error is llvm.Failure end
+    test.assert(refused, "accepted " .. wide[i])
+  end
 end

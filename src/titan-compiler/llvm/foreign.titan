@@ -95,7 +95,7 @@ local function Image:access_c(decl: cmodel.Declaration, address: boolean, ty: ty
 end
 
 local function Image:copy_bytes(to: integer, from: integer, count: integer)
-  self:command(39, strings.pack("<I4I4I4", to, from, count))
+  self:emit3(39, to, from, count)
 end
 
 local function Image:load_c(address: integer, slot: CObject, align: integer?): integer
@@ -146,7 +146,7 @@ local function Image:public_reverse(adapters: const {cmodel.Adapter})
     when reverse(symbol, _, _, exposed) then
       if exposed then
         const result = self:new_value()
-        self:command(62, strings.pack("<I4I4", result, i))
+        self:emit2(62, result, i)
         self.public_entries[symbol] = result
       end
     end
@@ -177,7 +177,7 @@ local function Image:raw_address(raw: types.RawEntry): integer
   local item? = self.raw_bindings[name]
   if not item then
     const cell = self:new_value()
-    self:command(41, strings.pack("<I4", cell))
+    self:emit1(41, cell)
     const key = self:global(self:counted(abi.raw_key(raw.prototype)), name .. "_required", self.pointer_bytes)
     item = Binding(raw.module, name, key, cell)
     self.raw_bindings[name] = item

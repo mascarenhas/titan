@@ -179,7 +179,7 @@ local function Flow:c_truth(input: tir.Def): integer
     when f32() then number = image:unary(43,value)
     when long_double() then return image:external("titan_long_double_truth",i32,{ptr},{value})
     end
-    return image:cast(zext,image:binary(59,number,image:constant(f64,strings.pack("<d",0.0))),i32)
+    return image:cast(zext,image:binary(59,number,image:number(0.0)),i32)
   when integer(_, bits) then
     if bits == 128 then return image:external("titan_c_i128_truth", i32, {ptr}, {value}) end
   end

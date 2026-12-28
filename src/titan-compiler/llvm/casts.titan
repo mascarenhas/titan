@@ -2,7 +2,7 @@
 -- therefore never partially update an enclosing initializer or alias home.
 local function Image:unary(op: integer, value: integer): integer
   const out = self:new_value()
-  self:command(op, strings.pack("<I4I4", out, value))
+  self:emit2(op, out, value)
   return out
 end
 
@@ -33,7 +33,7 @@ local function Numeric:c_guard(valid: integer, span: source.Span?, message: stri
     image:helper(abi.Helper.c_conversion_error(), {self.state, image:c_string(span.file.display_path),
                  image:int(line), image:int(column), image:c_string(message)})
   else image:helper(abi.Helper.value_error(), {self.state, image:c_string(message)}) end
-  image:command(25, "")
+  image:emit0(25)
   image:position(pass)
   if self.body_scope and span then image:location(self.body_scope, span) end
 end
@@ -43,15 +43,15 @@ local function Numeric:range(valid: integer, target: types.Type, span: source.Sp
 end
 
 local function Image:fits_unsigned_carrier(input: integer): integer
-  return self:binary(eq, self:binary(slt, input, self:integer(0)), self:constant(i1, "\0"))
+  return self:binary(eq, self:binary(slt, input, self:integer(0)), self:constant(i1, 0))
 end
 
 -- Finite and within FLT_MAX before rounding. An ordered comparison is false
 -- for a NaN, and each infinity fails one side.
 local function Image:fits_f32(input: integer): integer
   const largest = 0x1.fffffep+127
-  const above = self:binary(61, self:constant(f64, strings.pack("<d", -largest)), input)
-  return self:binary(54, above, self:binary(61, input, self:constant(f64, strings.pack("<d", largest))))
+  const above = self:binary(61, self:number(-largest), input)
+  return self:binary(54, above, self:binary(61, input, self:number(largest)))
 end
 
 -- A test returns the same condition that guards the conversion, without
@@ -254,7 +254,7 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
       end
       return image:external("titan_c_bool", i32, {f64}, {value})
     end
-    const zero = image:constant(i64, strings.pack("<i8", 0))
+    const zero = image:integer(0)
     const truth = image:binary(ne, value, zero)
     if checked then
       const valid = image:binary(eq, value, image:cast(zext, truth, i64))
@@ -297,8 +297,8 @@ local function Numeric:c_constant(value: types.Constant, target: types.Type, spa
   when integer(n) then
     -- The checker typed the constant by C99 rules, so its type holds it:
     -- convert its 64 bits as a C integer, with no range check.
-    const bits = image:constant(i64, strings.pack("<i8", n))
+    const bits = image:integer(n)
     return self:to_c(types.Type.foreign(cmodel.CType.integer(5, 64, true)), bits, ct, span)
-  when float(n) then return self:to_c(types.Type.float(), image:constant(f64, strings.pack("<d", n)), ct, span)
+  when float(n) then return self:to_c(types.Type.float(), image:number(n), ct, span)
   else raise located(span, "unsupported C literal") end
 end

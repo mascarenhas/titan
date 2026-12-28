@@ -201,7 +201,7 @@ local function Flow:guard_backing(owner: integer, backing: integer, otherwise: i
   const size = image:load(image:offset(proxy, image:field("Udata", "len")), image.size_type, image.pointer_bytes)
   const slots = image:load(image:offset(proxy, image:field("Udata", "nuvalue")), i16, 2)
   const shaped = image:binary(54, image:binary(eq, size, image:size(0)),
-                              image:binary(eq, slots, image:constant(i16, strings.pack("<i2", 2))))
+                              image:binary(eq, slots, image:constant(i16, 2)))
   const branded = image:binary(eq, image:pointer(proxy, metatable), image:pointer(image:array_proxy(owner), metatable))
   self:guard(image:binary(54, branded, shaped), otherwise)
   const table = image:binary(eq, image:tag(image:offset(proxy, image:uv(0))), image:byte(tag_table))
@@ -267,8 +267,8 @@ local function Flow:array_read(owner: tir.Def, index: integer, ty: types.Type, s
     -- path never returns, so its calls do not limit how LLVM optimizes a loop.
     const held = image:snapshot()
     image:external("titan_vector_read", void, {ptr,ptr,i64,ptr}, {self.state,array,index,held})
-    image:require(self.fn, image:constant(i1, "\0"), self.state, held, item:display(), span, self.body_scope)
-    image:command(25, "")
+    image:require(self.fn, image:constant(i1, 0), self.state, held, item:display(), span, self.body_scope)
+    image:emit0(25)
   end
   image:position(done)
   return image:load_result(out, ty)

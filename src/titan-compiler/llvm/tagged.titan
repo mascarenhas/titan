@@ -21,11 +21,11 @@ local const type_string = 4
 local function Image:inline_paths(): boolean return self.policy.inline_paths end
 
 local function Image:byte(n: integer): integer
-  return self:constant(i8, strings.char(n))
+  return self:constant(i8, n)
 end
 
 local function Image:no(condition: integer): integer
-  return self:binary(eq, condition, self:constant(i1, "\0"))
+  return self:binary(eq, condition, self:constant(i1, 0))
 end
 
 local function Image:tag(value: integer): integer
@@ -52,7 +52,7 @@ local function Image:tag_is(tag: integer, kind: integer): integer
   elseif kind == 9 then return self:binary(eq, tag, self:byte(tag_table))
   elseif kind == 10 then return self:binary(eq, tag, self:byte(tag_userdata))
   elseif kind == 19 then return self:binary(eq, tag, self:byte(tag_pointer)) end
-  return self:constant(i1, "\0")
+  return self:constant(i1, 0)
 end
 
 local function Image:value_is(value: integer, kind: integer): integer

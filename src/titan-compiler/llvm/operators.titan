@@ -1,7 +1,7 @@
 -- The numeric loop counter is a remaining unsigned trip count in i64 bits.
 -- No signed-overflow flags or poison-bearing integer division/shift reach LLVM.
 local function Image:integer(n: integer): integer
-  return self:constant(i64, strings.pack("<i8", n))
+  return self:constant(i64, n)
 end
 
 local function Flow:arithmetic(op: tir.Arithmetic, a: tir.Def, b: tir.Def, span: source.Span): integer
@@ -32,7 +32,7 @@ local function Flow:is_nil(input: tir.Def): integer
   const image, value = self.image, self.values[input]
   case input.ty
   when nil_type() then return image:int(1)
-  when option() then return image:cast(zext,image:binary(eq,image:present(input.ty,value),image:constant(i1,"\0")),i32)
+  when option() then return image:cast(zext,image:binary(eq,image:present(input.ty,value),image:constant(i1, 0)),i32)
   when foreign() then return image:cast(zext, image:binary(eq, value, image:none()), i32)
   end
   return image:cast(zext, image:value_is(value, 1), i32)
@@ -55,7 +55,7 @@ local function Image:integer_compare(relation: integer, a: integer, b: integer, 
   if relation == 0 then return self:binary(eq,a,b) end
   const op = unsigned and 57 or slt
   if relation == 1 then return self:binary(op,a,b) end
-  return self:binary(eq, self:binary(op,b,a), self:constant(i1,"\0"))
+  return self:binary(eq, self:binary(op,b,a), self:constant(i1, 0))
 end
 
 -- Apply integer promotions before the common type selection. Scalar input
@@ -285,7 +285,7 @@ local function Flow:for_init(index: tir.Def, limit: tir.Def, step: tir.Def, outp
     image:branch(image:binary(eq,by,zero),failed,moving)
     image:position(failed)
     image:helper(abi.Helper.integer_for(), {self.state,from,stop,by,image:storage(8,8),file,image:int(line),image:int(column)})
-    image:command(25,"")
+    image:emit0(25)
     image:position(moving)
     image:branch(image:binary(slt,by,zero),down,up)
     image:position(up)

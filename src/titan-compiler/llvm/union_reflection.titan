@@ -41,7 +41,7 @@ local function Image:variant_reader(owner: types.Owner, arms: const {types.Varia
     self:position(next)
   end
   self:helper(abi.Helper.value_error(),{state,self:c_string("invalid union payload selector")})
-  self:command(25,"")
+  self:emit0(25)
   return self:address(fn)
 end
 
@@ -76,7 +76,7 @@ local function Image:variant_constructor(owner: types.Owner, arms: const {types.
     self:position(next)
   end
   self:helper(abi.Helper.value_error(),{state,self:c_string("invalid public union variant")})
-  self:command(25,"")
+  self:emit0(25)
   return self:address(fn)
 end
 
@@ -94,6 +94,6 @@ local function Image:interface_projector(plan: InterfacePlan, stem: string): int
     self:position(next)
   end
   self:helper(abi.Helper.value_error(),{state,self:c_string("invalid Interface projection")})
-  self:command(25,"")
+  self:emit0(25)
   return self:address(fn)
 end

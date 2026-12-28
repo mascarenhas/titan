@@ -74,7 +74,7 @@ local function Image:relay_call(fn: Function, relay: Relay, source_fn: Function,
   const blocked? = nonboxable_signature(sig)
   if blocked then
     self:helper(abi.Helper.value_error(), {state, self:c_string(blocked)})
-    self:command(25, "")
+    self:emit0(25)
   else
     const tag = self.spec.runtime_layout:structure("TValue")
     const stride = self.spec.runtime_layout:structure("StackValue").size

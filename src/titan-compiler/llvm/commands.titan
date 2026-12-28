@@ -39,6 +39,65 @@ local record Function
   const linkage: integer
 end
 
+local const block_size = 65536
+
+-- Commands collect in one native block. Only full blocks become strings, so
+-- a command costs no garbage of its own.
+local record Stream
+  used: integer
+  const full: strings.StringWriter
+  const block: foreign unsigned char[]
+end
+
+local function Stream.open(): Stream
+  return Stream(0, strings.writer(), foreign unsigned char.new_array(block_size))
+end
+
+local function Stream:flush()
+  self.full:write((self.block as foreign const *char) as string(self.used))
+  self.used = 0
+end
+
+local function Stream:byte(n: integer)
+  if self.used == block_size then self:flush() end
+  self.block[self.used] = (n & 0xff) as foreign unsigned char
+  self.used = self.used + 1
+end
+
+local function Stream:word(n: integer)
+  if n < 0 or n > 0xffffffff then raise Failure("LLVMSize", "LLVM command operand out of range") end
+  if self.used > block_size - 4 then self:flush() end
+  const block, at = self.block, self.used
+  block[at] = (n & 0xff) as foreign unsigned char
+  block[at + 1] = ((n >> 8) & 0xff) as foreign unsigned char
+  block[at + 2] = ((n >> 16) & 0xff) as foreign unsigned char
+  block[at + 3] = ((n >> 24) & 0xff) as foreign unsigned char
+  self.used = at + 4
+end
+
+local function Stream:words(items: const {integer})
+  self:word(#items)
+  for i = 1, #items do self:word(items[i]) end
+end
+
+local function Stream:bytes(text: string)
+  if #text > block_size - self.used then self:flush() end
+  if #text > block_size then self.full:write(text); return end
+  const block, at, from = self.block, self.used, text as foreign const *unsigned char
+  for i = 0, #text - 1 do block[at + i] = from[i] end
+  self.used = at + #text
+end
+
+local function Stream:text(text: string)
+  self:word(#text)
+  self:bytes(text)
+end
+
+local function Stream:drain(): string
+  self:flush()
+  return self.full:drain()
+end
+
 local record Image
   const name: string
   const spec: targets.TargetSpec
@@ -52,7 +111,7 @@ local record Image
   published: const {opt.Recipe}
   const size_type: integer
   const pointer_bytes: integer
-  const out: strings.StringWriter
+  const out: Stream
   const declarations: {string: Function}
   const addresses: {Function: integer}
   const literals: {string: integer}
@@ -107,6 +166,9 @@ local record Image
   commands: integer
   length: integer
   null: integer
+  -- Scalar constants by carrier and exact bits, and how many requests found one.
+  const constants: {{integer: integer}}
+  shared: integer
 end
 
 local function Image.new(name: string, spec: targets.TargetSpec, policy: Policy,
@@ -114,7 +176,7 @@ local function Image.new(name: string, spec: targets.TargetSpec, policy: Policy,
   const size_type = spec.pointer_bits == 32 and i32 or i64
   return { name = name, spec = spec, policy = policy, frame_names = frame_names, cancel = cancel,
            versions = {}, alternatives = {}, published = {}, size_type = size_type, pointer_bytes = spec.pointer_bits // 8,
-           out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
+           out = Stream.open(), declarations = {}, addresses = {}, literals = {}, files = {},
            modules = {}, bindings = {}, records = {}, unions = {}, variants = {}, call_types = {}, closures = {},
            public_count = 0, interfaces = {}, interface_order = {}, pairs = {}, pool = {}, pool_slot = -1,
            variables = {}, variable_types = {}, writers = {}, writer_order = {},
@@ -124,19 +186,63 @@ local function Image.new(name: string, spec: targets.TargetSpec, policy: Policy,
            coverage_counters = 0, adopters = {}, scope_identity = 0,
            owned_start = 0, owned_types = {}, owned_order = {},
            public_entries = {}, raw_cells = {}, accesses = {}, access_functions = {},
-           functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }
+           functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0,
+           constants = {{}, {}, {}, {}, {}, {}, {}}, shared = 0 }
 end
 
-local function Image:command(op: integer, bytes: string)
+-- Start a command whose operands take `size` bytes. The caller writes exactly
+-- that many, and emits nothing else in between.
+local function Image:begin(op: integer, size: integer): Stream
   self.commands = self.commands + 1
-  self.length = self.length + 5 + #bytes
+  self.length = self.length + 5 + size
   if self.commands > 4000000 or self.length > wire_limit then
     raise Failure("LLVMSize", "LLVM command budget exceeded")
   end
   -- All emission passes here, so a large module can be cancelled anywhere.
   if self.commands % 1024 == 0 and self.cancel:cancelled() then raise Cancelled() end
-  self.out:write(strings.pack("<BI4", op, #bytes))
-  self.out:write(bytes)
+  const out = self.out
+  out:byte(op)
+  out:word(size)
+  return out
+end
+
+local function Image:emit0(op: integer)
+  self:begin(op, 0)
+end
+
+local function Image:emit1(op: integer, a: integer)
+  self:begin(op, 4):word(a)
+end
+
+local function Image:emit2(op: integer, a: integer, b: integer)
+  const out = self:begin(op, 8)
+  out:word(a)
+  out:word(b)
+end
+
+local function Image:emit3(op: integer, a: integer, b: integer, c: integer)
+  const out = self:begin(op, 12)
+  out:word(a)
+  out:word(b)
+  out:word(c)
+end
+
+local function Image:define(id: integer, ty: integer, bits: integer)
+  local size = 8
+  if ty == ptr then size = 0
+  elseif ty == i1 or ty == i8 then size = 1
+  elseif ty == i16 then size = 2
+  elseif ty == i32 then size = 4
+  end
+  const out = self:begin(7, 5 + size)
+  out:word(id)
+  out:byte(ty)
+  if size < 4 then
+    for i = 0, size - 1 do out:byte(bits >> (8 * i)) end
+  else
+    out:word(bits & 0xffffffff)
+    if size == 8 then out:word(bits >> 32) end
+  end
 end
 
 local function Image:finish(): string
@@ -146,8 +252,7 @@ local function Image:finish(): string
     -- All module UVs are now known. Define the reserved constant before
     -- its first use, keeping the ordinary replay grammar and command budget.
     const offset = self:field("Udata","uv") + self.module_slots * self.spec.runtime_layout:structure("UValue").size
-    const bits = strings.pack(self.size_type == i32 and "<i4" or "<i8",offset)
-    self:command(7,strings.pack("<I4B",self.module_offset,self.size_type) .. bits)
+    self:define(self.module_offset, self.size_type, offset)
     prologue = self.out:drain()
   end
   const header = strings.pack("<c4I2I2s4I4I4I4I4I4", "TLB\1", 23, 1, self.name, self.functions,
@@ -158,6 +263,12 @@ end
 local function Image:new_value(): integer
   self.values = self.values + 1
   return self.values
+end
+
+-- The number of the newest value for use in a symbol name. It also counts the
+-- shared constants, so sharing does not rename anything.
+local function Image:ordinal(): integer
+  return self.values + self.shared
 end
 
 local function Image:carrier(rep: abi.Rep?): integer
@@ -188,11 +299,18 @@ local function Image:declare(name: string, linkage: integer, result: integer,
   self.functions = self.functions + 1
   const fn = Function(self.functions, name, result, params, linkage)
   self.declarations[name] = fn
-  const row = strings.writer()
-  defer row:close()
-  row:write(strings.pack("<I4s4BBBBI4", fn.id, name, linkage, flags or 0, result, 0, #params))
-  for i = 1, #params do row:write(strings.char(params[i], 0)) end
-  self:command(1, row:drain())
+  const out = self:begin(1, 16 + #name + 2 * #params)
+  out:word(fn.id)
+  out:text(name)
+  out:byte(linkage)
+  out:byte(flags or 0)
+  out:byte(result)
+  out:byte(0)
+  out:word(#params)
+  for i = 1, #params do
+    out:byte(params[i])
+    out:byte(0)
+  end
   return fn
 end
 
@@ -211,27 +329,27 @@ local function Image:address(fn: Function): integer
   const found? = self.addresses[fn]
   if found then return found end
   const result = self:new_value()
-  self:command(31, strings.pack("<I4I4", result, fn.id))
+  self:emit2(31, result, fn.id)
   self.addresses[fn] = result
   return result
 end
 
 local function Image:parameter(fn: Function, index: integer): integer
   const value = self:new_value()
-  self:command(2, strings.pack("<I4I4I4", value, fn.id, index))
+  self:emit3(2, value, fn.id, index)
   return value
 end
 
 local function Image:block(fn: Function): integer
   self.blocks = self.blocks + 1
-  self:command(3, strings.pack("<I4I4", self.blocks, fn.id))
+  self:emit2(3, self.blocks, fn.id)
   return self.blocks
 end
 
 local function Image:position(block: integer)
   self.current = block
-  self:command(5, strings.pack("<I4", block))
-  if self.active_location ~= 0 then self:command(30, strings.pack("<I4", self.active_location)) end
+  self:emit1(5, block)
+  if self.active_location ~= 0 then self:emit1(30, self.active_location) end
 end
 
 local function Image:start(fn: Function)
@@ -240,35 +358,55 @@ local function Image:start(fn: Function)
   self:position(self:block(fn))
 end
 
-local function Image:constant(ty: integer, bits: string): integer
+-- A constant belongs to no function, so one definition serves the module.
+local function Image:constant(ty: integer, bits: integer): integer
+  const known = self.constants[ty] as {integer: integer}
+  const found? = known[bits]
+  if found then self.shared = self.shared + 1; return found end
   const result = self:new_value()
-  self:command(7, strings.pack("<I4B", result, ty) .. bits)
+  self:define(result, ty, bits)
+  known[bits] = result
   return result
 end
 
 local function Image:none(): integer
-  if self.null == 0 then self.null = self:constant(ptr, "") end
+  if self.null == 0 then self.null = self:constant(ptr, 0) end
   return self.null
 end
 
 local function Image:int(n: integer): integer
-  return self:constant(i32, strings.pack("<i4", n))
+  if n < -0x80000000 or n > 0x7fffffff then raise Failure("LLVMSize", "32-bit constant out of range") end
+  return self:constant(i32, n)
 end
 
 local function Image:size(n: integer): integer
   if self.size_type == i32 then return self:int(n) end
-  return self:constant(i64, strings.pack("<i8", n))
+  return self:constant(i64, n)
+end
+
+local function Image:number(n: float): integer
+  return self:constant(f64, strings.unpack("<i8", strings.pack("<d", n)))
 end
 
 local function Image:binary(op: integer, a: integer, b: integer): integer
   const result = self:new_value()
-  self:command(op, strings.pack("<I4I4I4", result, a, b))
+  self:emit3(op, result, a, b)
   return result
+end
+
+local function Image:phi(id: integer, block: integer, ty: integer)
+  const out = self:begin(4, 9)
+  out:word(id)
+  out:word(block)
+  out:byte(ty)
 end
 
 local function Image:cast(op: integer, input: integer, ty: integer): integer
   const result = self:new_value()
-  self:command(op, strings.pack("<I4I4B", result, input, ty))
+  const out = self:begin(op, 9)
+  out:word(result)
+  out:word(input)
+  out:byte(ty)
   return result
 end
 
@@ -281,49 +419,56 @@ end
 -- inside loops. A storage address never aliases a moving Lua stack slot.
 local function Image:storage(size: integer, alignment: integer): integer
   const result = self:new_value()
-  self:command(36, strings.pack("<I4I4I4", result, size, alignment))
+  self:emit3(36, result, size, alignment)
   return result
 end
 
 local function Image:store(address: integer, value: integer, align: integer)
-  self:command(20, strings.pack("<I4I4I4", address, value, align))
+  self:emit3(20, address, value, align)
 end
 
 local function Image:counters(n: integer): integer
   const result = self:new_value()
-  self:command(76, strings.pack("<I4I4", result, n))
+  self:emit2(76, result, n)
   return result
 end
 
 local function Image:atomic_inc(address: integer)
-  self:command(77, strings.pack("<I4", address))
+  self:emit1(77, address)
 end
 
 local function Image:atomic_load(address: integer): integer
   const result = self:new_value()
-  self:command(78, strings.pack("<I4I4", result, address))
+  self:emit2(78, result, address)
   return result
 end
 
 local function Image:atomic_zero(address: integer)
-  self:command(79, strings.pack("<I4", address))
+  self:emit1(79, address)
 end
 
 local function Image:element(array: integer, index: integer): integer
   const result = self:new_value()
-  self:command(38, strings.pack("<I4I4I4", result, array, index))
+  self:emit3(38, result, array, index)
   return result
 end
 
 local function Image:alloca(ty: integer, align: integer): integer
   const result = self:new_value()
-  self:command(18, strings.pack("<I4BI4", result, ty, align))
+  const out = self:begin(18, 9)
+  out:word(result)
+  out:byte(ty)
+  out:word(align)
   return result
 end
 
 local function Image:load(address: integer, ty: integer, align: integer): integer
   const result = self:new_value()
-  self:command(19, strings.pack("<I4I4BI4", result, address, ty, align))
+  const out = self:begin(19, 13)
+  out:word(result)
+  out:word(address)
+  out:byte(ty)
+  out:word(align)
   return result
 end
 
@@ -331,19 +476,14 @@ local function Image:pointer(address: integer, offset: integer): integer
   return self:load(self:offset(address, offset), ptr, self.pointer_bytes)
 end
 
-local function list(prefix: string, items: const {integer}): string
-  const row = strings.writer()
-  defer row:close()
-  row:write(prefix)
-  row:write(strings.pack("<I4", #items))
-  for i = 1, #items do row:write(strings.pack("<I4", items[i])) end
-  return row:drain()
-end
-
 local function Image:call(fn: Function, args: const {integer}, indirect: integer?): integer
   local result = 0
   if fn.result ~= void then result = self:new_value() end
-  self:command(21, list(strings.pack("<I4I4I4", result, fn.id, indirect or 0), args))
+  const out = self:begin(21, 16 + 4 * #args)
+  out:word(result)
+  out:word(fn.id)
+  out:word(indirect or 0)
+  out:words(args)
   return result
 end
 
@@ -363,20 +503,22 @@ local function Image:external(name: string, result: integer, params: const {inte
 end
 
 local function Image:jump(block: integer)
-  self:command(22, strings.pack("<I4", block))
+  self:emit1(22, block)
 end
 
 local function Image:branch(condition: integer, yes: integer, no: integer)
-  self:command(23, strings.pack("<I4I4I4", condition, yes, no))
+  self:emit3(23, condition, yes, no)
 end
 
 local function Image:ret(result: integer?)
-  self:command(24, strings.pack("<I4", result or 0))
+  self:emit1(24, result or 0)
 end
 
 local function Image:aggregate(op: integer, fields: const {integer}): integer
   const result = self:new_value()
-  self:command(op, list(strings.pack("<I4", result), fields))
+  const out = self:begin(op, 8 + 4 * #fields)
+  out:word(result)
+  out:words(fields)
   return result
 end
 
@@ -387,7 +529,13 @@ end
 local function Image:global(initializer: integer, name: string, alignment: integer, section: integer?): integer
   const result = self:new_value()
   const linkage = section == 1 and public or internal
-  self:command(35, strings.pack("<I4I4s4BBI4", result, initializer, name, linkage, section or 0, alignment))
+  const out = self:begin(35, 18 + #name)
+  out:word(result)
+  out:word(initializer)
+  out:text(name)
+  out:byte(linkage)
+  out:byte(section or 0)
+  out:word(alignment)
   return result
 end
 
@@ -398,7 +546,9 @@ end
 
 local function Image:bytes(bytes: string): integer
   const result = self:new_value()
-  self:command(32, strings.pack("<I4s4", result, bytes))
+  const out = self:begin(32, 8 + #bytes)
+  out:word(result)
+  out:text(bytes)
   return result
 end
 
@@ -406,7 +556,7 @@ local function Image:literal(bytes: string): integer
   const known? = self.literals[bytes]
   if known then return known end
   const data = self:bytes(bytes)
-  const result = self:global(data, ".titan.str." .. data, 1)
+  const result = self:global(data, ".titan.str." .. self:ordinal(), 1)
   self.literals[bytes] = result
   return result
 end

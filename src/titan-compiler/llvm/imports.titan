@@ -91,7 +91,7 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
             case item
             when raw(symbol) then
               cell = self:new_value()
-              self:command(41, strings.pack("<I4", cell))
+              self:emit1(41, cell)
               self.raw_cells[cmodel.raw_entry(symbol.module, symbol.name)] = cell
             end
             items[#items + 1] = self:structure({self:c_string(member), self:counted(abi.requirement_key(item)),

@@ -36,14 +36,20 @@ local function Image:each_index(fn: Function, count: integer, body: function(int
   const head, loop, done = self:block(fn), self:block(fn), self:block(fn)
   const predecessor, zero, counter = self.current, self:integer(0), self:new_value()
   self:jump(head)
-  self:command(4, strings.pack("<I4I4B", counter, head, i64))
+  self:phi(counter, head, i64)
   self:position(head)
   self:branch(self:binary(57,counter,count),loop,done)
   self:position(loop)
   body(counter)
   const next, last = self:binary(add,counter,self:integer(1)), self.current
   self:jump(head)
-  self:command(6,strings.pack("<I4I4I4I4I4I4",counter,2,predecessor,zero,last,next))
+  const out = self:begin(6, 24)
+  out:word(counter)
+  out:word(2)
+  out:word(predecessor)
+  out:word(zero)
+  out:word(last)
+  out:word(next)
   self:position(done)
 end
 
@@ -196,7 +202,7 @@ local function Flow:run_read(run: tir.Run, position: tir.Def, fill: boolean, ty:
     const line, column = span:line_column()
     image:helper(abi.Helper.run_absent(), {self.state,self.values[position],self.values[run.count],
               image:c_string(span.file.display_path),image:int(line),image:int(column)})
-    image:command(25, "")
+    image:emit0(25)
   end
   image:position(present)
   image:location(self.body_scope,span)

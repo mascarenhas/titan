@@ -197,7 +197,7 @@ local function Image:wire_encode(name: string, messages: const {Message}, is_uni
   end
   if is_union then
     self:helper(abi.Helper.value_error(), {state,self:c_string("protobuf: private union variant")})
-    self:command(25,"")
+    self:emit0(25)
   end
   return self:address(fn)
 end
@@ -274,7 +274,7 @@ local function Image:wire_decode(name: string, fqtn: string, messages: const {Me
     self:ret()
     if is_union then self:position(next) end
   end
-  if is_union then self:command(25,"") end
+  if is_union then self:emit0(25) end
   return self:address(fn)
 end
 

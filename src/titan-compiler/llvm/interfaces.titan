@@ -115,7 +115,7 @@ local function Image:invoke_interface(symbol: types.Callable, args: {integer}): 
   self:branch(self:binary(eq, length, self:size(#plan.methods * self.pointer_bytes)), valid, malformed)
   self:position(malformed)
   self:helper(abi.Helper.value_error(), {args[1], self:c_string("malformed Titan Interface wrapper")})
-  self:command(25, "")
+  self:emit0(25)
   self:position(valid)
   -- The payload holds the pair's method vector, after the module, the receiver
   -- and one user value per field.
