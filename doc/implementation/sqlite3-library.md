@@ -41,10 +41,13 @@ argument count and native Cell array; varargs are inspected through `#...`
 and `...[i]` so trailing nil positions survive. Count and representation
 validation finish before any statement mutation.
 
-The suspended Titan frame and its defers retain the owned packet. Its argument
-buffers and output arrays remain malloc-owned until `sqlite_free_packet` runs.
-Passing a raw pointer to `run_foreign` alone does not root its pointee. No
-worker reads a Titan/Lua record, TValue, Udata, closure, Array, or Lua state.
+The suspended Titan frame and its defers retain the owned packet, and ordinary
+worker waits also root it through `run_foreign_with_owner`'s `ForeignWork`
+owner and `uv.queue_work`'s `argument_owner` through completion and abandoned
+release. Its argument buffers and output arrays remain malloc-owned until
+`sqlite_free_packet` runs. Passing a raw pointer to `run_foreign` alone does not
+root its pointee. No worker reads a Titan/Lua record, TValue, Udata, closure,
+Array, or Lua state.
 Every SQLite API access, including reset/finalize/close, metadata, binding,
 error status, and autocommit, is inside a worker batch, except at
 [Lua-state close](#lua-state-close). Pure allocation,
@@ -140,8 +143,9 @@ A detached source has no handle, so its state-close finalizer releases nothing.
 
 ## Cancellation
 
-Public ordinary work goes through `async.run_foreign`, submitted by
-`Connection:run_worker`. The local cleanup adapter `Connection:run_cleanup`
+Public ordinary work goes through `async.run_foreign_with_owner`, submitted by
+`Connection:run_worker` with the owned packet as both `arg` and `owner`. The
+local cleanup adapter `Connection:run_cleanup`
 (`sqlite3.native.titan`) uses public `uv.work_t` and `uv.queue_work` inside
 `async.await_cleanup_with`. Its `CleanupWork` context
 records the completion and operation number, and passes the owned packet as
@@ -217,9 +221,11 @@ every native buffer. The release therefore runs on the loop thread if the
 worker had already returned, and on the worker thread right after the
 operation otherwise. The frame's own cleanup (`retire_packet`,
 `sqlite_free_packet` and the close-result checks) skips a pending packet, and
-the finalizer skips the busy Connection. The packet's GC owner outlives the
-worker: `lua_close` runs every finalizer, including the Runtime's drain of
-accepted work, before it frees any object. Unlike an independent Lua state's
+the finalizer skips the busy Connection. The packet's GC owner stays rooted by
+`ForeignWork` in `run_foreign_with_owner` and by
+`uv.queue_work`'s `argument_owner` through worker completion and the Runtime's
+close drain; `ForeignWork:release_abandoned` clears the owner only after the
+handoff's optional release. Unlike an independent Lua state's
 [abandoned-work release](libuv-runtime.md#foreign-workers), this release may
 run on the worker because it calls only SQLite on a connection that no other
 thread uses; it never waits for the worker pool or a loop.

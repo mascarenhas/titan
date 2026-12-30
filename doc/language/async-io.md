@@ -2,7 +2,7 @@
 
 The `async` module provides Titan's cooperative single-loop Task scheduler, cancellation, fixed-arity Task combinators, same-state channels, callback adapters, and cross-state mailboxes. Import it in Titan with `local async = import "async"` or load it in Lua with `require "titan.async"`.
 
-**Target availability:** Native & Browser (subset; libuv loop access, `await_*_with`, `await_cancellable*`, `run_foreign`, `prepare_external_wait`, `ExternalWait:wait`, `wait_external*`, `version`, and `Receiver` are native-only — see [On the browser](#the-browser-target)).
+**Target availability:** Native & Browser (subset; libuv loop access, `await_*_with`, `await_cancellable*`, `run_foreign`, `run_foreign_with_owner`, `prepare_external_wait`, `ExternalWait:wait`, `wait_external*`, `version`, and `Receiver` are native-only — see [On the browser](#the-browser-target)).
 
 For a walkthrough of Tasks, timers, channels, threads, and coroutines together, see [Concurrency: Tasks, Channels, and Threads](concurrency.md).
 
@@ -196,16 +196,21 @@ end
 function run_foreign(f: foreign function (*void): void,
                      arg: foreign *void,
                      abandoned: foreign function (*void): void)
+
+function run_foreign_with_owner(f: foreign function (*void): void,
+                                arg: foreign *void,
+                                owner: value,
+                                abandoned: foreign function (*void): void)
 ```
 
 *(Native only; callable from statically compiled Titan code only, as raw C pointers have no Lua coercion.)*
 
-`async.run_foreign(f, arg, abandoned)` runs `f(arg)` on libuv's shared worker thread pool and suspends the current Task until the after-work callback runs on the event-loop thread. `f` may be a restricted source `foreign function`; a NULL `f` is rejected before submission.
+`async.run_foreign(f, arg, abandoned)` and `async.run_foreign_with_owner(f, arg, owner, abandoned)` run `f(arg)` on libuv's shared worker thread pool and suspend the current Task until the after-work callback runs on the event-loop thread. `f` may be a restricted source `foreign function`; a NULL `f` is rejected before submission. `run_foreign_with_owner` additionally retains the traced `owner` value through worker completion, cancellation, and Lua-state-close abandoned release; `run_foreign` is equivalent to it with no owner and retains no pointee itself.
 
-- **No Lua/Titan access:** `f` must not touch the host Lua state, call Lua/Titan functions, allocate via the runtime, raise, or resume Tasks. Keep native storage pointed to by `arg` alive and synchronized until completion (`owned` allocations stay rooted by the suspended caller frame).
+- **No Lua/Titan access:** `f` must not touch the host Lua state, call Lua/Titan functions, allocate via the runtime, raise, or resume Tasks. Keep native storage pointed to by `arg` alive and synchronized until completion. Pass the storage's traced owner as `run_foreign_with_owner`'s `owner`; a bare `run_foreign` raw pointer does not root its pointee.
 - **Floating-point state:** Pool threads retain whatever FP state prior jobs left; on Windows new threads start with 53-bit x87 precision, so a worker needing extended `long double` precision must reset it (unlike `Lua:run_async`, `sqlite3`, and `thread`, which restore it automatically — see [long double on worker threads](windows-build.md#long-double-on-worker-threads)).
-- **Completion and cancellation:** Status zero resumes normally; nonzero raises `OperationError`. Cancelling the waiting Task does not stop `f(arg)`: the caller frame retains `arg` until `f` finishes, then delivers the pending cancellation. Long jobs share the pool with libuv filesystem and DNS work (see [pool capacity](standard-library-lua.md#two-phase-receiver-bootstrap)).
-- **State close:** Pass the optional C-only `abandoned(arg)` callback (or omit/`nil`) to release caller-owned native state if a Lua state close unwinds the Task before `f(arg)` returns; see [Foreign work at state close](#foreign-work-at-state-close).
+- **Completion and cancellation:** Status zero resumes normally; nonzero raises `OperationError`. Cancelling the waiting Task does not stop `f(arg)`: the owner and `arg` remain retained until `f` finishes, then deliver the pending cancellation. Long jobs share the pool with libuv filesystem and DNS work (see [pool capacity](standard-library-lua.md#two-phase-receiver-bootstrap)).
+- **State close:** Pass the optional C-only `abandoned(arg)` callback (or omit/`nil`) to release caller-owned native state if a Lua state close unwinds the Task before `f(arg)` returns. `run_foreign_with_owner`'s `owner` stays rooted until after `abandoned(arg)` runs; see [Foreign work at state close](#foreign-work-at-state-close).
 
 ## Terminal listeners and Task combinators
 
@@ -728,7 +733,7 @@ During state close, operations requiring a Task raise `"asynchronous operation m
 
 #### Foreign work at state close
 
-A Task parked in `async.run_foreign` unwinds during state close *before* `f(arg)` returns, so do not free `arg` inside a `defer` around `run_foreign`. An `owned` allocation stays alive until the Runtime drains accepted worker jobs. For other native memory, pass the optional C-only `abandoned(arg)` third argument: the Runtime calls `abandoned(arg)` on the closing thread only after `f(arg)` has returned (it must not enter the closing Lua state). In every non-abandoned path `abandoned` is never called; release the memory after `run_foreign` returns or in `catch` (skipping it in `defer` via a flag).
+A Task parked in `async.run_foreign` or `async.run_foreign_with_owner` unwinds during state close *before* `f(arg)` returns, so do not free `arg` inside a `defer` around the wait. `run_foreign_with_owner` keeps its traced `owner` alive through worker completion and, when state close abandons the wait, through the Runtime's drain and `abandoned(arg)` release on the closing thread; the root does not depend on `lua_close` finalizer ordering and survives emergency GC during close. A bare `run_foreign` keeps no owner: keep the pointee rooted in the caller or pass its owner to `run_foreign_with_owner` (an `owned` allocation is not automatically retained by the raw pointer). For other native memory, pass the optional C-only `abandoned(arg)` callback: the Runtime calls it on the closing thread only after `f(arg)` has returned (it must not enter the closing Lua state). In every non-abandoned path `abandoned` is never called; release the memory after the wait returns or in `catch` (skipping it in `defer` via a flag).
 
 ## Transfer values
 
@@ -808,7 +813,7 @@ A `Receiver` is a **lossy, coalescing single-slot mailbox** in one Lua state tha
 
 `async` runs on the [browser target](browser-target.md) with Tasks, cancellation, `await` / `await_cleanup`, `suspend` / `ResumeToken`, combinators, bounded channels, string streams, subscriptions, close listeners, and `request_exit`.
 
-The native-only members are absent on the browser: `current_loop`, `await_with`, `await_cleanup_with`, `await_cancellable_with`, `await_cancellable`, `run_foreign`, `prepare_external_wait`, `ExternalWait:wait`, `wait_external`, `wait_external_cleanup`, `wait_external_native`, `version`, `Receiver`, `receiver`, and `send`. `prepare_native_retirement` and `ExternalWait` (`wait_cleanup`, `close`, and `allow_terminal_abandonment`) are implemented on the browser (so `run_with_cleanup`'s `final_wait` works on both targets); `Completion` remains type-only. Initializing `async` on the browser changes no signal disposition.
+The native-only members are absent on the browser: `current_loop`, `await_with`, `await_cleanup_with`, `await_cancellable_with`, `await_cancellable`, `run_foreign`, `run_foreign_with_owner`, `prepare_external_wait`, `ExternalWait:wait`, `wait_external`, `wait_external_cleanup`, `wait_external_native`, `version`, `Receiver`, `receiver`, and `send`. `prepare_native_retirement` and `ExternalWait` (`wait_cleanup`, `close`, and `allow_terminal_abandonment`) are implemented on the browser (so `run_with_cleanup`'s `final_wait` works on both targets); `Completion` remains type-only. Initializing `async` on the browser changes no signal disposition.
 
 ### The browser driver
 

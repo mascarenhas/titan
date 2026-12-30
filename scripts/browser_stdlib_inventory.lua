@@ -177,6 +177,7 @@ return {
             { "request_exit", "implemented", "os.browser_tests:exit-drains-every-accepted-write" },
             { "run", "implemented", "async.tests.test_all_combinators_values_and_error_positions" },
             { "run_foreign", "absent:native-only" },
+            { "run_foreign_with_owner", "absent:native-only" },
             { "run_with_cleanup", "implemented", "async.tests.test_task_trace_captures_follow_reported_failures" },
             { "running", "implemented", "async.tests.test_checkpoint_is_synchronous_and_requires_a_running_task" },
             { "send", "absent:native-only" },

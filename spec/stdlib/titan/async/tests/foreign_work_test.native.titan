@@ -117,6 +117,49 @@ function test_run_foreign_cancellation_retains_accepted_work_and_argument(
   end)
 end
 
+function test_run_foreign_with_owner_roots_owner_until_release(
+    context: test.Context)
+  runtime_test.run(function ()
+    const probe = ForeignWorkProbe(false, false)
+    local release_token = -1
+    const target = async.run<|nil, value|>(function (): nil
+      const fixture = new_foreign_work_fixture(64)
+      defer ffi.titan_async_work_fixture_destroy(fixture)
+      release_token = ffi.titan_async_work_fixture_release_token(
+          fixture) as integer
+      const owner: {string: boolean} = {}
+      mark_foreign_work_finalizable(owner, function (_: value)
+        probe.finalized = true
+      end)
+      async.run_foreign_with_owner(blocking_foreign_work,
+          fixture as foreign *void, owner, nil)
+      probe.resumed_after_cancellation = true
+      return nil
+    end)
+
+    support.wait_until_waiting(target)
+    test.assert(release_token >= 0,
+          "owner-rooted foreign-work Task suspended before publishing its release handle")
+    const reason = "cancel owner-rooted foreign work"
+    target:cancel(async.CancellationReason.simple(reason))
+    support.collect_garbage()
+    support.collect_garbage()
+    test.assert(not probe.finalized,
+          "run_foreign_with_owner released its owner before callback")
+
+    release_foreign_work(release_token)
+    const status = async.join(target)
+    test.assert(support.cancelled_with(status, reason),
+          "owner-rooted cancellation did not wait for callback completion")
+    test.assert(not probe.resumed_after_cancellation,
+          "cancelled run_foreign_with_owner returned normally after callback")
+    support.collect_garbage()
+    support.collect_garbage()
+    test.assert(probe.finalized,
+          "run_foreign_with_owner retained its owner after completion")
+  end)
+end
+
 function test_run_foreign_rejects_a_null_callback(context: test.Context)
   runtime_test.run(function ()
     const callback: foreign function (*void): void = nil
@@ -128,6 +171,14 @@ function test_run_foreign_rejects_a_null_callback(context: test.Context)
     end
     test.assert(message == "async.run_foreign callback must not be NULL",
           "run_foreign did not reject its NULL callback synchronously")
+    local owned_message = ""
+    do
+      async.run_foreign_with_owner(callback, nil, {}, nil)
+    catch
+      owned_message = error as string
+    end
+    test.assert(owned_message == "async.run_foreign callback must not be NULL",
+          "run_foreign_with_owner did not reject its NULL callback synchronously")
   end)
 end
 

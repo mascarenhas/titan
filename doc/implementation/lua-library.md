@@ -300,9 +300,11 @@ the argument Array, the owned `titan_lua_value[]` inputs, and an embedded
 `titan_lua_call` packet. The packet carries the independent state, chunk bytes
 and length, the diagnostic name (`name or chunk`, passed as `const char *`),
 argument data, and result and status storage. It then calls
-`async.run_foreign(lua_state_run_worker, call.packet, lua_state_release_abandoned)`
-through `LuaCall:run_worker`; the third argument is the
-[host-state-close release](#host-state-close-during-run_async).
+`async.run_foreign_with_owner(lua_state_run_worker, call.packet, self, lua_state_release_abandoned)`
+through `LuaCall:run_worker`; `self` is the traced owner and the last argument
+is the [host-state-close release](#host-state-close-during-run_async). The
+`ForeignWork` owner and `uv.queue_work`'s `argument_owner` retain the whole
+`LuaCall` through worker completion and any abandoned release.
 `lua_state_run_worker` restores the pool thread's x87 precision on Windows
 ([worker floating-point state](libuv-runtime.md#worker-floating-point-state);
 the call is empty on other targets) and then calls `lua_state_run`, which
@@ -314,10 +316,10 @@ The worker entry receives only the packet's `void *`. It never recovers a
 hosting-state Titan record, reads host module fields, creates host strings or
 allocates through the host runtime. The independent state's own Lua and Titan
 code may allocate and run there under exclusive ownership. Native libraries and
-transferred pointers must synchronize any process-shared data themselves. The
-host resumes only after `run_foreign`'s loop-thread after-work callback; the
-packet and its input owner graph stay reachable in the suspended caller until
-then. Host result copy runs before `LuaCall:finish` restores the stack.
+transferred pointers must synchronize any process-shared data themselves. The host resumes only after `run_foreign_with_owner`'s loop-thread after-work
+callback; the packet and its input owner graph stay reachable through the
+suspended caller and the anchored `ForeignWork` owner until then. Host result
+copy runs before `LuaCall:finish` restores the stack.
 
 Cancellation follows `run_foreign`'s accepted-work policy
 ([foreign workers](libuv-runtime.md#foreign-workers)): the Task stays attached
@@ -341,7 +343,7 @@ a no-op, and `finish` skips a pending call. Finalizers run newest first: a
 wrapper newer than the Task is finalized before the unwind, while still busy,
 and its finalizer skips it.
 
-The independent state itself goes to `run_foreign`'s
+The independent state itself goes to `run_foreign_with_owner`'s
 [abandoned-work release](libuv-runtime.md#foreign-workers):
 `lua_state_release_abandoned` frees the result buffer and closes the state on
 the closing host thread, after the host Runtime's drain has seen the worker
@@ -350,9 +352,13 @@ that state's own Runtime, which can wait for pool work the state queued, and
 abandoned `run_async` jobs can occupy every pool thread: closing on each
 worker would deadlock once four abandoned jobs occupy the default pool of four. After
 the drain, no abandoned job holds a pool thread. The `LuaCall` that embeds the
-packet, and the strings its packet borrows, outlive the worker and the release:
-`lua_close` frees no object before every finalizer, including the Runtime's,
-has run.
+packet, and the strings its packet borrows, stay alive through the worker and
+the release because `run_foreign_with_owner` retains `self` in `ForeignWork`
+(and passes it as `uv.queue_work`'s `argument_owner`); the design does not rely
+on `lua_close` delaying object free until every finalizer has run, because an
+emergency collection during a close finalizer can run after the Task unwinds.
+`ForeignWork:release_abandoned` clears the owner only after
+`lua_state_release_abandoned` returns.
 
 ## Compiling and rooting a chunk
 

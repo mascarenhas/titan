@@ -7,11 +7,13 @@ local record ForeignWork
   local done: Completion<|ForeignWork, value, OperationError|>?
   local number: integer
   local const abandoned: foreign function (*void): void
+  local owner: value
 end
 
 local function ForeignWork:release_abandoned()
   const release = self.abandoned
-  release(self.argument)
+  if release then release(self.argument) end
+  self.owner = nil
 end
 
 -- Implementation notes: doc/implementation/libuv-runtime.md#foreign-workers
@@ -19,7 +21,7 @@ end
 -- finalizer releases after its drain, when the job has returned; a Runtime
 -- already finalized has drained, so release at once.
 local function ForeignWork:abandon()
-  if not self.abandoned then return end
+  if not self.abandoned and self.owner == nil then return end
   const runtime? = active_runtime
   if runtime == nil then
     self:release_abandoned()
@@ -46,7 +48,7 @@ local function start_foreign_work(done: Completion<|ForeignWork, value, Operatio
   work.number = number
   work.request:set_data(work)
   const status = uv.queue_work(current_loop(), work.request, work.worker,
-      work.argument, foreign_work_completed, nil)
+      work.argument, foreign_work_completed, work.owner)
   if status < 0 then
     work.request:set_data(nil)
     work.done = nil
@@ -57,13 +59,25 @@ end
 
 --- Run one blocking C function-pointer call in the shared worker pool and wait for completion.
 -- @param f C-only entry; it must never enter the calling Lua/Titan state. Separately owned states follow the titan.lua isolation protocol.
--- @param arg Native pointer whose owner remains live until after-work completion, including cancellation.
+-- @param arg Native pointer; its owner must stay live until after-work completion, including cancellation and state-close drain.
 -- @param abandoned Optional C-only release for arg, called on the closing thread after f returns if a Lua state close abandons the wait.
 -- @usage async-io.md
 function run_foreign(f: foreign function (*void): void, arg: foreign *void,
                      abandoned: foreign function (*void): void)
+  run_foreign_with_owner(f, arg, nil, abandoned)
+end
+
+--- Run one blocking C call in the shared worker pool while retaining a traced owner.
+-- @param f C-only entry; it must never enter the calling Lua/Titan state.
+-- @param arg Native pointer into data owned by `owner`; valid until f returns and any after-work completion or abandoned-release runs.
+-- @param owner Traced owner retained through worker completion, cancellation, and Lua-state-close drain.
+-- @param abandoned Optional C-only release for arg, called on the closing thread after f returns if a Lua state close abandons the wait.
+-- @usage async-io.md
+function run_foreign_with_owner(f: foreign function (*void): void,
+                                arg: foreign *void, owner: value,
+                                abandoned: foreign function (*void): void)
   if not f then raise "async.run_foreign callback must not be NULL" end
-  const work = ForeignWork(uv.work_t(), f, arg, nil, 0, abandoned)
+  const work = ForeignWork(uv.work_t(), f, arg, nil, 0, abandoned, owner)
   -- catch never runs during an unwind, so `waiting` stays set only when a
   -- Lua state close abandons the wait.
   local waiting = true
@@ -73,9 +87,11 @@ function run_foreign(f: foreign function (*void): void, arg: foreign *void,
     result = await_with<|ForeignWork, value, OperationError|>(work, start_foreign_work)
   catch
     waiting = false
+    work.owner = nil
     raise
   end
   waiting = false
+  work.owner = nil
   case result
   when error(failure) then raise failure
   else
