@@ -745,10 +745,11 @@ function test_qualifier_casts_follow_gradual_consistency(_: test.Context)
         reject(header .. "function cast(x: " .. from .. "): " .. to .. " return x as " .. to .. " end", "InvalidCast")
         reject(header .. "function check(x: " .. from .. "): boolean return x is " .. to .. " end", "InvalidCast")
       end
-      -- A written cast never changes the qualifier through an Option.
-      const from, to = "(" .. casts[i][1] .. "integer})?", "(" .. casts[i][2] .. "value})?"
-      reject("function cast(x: " .. from .. "): " .. to .. " return x as " .. to .. " end", "InvalidCast")
     end
+    -- A written cast or test never changes the qualifier through an Option.
+    const from, to = "(" .. casts[i][1] .. "integer})?", "(" .. casts[i][2] .. "value})?"
+    reject("function cast(x: " .. from .. "): " .. to .. " return x as " .. to .. " end", "InvalidCast")
+    reject("function check(x: " .. from .. "): boolean return x is " .. to .. " end", "InvalidCast")
   end
   reject("function cast(x: const {integer}): {value} return x as {value} end", "InvalidCast")
   reject("function cast<|T|>(x: {T}): const {integer} return x as const {integer} end", "InvalidCast")

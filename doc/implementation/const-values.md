@@ -75,9 +75,11 @@ mutable Array into a `const {T}` sink) is analyzed by
 
 - **Runtime checks:** a written cast or test from `const? {A}` to `{B}` or
   `const {B}` uses `types.Adjustment.array_check(qualifier)`. Crossing from
-  `value`, or from Lua, uses `Conversion.strict` or `Conversion.dynamic`. All of
-  them test the actual qualifier with `titan_vector_backing`, so a mutable Array
-  cannot pass where `const {T}` is required, nor the reverse.
+  `value` uses the plan `Conversion.strict` or `Conversion.dynamic`. Arguments
+  from Lua have no plan: the entry wrapper (`llvm/entries.titan`) calls
+  `Image:check_array` itself. All of them test the actual qualifier with
+  `titan_vector_backing`, so a mutable Array cannot pass where `const {T}` is
+  required, nor the reverse.
 - **Element types:** `array_freeze` and `array_check` may change the element type
   too. `State:consistent` in the checker decides which pairs are allowed, for
   `as`, `is` and implicit freezes alike. `verifier/adjustments.titan` checks only
