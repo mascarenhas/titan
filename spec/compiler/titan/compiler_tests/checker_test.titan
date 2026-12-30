@@ -719,6 +719,58 @@ function use():const {integer} return build() end]], "TypeMismatch")
 function use():const {integer} local f=build return f() end]], "TypeMismatch")
 end
 
+function test_qualifier_casts_follow_gradual_consistency(_: test.Context)
+  -- Accepted pairs, in both directions, for every change of qualifier.
+  const same = {"{integer}", "{value}", "R", "value", "function (integer): integer", "function (value): value",
+                "Box<|integer|>", "Box<|value|>", "{string: integer}", "{string: value}"}
+  const other = {"R", "I", "integer", "float", "integer", "string", "{integer}", "const {integer}"}
+  const header = "interface I function n(): integer end record R x: integer end " ..
+                 "function R:n(): integer return self.x end record Box<|T|> item: T end "
+  const casts = {{"{", "const {"}, {"const? {", "{"}, {"const? {", "const {"}}
+  for i = 1, #casts do
+    for swap = 0, 1 do
+      for j = 1, #same, 2 do
+        const from, to = casts[i][1] .. same[j + swap] .. "}", casts[i][2] .. same[j + 1 - swap] .. "}"
+        const module = program(header .. "function cast(x: " .. from .. "): " .. to .. " return x as " .. to .. " end " ..
+                               "function check(x: " .. from .. "): boolean return x is " .. to .. " end")
+        const last = #module.functions
+        local adjusted, tested = "", ""
+        case returned(module.functions[last - 1].body).kind when adjust(_, plan) then adjusted = qualifier_plan(plan) end
+        case returned(module.functions[last].body).kind when type_test(_, _, plan) then tested = qualifier_plan(plan) end
+        const wanted = i == 1 and "freeze" or "check"
+        test.assert(adjusted == wanted and tested == wanted, from .. " as " .. to)
+      end
+      for j = 1, #other, 2 do
+        const from, to = casts[i][1] .. other[j + swap] .. "}", casts[i][2] .. other[j + 1 - swap] .. "}"
+        reject(header .. "function cast(x: " .. from .. "): " .. to .. " return x as " .. to .. " end", "InvalidCast")
+        reject(header .. "function check(x: " .. from .. "): boolean return x is " .. to .. " end", "InvalidCast")
+      end
+      -- A written cast never changes the qualifier through an Option.
+      const from, to = "(" .. casts[i][1] .. "integer})?", "(" .. casts[i][2] .. "value})?"
+      reject("function cast(x: " .. from .. "): " .. to .. " return x as " .. to .. " end", "InvalidCast")
+    end
+  end
+  reject("function cast(x: const {integer}): {value} return x as {value} end", "InvalidCast")
+  reject("function cast<|T|>(x: {T}): const {integer} return x as const {integer} end", "InvalidCast")
+  reject(header .. "function cast<|K: I|>(x: {K}): const {I} return x as const {I} end", "InvalidCast")
+  -- Between Options, only the element type may change.
+  const _ = program("function cast(x: {integer}?): {value}? return x as {value}? end " ..
+                    "function fixed(x: (const {value})?): (const {integer})? return x as (const {integer})? end " ..
+                    "function view(x: (const? {integer})?): (const? {value})? return x as (const? {value})? end")
+  const fresh = "local function fresh(): {integer} return {1} end "
+  const implicit = program(fresh .. "function use(): const {value} return fresh() end")
+  test.assert(frozen(implicit, returned(implicit.functions[2].body)))
+  reject(fresh .. "function use(): const {float} return fresh() end", "TypeMismatch")
+end
+
+local function qualifier_plan(plan: types.Adjustment): string
+  case plan
+  when array_freeze() then return "freeze"
+  when array_check() then return "check"
+  else return "other"
+  end
+end
+
 function test_array_constructor_and_mutation(_: test.Context)
   const module = program([[function f(xs:{integer}?,i:integer):integer
   local target = xs or {}

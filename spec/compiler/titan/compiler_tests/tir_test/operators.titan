@@ -37,6 +37,59 @@ function test_array_freeze_carries_only_a_consumed_proof(_: test.Context)
   test.assert(consuming == 2 and copying == 1 and predicate == 1)
 end
 
+local function qualifier_step(from: types.Type, to: types.Type, plan: types.Adjustment,
+                              predicate: boolean): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const input, result_type = tir.Def(from, nil, span), predicate and bool or to
+  const result = tir.Def(result_type, nil, span)
+  const op = predicate and tir.Op.type_test(input, to, plan) or tir.Op.adjust(input, to, plan)
+  const entry = tir.Block(span)
+  if not tir.effects(op).raises then
+    entry:seal(tir.Body({input}, {tir.Inst({result}, op, span)}, tir.Term.ret({result})))
+    return semantic(scalar_symbol({from}, {result_type}), {entry})
+  end
+  const done, failed = tir.Block(span), tir.Block(span)
+  const e, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const out = tir.Def(to, nil, span)
+  entry:seal(tir.Body({input}, {}, tir.Term.invoke(op, result_edge(done, {result}), result_edge(failed, {e, trace}), nil, span)))
+  done:seal(tir.Body({out}, {}, tir.Term.ret({out})))
+  const caught, text = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  failed:seal(tir.Body({caught, text}, {}, tir.Term.propagate(caught, text)))
+  return semantic(scalar_symbol({from}, {result_type}), {entry, done, failed})
+end
+
+-- Element types belong to the checker. The verifier holds these two plans to the
+-- one change of qualifier that each may make.
+function test_qualifier_plans_check_qualifiers(_: test.Context)
+  const q = {types.Qualifier.mutable(), types.Qualifier.immutable(), types.Qualifier.view()}
+  const integers: {types.Type}, values: {types.Type} = {}, {}
+  for i = 1, 3 do
+    integers[i], values[i] = types.Type.array(q[i], int), types.Type.array(q[i], value_type)
+  end
+  for from = 1, 3 do
+    for to = 1, 3 do
+      for check = 0, 3 do
+        const plan = check == 0 and types.Adjustment.array_freeze(false) or types.Adjustment.array_check(q[check])
+        local valid = from == 3 and to ~= 3 and to == check
+        if check == 0 then valid = from == 1 and to == 2 end
+        for p = 0, 1 do
+          const one, two = qualifier_step(integers[from], values[to], plan, p == 1),
+                           qualifier_step(values[from], integers[to], plan, p == 1)
+          if valid then const _, _ = ok(one), ok(two)
+          else rejected(one, "Adjustment"); rejected(two, "Adjustment") end
+        end
+      end
+    end
+  end
+  const freeze, map = types.Adjustment.array_freeze(false), types.Type.map(int, value_type)
+  rejected(qualifier_step(integers[1], value_type, freeze, true), "Adjustment")
+  rejected(qualifier_step(map, values[2], freeze, true), "Adjustment")
+  rejected(qualifier_step(integers[3], map, types.Adjustment.array_check(q[1]), true), "Adjustment")
+  const consume = types.Adjustment.array_freeze(true)
+  const _ = ok(qualifier_step(integers[1], values[2], consume, false))
+  rejected(qualifier_step(integers[1], values[2], consume, true), "LinearFreeze")
+end
+
 function test_checked_numeric_operations_keep_token_and_precision(_: test.Context)
   const module = compile([[function mixed(i:integer,n:float):boolean return i>=n end
     function floor(a:integer,b:integer):integer return (a // b) % 5 end
