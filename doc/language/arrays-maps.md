@@ -155,7 +155,16 @@ function snapshot(items: {string}): const { string }
 end
 ```
 
-Semantically, `items as const { T }` creates a shallow copy preserving length, holes, and element identities (constness is shallow: reference-typed elements inside a `const` Array remain mutable through their own APIs). It does not run per-element numeric or nominal conversions. On a statically compatible mutable Array, `items is const { T }` evaluates `items` once and returns `true` without allocating.
+Semantically, `items as const { T }` creates a shallow copy preserving length, holes, and element identities (constness is shallow: reference-typed elements inside a `const` Array remain mutable through their own APIs). It neither converts nor inspects elements. On a statically compatible mutable Array, `items is const { T }` evaluates `items` once and returns `true` without allocating, whatever the elements hold.
+
+When the element types differ, each read of the result checks its element with the usual guard, as it does after any gradual conversion. For a function type the check waits until the call, and for an Interface a bare record needs a compiled witness.
+
+```titan
+function second(items: {value}): integer
+    local numbers = items as const { integer }  -- succeeds for {1, "two"}
+    return numbers[2]                           -- raises: the element is a string
+end
+```
 
 In two common builder patterns, the compiler proves that the mutable Array is unaliased and freezes it in place, without copying or visiting its elements:
 
@@ -224,14 +233,17 @@ Rules for `const? { T }`:
   the view, but cannot introduce or force an Option per element. A collection
   spread can apply those adjustments element by element.
   This rule does not lift through Array elements, Map keys or values,
-  function types, or generic owner arguments. It does not add written `as`
-  or `is` conversions across Option boundaries.
+  function types, or generic owner arguments. Written casts and tests are
+  narrower: between two Options they can change the element type but not the
+  qualifier, and one that introduces or forces an Option must keep the Array
+  type as it is.
 - `const? { T }` supports `#` and indexed reads, and rejects indexed writes at compile time. Passing an Array through `const? { T }` preserves the original mutable or const Array without copying or freezing it.
 - `const? { T }` does not implicitly convert back to `{T}` or `const { T }`.
-- Explicit runtime qualifier checks and downcasts inspect the Array's actual tag:
+- Explicit runtime qualifier checks and downcasts inspect the Array's actual qualifier, never its elements. The element types may be equal or gradually consistent:
   - `xs is { T }` and `xs is const { T }` test whether `xs` is mutable or const without allocating.
   - `xs as { T }` succeeds if `xs` is mutable and raises a runtime error if `xs` is const.
   - `xs as const { T }` succeeds if `xs` is **already** const and raises a runtime error if `xs` is mutable. Unlike casting a known mutable `{T}`, casting `const? { T }` to `const { T }` is a qualifier check, not a shallow snapshot.
+  - A cast to `{ T }` returns the original Array. Writes from Lua still follow the element type that it was constructed with.
 
 ```titan
 function append_if_mutable(items: const? { integer }, extra: integer): boolean

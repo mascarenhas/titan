@@ -1,0 +1,191 @@
+-- Casts and tests that change an Array's qualifier and its element type at once.
+-- They look at the qualifier only: elements keep their values, and each read
+-- checks the type that it is read at.
+local gc = import "gc"
+local lua = import "lua"
+local strings = import "string"
+local test = import "test"
+
+interface Named
+  function name(): string
+end
+record Dog
+  const label: string
+end
+function Dog:name(): string return self.label end
+
+-- A bare record in an Array reads as an Interface only if it has a witness.
+local function as_named(dog: Dog): Named return dog end
+
+local function run_lua(items: value, chunk: string): value
+  return lua.load(chunk, "=array_casts_test", nil)(items)
+end
+
+local function fails(action: function (), text: string)
+  local caught = false
+  do
+    action()
+  catch
+    caught = true
+    const message = run_lua(error, "return tostring((...))") as string
+    test.assert(strings.find(message, text, nil, true) ~= nil, message)
+  end
+  test.assert(caught, "expected an error: " .. text)
+end
+
+local const NOT_INTEGER = "expected integer but found string"
+
+local function integers(): {integer}
+  const items: {integer} = {}
+  for i = 1, 3 do items[i] = i end
+  return items
+end
+local function values(): {value}
+  const items: {value} = {1, "oops", 3}
+  return items
+end
+
+local function widened_in_place(): const {value}
+  const items: {integer} = {}
+  for i = 1, 3 do items[i] = i end
+  return items as const {value}
+end
+local function narrowed_in_place(): const {integer}
+  const items: {value} = {1, "oops", 3}
+  return items as const {integer}
+end
+local function widened_copy(items: {integer}): const {value} return items as const {value} end
+local function narrowed_copy(items: {value}): const {integer} return items as const {integer} end
+
+local function check_mixed(items: const {integer})
+  test.assert(#items == 3 and items[1] == 1 and items[3] == 3)
+  fails(function () const _: integer = items[2] end, NOT_INTEGER)
+end
+
+function test_a_freeze_keeps_elements_of_another_type(_: test.Context)
+  const wide = widened_in_place()
+  test.assert(#wide == 3 and wide[2] == 2)
+  check_mixed(narrowed_in_place())
+
+  const source = {1, 2}
+  const copy = widened_copy(source)
+  source[1] = 9
+  test.assert(#copy == 2 and copy[1] == 1)
+  const mixed = values()
+  check_mixed(narrowed_copy(mixed))
+
+  -- The result of a helper that returns only new Arrays needs no cast.
+  const fresh_wide: const {value} = integers()
+  test.assert(fresh_wide[3] == 3)
+  const fresh_narrow: const {integer} = values()
+  check_mixed(fresh_narrow)
+end
+
+function test_a_freeze_in_place_takes_no_memory(_: test.Context)
+  const paused = gc.paused()
+  gc.pause()
+  defer do if not paused then gc.resume() end end
+  const items: {integer} = {}
+  for i = 1, 1000 do items[i] = i end
+  const before = gc.count()
+  const frozen = items as const {value}
+  test.assert(gc.count() == before and frozen[1000] == 1000)
+end
+
+local calls: integer = 0
+local function counted(): {value}
+  calls = calls + 1
+  return {"oops"}
+end
+
+function test_a_test_does_not_freeze_its_operand(_: test.Context)
+  test.assert(counted() is const {integer} and calls == 1)
+  const items: {integer} = {1}
+  test.assert(items is const {value})
+  items[2] = 2
+  test.assert(#items == 2 and items is {value} and not ((items as value) is const {integer}))
+end
+
+-- A cast never replaces the writer that Lua goes through, which checks the type
+-- that the Array was built with.
+function test_a_view_becomes_the_array_behind_it(_: test.Context)
+  const integers_only: {integer} = {1, 2}
+  const anything: {value} = {1, 2}
+  const first: const? {value} = integers_only
+  const second: const? {value} = anything
+  test.assert(first is {integer} and second is {integer} and not (first is const {integer}))
+  const a, b = first as {integer}, second as {integer}
+  const write = "local items = ...; return (pcall(function () items[1] = 'bad' end))"
+  test.assert(run_lua(a, write) == false and a[1] == 1)
+  test.assert(run_lua(b, write) == true)
+  fails(function () const _: integer = b[1] end, NOT_INTEGER)
+
+  -- Titan's own writes go by the type that they are written at.
+  const wide = (integers_only as const? {integer}) as {value}
+  test.assert(wide as value == integers_only as value)
+  wide[2] = "titan"
+  fails(function () const _: integer = integers_only[2] end, NOT_INTEGER)
+
+  const fixed: const {integer} = {4}
+  const view: const? {value} = fixed
+  test.assert(view is const {integer} and not (view is {integer}))
+  test.assert((view as const {integer})[1] == 4)
+  fails(function () const _ = view as {integer} end, "expected array")
+  fails(function () const _ = first as const {integer} end, "expected array")
+end
+
+function test_nested_arrays_are_checked_when_read(_: test.Context)
+  const rows: {{integer}} = {{1}, {2, 3}}
+  const wide = rows as const {{value}}
+  wide[2][1] = "x"
+  fails(function () const _: integer = rows[2][1] end, NOT_INTEGER)
+
+  const mixed: {value} = {rows[1], {5} as const {integer}, {["a"] = 1}, 7}
+  const mutable = mixed as const {{integer}}
+  test.assert(mutable[1][1] == 1)
+  for i = 2, 4 do fails(function () const _ = mutable[i] end, "expected array") end
+  const fixed = mixed as const {const {integer}}
+  test.assert(fixed[2][1] == 5)
+  fails(function () const _ = fixed[1] end, "expected array")
+end
+
+function test_elements_that_are_not_scalars(_: test.Context)
+  const rex = Dog("rex")
+  test.assert(as_named(rex):name() == "rex")
+  const dogs = {rex}
+  const boxed = dogs as const {value}
+  const named = boxed as const {Named}
+  test.assert(named[1]:name() == "rex")
+  const mixed: {value} = {rex, 1}
+  const some = mixed as const {Named}
+  test.assert(some[1]:name() == "rex")
+  fails(function () const _ = some[2] end, "Named")
+
+  const maps: {{string: integer}} = {{["a"] = 1}}
+  const wide = maps as const {{string: value}}
+  test.assert(wide[1]["a"] == 1)
+
+  const successors: {function (integer): integer} = {function (n: integer): integer return n + 1 end}
+  const loose = successors as const {function (value): value}
+  test.assert(loose[1](2) == 3)
+  fails(function () const _ = loose[1]("no") end, "integer")
+  -- Whether an element can be called is decided by the call.
+  const boxed_functions: {value} = {successors[1], 7}
+  const strict = boxed_functions as const {function (integer): integer}
+  test.assert(strict[1](2) == 3)
+  const number = strict[2]
+  fails(function () const _ = number(2) end, "call")
+end
+
+local function erased<|T, K: Named|>(items: {T}, mixed: {value}, named: {K}, view: const? {T}):
+    (const {value}, const {T}, const {value}, {value}, boolean)
+  return items as const {value}, mixed as const {T}, named as const {value}, view as {value}, view is const {value}
+end
+
+function test_generic_elements(_: test.Context)
+  const numbers, dogs = {1, 2}, {Dog("rex")}
+  const wide, narrow, boxed, same, fixed = erased(numbers, {7, "s"}, dogs, numbers)
+  test.assert(wide[2] == 2 and narrow[1] == 7 and (boxed[1] as Dog).label == "rex")
+  test.assert(same as value == numbers as value and not fixed)
+  fails(function () const _: integer = narrow[2] end, NOT_INTEGER)
+end

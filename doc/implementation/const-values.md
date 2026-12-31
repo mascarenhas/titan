@@ -71,7 +71,22 @@ mutable Array into a `const {T}` sink) is analyzed by
   of them also marks every mutable Array made later. A builder frozen in place
   leaves that metatable and never runs the callback. A copied source keeps it.
 
-- **Dynamic boundary checks:** crossing from `value` into `{T}` or `const {T}`
-  emits `types.Adjustment.array_check(qualifier)` (`Image:check_array`) so
-  Lua callers cannot pass a mutable Array where `const {T}` is required or
-  mutate a frozen `const {T}` Array.
+### Qualifier checks and element types
+
+- **Runtime checks:** a written cast or test from `const? {A}` to `{B}` or
+  `const {B}` uses `types.Adjustment.array_check(qualifier)`. Crossing from
+  `value` uses the plan `Conversion.strict` or `Conversion.dynamic`. Arguments
+  from Lua have no plan: the entry wrapper (`llvm/entries.titan`) calls
+  `Image:check_array` itself. All of them test the actual qualifier with
+  `titan_vector_backing`, so a mutable Array cannot pass where `const {T}` is
+  required, nor the reverse.
+- **Element types:** `array_freeze` and `array_check` may change the element type
+  too. `State:consistent` in the checker decides which pairs are allowed, for
+  `as`, `is` and implicit freezes alike. `verifier/adjustments.titan` checks only
+  the two qualifiers, as it checks only the container kind of a `view`. It does
+  not repeat the element test, because nothing depends on it: elements keep their
+  values and tags, and each read checks the type that it is read at
+  ([Dense Arrays](dense-arrays.md#exact-and-generic-call-paths)).
+- **Writers:** neither plan installs a writer. A copy or a freeze in place gives a
+  `const` Array, which has none. A checked view keeps the writer, and so the
+  element type, that the Array was built with.

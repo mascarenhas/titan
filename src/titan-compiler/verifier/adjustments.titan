@@ -78,6 +78,13 @@ local function same_qualifier(a: types.Qualifier, b: types.Qualifier): boolean
   return false
 end
 
+local function array_step(from: types.Type, to: types.Type, before: types.Qualifier, after: types.Qualifier): boolean
+  case from when array(q) then
+    case to when array(r) then return same_qualifier(q, before) and same_qualifier(r, after) end
+  end
+  return false
+end
+
 -- Scalar coercions do not lift through ordinary callable components. Only
 -- gradual projection/injection, structural views or nested callable plans
 -- are eligible. A tail projection can additionally preserve missing nil.
@@ -268,17 +275,15 @@ local function Module:adjustment(from: types.Type, to: types.Type, plan: types.A
       self:adjustment(a, b, inner, test_only, span)
       return
     end
+  -- At run time these two touch only the qualifier. Elements keep their values
+  -- and tags, and each read checks its own, so the element types may differ as
+  -- they do in a `view`. The checker has already found them consistent.
   when array_freeze(in_place) then
     if in_place and test_only then raise problem(span, "LinearFreeze", "predicates cannot consume Array ownership") end
-    case from when array(q, item) then
-      case q when mutable() then if to:same(types.Type.array(types.Qualifier.immutable(), item)) then return end end
-    end
+    if array_step(from, to, types.Qualifier.mutable(), types.Qualifier.immutable()) then return end
   when array_check(qualifier) then
-    case from when array(q, item) then
-      case q when view() then
-        if not same_qualifier(q, qualifier) and to:same(types.Type.array(qualifier, item)) then return end
-      end
-    end
+    if not same_qualifier(qualifier, types.Qualifier.view()) and
+       array_step(from, to, types.Qualifier.view(), qualifier) then return end
   end
   raise problem(span, "Adjustment", "plan cannot adjust " .. from:display() .. " to " .. to:display())
 end
