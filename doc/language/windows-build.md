@@ -43,7 +43,7 @@ Make targets pass the SDK's LuaRocks configuration automatically. For direct
 ```sh
 # MSYS2 Bash
 export LUAROCKS_CONFIG="$(cygpath -m /c/Titan/sdk/etc/luarocks/config-5.5.lua)"
-/c/Titan/sdk/bin/luarocks.exe install titan-0.7.4-1.src.rock
+/c/Titan/sdk/bin/luarocks.exe install titan-0.7.5-1.src.rock
 ```
 
 ```powershell
@@ -135,11 +135,11 @@ Installing `titan-browser` [downloads](installation.md#the-browser-lua-and-sdk)
 for x64, which Windows does not include; without it, the build stops before the
 download and says so. With
 `LUAROCKS_CONFIG` pointing at your SDK's `config-5.5.lua`, install
-`titan-browser-0.7.4-1.src.rock` with LuaRocks:
+`titan-browser-0.7.5-1.src.rock` with LuaRocks:
 
 ```sh
 export LUAROCKS_CONFIG="$(cygpath -m "$PREFIX/etc/luarocks/config-5.5.lua")"
-"$PREFIX/bin/luarocks.exe" --lua-version=5.5 --tree="$PREFIX" install titan-browser-0.7.4-1.src.rock
+"$PREFIX/bin/luarocks.exe" --lua-version=5.5 --tree="$PREFIX" install titan-browser-0.7.5-1.src.rock
 titanc --target browser -o out-browser --exe out-browser/app.mjs app
 sh "$PREFIX/lib/titan-browser/0.7/titan-browser-run" out-browser/app.mjs
 ```

@@ -16,7 +16,7 @@ import {Destination, compareTrees, files, runBrowser, sha, sourceDigest, sourceF
 import {external, verifyProof} from './bootstrap_stage.mjs';
 import {verifySeed} from './seed_integrity.mjs';
 
-const version = '0.7.4-1';
+const version = '0.7.5-1';
 const packages = ['titan', 'titan-browser'];
 const dir = path => { mkdirSync(path, {recursive: true}); return path; };
 const copy = (from, to) => { dir(dirname(to)); copyFileSync(from, to); };
@@ -183,7 +183,7 @@ function installBoth(output, prefix, tools, rows, rehearsal) {
       const ver = execFileSync(join(prefix, 'bin/titan-dts-gen'), ['--version'], {
         env: {HOME: tools.env.HOME, PATH: '/usr/bin:/bin'}, encoding: 'utf8',
       });
-      assert.equal(ver.trim(), 'titan-dts-gen 0.7.4');
+      assert.equal(ver.trim(), 'titan-dts-gen 0.7.5');
       execFileSync(tools.lua, ['-E', '-', prefix], {cwd: tools.env.TMPDIR, env: {HOME: tools.env.HOME, PATH: '/usr/bin:/bin'},
         input: `package.path=arg[1]..'/share/lua/5.5/?.lua'; package.cpath=arg[1]..'/lib/lua/5.5/?.so'
           assert(require('titan-compiler.dts').output_paths_for('a.d.ts', {}).modname == 'a')`});

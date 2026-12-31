@@ -1243,7 +1243,7 @@ jobs:
           node scripts/browser_toolchain.mjs .browser-tools >> "$GITHUB_ENV"
           dirname "$(sed -n 's/^WASM_OPT=//p' "$GITHUB_ENV")" >> "$GITHUB_PATH"
 
-      - name: Pack, audit, offline-install, relocate, and uninstall both 0.7.4 source rocks
+      - name: Pack, audit, offline-install, relocate, and uninstall both 0.7.5 source rocks
         run: |
           set -euo pipefail
           export BOOTSTRAP_PATH="/usr/local/bin:/usr/bin:/bin"
@@ -1251,14 +1251,14 @@ jobs:
           node scripts/bootstrap_stage.mjs prepare "$RUNNER_TEMP/pack-prep" "$DISTFILES"
           fresh="$RUNNER_TEMP/pack-prep/lua/prefix"
           mirror="$RUNNER_TEMP/pack-prep/lua/mirror"
-          "$fresh/bin/luarocks" lint titan-0.7.4-1.rockspec
-          "$fresh/bin/luarocks" lint titan-browser-0.7.4-1.rockspec
+          "$fresh/bin/luarocks" lint titan-0.7.5-1.rockspec
+          "$fresh/bin/luarocks" lint titan-browser-0.7.5-1.rockspec
           proof_sha="$(sha256sum bootstrap/verified/proof.json | awk '{print $1}')"
           TITAN_BUILD_PROFILE=production \
             node scripts/pack_source_rocks.mjs pack \
               "$RUNNER_TEMP/rocks" bootstrap/verified "$proof_sha" "$DISTFILES" "$fresh" "$mirror"
-          test -f "$RUNNER_TEMP/rocks/titan-0.7.4-1.src.rock"
-          test -f "$RUNNER_TEMP/rocks/titan-browser-0.7.4-1.src.rock"
+          test -f "$RUNNER_TEMP/rocks/titan-0.7.5-1.src.rock"
+          test -f "$RUNNER_TEMP/rocks/titan-browser-0.7.5-1.src.rock"
           test -f "$RUNNER_TEMP/rocks/release.json"
           mkdir -p "$fresh/share/unrelated"
           printf 'keep-me\n' > "$fresh/share/unrelated/sentinel.txt"
