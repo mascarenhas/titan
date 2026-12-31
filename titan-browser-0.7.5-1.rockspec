@@ -1,9 +1,9 @@
 rockspec_format = "3.0"
 package = "titan-browser"
-version = "0.7.4-1"
+version = "0.7.5-1"
 source = {
-   url = "file://titan-browser-0.7.4-1.tar.gz",
-   dir = "titan-browser-0.7.4-1"
+   url = "file://titan-browser-0.7.5-1.tar.gz",
+   dir = "titan-browser-0.7.5-1"
 }
 description = {
    summary = "The Titan WebAssembly/browser target SDK",
@@ -18,7 +18,7 @@ description = {
 supported_platforms = { "linux", "macosx", "windows" }
 dependencies = {
    "lua ~> 5.5",
-   "titan == 0.7.4-1"
+   "titan == 0.7.5-1"
 }
 hooks = {
    post_install = '"$(LUA)" "$(PREFIX)/installer/titan_install.lua" publish "$(PREFIX)" "$(SCRIPTS_DIR)/.." "$(LUA_DIR)" "$(LUA_BINDIR)/luarocks"',
