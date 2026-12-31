@@ -54,6 +54,28 @@ end
 
 local lua_close_anchor: async.Receiver? = nil
 
+-- A finalizable object created after the Runtime and before the Task runs
+-- between the Task and the Runtime during lua_close, so its allocation puts
+-- an emergency collection after the Task unwound and before the Runtime drain.
+local record LuaCloseAllocWatch
+  const marker: integer
+end
+
+local lua_close_alloc_watch: LuaCloseAllocWatch? = nil
+local lua_close_alloc_kept: {integer}? = nil
+
+local function lua_close_alloc_finalized(_: value)
+  const fresh: {integer} = {}
+  for index = 1, 32 do fresh[index] = index end
+  lua_close_alloc_kept = fresh
+end
+
+local function lua_close_arm_alloc_finalizer()
+  const watch = LuaCloseAllocWatch(1)
+  lua_close_gc.finalizable<|value|>(watch, lua_close_alloc_finalized)
+  lua_close_alloc_watch = watch
+end
+
 -- Public only so a fresh independent state can call it; test infrastructure.
 -- Parks a Task in run_async on a nested state. Finalizers run newest first:
 -- with `inner_first` the nested state's wrapper sits between the Task and the
@@ -65,10 +87,11 @@ function lua_close_park_in_run_async(cells_raw: value, inner_first: boolean,
                                      finish_first: boolean)
   const cells = cells_raw as foreign *void
   local held: tlua.Lua? = nil
+  lua_close_anchor = async.receiver()
   if inner_first then
-    lua_close_anchor = async.receiver()
     held = lua_close_new_inner(cells)
   end
+  lua_close_arm_alloc_finalizer()
   const task = async.run<|nil, value|>(function (): nil
     const inner = held or lua_close_new_inner(cells)
     lua_close_submitted = true

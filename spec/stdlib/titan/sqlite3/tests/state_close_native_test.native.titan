@@ -2,6 +2,7 @@
 -- drives the libuv loop (support.async drive_until), which a browser child
 -- state cannot. The portable cases and helpers are in state_close_test.titan.
 local sqlite_close_uv = import "uv"
+local sqlite_close_gc = import "gc"
 
 local foreign function sqlite_close_record(cells: *void, slot: int, code: int)
   local codes = cells as *int
@@ -19,6 +20,28 @@ end
 
 local sqlite_close_parked = false
 local sqlite_close_shared: sqlite3.Connection? = nil
+local sqlite_close_anchor: async.Receiver? = nil
+
+-- Finalized between the Task and the Runtime during lua_close; its allocation
+-- triggers an emergency collection before the Runtime drains the worker.
+local record SqliteCloseAllocWatch
+  const marker: integer
+end
+
+local sqlite_close_alloc_watch: SqliteCloseAllocWatch? = nil
+local sqlite_close_alloc_kept: {integer}? = nil
+
+local function sqlite_close_alloc_finalized(_: value)
+  const fresh: {integer} = {}
+  for index = 1, 32 do fresh[index] = index end
+  sqlite_close_alloc_kept = fresh
+end
+
+local function sqlite_close_arm_alloc_finalizer()
+  const watch = SqliteCloseAllocWatch(1)
+  sqlite_close_gc.finalizable<|value|>(watch, sqlite_close_alloc_finalized)
+  sqlite_close_alloc_watch = watch
+end
 
 -- Hold a RESERVED lock with an uncommitted row, an idle Statement and an
 -- active Cursor, then park with the documented lexical closes still pending.
@@ -73,6 +96,8 @@ end
 -- close; otherwise COMMIT waits in SQLite's busy handler behind the host's
 -- reader. Either way the abandoned Connection holds the RESERVED lock.
 function sqlite_close_park_in_worker(path: string, finish_first: boolean)
+  sqlite_close_anchor = async.receiver()
+  sqlite_close_arm_alloc_finalizer()
   const task = async.run<|nil, value|>(function (): nil
     const db = sqlite3.connect(path)
     defer db:close()

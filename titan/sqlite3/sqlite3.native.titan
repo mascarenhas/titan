@@ -127,7 +127,7 @@ local function Connection:run_worker(worker: foreign function (*void): void,
   packet.pending = 1
   defer self:abandon_if_pending(packet)
   do
-    async.run_foreign(sqlite_run_worker, packet)
+    async.run_foreign_with_owner(sqlite_run_worker, packet, packet)
   catch
     packet.pending = 0
     raise
@@ -166,9 +166,10 @@ local function Connection:run_cleanup(worker: foreign function (*void): void,
   end
 end
 
--- A packet is rooted by its suspended caller and this lexical cleanup. Raw
--- pointers passed to run_foreign alone do not retain their pointees. SQLite
--- resource retirement remains on a worker even during cancellation unwind.
+-- A packet is rooted by its suspended caller, this lexical cleanup, and the
+-- run_foreign_with_owner ForeignWork owner. Raw pointers passed to bare
+-- run_foreign alone do not retain their pointees. SQLite resource retirement
+-- remains on a worker even during cancellation unwind.
 -- An abandoned packet belongs to its state-close handoff instead.
 local function Connection:retire_packet(packet: owned *TitanSqlitePacket)
   if packet.pending ~= 0 then return end

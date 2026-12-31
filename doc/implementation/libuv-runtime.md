@@ -841,13 +841,17 @@ bootstrap used by independent states is described in the
 
 ## Foreign workers
 
-`run_foreign(f, arg, abandoned)` is an ordinary await over public `uv.queue_work`
-(`start_foreign_work`). It rejects a NULL `f` before submission. The worker runs
-only `f(arg)` on raw native state; the loop-thread completion callback resolves
-nil or rejects an `OperationError` labelled `async.run_foreign`, and protects
-unexpected failures with fatal plus bare rethrow. The argument's owned storage
-stays in the suspended caller through completion. The optional `abandoned`
-release is used only at Lua state close, as described below.
+`run_foreign(f, arg, abandoned)` and `run_foreign_with_owner(f, arg, owner, abandoned)`
+are ordinary awaits over public `uv.queue_work` (`start_foreign_work`). They
+reject a NULL `f` before submission. The worker runs only `f(arg)` on raw
+native state; the loop-thread completion callback resolves nil or rejects an
+`OperationError` labelled `async.run_foreign`, and protects unexpected failures
+with fatal plus bare rethrow. `ForeignWork` carries the traced `owner` value,
+passes it as `uv.queue_work`'s `argument_owner`, and retains it on the work
+entry while that entry is queued in `abandoned_work`; `start_foreign_work`
+clears only the request association, not the owner. `run_foreign` delegates with
+`owner = nil` and its raw `arg` does not root a pointee. The optional
+`abandoned` release is used only at Lua state close, as described below.
 
 Worker code must not inspect host Titan/Lua owners, call the Lua API on the
 hosting state, raise into its frames, or resume its Tasks. The
@@ -858,23 +862,34 @@ native bytes are synchronized by the caller. The libuv worker pool is shared wit
 other native work, and async adds no queue or thread policy. Cancellation never
 detaches an accepted job.
 
-A Lua state close unwinds a Task parked in `run_foreign` before its job
-returns; the job finishes only later, in `runtime_finalize`'s drain. The wait's
-own cleanup releases nothing that the job uses, and `start_foreign_work`
-passes no `argument_owner`, so the argument's lifetime stays the caller's. An
-`owned` argument is safe, because `lua_close` frees no object before the drain.
-For other native state the caller passes `run_foreign`'s optional `abandoned`
-release. `run_foreign` keeps a `waiting` flag that a normal return or `catch`
+A Lua state close unwinds a Task parked in `run_foreign` or
+`run_foreign_with_owner` before its job returns; the job finishes only later,
+in `runtime_finalize`'s drain. Ordinary GC steps are stopped during
+`lua_close` by `GCSTPCLS`, but emergency GC is not: an allocation failure in a
+close finalizer (for example under `-DEMERGENCYGCTESTS`) can call
+`luaC_fullgc(L, 1)` and free objects that became unreachable when the Task
+unwound. Therefore no worker-call contract may rely on `lua_close` delaying
+collection until every finalizer has run. `run_foreign_with_owner` retains its
+traced `owner` in `ForeignWork` and passes it as `uv.queue_work`'s
+`argument_owner`; it keeps a `waiting` flag that a normal return or `catch`
 clears. Its `defer` finds it still set only when an unwind abandoned the wait,
-and then, while the state closes, calls `ForeignWork:abandon`. That appends the
-work to the active Runtime's `abandoned_work`, or releases at once when no
-Runtime is active any more, because `runtime_finalize` has already drained.
-`runtime_finalize` calls each queued release after `uv.loop_abandon` returns,
-on the closing thread, when every accepted job has returned. A release may
-therefore block on the worker pool, as closing an independent Lua state with
-queued pool work does: no abandoned job holds a pool thread then, whatever the
-pool size. Releasing on the job's own worker thread instead could deadlock
-once abandoned jobs occupy every pool thread
+and then, while the state closes, calls `ForeignWork:abandon`. That queues work
+with either an owner or an `abandoned` release on the active Runtime's
+`abandoned_work`, or releases at once when no Runtime is active any more,
+because `runtime_finalize` has already drained. `runtime_finalize` calls each
+queued release after `uv.loop_abandon` returns, on the closing thread, when
+every accepted job has returned; `ForeignWork:release_abandoned` runs the
+optional release and only then clears `owner`. On normal return or caught
+failure, `run_foreign_with_owner` clears `owner` alongside `waiting = false`;
+completion callbacks do not clear it because settlement may still be deferred
+until after `lua_close` begins.
+
+A bare `run_foreign` supplies no owner and no automatic root for a raw `arg`;
+callers with GC-owned native state use `run_foreign_with_owner`. A release
+may block on the worker pool, as closing an independent Lua state with queued
+pool work does: no abandoned job holds a pool thread then, whatever the pool
+size. Releasing on the job's own worker thread instead could deadlock once
+abandoned jobs occupy every pool thread
 ([independent states](lua-library.md#host-state-close-during-run_async)).
 SQLite's [abandoned operations](sqlite3-library.md#lua-state-close) still
 release on the worker, because that release calls only SQLite. The public
